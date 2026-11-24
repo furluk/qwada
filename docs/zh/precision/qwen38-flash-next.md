@@ -46,6 +46,7 @@ gather，于是读取的行是 8-bit 而非 4.5-bit，而 pack 自己的行根�
 GPU 专家在每个层级上运行同样的 kernel，所以同一个专家在任一张卡上给出同样的位。CPU 专家用 ggml 的 `vec_dot_type`
 量化激活（i-quant gate/up 为每 256 值 Q8_K，down 为 Q8_0）。它们把一层路由输出的约 1% 舍入得不同，所以专家坐在哪里
 会改变末位。做一致性检查时请固定 `--adapt-swaps 0 --peer-adapt-swaps 0`。
+`PROBE adapt` 恢复 GPU 驻留时，备用槽位必须与专家的 blob 大小匹配。
 
 `--vram-reserve-mib 0` 允许自动定容将更多专家留在 VRAM 中。专家位置变化可能改变舍入。
 

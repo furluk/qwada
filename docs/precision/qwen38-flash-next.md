@@ -46,6 +46,7 @@ a BF16 table reads there too; a BF16 row widens to f32 exactly, so the gather is
 GPU experts run the same kernels on every tier, so an expert gives the same bits on either card. CPU experts quantize activations with
 ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They round about 1% of a layer's routed output differently, so
 which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks.
+When `PROBE adapt` restores GPU residency, fallback slots must match the expert's blob size.
 
 `--vram-reserve-mib 0` allows auto-sizing to keep more experts in VRAM. A change in placement can change rounding.
 

@@ -128,14 +128,20 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     std::vector<int32_t> holder((size_t) live_slots, -1);   // slot -> residency index
     for (size_t i = 0; i < host_res.size(); ++i)
         if (host_res[i] >= 0 && host_res[i] < live_slots) holder[(size_t) host_res[i]] = (int32_t) i;
-    // the target is the set of experts: one already in a slot stays there, each missing one takes the slot of
-    // an expert outside the set (its own target slot first)
+    // The target is the set of experts: each missing one takes a same-sized slot outside that set.
     std::vector<std::pair<int32_t, int32_t>> todo, later;
-    const auto pair_up = [](const std::vector<std::pair<int32_t, int32_t>>& want, const std::vector<int32_t>& res,
+    const auto pair_up = [&](const std::vector<std::pair<int32_t, int32_t>>& want, const std::vector<int32_t>& res,
                             const std::vector<int32_t>& holder, std::vector<std::pair<int32_t, int32_t>>& out) {
         std::vector<uint8_t> in_set(res.size(), 0);
         for (const auto& w : want)
             if (w.first >= 0 && w.first < (int32_t) holder.size()) in_set[(size_t) w.second] = 1;
+        std::vector<uint64_t> slot_blob(holder.size(), 0);
+        for (const auto& w : want)
+            if (w.first >= 0 && w.first < (int32_t) holder.size())
+                slot_blob[(size_t) w.first] = lay.blob_bytes(w.second / g.n_expert);
+        for (size_t sl = 0; sl < holder.size(); ++sl)
+            if (slot_blob[sl] == 0 && holder[sl] >= 0)
+                slot_blob[sl] = lay.blob_bytes(holder[sl] / g.n_expert);
         std::vector<uint8_t> free_slot(holder.size(), 0);
         for (size_t sl = 0; sl < holder.size(); ++sl) free_slot[sl] = holder[sl] < 0 || !in_set[(size_t) holder[sl]];
         std::vector<int32_t> missing;
@@ -144,10 +150,11 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
             if (free_slot[(size_t) w.first]) { out.push_back(w); free_slot[(size_t) w.first] = 0; }
             else missing.push_back(w.second);
         }
-        size_t sl = 0;
         for (int32_t i : missing) {
-            while (sl < free_slot.size() && !free_slot[sl]) ++sl;
-            if (sl == free_slot.size()) break;
+            const uint64_t blob = lay.blob_bytes(i / g.n_expert);
+            size_t sl = 0;
+            while (sl < free_slot.size() && (!free_slot[sl] || (slot_blob[sl] != 0 && slot_blob[sl] != blob))) ++sl;
+            if (sl == free_slot.size()) continue;
             out.emplace_back((int32_t) sl, i);
             free_slot[sl] = 0;
         }

@@ -63,6 +63,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `allowed-host` | server | 字符串，可重复 | 无 | 也回应这个 `Host` 名；`"*"` 关闭该检查。 |
 | `cors-origin` | server | 字符串，可重复 | 无 | 允许来自该来源的网页调用 `/v1/*`。 |
 | `fit-max-tokens` | 条目 | 开关 | 关闭 | 把 `max_tokens` 压到剩余上下文内，而不是回 400。 |
+| `max-tokens` | 条目 | 整数 | `0`（剩余上下文） | 请求未指定 `max_tokens`、`max_completion_tokens` 或 `max_output_tokens` 时的默认输出 token 上限。请求明确指定的值优先。 |
 | `open` | server | 开关 | 关闭 | 就绪后打开网页。 |
 | `lazy` | server | 开关 | 关闭 | 以未加载状态启动；第一个请求时加载。会丢掉 sidecar 编码器。 |
 | `idle-unload` | 条目 | 秒 | 关闭 | 空闲这么久后卸载。为其他程序让出 VRAM。 |

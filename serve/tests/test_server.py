@@ -140,6 +140,24 @@ class MaxTokens(unittest.TestCase):
                 self.assertEqual(self.engine.last_max_new, want)
                 self.assertEqual(ct, want)
 
+    def test_configured_default_budget(self):
+        self.svc.default_max_tokens = 12
+        try:
+            with urllib.request.urlopen(self.base + "/props", timeout=30) as response:
+                props = json.load(response)
+            self.assertEqual(props["default_generation_settings"]["params"]["n_predict"], 12)
+            for api in ("openai", "anthropic"):
+                with self.subTest(api=api):
+                    s, b, _, ct = self.call(api)
+                    self.assertEqual(s, 200, b)
+                    self.assertEqual(self.engine.last_max_new, 12)
+                    self.assertEqual(ct, 12)
+                    s, b, _, ct = self.call(api, max_tokens=5)
+                    self.assertEqual(s, 200, b)
+                    self.assertEqual(ct, 5)
+        finally:
+            self.svc.default_max_tokens = 0
+
     def test_explicit_budget_over_the_context_is_rejected(self):
         for api in ("openai", "anthropic"):
             with self.subTest(api=api):

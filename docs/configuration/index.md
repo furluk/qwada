@@ -65,6 +65,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `fit-max-tokens` | entry | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
+| `max-tokens` | entry | integer | `0` (remaining context) | Default output token limit when a request omits `max_tokens`, `max_completion_tokens` or `max_output_tokens`. An explicit request value wins. |
 | `open` | server | switch | off | Open the web page when ready. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
 | `idle-unload` | entry | seconds | off | Unload after this long idle. Frees VRAM for other programs. |

@@ -36,6 +36,7 @@ from serve.config import (  # noqa: E402
 )
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.security import exposed_without_key  # noqa: E402
+from serve.service import Service  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
@@ -85,6 +86,20 @@ def engine_parser_flags() -> dict:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_default_output_limit(self):
+        p = conf({"engine": {"max-tokens": 1024}, "models": [
+            {"model": "a.basalt"}, {"model": "b.basalt", "max-tokens": 512}]})
+        (a, _, awords, _), (b, _, bwords, _) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual((a.max_tokens, b.max_tokens), (1024, 512))
+        self.assertEqual((awords, bwords), ([], []))
+        svc = Service.__new__(Service)
+        svc.default_max_tokens = a.max_tokens
+        self.assertEqual(svc.output_limit({}, "max_completion_tokens", "max_tokens"), 1024)
+        self.assertEqual(svc.output_limit({"max_tokens": 50}, "max_completion_tokens", "max_tokens"), 50)
+        self.assertEqual(svc.output_limit({"max_completion_tokens": 25, "max_tokens": 50},
+                                          "max_completion_tokens", "max_tokens"), 25)
+        self.assertEqual(svc.output_limit({"max_tokens": 0}, "max_tokens"), 0)
+
     def test_blocks(self):
         cfg = load_config_file(conf({"version": 2, "server": {"port": 9000, "lazy": False, "allowed-host": ["a", "b"]},
                                      "engine": {"--kv": "int8", "resident-experts": True, "vision": 2},

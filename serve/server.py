@@ -249,6 +249,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
+    svc.default_max_tokens = a.max_tokens
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.answer_room = a.answer_room
     svc.thinking_loop_tokens = a.thinking_loop_tokens

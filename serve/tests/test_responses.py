@@ -236,6 +236,19 @@ class OverHttp(Server):
         code, events = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5, "stream": True})
         self.assertEqual(events[-1]["type"], "response.incomplete")
 
+    def test_configured_default_output_tokens(self):
+        self.svc.default_max_tokens = 5
+        try:
+            code, r = self.post({"model": "basalt", "input": "hi"})
+            self.assertEqual(code, 200)
+            self.assertEqual(r["status"], "incomplete")
+            self.assertEqual(r["usage"]["output_tokens"], 5)
+            code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 7})
+            self.assertEqual(code, 200)
+            self.assertEqual(r["usage"]["output_tokens"], 7)
+        finally:
+            self.svc.default_max_tokens = 0
+
     def test_effort_none_does_not_think(self):
         self.engine.scripts = [self.tok.encode("Hello.<|im_end|>", parse_special=True)]
         self.engine.script = self.engine.scripts[0]

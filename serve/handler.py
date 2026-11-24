@@ -513,7 +513,7 @@ def make_handler(target: Service | Router):
             params = {names.get(k, k): v for k, v in svc.sampling_defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
-            params["n_predict"] = -1
+            params["n_predict"] = svc.default_max_tokens or -1
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": svc.slot_stats()["total"], "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None}, "models_autoload": hasattr(svc.engine, "restart"),
@@ -624,7 +624,7 @@ def make_handler(target: Service | Router):
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
                                                req.get("response_format"))
-            max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest of the context
+            max_new = self.svc.output_limit(req, "max_completion_tokens", "max_tokens")
             self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
             stop_strings(req)                                 # likewise a bad stop
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
@@ -770,7 +770,8 @@ def make_handler(target: Service | Router):
             self._take_turn(bool(req.get("stream")))
             self.svc.load()
             try:
-                ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
+                ids, thinking, max_new = self.svc.prepare(messages, tools, kw,
+                                                     self.svc.output_limit(req, "max_output_tokens"), force=force,
                                                      image_access=self._image_access())
             except ResponsesError:
                 raise
@@ -793,7 +794,7 @@ def make_handler(target: Service | Router):
         def _anthropic(self, req):
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
-            max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
+            max_new = self.svc.output_limit(req, "max_tokens")
             response_format = anthropic_format(req)            # structured outputs
             try:
                 self.svc.require_grammar(response_format)

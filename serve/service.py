@@ -94,6 +94,7 @@ class Service:
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
+        self.default_max_tokens = 0                   # unset output limit uses the remaining context
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
         self.grammar_engine = grammar_engine          # the engine understands the request key
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
@@ -746,6 +747,12 @@ class Service:
         if not plain:
             return self.tok.encode(prompt, parse_special=True)
         return self.tok.encode(prompt, parse_special=True, plain=plain)
+
+    def output_limit(self, req: dict, *fields: str) -> int:
+        for field in fields:
+            if req.get(field) is not None:
+                return int(req[field] or 0)
+        return self.default_max_tokens
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.

@@ -47,6 +47,8 @@ GPU 专家在每个层级上运行同样的 kernel，所以同一个专家在任
 量化激活（i-quant gate/up 为每 256 值 Q8_K，down 为 Q8_0）。它们把一层路由输出的约 1% 舍入得不同，所以专家坐在哪里
 会改变末位。做一致性检查时请固定 `--adapt-swaps 0 --peer-adapt-swaps 0`。
 
+`--vram-reserve-mib 0` 允许自动定容将更多专家留在 VRAM 中。专家位置变化可能改变舍入。
+
 ### Prefill
 
 prefill 与 decode 是不同的计算：fp16 与 BF16 GEMM，以及 int8 MMQ。门槛给 decode 路径打分。NVFP4 prompt 专家在任何

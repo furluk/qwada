@@ -64,7 +64,7 @@ free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
-- `--vram-reserve-mib` below 256 is refused on Windows and WSL2 (128 on Linux): less free VRAM makes the driver page GPU memory.
+- `--vram-reserve-mib 0` leaves no extra VRAM free after the engine's own allocations. The auto expert cache still budgets allocations made after sizing. Nonzero values below 256 MiB on Windows and WSL2 (128 MiB on Linux) are refused; a shared GPU with less free VRAM can page memory and stall requests.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). When some experts stay in the file, the

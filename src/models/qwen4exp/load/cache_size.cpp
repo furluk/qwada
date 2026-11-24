@@ -5,6 +5,7 @@ namespace basalt::models::qwen4exp::generate {
 
 int cache_size(Context& context) {
     auto& o = *context.o;
+    const int free_floor_mib = vram_floor_mib(o.vram_reserve_mib);
     auto& peer_streamed_share = *context.peer_streamed_share;
     auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
@@ -98,7 +99,7 @@ int cache_size(Context& context) {
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
         }
         const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
-                                                    late_room + ((int64_t) vram_floor_mib() << 20));
+                                                    late_room + ((int64_t) free_floor_mib << 20));
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) {
             int d0 = 0;
@@ -138,7 +139,7 @@ int cache_size(Context& context) {
         // a reserve raised to hold the late room says what was asked
         const std::string raised = reserve_b > ((int64_t) o.vram_reserve_mib << 20)
             ? " (" + std::to_string(o.vram_reserve_mib) + " asked, raised to hold " + std::to_string(late_room >> 20) +
-                  " MiB that loads into it and the " + std::to_string(vram_floor_mib()) + " MiB floor)"
+                  " MiB that loads into it and the " + std::to_string(free_floor_mib) + " MiB floor)"
             : std::string();
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved%s (+%lld MiB for the "
                              "draft head, +%lld MiB for what loads after) -> %d slots",
@@ -174,7 +175,7 @@ int cache_size(Context& context) {
             const int64_t fit_mib = ((int64_t) free_b - mtp_bind - late_b - min_slots * blob) / (1 << 20) - prefill_mib;
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                const int64_t rb = std::max<int64_t>((int64_t) r << 20, late_room + ((int64_t) vram_floor_mib() << 20));
+                const int64_t rb = std::max<int64_t>((int64_t) r << 20, late_room + ((int64_t) free_floor_mib << 20));
                 int64_t s2 = ((int64_t) free_b - (rb + ((int64_t) prefill_mib << 20) + mtp_bind + late_b)) / blob;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
                 basalt::log::warn("basalt generate", "expert cache auto: the %d MiB reserve leaves too few slots on "
@@ -188,7 +189,7 @@ int cache_size(Context& context) {
             // what is short, and what makes room: the numbers a small card picks from
             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
                                                             : std::min(o.vram_reserve_mib, kSmallReserveMib);
-            const int64_t need_b = std::max<int64_t>(at_reserve << 20, late_room + ((int64_t) vram_floor_mib() << 20)) +
+            const int64_t need_b = std::max<int64_t>(at_reserve << 20, late_room + ((int64_t) free_floor_mib << 20)) +
                                    ((int64_t) prefill_mib << 20) + mtp_bind + late_b + min_slots * blob;
             const int64_t short_mib = std::max<int64_t>(1, (need_b - (int64_t) free_b + (1 << 20) - 1) >> 20);
             const int64_t session_mib =

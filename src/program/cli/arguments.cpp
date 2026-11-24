@@ -74,7 +74,15 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--gpu-plan") o.gpu_plan = true;
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
-        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-reserve-mib") {
+            const std::string v = next("--vram-reserve-mib");
+            const auto result = std::from_chars(v.data(), v.data() + v.size(), o.vram_reserve_mib);
+            if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || o.vram_reserve_mib < 0) {
+                basalt::log::error("basalt", "--vram-reserve-mib needs a nonnegative integer");
+                return 2;
+            }
+            o.vram_reserve_given = true;
+        }
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--grammar") {

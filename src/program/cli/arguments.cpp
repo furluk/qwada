@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 
 namespace basalt::program::cli {
@@ -85,6 +86,18 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
+        else if (a == "--vision-max-tokens") {
+            const std::string v = next("--vision-max-tokens");
+            int n = 0;
+            const auto result = std::from_chars(v.data(), v.data() + v.size(), n);
+            if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || n < 8 ||
+                n > std::numeric_limits<int>::max() / 4) {
+                basalt::log::error("basalt", "--vision-max-tokens needs an integer from 8 to %d",
+                                   std::numeric_limits<int>::max() / 4);
+                return 2;
+            }
+            o.vision_max_tokens = n;
+        }
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
@@ -135,6 +148,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (code != 0) return code;
         }
         }
+    }
+    if (o.vision_max_tokens != 0 && !o.vision_in_engine) {
+        basalt::log::error("basalt", "--vision-max-tokens needs --vision");
+        return 2;
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)

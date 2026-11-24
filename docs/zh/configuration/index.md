@@ -174,6 +174,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
 | `vision` | 条目 | `off`、`dynamic`、`cpu`、GPU 编号 | `off` | 图像输入。给 GPU 编号会在那张卡上跑 sidecar（占用其专家缓存约 2.2 GiB）。`cpu` 很慢。需要带 vision projector 的模型。每张图 32 MiB、64 百万像素。[运行](../running.md#视觉--vision) |
+| `vision-max-tokens` | 条目 | ≥ 8 的整数 | `4096` | `dynamic`、`cpu` 或 GPU sidecar 每张图最多使用的图像 token 数。较小的值会进一步缩小大图。 |
 | `image-url-host` | server | `HOST` 或 `HOST:PORT`，可重复 | 无 | 允许其他机器使用该主机上的 `http(s)` 图像 URL。[图像来源](image-sources.md) |
 | `image-dir` | server | 目录，可重复 | 无 | 允许其他机器使用该目录下的图像文件。[图像来源](image-sources.md) |
 | `image-remote-only` | server | 开关 | 关闭 | 把本机请求也当作远程请求。[图像来源](image-sources.md) |

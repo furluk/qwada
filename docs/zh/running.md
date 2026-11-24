@@ -74,7 +74,7 @@ Basalt 会拒绝让机器没有内存可用的设置，并且绝不会缩小你�
 
 ## 视觉：`--vision`
 
-`--vision off | dynamic | cpu | <GPU 编号>`（配置：`server` 中的 `"vision"`）。编码器是 Basalt 自己的，所有模式给出的嵌入
+`--vision off | dynamic | cpu | <GPU 编号>`（配置：模型条目中的 `"vision"`）。编码器是 Basalt 自己的，所有模式给出的嵌入
 逐位相同。所有模式都就地读取模型文件 `vision/mmproj` section 中的 projector。文本仍可能因模式而不同：sidecar 的 VRAM
 开销会缩小专家缓存，而哪些专家在 GPU 或 CPU 上运行会改变 logits 的最后几位，所以贪心答案可能在某些 token 后分叉
 （`dynamic` 以不同的缓存大小也是如此）。

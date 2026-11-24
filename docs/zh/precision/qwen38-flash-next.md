@@ -74,6 +74,10 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 | CPU 份额 0（全 GPU）对 1（全 CPU），NVFP4 DQ6_K，20 个 chunk | PPL 2.3046 / 2.3068，KLD 0.07337 / 0.07085，top-1 93.04% / 93.12%；配对 +0.0025 [-0.0005, +0.0055] |
 | K-quant MMQ 对 FP16 路径 | 相对 RMS 1.08e-2 对 5e-4（MMQ 带 int8 激活舍入）；100-chunk 门槛在运行噪声内 |
 
+### 视觉
+
+`--vision-max-tokens` 会改变图像缩放和送入 prefill 的图像 token。设置不同的上限可能改变生成文本。
+
 ## 实测成本
 
 门槛：100 个 chunk，400 W + 180 W，层级固定。相对默认配置（Q6_K 稠密、int8 KV）配对，给出跨 chunk 的均值与 95%

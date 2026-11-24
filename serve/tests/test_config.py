@@ -111,6 +111,13 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.shared_words, ["--kv", "int8", "--resident-experts"])
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
+    def test_vision_image_token_limit_is_a_model_setting(self):
+        p = conf({"models": [{"model": "m.basalt", "vision": "cpu", "vision-max-tokens": 1024}]})
+        [(a, _, _, _)] = model_settings(build_parser(), ["--config", p])
+        self.assertEqual((a.vision, a.vision_max_tokens), ("cpu", 1024))
+        with self.assertRaises(SystemExit):
+            model_settings(build_parser(), ["--config", p, "--vision-max-tokens", "7"])
+
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())
@@ -496,6 +503,8 @@ class EveryOption(unittest.TestCase):
             return [c for c in act.choices][-1]
         if act.type is int or act.type is parallel_count or act.type is budget_count:
             return 7
+        if act.dest == "vision_max_tokens":
+            return 1024
         if act.type is vision_setting:                      # --vision: a GPU number is a valid sample
             return "1"
         if act.type is float:

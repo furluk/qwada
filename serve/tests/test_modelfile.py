@@ -152,6 +152,23 @@ class Vision(Tmp):
         v = modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(exe))["vision"]
         self.assertEqual(v["vision_bin"], str(side.resolve()))
 
+    def test_image_token_limit_reaches_sidecar(self):
+        path = self.build(vision=True)
+        (self.engine_bin.parent / "basalt-vision").write_text("")
+        spec = modelfile.ModelSpec(path, vision="cpu", vision_max_tokens=1024)
+        cfg = modelfile.model_config(spec, str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["max_tokens"], 1024)
+        self.assertNotIn("--max-tokens", cfg["args"])
+        with self.assertRaisesRegex(ValueError, "needs --vision"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision=False, vision_max_tokens=1024), str(self.engine_bin))
+
+    def test_image_token_limit_reaches_dynamic_encoder(self):
+        path = self.build(vision=True)
+        spec = modelfile.ModelSpec(path, vision="dynamic", vision_max_tokens=1024)
+        cfg = modelfile.model_config(spec, str(self.engine_bin))
+        self.assertEqual(cfg["args"][-3:], ["--vision", "--vision-max-tokens", "1024"])
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+
     def test_off_by_default(self):
         path = self.build(vision=True)
         (self.engine_bin.parent / "basalt-vision").write_text("")
@@ -223,6 +240,10 @@ class Cli(Tmp):
                     mock.patch("sys.stderr", io.StringIO()):
                 self.run_main(*base, *flags)
             self.assertEqual(mc.call_args.args[0].vision, want, flags)
+        with mock.patch.object(modelfile, "model_config", side_effect=ValueError("stop")) as mc, \
+                mock.patch("sys.stderr", io.StringIO()):
+            self.run_main(*base, "--vision", "cpu", "--vision-max-tokens", "1024")
+        self.assertEqual(mc.call_args.args[0].vision_max_tokens, 1024)
 
     def test_vision_without_sidecar_is_a_startup_error(self):
         path = self.build(vision=True)

@@ -78,6 +78,7 @@ void usage() {
                  "                       encoder and give them back refilled\n"
                  "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
                  "                       (GENI requests)\n"
+                 "  --vision-max-tokens N  --vision: at most N image tokens per image (default 4096; minimum 8)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"

@@ -89,6 +89,7 @@ class ModelSpec:
     alias: str | None = None
     gpu: object = None
     vision: bool | str = False
+    vision_max_tokens: int | None = None
     engine_words: tuple[str, ...] = ()
 
 
@@ -97,6 +98,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     a later flag win), its `vision` adds the sidecar or, "dynamic", the in-engine encoder (ValueError if it cannot be
     set up)."""
     path, vision = spec.path, spec.vision
+    if spec.vision_max_tokens is not None and not vision:
+        raise ValueError("--vision-max-tokens needs --vision")
     mf = ModelFile(path)
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)
@@ -115,17 +118,24 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         if "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
+        if spec.vision_max_tokens is not None:
+            args += ["--vision-max-tokens", str(spec.vision_max_tokens)]
         cfg["vision"] = {"mode": "dynamic", "gpu": True}
         return cfg
     v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
     if v:
         v["mode"] = vision
         v["gpu"] = vision != "cpu"
+        if spec.vision_max_tokens is not None:
+            v["max_tokens"] = spec.vision_max_tokens
         cfg["vision"] = v
         # dynamic: the engine encodes, opening the projector inside the model file itself; else the sidecar's
         # embeddings come in with each image
-        if vision == "dynamic" and "--vision" not in args:
-            args.append("--vision")
-        elif vision != "dynamic" and "--vision-external" not in args:
+        if vision == "dynamic":
+            if "--vision" not in args:
+                args.append("--vision")
+            if spec.vision_max_tokens is not None:
+                args += ["--vision-max-tokens", str(spec.vision_max_tokens)]
+        elif "--vision-external" not in args:
             args.append("--vision-external")
     return cfg

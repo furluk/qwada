@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -157,6 +158,76 @@ int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print) {
     return bad;
 }
 
+int q5_down_parity() {
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_0, H, FF, f, err)) {
+        std::printf("Q5_0 down: %s\n", err.c_str());
+        return 1;
+    }
+    const auto* weights = ggml_get_type_traits(GGML_TYPE_Q5_0);
+    const auto* activations = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    std::vector<uint8_t> blob(f.bytes);
+    const size_t block = ggml_type_size(GGML_TYPE_Q5_0);
+    std::mt19937 rng(383);
+    for (size_t i = f.down_off; i < blob.size(); i += block) {
+        const uint16_t scale = (uint16_t) ((rng() & 0x83ff) | 0x2800);
+        std::memcpy(blob.data() + i, &scale, sizeof(scale));
+        for (size_t j = sizeof(scale); j < block; ++j) blob[i + j] = (uint8_t) rng();
+    }
+    const uint16_t edge_scales[] = {0x0000, 0x8000, 0x0001, 0x83ff, 0x0400};
+    for (size_t j = 0; j < sizeof(edge_scales) / sizeof(*edge_scales); ++j) {
+        std::memcpy(blob.data() + f.down_off + j * block, &edge_scales[j], sizeof(*edge_scales));
+    }
+    std::vector<std::vector<uint8_t>> q(MAXT, std::vector<uint8_t>(f.h_bytes));
+    std::vector<std::vector<float>> inputs(MAXT, std::vector<float>(FF)), alone(MAXT, std::vector<float>(H));
+    uint64_t hash = 1469598103934665603ull;
+    for (int t = 0; t < MAXT; ++t) {
+        for (float& x : inputs[t]) x = (float) ((int) (rng() % 255) - 127) / 128.f;
+        cpu::native_quant_h(f, inputs[t].data(), q[t].data());
+        activations->to_float(q[t].data(), inputs[t].data(), FF);
+        const void* input = q[t].data();
+        float* output = alone[t].data();
+        cpu::native_down_rows(f, blob.data(), &input, 1, &output, 0, H);
+        fnv(hash, output, H);
+    }
+    Stats st;
+    int bad = 0;
+    std::vector<float> row(FF);
+    for (int r = 0; r < H; ++r) {
+        weights->to_float(blob.data() + f.down_off + r * f.d_row, row.data(), FF);
+        for (int t = 0; t < MAXT; ++t) {
+            double want = 0, sum_abs = 0;
+            for (int i = 0; i < FF; ++i) {
+                const double product = (double) row[i] * inputs[t][i];
+                want += product;
+                sum_abs += std::fabs(product);
+            }
+            const float got = alone[t][r];
+            st.add(got, want);
+            // One accumulation per block and a horizontal sum. Scale the bound for cancellation.
+            const double tolerance = (FF / 32 + 3) * std::numeric_limits<float>::epsilon() * sum_abs;
+            bad += !std::isfinite(got) || !std::isfinite(want) || std::fabs(got - want) > tolerance;
+        }
+    }
+    std::vector<std::vector<float>> group(MAXT, std::vector<float>(H));
+    for (int nt = 1; nt <= MAXT; ++nt) {
+        const void* input[MAXT];
+        float* output[MAXT];
+        for (int t = 0; t < nt; ++t) {
+            input[t] = q[nt - 1 - t].data();
+            output[t] = group[t].data();
+            std::fill(group[t].begin(), group[t].end(), NAN);
+        }
+        cpu::native_down_rows(f, blob.data(), input, nt, output, 0, H);
+        for (int t = 0; t < nt; ++t) bad += std::memcmp(output[t], alone[nt - 1 - t].data(), H * sizeof(float)) != 0;
+    }
+    const bool frozen = hash == 0x689e6401febc1f81ull;
+    std::printf("  Q5_0 down: hash %016llx (%s), vs double max abs %.3g rel %.3g, errors %d\n",
+                (unsigned long long) hash, frozen ? "frozen" : "MISMATCH", st.max_abs, st.max_rel, bad);
+    return bad + !frozen;
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -178,6 +249,7 @@ int main(int argc, char** argv) {
     const bool avx512 = cpu::cpu_avx512_ok();
     std::printf("iq_avx2_test: %s, AVX-VNNI %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
     int bad = 0, compared = 0;
+    bad += q5_down_parity();
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
 

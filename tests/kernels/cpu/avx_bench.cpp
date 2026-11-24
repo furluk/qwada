@@ -173,6 +173,16 @@ int main(int argc, char** argv) {
         ops.push_back({"NVFP4 down", "avx512", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::nvfp4_512_down_rows(b, drow, NFF, 1.f, ph0, NT, out, r0, r1); }, dbytes});
         ops.push_back({"NVFP4 down", "avx2", dbytes, NH, trd(ggml_get_type_traits_cpu_avx2(GGML_TYPE_NVFP4)), dbytes});
     }
+    {
+        const size_t row = d_row(GGML_TYPE_Q5_0), bytes = row * NH;
+        const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_Q5_0)->vec_dot;
+        ops.push_back({"Q5_0 down", cpu::cpu_avx512_ok() ? "avx512" : "avx2", bytes, NH,
+                       [=](const uint8_t* b, int r0, int r1, int) {
+                           for (int r = r0; r < r1; ++r)
+                               for (int t = 0; t < NT; ++t)
+                                   dot(NFF, &out[t][r], 0, b + r * row, 0, ph0[t], 0, 1);
+                       }, bytes});
+    }
     {   // IQ4_NL down: ggml's dot per token on AVX-512 CPUs, the multi-token kernel on AVX2 CPUs
         const size_t drow = d_row(20), dbytes = drow * NH;
         const auto* t = ggml_get_type_traits_cpu_avx512(GGML_TYPE_IQ4_NL);
@@ -226,6 +236,7 @@ int main(int argc, char** argv) {
         if (n.rfind("IQ3_XXS", 0) == 0) type = 18; else if (n.rfind("IQ3_S", 0) == 0) type = 21; else if (n.rfind("IQ2_XXS", 0) == 0) type = 16;
         else if (n.rfind("IQ2_XS", 0) == 0) type = 17; else if (n.rfind("IQ2_S", 0) == 0) type = 22; else if (n.rfind("Q4_K", 0) == 0) type = 12;
         else if (n.rfind("NVFP4", 0) == 0) type = 40; else if (n.rfind("IQ4_NL", 0) == 0) type = 20; else if (n.rfind("Q2_0", 0) == 0) type = 42;
+        else if (n == "Q5_0 down") type = GGML_TYPE_Q5_0;
         blk = ggml_type_size((ggml_type) type);
         const size_t stride = (op.bytes + 63) & ~size_t(63);
         std::vector<uint8_t> mem(stride * E + 64);

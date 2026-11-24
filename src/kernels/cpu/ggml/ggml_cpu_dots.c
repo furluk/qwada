@@ -308,8 +308,11 @@ static void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, co
 
     // Main loop
     for (; ib < nb; ++ib) {
-        /* Compute combined scale for the block */
-        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
+        // Convert both block scales together and broadcast their product.
+        const __m128i halves = _mm_insert_epi16(_mm_cvtsi32_si128(x[ib].d), y[ib].d, 1);
+        const __m128 scales = _mm_cvtph_ps(halves);
+        const __m128 dy = _mm_shuffle_ps(scales, scales, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m256 d = _mm256_set1_ps(_mm_cvtss_f32(_mm_mul_ss(scales, dy)));
 
         __m256i qx = bytes_from_nibbles_32(x[ib].qs);
         __m256i bxhi = bytes_from_bits_32(x[ib].qh);

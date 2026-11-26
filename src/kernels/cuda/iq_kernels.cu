@@ -1277,22 +1277,16 @@ template<> struct Split<6> {   // Q5_0: vec_dot_q5_0_q8_1 with the 5-bit codes u
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
         W r;
+        const uint32_t high = (uint32_t) get_int_b2(bq5_0->qh, 0) >> (4 * iqs);
 #pragma unroll
         for (int i = 0; i < VDR_Q5_0; ++i) {
-            const int vl = get_int_b2(bq5_0->qs, iqs + i);
-            const int vh = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
-            int vi0 = (vl >> 0) & 0x0F0F0F0F;
-            vi0 |= (vh << 4) & 0x00000010;
-            vi0 |= (vh << 11) & 0x00001000;
-            vi0 |= (vh << 18) & 0x00100000;
-            vi0 |= (vh << 25) & 0x10000000;
-            int vi1 = (vl >> 4) & 0x0F0F0F0F;
-            vi1 |= (vh >> 12) & 0x00000010;
-            vi1 |= (vh >> 5) & 0x00001000;
-            vi1 |= (vh << 2) & 0x00100000;
-            vi1 |= (vh << 9) & 0x10000000;
-            r.lo[i] = vi0;
-            r.hi[i] = vi1;
+            const uint32_t vl = get_int_b2(bq5_0->qs, iqs + i);
+            const uint32_t vh = high >> (4 * i);
+            // Spread four fifth bits into bit four of their respective bytes.
+            const uint32_t lo = ((vh & 15u) * 0x02040810u) & 0x10101010u;
+            const uint32_t hi = (((vh >> 16) & 15u) * 0x02040810u) & 0x10101010u;
+            r.lo[i] = (vl & 0x0f0f0f0fu) | lo;
+            r.hi[i] = ((vl >> 4) & 0x0f0f0f0fu) | hi;
         }
         r.d = __half2float(bq5_0->d);
         return r;

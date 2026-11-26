@@ -37,6 +37,7 @@ Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hard
 | Grouped expert launches | Ordered stream launches replace dependent launches | The existing fused SwiGLU/q8_1 arithmetic remains; validate ordering and exact output. |
 | Scalar CPU quantizers and activation parity references | Host compilation disables multiply-add contraction | Q8_K rounds its product to fp32 before integer rounding, matching explicit-rounding SIMD and GPU kernels. This can change scalar quantization compared with a compiler-contracted build; validate exact ties and tiny activations. |
 | CPU Q5_0 × Q8_0 expert down projection | F16C converts the weight and activation scales together. Their FP32 product, the fused multiply-adds, and the final reduction retain their order. | At 640 inputs and 2,560 outputs, `iq_avx2_test` matches the original kernel's frozen hash across windows of 1–8 tokens. Maximum absolute error against a dequantized double-precision dot product was 3.11 × 10⁻⁶. The UD-IQ4_XS pack produced identical greedy output across 900 tokens on three fixtures with 6,411 expert slots pinned. |
+| GPU Q5_0 expert down projection | Integer multiplication spreads four packed high bits into their respective weight bytes before the existing dot product. | Grouped output matched the per-entry CUDA kernel bit for bit at 640 inputs and 2,560 outputs. |
 | Weight prefetch | Per-cache-line prefetch replaces bulk prefetch | No model arithmetic changes intended. Profile independently; no speed claim is made. |
 | Native GR RMSNorm weight prefetch | Loads gamma values before the original input reduction for supported row widths, then uses them in the output pass; the input accumulation loop is unchanged | `native_gr_norm_parity` matches the previous kernel bitwise and compares against a double-precision CPU reference. Development A/B at 450 W: 2560 columns, baseline→prefetch 2.769→2.493 µs; 4096 columns, 2.615→2.683 µs. Results vary by width; no end-to-end speed claim. Technique follows NInfer Apache-2.0 commit `9954867a`; no source was copied. |
 | Native MMQ expert gather and output map | One grouped gather handles each native expert group after waits on its staged slots; identity row destinations are derived from expert bounds instead of a per-run iota buffer | Weight bytes and MMQ arithmetic are unchanged. Grouped/per-expert parity passed; IQ4_XS focused memcheck and racecheck reported zero errors and hazards. A deployed-pack memcheck completed a 511-token prefill and reached verify capture, then timed out without a sanitizer summary; it is incomplete. |
@@ -50,6 +51,20 @@ In ABBA order, the 16-thread down projection averaged 32.3 → 27.3 µs per expe
 
 With the same 6,411 experts pinned, mean decode time per window fell from 40.92 to 39.71 ms on conversation, 154.39 to 148.54 ms on structured output, and 36.60 to 35.51 ms on prose.
 Starting from the same placement with up to 160 adaptive swaps per round, mean token throughput changed by +0.9%, −1.0%, and +1.4%, respectively. The adaptive runs showed no consistent throughput gain.
+
+### GPU Q5_0 decode
+
+Windows Release development ABBA runs used UD-IQ4_XS, int8 KV, 262,144 context and spec 8 on one RTX 4090 at **450 W**.
+With 12 experts per layer from layers 0 and 4 and three tokens per expert, the down projection averaged 13.81 → 12.89 µs (979 → 1,049 GB/s of weights).
+
+| Fixture | Pinned ms/window | Pinned windows/s | Adaptive ms/window | Adaptive windows/s |
+|---|---:|---:|---:|---:|
+| Conversation | 39.55 → 39.70 | 25.28 → 25.19 | 30.25 → 30.52 | 33.06 → 32.77 |
+| Structured output | 148.30 → 147.51 | 6.74 → 6.78 | 47.57 → 47.35 | 21.02 → 21.12 |
+| Prose | 35.83 → 35.76 | 27.91 → 27.97 | 22.69 → 22.25 | 44.08 → 44.98 |
+
+The runs started with the same 6,411 GPU expert slots and the same placement. The adaptive runs allowed up to 160 swaps per round.
+With placement pinned, the two builds generated the same 900 greedy tokens across the three fixtures.
 
 ### 0.3.1 paths
 

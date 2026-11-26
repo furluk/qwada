@@ -70,12 +70,13 @@ const char* name_of(int t) {
         case 40: return "NVFP4";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 6: return "Q5_0";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 8 ? 32 : t == 42 || t == 40 ? 64 : 256; }
+int block_values(int t) { return t == 20 || t == 6 || t == 7 || t == 8 ? 32 : t == 42 || t == 40 ? 64 : 256; }
 // A UE4M3 sub-block scale byte.  Profile 0: exponent 1..4 (small blocks).  Profile 1: exponent 6..14, block values in
 // the hundreds as the packs' are (their tails are 1e-5..1e-4).  Profile 2: profile 1 with the odd bytes mixed in: 0x7F
 // (the NaN code, decoded as 0), the sign bit set (ignored), zero and subnormals.
@@ -563,6 +564,10 @@ int main(int argc, char** argv) {
     }
     check_grouped(40, 40, 2560, 640, s, rng);                               // NVFP4: its own pair, with the scale tail
     check_grouped(40, 40, 1024, 512, s, rng);
+    for (int gu : {18, 23}) {
+        check_grouped(gu, 6, 2560, 640, s, rng);
+        check_grouped(gu, 6, 1024, 512, s, rng);
+    }
     check_mmvq_mma(s, rng);
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);

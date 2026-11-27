@@ -37,15 +37,15 @@ inline int64_t stream_all_min() { return g_stream_all_min; }
 constexpr int kPrefillRing = 256;
 // From kDeepRingTokens tokens on, a layer's attention half outlasts the copies a kPrefillRing-slot ring holds: the copy
 // engine stops until the layer's experts start, and their walk then waits for the layer's last copies.  Such a chunk
-// streams through a deeper ring (its slots come out of the same loan).
+// streams through a deeper ring (its slots come out of the same loan); the fused kernels' batches, a third of the ring
+// each, grow with it.
 constexpr int kPrefillRingDeep = 384;
 constexpr int64_t kDeepRingTokens = 16384;
 extern int g_ring_depth;
 bool fused_ring();
-// (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
 inline int ring_slots(size_t T) {
     if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
-    const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
+    const bool deep = (int64_t) T >= kDeepRingTokens;
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)

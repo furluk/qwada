@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <exception>
@@ -14,8 +15,8 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-// layer 1's PLE projections on their side branch: the host-gated rows' wait, their copy and the two GEMVs; layer 1
-// joins it before its PLE window
+// layer 1's PLE projections on their side branch: the host-gated rows' wait, their copy and the two projections;
+// layer 1 joins it before its PLE window
 bool Verifier::WindowRecorder::ple_fork() {
     using namespace basalt::kernels;
     try {
@@ -23,7 +24,7 @@ bool Verifier::WindowRecorder::ple_fork() {
         cudaStreamWaitEvent(v_.ple_s_, v_.ev_ple_fork_, 0);
         wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
         copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
-        bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
+        ple_key_rows(v_.ple_, T, ss.ple.w, v_.ple_key_, v_.ple_q8_, v_.ple_s_);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
         cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);
     } catch (const std::exception& e) {
@@ -37,10 +38,15 @@ bool Verifier::WindowRecorder::inputs() {
     using namespace basalt::kernels;
     if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked at the window's start
-    // when it begins at layer 1 and else after layer 0's middle (ple_fork), so its spin kernel holds no SM
+    // when it begins at layer 1 and else when layer 0's experts start (ple_fork), so its spin kernel holds no SM and
+    // its weight reads stay off the layers' path.  The host gathers the rows as the window starts: with a native key
+    // only when the table is locked in RAM, since rows read from the file land after layer 0 is done and the main
+    // path's later gather waits less
+    const bool ple_key = ss.ple.w.key_bf16 != nullptr ||
+                         (ss.ple.w.key_native_data != nullptr && ss.ple.table != nullptr && ss.ple.table->locked());
     ple_side = ple_on && !v_.batch_rec_ && dm && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
-                          ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
+                          ple_key && ss.ple.w.value_bf16 != nullptr;
     if (!v_.batch_rec_) v_.ple_side_ = ple_side;
     if (ple_side && v_.lb_ == 1 && !ple_fork()) return false;
     // ---- the async commit's remainder (a no-op when none is pending): nothing later in the window reads or writes

@@ -49,6 +49,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
     };
+    // layer 1's PLE projections beside this layer's experts, ahead of the lazy launch below
+    const bool ple_here = ple_side && l == 0;
+    if (ple_here && !ple_fork()) return false;
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
         const auto& f = lay.fmt[(size_t) l];
@@ -99,6 +102,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             }
             cudaEventRecord(v_.lz_fork_, cs);
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
+            // after the PLE projections: their weight reads would evict the next layer's from L2
+            if (ple_here) cudaStreamWaitEvent(v_.lz_s_, v_.ev_ple_join_, 0);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, &pf);

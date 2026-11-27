@@ -217,22 +217,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] < 0) { any_cpu = true; break; }
-    const auto c1 = std::chrono::steady_clock::now();
-    if (any_cpu) {
-        // a token whose experts all run on a GPU (CUDA0 or the peer) needs no CPU activation
-        for (int64_t t = 0; t < n_tok; ++t) {
-            bool cpu = false;   // an id of -1 (dropped by the route tail skip) needs no activation
-            for (int64_t j = t * k; j < (t + 1) * k; ++j) cpu |= kind[j] < 0 && ids[j] >= 0;
-            if (!cpu) continue;
-            if (native && basalt::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
-                act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-            else if (native)
-                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
-            else
-                act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-        }
+    // each token's activation for its CPU entries, quantized by the pool's threads once its batch has started
+    BatchInputs in;
+    in.kind = !native ? BatchInputs::kQ8_1
+            : basalt::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type) ? BatchInputs::kAny   // a native Q2_0 pack: the Q2_0 kernels' activations
+            : BatchInputs::kNative;
+    in.n = (int) H;
+    in.n_tok = any_cpu ? (int) n_tok : 0;
+    for (int64_t t = 0; t < in.n_tok; ++t) {
+        bool cpu = false;   // a token whose experts all run on a GPU, or are dropped by the route tail skip, needs none
+        for (int64_t j = t * k; j < (t + 1) * k; ++j) cpu |= kind[j] < 0 && ids[j] >= 0;
+        in.x[t] = cpu ? x_f + (size_t) t * H : nullptr;
+        in.nact[t] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
+        in.act[t] = &d.act_multi[(size_t) t];
     }
-    const auto c2 = std::chrono::steady_clock::now();
+    const auto c1 = std::chrono::steady_clock::now();
     int njobs = 0;
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
@@ -286,9 +285,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++jb.nt;
             ++d.multi_entries;
         }
-    const auto c3 = std::chrono::steady_clock::now();
+    const auto c2 = std::chrono::steady_clock::now();
     if (njobs > 0) {
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
+        d.pool->start_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, &in);
+        d.pool->finish_split_multi_native();
     }
     if (d.peer != nullptr && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
@@ -300,12 +300,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
     }
-    const auto c4 = std::chrono::steady_clock::now();
+    const auto c3 = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const double inputs_ms = njobs > 0 ? d.pool->last_inputs_ms : 0.0;   // the batch's start to its activations
     d.ms_plan += ms(c0, c1);
-    d.ms_actq += ms(c1, c2);
-    d.ms_jobs += ms(c2, c3);
-    d.ms_run += ms(c3, c4);
+    d.ms_jobs += ms(c1, c2);
+    d.ms_actq += inputs_ms;
+    d.ms_run += ms(c2, c3) - inputs_ms;
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;

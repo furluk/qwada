@@ -47,6 +47,18 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
 };
 
+/// The activations a native batch quantizes itself before its gate/up parts read them: token t's input row `x[t]` of
+/// `n` floats into its job slot, `nact[t]` (native_quant_act) or `act[t]` (act_quant_any, act_quant_q8_1).  A null row
+/// needs none.
+struct BatchInputs {
+    enum Kind { kNative, kAny, kQ8_1 };
+    Kind kind = kNative;
+    int n = 0, n_tok = 0;
+    const float* x[MAXT] = {};
+    void* nact[MAXT] = {};
+    ActQ* act[MAXT] = {};
+};
+
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
 /// hybrid-aware ones are opt-in (--pool-affinity auto|p-cores).
 using PoolAffinity = platform::CpuAffinity;
@@ -91,9 +103,13 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
-    /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns.
-    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns. With `inputs` the
+    /// threads that take the first parts quantize the jobs' activations, one token each, while the other gate/up parts
+    /// prefetch their rows and wait; `inputs` stays untouched until finish returns.
+    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const BatchInputs* inputs = nullptr);
     void finish_split_multi_native();
+    /// The last finished batch's time from its start until its activations were quantized, ms (0 without `inputs`).
+    double last_inputs_ms = 0;
     static constexpr int kMaxSplitMulti = 96;
     /// Row-range tasks per thread in each phase of the multi-token paths.  The cores differ in speed, so a thread
     /// that finishes early claims another: the more and smaller the tasks, the shorter the wait for the slowest one
@@ -141,6 +157,11 @@ private:
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
     /// while the gate/up parts finish, stopping early once they have.
     void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
+    /// A gate/up part of rows [r0, r1) of expert `e` that finds the batch's activations not yet quantized: quantize the
+    /// tokens no thread has taken, prefetch its gate and up rows while the others finish, then wait.
+    void wait_inputs(int e, int r0, int r1);
+    /// Quantize the batch's tokens no thread has taken yet; the last one done opens the gate/up parts.
+    void quantize_inputs();
     void native_down_range(int e, int r0, int r1);
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
@@ -190,6 +211,13 @@ private:
     void* idle_ctx_ = nullptr;
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
+    // the started native batch's activations (start_split_multi_native): the next token to take, the tokens not yet
+    // done, 0 while they are being quantized, and when that ended
+    const BatchInputs* in_ = nullptr;
+    alignas(64) std::atomic<int> in_next_{0};
+    alignas(64) std::atomic<int> in_left_{0};
+    alignas(64) std::atomic<int> inputs_{1};
+    std::atomic<int64_t> inputs_at_{0};
     int njobs_ = 0;
     int mode_ = 0;   // 7 idle work, 8 the native batch
     ExpertJobMulti* mjobs_ = nullptr;

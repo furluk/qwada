@@ -265,7 +265,9 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                native_gu_range(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
+                const int r0 = part_row(part, pg, (int) nfmt_->n_ff), r1 = part_row(part + 1, pg, (int) nfmt_->n_ff);
+                if (inputs_.load(std::memory_order_acquire) == 0) wait_inputs(e, r0, r1);
+                native_gu_range(e, r0, r1);
                 FusedExpert& fe = fused_[(size_t) e];
                 if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     native_quantize(e);
@@ -301,6 +303,48 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     for (size_t o = 0; o < bytes; o += 64) {
         _mm_prefetch((const char*) p + o, _MM_HINT_T1);
         if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) return;
+    }
+}
+
+void ExpertPool::quantize_inputs() {
+    const BatchInputs* in = in_;
+    if (in == nullptr) return;
+    for (;;) {
+        const int t = in_next_.fetch_add(1, std::memory_order_relaxed);
+        if (t >= in->n_tok) return;
+        if (const float* x = in->x[t]) {
+            if (in->kind == BatchInputs::kNative) native_quant_act(*nfmt_, x, in->nact[t]);
+            else if (in->kind == BatchInputs::kAny) act_quant_any(x, in->n, *in->act[t]);
+            else act_quant_q8_1(x, in->n, *in->act[t]);
+        }
+        if (in_left_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            inputs_at_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+            inputs_.store(1, std::memory_order_release);
+        }
+    }
+}
+
+void ExpertPool::wait_inputs(int e, int r0, int r1) {
+    quantize_inputs();
+    // the part's gate rows, then its up rows, into L2 while the other tokens are quantized, checking every 4 KB
+    const ExpertJobMulti& j = mjobs_[e];
+    const uint8_t* const at[2] = {j.blob + (size_t) r0 * nfmt_->gu_row, j.blob + nfmt_->up_off + (size_t) r0 * nfmt_->up_row};
+    const size_t bytes[2] = {(size_t) (r1 - r0) * nfmt_->gu_row, (size_t) (r1 - r0) * nfmt_->up_row};
+    for (int k = 0; k < 2 && inputs_.load(std::memory_order_relaxed) == 0; ++k)
+        for (size_t o = 0; o < bytes[k]; o += 64) {
+            _mm_prefetch((const char*) at[k] + o, _MM_HINT_T1);
+            if ((o & 4095) == 4032 && inputs_.load(std::memory_order_relaxed) != 0) break;
+        }
+    StallClock clock;
+    while (inputs_.load(std::memory_order_acquire) == 0) {
+        _mm_pause();
+        if (clock.expired(done_.load(std::memory_order_relaxed))) {
+            basalt::log::error("basalt", "the CPU expert pool stalled: %d of the batch's activations were never quantized "
+                                 "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
+                                 "start it again",
+                         in_left_.load(), done_.load(), njobs_, parked_.load(), n_);
+            stalled();
+        }
     }
 }
 
@@ -418,10 +462,22 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 
-void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const BatchInputs* inputs) {
     pend_tasks_ = 0;
+    last_inputs_ms = 0;
     if (n <= 0) return;
-    if (n > kMaxSplitMulti) {
+    const bool quantize = inputs != nullptr && inputs->n_tok > 0;
+    in_ = quantize ? inputs : nullptr;
+    in_next_.store(0, std::memory_order_relaxed);
+    in_left_.store(quantize ? inputs->n_tok : 0, std::memory_order_relaxed);
+    if (n > kMaxSplitMulti) {   // the whole layer here, its activations first
+        if (quantize) {
+            const auto t0 = std::chrono::steady_clock::now();
+            nfmt_ = &f;
+            quantize_inputs();
+            last_inputs_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            in_ = nullptr;
+        }
         run_split_multi_native(f, jobs, n);
         return;
     }
@@ -430,6 +486,7 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     idle_stop();
     mode_ = 8;
     njobs_ = tasks;
+    inputs_.store(quantize ? 0 : 1, std::memory_order_relaxed);   // published with the batch
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
     pend_n_ = n;
@@ -437,6 +494,7 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
 
 void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ <= 0) return;
+    if (inputs_.load(std::memory_order_acquire) == 0) quantize_inputs();   // the tokens no worker has taken yet
     drain(-1, pend_epoch_);
     wait_done(pend_tasks_);
     hstate_.store(kIdle, std::memory_order_relaxed);
@@ -445,6 +503,11 @@ void ExpertPool::finish_split_multi_native() {
     ms_multi_gu += ms * pend_gu_share_;
     ms_multi_down += ms * (1.0 - pend_gu_share_);
     multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
+    if (in_ != nullptr) {
+        const std::chrono::steady_clock::time_point at{std::chrono::steady_clock::duration(inputs_at_.load(std::memory_order_relaxed))};
+        last_inputs_ms = std::chrono::duration<double, std::milli>(at - pend_t0_).count();
+        in_ = nullptr;
+    }
     mode_ = 0;
     pend_tasks_ = 0;
 }
@@ -456,6 +519,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
+        inputs_.store(1, std::memory_order_relaxed);
         run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();

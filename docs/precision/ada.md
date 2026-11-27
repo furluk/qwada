@@ -38,6 +38,7 @@ Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hard
 | Scalar CPU quantizers and activation parity references | Host compilation disables multiply-add contraction | Q8_K rounds its product to fp32 before integer rounding, matching explicit-rounding SIMD and GPU kernels. This can change scalar quantization compared with a compiler-contracted build; validate exact ties and tiny activations. |
 | CPU Q5_0 × Q8_0 expert down projection | F16C converts the weight and activation scales together. Their FP32 product, the fused multiply-adds, and the final reduction retain their order. | At 640 inputs and 2,560 outputs, `iq_avx2_test` matches the original kernel's frozen hash across windows of 1–8 tokens. Maximum absolute error against a dequantized double-precision dot product was 3.11 × 10⁻⁶. The UD-IQ4_XS pack produced identical greedy output across 900 tokens on three fixtures with 6,411 expert slots pinned. |
 | GPU Q5_0 expert down projection | Integer multiplication spreads four packed high bits into their respective weight bytes before the existing dot product. | Grouped output matched the per-entry CUDA kernel bit for bit at 640 inputs and 2,560 outputs. |
+| CPU expert activations | Once a layer's batch starts, the pool's threads quantize its token activations, one token per thread. Gate/up tasks wait behind a release/acquire gate and prefetch their rows meanwhile. | The quantizers, inputs and outputs are unchanged; only the thread differs. With the pool quantizing, `pool_native_test` matches single-thread output bit for bit for 1–130 experts. With placement pinned, UD-IQ4_XS produced identical greedy output across 900 tokens on three fixtures. |
 | Weight prefetch | Per-cache-line prefetch replaces bulk prefetch | No model arithmetic changes intended. Profile independently; no speed claim is made. |
 | Native GR RMSNorm weight prefetch | Loads gamma values before the original input reduction for supported row widths, then uses them in the output pass; the input accumulation loop is unchanged | `native_gr_norm_parity` matches the previous kernel bitwise and compares against a double-precision CPU reference. Development A/B at 450 W: 2560 columns, baseline→prefetch 2.769→2.493 µs; 4096 columns, 2.615→2.683 µs. Results vary by width; no end-to-end speed claim. Technique follows NInfer Apache-2.0 commit `9954867a`; no source was copied. |
 | Native MMQ expert gather and output map | One grouped gather handles each native expert group after waits on its staged slots; identity row destinations are derived from expert bounds instead of a per-run iota buffer | Weight bytes and MMQ arithmetic are unchanged. Grouped/per-expert parity passed; IQ4_XS focused memcheck and racecheck reported zero errors and hazards. A deployed-pack memcheck completed a 511-token prefill and reached verify capture, then timed out without a sanitizer summary; it is incomplete. |
@@ -65,6 +66,20 @@ With 12 experts per layer from layers 0 and 4 and three tokens per expert, the d
 
 The runs started with the same 6,411 GPU expert slots and the same placement. The adaptive runs allowed up to 160 swaps per round.
 With placement pinned, the two builds generated the same 900 greedy tokens across the three fixtures.
+
+### CPU expert per-layer cost
+
+Windows Release development ABBA runs used UD-IQ4_XS, int8 KV, 262,144 context, spec 8 and 16 pool workers on a Ryzen 9 3950X and one RTX 4090 at **450 W**.
+They measured two changes together: the read-ahead helper wakes only for experts read from the file, and the pool's threads quantize the activations.
+
+| Fixture | Pinned ms/window | Pinned windows/s | Adaptive ms/window | Adaptive windows/s |
+|---|---:|---:|---:|---:|
+| Conversation | 35.75 → 35.38 | 27.97 → 28.27 | 25.89 → 25.89 | 38.62 → 38.63 |
+| Structured output | 135.83 → 135.39 | 7.36 → 7.39 | 42.17 → 42.23 | 23.72 → 23.68 |
+| Prose | 31.49 → 31.13 | 31.76 → 32.12 | 21.07 → 20.96 | 47.45 → 47.70 |
+
+The runs started with the same 6,648 GPU expert slots and the same placement. Each build ran three pinned sessions and two adaptive sessions, with up to 160 swaps per round.
+Host planning fell by 0.19–0.31 ms per window. In the adaptive runs, two sessions of the same build differed by up to 0.85 ms per window, more than either build differed from the other.
 
 ### 0.3.1 paths
 

@@ -75,11 +75,15 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see program/auto_plan).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see program/auto_plan).  Workers are not pinned (the OS places them) unless `l3_split` pins them, and each owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    ///
+    /// `l3_split` on a processor with several L3 caches: every worker runs on one core, the workers spread over the
+    /// caches, and a native batch cuts every expert's rows into one share per cache, whose tasks that cache's threads
+    /// claim first.  Rows a core of the cache read just before come from the cache, not from RAM.
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool l3_split = false);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -126,6 +130,15 @@ public:
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
 
+    /// The L3 shares of a native batch (1 without `l3_split`): share `d` of `domains()` covers rows
+    /// [domain_row(d, rows), domain_row(d + 1, rows)) of every expert's gate/up rows (rows = n_ff) and down rows
+    /// (rows = n_embd).
+    int domains() const { return dom_n_; }
+    int domain_row(int d, int rows) const { return (int) ((int64_t) rows * d / dom_n_); }
+    /// The calling thread's share: a worker's cache, the host's once it finished a native batch, else -1.
+    static int thread_domain();
+    static constexpr int kMaxDomains = 8;
+
     /// Total `_mm_pause` iterations spent waiting are not counted - see the note on the
     /// atomics below.  Counting needs a LOCKED read-modify-write in the park loop, which would add to the
     /// contention being measured.
@@ -166,7 +179,8 @@ private:
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
-    uint32_t begin_batch(int n);
+    /// `shares`: a native batch's tasks go to the L3 shares' lists instead of `head`.
+    uint32_t begin_batch(int n, bool shares = false);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
@@ -238,6 +252,21 @@ private:
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;
+    // ---- the L3 shares (`l3_split`): per share its gate/up and down tasks, each list with its own claim word
+    // (epoch << 32 | tasks << 16 | next, as head_); the shares' parts per expert are fused_*_parts_ / dom_n_
+    int dom_n_ = 1;
+    std::vector<int> cpu_of_, dom_of_;   // worker id -> processor, share (empty: not pinned)
+    int host_cpu_ = -1, host_dom_ = 0;
+    struct alignas(64) DomHead {
+        std::atomic<uint64_t> w{0};
+    };
+    DomHead dom_gu_[kMaxDomains], dom_dn_[kMaxDomains];
+    /// Claim from one share's list of batch `epoch`, or -1.
+    static int claim_from(std::atomic<uint64_t>& head, uint32_t epoch);
+    /// A native batch's tasks by share: every gate/up list before any down list, the thread's own share first.
+    void drain_domains(int id, uint32_t epoch);
+    void run_gu_task(int e, int r0, int r1);
+    void run_down_task(int e, int r0, int r1);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);

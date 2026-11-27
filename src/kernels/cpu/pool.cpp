@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <string>
+#include <utility>
 #include <immintrin.h>
 
 #include <cstdio>
@@ -18,7 +20,10 @@ namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+thread_local int t_dom = -1;   // the calling thread's L3 share (l3_split)
 }  // namespace
+
+int ExpertPool::thread_domain() { return t_dom; }
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
     return detect_cpu_topology(skip_first, affinity).worker_cores;
@@ -63,6 +68,15 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
                     "%u sleeping; mode %d\n", epoch_.load(), (uint32_t) (h >> 32), (uint32_t) h & 0xffffu,
                  (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_);
+    if (dom_n_ > 1) {   // a native batch's tasks are in the shares' lists, not in `head`
+        std::fprintf(f, "  expert pool L3 shares (gate/up, down claimed of tasks, epoch):");
+        for (int d = 0; d < dom_n_; ++d) {
+            const uint64_t g = dom_gu_[d].w.load(), k = dom_dn_[d].w.load();
+            std::fprintf(f, " %d: %u/%u %u/%u %u", d, (uint32_t) g & 0xffffu, (uint32_t) (g >> 16) & 0xffffu,
+                         (uint32_t) k & 0xffffu, (uint32_t) (k >> 16) & 0xffffu, (uint32_t) (g >> 32));
+        }
+        std::fprintf(f, "\n");
+    }
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
@@ -80,11 +94,58 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool l3_split)
     : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
+    const std::vector<platform::L3Domain> doms = l3_split && !topo_.is_hybrid ? platform::l3_domains()
+                                                                               : std::vector<platform::L3Domain>{};
+    if (doms.size() >= 2 && doms.size() <= (size_t) kMaxDomains) {
+        // one worker per core, the caches in turn, then on the cores' siblings the same way (the host's core last)
+        const int D = (int) doms.size();
+        std::vector<std::vector<int>> prim((size_t) D), sib((size_t) D), host_sib((size_t) D);
+        for (int d = 0; d < D; ++d)
+            for (const std::vector<int>& core : doms[(size_t) d].cores) {
+                const bool host = core.front() == topo_.host_core;
+                if (host) host_dom_ = d;
+                else prim[(size_t) d].push_back(core.front());
+                for (size_t s = 1; s < core.size(); ++s) (host ? host_sib : sib)[(size_t) d].push_back(core[s]);
+            }
+        std::vector<std::pair<int, int>> order;   // (processor, share)
+        for (int pass = 0; pass < 3; ++pass) {
+            const auto& lists = pass == 0 ? prim : pass == 1 ? sib : host_sib;
+            for (size_t i = 0;; ++i) {
+                bool any = false;
+                for (int d = 0; d < D; ++d)
+                    if (i < lists[(size_t) d].size()) {
+                        order.emplace_back(lists[(size_t) d][i], d);
+                        any = true;
+                    }
+                if (!any) break;
+            }
+        }
+        dom_n_ = D;
+        host_cpu_ = topo_.host_core;
+        cpu_of_.assign((size_t) n_, -1);
+        dom_of_.assign((size_t) n_, 0);
+        std::string where;
+        for (int i = 0; i < n_; ++i) {
+            if (i < (int) order.size()) {
+                cpu_of_[(size_t) i] = order[(size_t) i].first;
+                dom_of_[(size_t) i] = order[(size_t) i].second;
+            } else {
+                dom_of_[(size_t) i] = i % D;
+            }
+        }
+        for (int d = 0; d < D; ++d) {
+            int k = d == host_dom_ ? 1 : 0;
+            for (int i = 0; i < n_; ++i) k += dom_of_[(size_t) i] == d ? 1 : 0;
+            where += (d ? ", " : "") + std::to_string(k);
+        }
+        basalt::log::info("basalt", "expert pool pinned over %d L3 caches: %s threads, the host on processor %d", D,
+                          where.c_str(), host_cpu_);
+    }
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
     hstate_ms_.store(now_ms());
@@ -122,6 +183,10 @@ void ExpertPool::publish() {
 }
 
 void ExpertPool::worker(int id) {
+    if (!dom_of_.empty()) {
+        if (cpu_of_[(size_t) id] >= 0) platform::pin_current_thread(cpu_of_[(size_t) id]);
+        t_dom = dom_of_[(size_t) id];
+    }
     uint32_t seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.
@@ -174,18 +239,20 @@ void ExpertPool::worker(int id) {
     }
 }
 
-int ExpertPool::claim(uint32_t epoch) {
-    uint64_t h = head_.load(std::memory_order_acquire);
+int ExpertPool::claim(uint32_t epoch) { return claim_from(head_, epoch); }
+
+int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t epoch) {
+    uint64_t h = head.load(std::memory_order_acquire);
     for (;;) {
         if ((uint32_t) (h >> 32) != epoch) return -1;               // not the batch this thread woke for
         const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
         if (i >= n) return -1;                                       // exhausted
-        if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+        if (head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return (int) i;
     }
 }
 
-uint32_t ExpertPool::begin_batch(int n) {
+uint32_t ExpertPool::begin_batch(int n, bool shares) {
     if (n < 0 || n > 0xffff) {
         basalt::log::error("basalt", "expert pool batch of %d jobs is out of range", n);
         std::abort();
@@ -194,7 +261,16 @@ uint32_t ExpertPool::begin_batch(int n) {
     // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
     done_.store(0, std::memory_order_relaxed);
     const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
-    head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
+    if (shares) {   // the native batch's lists by L3 share; the plain list stays empty
+        const uint32_t gu = (uint32_t) (fused_n_ * (fused_gu_parts_ / dom_n_)), dn = (uint32_t) (fused_n_ * (fused_d_parts_ / dom_n_));
+        for (int d = 0; d < dom_n_; ++d) {
+            dom_gu_[d].w.store(pack_head(e, gu, 0), std::memory_order_relaxed);
+            dom_dn_[d].w.store(pack_head(e, dn, 0), std::memory_order_relaxed);
+        }
+        head_.store(pack_head(e, 0, 0), std::memory_order_release);
+    } else {
+        head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
+    }
     publish();
     return e;
 }
@@ -251,7 +327,10 @@ void ExpertPool::wait_ready(int e) {
 }
 
 void ExpertPool::drain(int id, uint32_t epoch) {
-    (void) id;
+    if (mode_ == 8 && dom_n_ > 1) {
+        drain_domains(id, epoch);
+        return;
+    }
     for (;;) {
         const int ci = claim(epoch);
         if (ci < 0) break;
@@ -265,29 +344,61 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                const int r0 = part_row(part, pg, (int) nfmt_->n_ff), r1 = part_row(part + 1, pg, (int) nfmt_->n_ff);
-                if (inputs_.load(std::memory_order_acquire) == 0) wait_inputs(e, r0, r1);
-                native_gu_range(e, r0, r1);
-                FusedExpert& fe = fused_[(size_t) e];
-                if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    native_quantize(e);
-                    fe.ready.store(1, std::memory_order_release);
-                }
+                run_gu_task(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
-                const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
-                // every gate/up task is claimed before any down task, so this waits only for tasks already running;
-                // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
-                if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
-                                         (size_t) (r1 - r0) * nfmt_->d_row);
-                    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
-                }
-                native_down_range(e, r0, r1);
+                run_down_task(e, part_row(part, pd, (int) nfmt_->n_embd), part_row(part + 1, pd, (int) nfmt_->n_embd));
             }
         }
         done_.fetch_add(1, std::memory_order_release);
     }
+}
+
+void ExpertPool::drain_domains(int id, uint32_t epoch) {
+    const int D = dom_n_, own = id >= 0 ? dom_of_[(size_t) id] : (t_dom >= 0 ? t_dom : host_dom_);
+    const int pgd = fused_gu_parts_ / D, pdd = fused_d_parts_ / D;
+    const int nff = (int) nfmt_->n_ff, nemb = (int) nfmt_->n_embd;
+    // every share's gate/up list before any down list, so a down task still waits only for gate/up tasks already
+    // running; the own share first in each, then the others' (a share another cache warmed is read from there)
+    for (int phase = 0; phase < 2; ++phase)
+        for (int k = 0; k < D; ++k) {
+            const int d = (own + k) % D;
+            std::atomic<uint64_t>& head = phase == 0 ? dom_gu_[d].w : dom_dn_[d].w;
+            const int parts = phase == 0 ? pgd : pdd, rows = phase == 0 ? nff : nemb;
+            const int R0 = domain_row(d, rows), R = domain_row(d + 1, rows) - R0;
+            for (;;) {
+                const int ci = claim_from(head, epoch);
+                if (ci < 0) break;
+                if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+                else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+                const int e = ci / parts, lp = ci % parts;
+                const int r0 = R0 + part_row(lp, parts, R), r1 = R0 + part_row(lp + 1, parts, R);
+                if (phase == 0) run_gu_task(e, r0, r1);
+                else run_down_task(e, r0, r1);
+                done_.fetch_add(1, std::memory_order_release);
+            }
+        }
+}
+
+void ExpertPool::run_gu_task(int e, int r0, int r1) {
+    if (inputs_.load(std::memory_order_acquire) == 0) wait_inputs(e, r0, r1);
+    native_gu_range(e, r0, r1);
+    FusedExpert& fe = fused_[(size_t) e];
+    if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        native_quantize(e);
+        fe.ready.store(1, std::memory_order_release);
+    }
+}
+
+void ExpertPool::run_down_task(int e, int r0, int r1) {
+    // every gate/up task is claimed before any down task, so this waits only for tasks already running; the wait
+    // would leave the memory bus idle, so it first pulls this part's down rows into the cache
+    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+        prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
+                             (size_t) (r1 - r0) * nfmt_->d_row);
+        if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
+    }
+    native_down_range(e, r0, r1);
 }
 
 int ExpertPool::part_row(int part, int parts, int rows) const {
@@ -436,7 +547,7 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     idle_stop();
     mode_ = mode;
     njobs_ = n_tasks;
-    const uint32_t e = begin_batch(n_tasks);
+    const uint32_t e = begin_batch(n_tasks, mode == 8 && dom_n_ > 1);
     drain(-1, e);
     wait_done(n_tasks);
     hstate_.store(kIdle, std::memory_order_relaxed);
@@ -455,6 +566,12 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(kTasksPerThread * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(kTasksPerThread * threads * (1.0 - gu_share) / nb)));
+    if (dom_n_ > 1) {   // whole parts per L3 share, each share's short tail parts as many as its threads
+        const int D = dom_n_;
+        fused_gu_parts_ = D * (std::min)((int) f.n_ff / D, (std::max)(1, (int) std::lround((double) fused_gu_parts_ / D)));
+        fused_d_parts_ = D * (std::min)((int) f.n_embd / D, (std::max)(1, (int) std::lround((double) fused_d_parts_ / D)));
+        fused_tail_ = (std::max)(1, threads / D);
+    }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
@@ -487,13 +604,17 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     mode_ = 8;
     njobs_ = tasks;
     inputs_.store(quantize ? 0 : 1, std::memory_order_relaxed);   // published with the batch
-    pend_epoch_ = begin_batch(tasks);
+    pend_epoch_ = begin_batch(tasks, dom_n_ > 1);
     pend_tasks_ = tasks;
     pend_n_ = n;
 }
 
 void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ <= 0) return;
+    if (dom_n_ > 1 && t_dom < 0) {   // the thread that finishes the token path's batches is the host: its core and share
+        platform::pin_current_thread(host_cpu_);
+        t_dom = host_dom_;
+    }
     if (inputs_.load(std::memory_order_acquire) == 0) quantize_inputs();   // the tokens no worker has taken yet
     drain(-1, pend_epoch_);
     wait_done(pend_tasks_);

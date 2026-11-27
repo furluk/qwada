@@ -7,7 +7,8 @@
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and through the two halves (start/finish) with the pool
-// quantizing the activations itself, and fails on the first differing word or untouched output.
+// quantizing the activations itself, all of it once more on a pool with the L3 shares (one claim list per L3 cache),
+// and fails on the first differing word or untouched output.
 // `--bench` prints the time and rate of one layer of 15 experts.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
@@ -160,75 +161,24 @@ int main(int argc, char** argv) {
 
     const int hw = (int) std::thread::hardware_concurrency();
     const int W = std::max(3, std::min(15, hw - 1));
-    cpu::ExpertPool pool(W);
     const float kSentinel = -1.2345e30f;
     const int ns[] = {1, 2, 3, 7, 15, 16, 33, 64, 96, 97, 130};
     int checked = 0, bad = 0;
     std::mt19937 rng(5);
-    for (const Format& fm : formats) {
-        for (int n : ns) {
-            std::vector<int> nts((size_t) n), idx((size_t) n);
-            for (int e = 0; e < n; ++e) { nts[(size_t) e] = 1 + (int) (rng() % MAXT); idx[(size_t) e] = (int) (rng() % kBlobs); }
-            std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
-            for (int e = 0; e < n; ++e) {
-                float* o[MAXT];
-                for (int t = 0; t < nts[(size_t) e]; ++t) o[t] = want[(size_t) e * MAXT + (size_t) t].data();
-                serial_expert(fm, fm.blobs[(size_t) idx[(size_t) e]].data(), nts[(size_t) e], o);
-            }
-            std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
-            for (int e = 0; e < n; ++e) {
-                cpu::ExpertJobMulti& j = jobs[(size_t) e];
-                j.blob = fm.blobs[(size_t) idx[(size_t) e]].data();
-                j.nt = nts[(size_t) e];
-                for (int t = 0; t < j.nt; ++t) {
-                    j.nact[t] = fm.nact[(size_t) t].data();
-                    j.act[t] = &fm.actq[(size_t) t];
-                    j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
-                }
-            }
-            for (int k : {W, 1, 2, std::max(1, W / 2), W, W}) {
-                pool.set_active_workers(k);
-                for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
-                pool.run_split_multi_native(fm.f, jobs.data(), n);
-                ++checked;
-                bool ok = true;
-                for (int e = 0; e < n && ok; ++e)
-                    for (int t = 0; t < nts[(size_t) e]; ++t)
-                        if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
-                            std::printf("MISMATCH gu %d down %d: %d experts, active workers %d, expert %d token %d\n", fm.gu, fm.d, n, k, e, t);
-                            ok = false;
-                            break;
-                        }
-                if (!ok) ++bad;
-            }
-            pool.set_active_workers(W);
-        }
-        // the two halves, the pool quantizing the activations itself: until it has, the jobs' activation slots hold
-        // another token's, so a gate/up part that read them early gives a differing row
-        for (int n : ns) {
-            std::vector<int> nts((size_t) n), idx((size_t) n);
-            for (int e = 0; e < n; ++e) { nts[(size_t) e] = 1 + (int) (rng() % MAXT); idx[(size_t) e] = (int) (rng() % kBlobs); }
-            std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
-            for (int e = 0; e < n; ++e) {
-                float* o[MAXT];
-                for (int t = 0; t < nts[(size_t) e]; ++t) o[t] = want[(size_t) e * MAXT + (size_t) t].data();
-                serial_expert(fm, fm.blobs[(size_t) idx[(size_t) e]].data(), nts[(size_t) e], o);
-            }
-            for (const bool quantize : {true, false}) {
-                std::vector<std::vector<uint8_t>> nact(MAXT);
-                std::vector<cpu::ActQ> actq(MAXT);
-                for (int t = 0; t < MAXT; ++t) {
-                    nact[(size_t) t] = fm.nact[(size_t) (quantize ? (t + 1) % MAXT : t)];
-                    actq[(size_t) t] = fm.actq[(size_t) (quantize ? (t + 1) % MAXT : t)];
-                }
-                cpu::BatchInputs in;
-                in.kind = cpu::q2_native_kernels(fm.f.gu_type) ? cpu::BatchInputs::kAny : cpu::BatchInputs::kNative;
-                in.n = H;
-                in.n_tok = MAXT;
-                for (int t = 0; t < MAXT; ++t) {
-                    in.x[t] = fm.x[(size_t) t].data();
-                    in.nact[t] = nact[(size_t) t].data();
-                    in.act[t] = &actq[(size_t) t];
+    // every check once on a pool with one claim list, once on one with the L3 shares (the same pool where the
+    // processor has a single L3)
+    for (const bool l3 : {false, true}) {
+        cpu::ExpertPool pool(W, cpu::PoolAffinity::All, l3);
+        if (l3) std::printf("pool_native_test: the L3 shares: %d\n", pool.domains());
+        for (const Format& fm : formats) {
+            for (int n : ns) {
+                std::vector<int> nts((size_t) n), idx((size_t) n);
+                for (int e = 0; e < n; ++e) { nts[(size_t) e] = 1 + (int) (rng() % MAXT); idx[(size_t) e] = (int) (rng() % kBlobs); }
+                std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
+                for (int e = 0; e < n; ++e) {
+                    float* o[MAXT];
+                    for (int t = 0; t < nts[(size_t) e]; ++t) o[t] = want[(size_t) e * MAXT + (size_t) t].data();
+                    serial_expert(fm, fm.blobs[(size_t) idx[(size_t) e]].data(), nts[(size_t) e], o);
                 }
                 std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
                 for (int e = 0; e < n; ++e) {
@@ -236,63 +186,120 @@ int main(int argc, char** argv) {
                     j.blob = fm.blobs[(size_t) idx[(size_t) e]].data();
                     j.nt = nts[(size_t) e];
                     for (int t = 0; t < j.nt; ++t) {
-                        j.nact[t] = nact[(size_t) t].data();
-                        j.act[t] = &actq[(size_t) t];
+                        j.nact[t] = fm.nact[(size_t) t].data();
+                        j.act[t] = &fm.actq[(size_t) t];
                         j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
                     }
                 }
-                for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
-                pool.start_split_multi_native(fm.f, jobs.data(), n, quantize ? &in : nullptr);
-                if (quantize && n % 2 == 1)   // the workers take the tokens; otherwise the host takes some itself
-                    std::this_thread::sleep_for(std::chrono::microseconds(200));
-                pool.finish_split_multi_native();
+                for (int k : {W, 1, 2, std::max(1, W / 2), W, W}) {
+                    pool.set_active_workers(k);
+                    for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
+                    pool.run_split_multi_native(fm.f, jobs.data(), n);
+                    ++checked;
+                    bool ok = true;
+                    for (int e = 0; e < n && ok; ++e)
+                        for (int t = 0; t < nts[(size_t) e]; ++t)
+                            if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
+                                std::printf("MISMATCH gu %d down %d: %d experts, active workers %d, expert %d token %d\n", fm.gu, fm.d, n, k, e, t);
+                                ok = false;
+                                break;
+                            }
+                    if (!ok) ++bad;
+                }
+                pool.set_active_workers(W);
+            }
+            // the two halves, the pool quantizing the activations itself: until it has, the jobs' activation slots hold
+            // another token's, so a gate/up part that read them early gives a differing row
+            for (int n : ns) {
+                std::vector<int> nts((size_t) n), idx((size_t) n);
+                for (int e = 0; e < n; ++e) { nts[(size_t) e] = 1 + (int) (rng() % MAXT); idx[(size_t) e] = (int) (rng() % kBlobs); }
+                std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
+                for (int e = 0; e < n; ++e) {
+                    float* o[MAXT];
+                    for (int t = 0; t < nts[(size_t) e]; ++t) o[t] = want[(size_t) e * MAXT + (size_t) t].data();
+                    serial_expert(fm, fm.blobs[(size_t) idx[(size_t) e]].data(), nts[(size_t) e], o);
+                }
+                for (const bool quantize : {true, false}) {
+                    std::vector<std::vector<uint8_t>> nact(MAXT);
+                    std::vector<cpu::ActQ> actq(MAXT);
+                    for (int t = 0; t < MAXT; ++t) {
+                        nact[(size_t) t] = fm.nact[(size_t) (quantize ? (t + 1) % MAXT : t)];
+                        actq[(size_t) t] = fm.actq[(size_t) (quantize ? (t + 1) % MAXT : t)];
+                    }
+                    cpu::BatchInputs in;
+                    in.kind = cpu::q2_native_kernels(fm.f.gu_type) ? cpu::BatchInputs::kAny : cpu::BatchInputs::kNative;
+                    in.n = H;
+                    in.n_tok = MAXT;
+                    for (int t = 0; t < MAXT; ++t) {
+                        in.x[t] = fm.x[(size_t) t].data();
+                        in.nact[t] = nact[(size_t) t].data();
+                        in.act[t] = &actq[(size_t) t];
+                    }
+                    std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
+                    for (int e = 0; e < n; ++e) {
+                        cpu::ExpertJobMulti& j = jobs[(size_t) e];
+                        j.blob = fm.blobs[(size_t) idx[(size_t) e]].data();
+                        j.nt = nts[(size_t) e];
+                        for (int t = 0; t < j.nt; ++t) {
+                            j.nact[t] = nact[(size_t) t].data();
+                            j.act[t] = &actq[(size_t) t];
+                            j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
+                        }
+                    }
+                    for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
+                    pool.start_split_multi_native(fm.f, jobs.data(), n, quantize ? &in : nullptr);
+                    if (quantize && n % 2 == 1)   // the workers take the tokens; otherwise the host takes some itself
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    pool.finish_split_multi_native();
+                    ++checked;
+                    bool ok = true;
+                    for (int e = 0; e < n && ok; ++e)
+                        for (int t = 0; t < nts[(size_t) e]; ++t)
+                            if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
+                                std::printf("MISMATCH in two halves%s, gu %d down %d: %d experts, expert %d token %d\n",
+                                            quantize ? " quantizing the activations" : "", fm.gu, fm.d, n, e, t);
+                                ok = false;
+                                break;
+                            }
+                    if (!ok) ++bad;
+                }
+            }
+            // workers that went to sleep between batches wake into the next one
+            {
+                std::this_thread::sleep_for(cpu::ExpertPool::kSpinBeforeSleep + std::chrono::milliseconds(15));
+                const int n = 3;
+                std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
+                std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
+                for (int e = 0; e < n; ++e) {
+                    cpu::ExpertJobMulti& j = jobs[(size_t) e];
+                    j.blob = fm.blobs[(size_t) e].data();
+                    j.nt = 2;
+                    float* o[MAXT];
+                    for (int t = 0; t < 2; ++t) {
+                        j.nact[t] = fm.nact[(size_t) t].data();
+                        j.act[t] = &fm.actq[(size_t) t];
+                        j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
+                        o[t] = want[(size_t) e * MAXT + (size_t) t].data();
+                    }
+                    serial_expert(fm, j.blob, 2, o);
+                }
+                pool.run_split_multi_native(fm.f, jobs.data(), n);
                 ++checked;
-                bool ok = true;
-                for (int e = 0; e < n && ok; ++e)
-                    for (int t = 0; t < nts[(size_t) e]; ++t)
+                for (int e = 0; e < n; ++e)
+                    for (int t = 0; t < 2; ++t)
                         if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
-                            std::printf("MISMATCH in two halves%s, gu %d down %d: %d experts, expert %d token %d\n",
-                                        quantize ? " quantizing the activations" : "", fm.gu, fm.d, n, e, t);
-                            ok = false;
+                            std::printf("MISMATCH after sleep, gu %d down %d expert %d token %d\n", fm.gu, fm.d, e, t);
+                            ++bad;
+                            e = n;
                             break;
                         }
-                if (!ok) ++bad;
             }
-        }
-        // workers that went to sleep between batches wake into the next one
-        {
-            std::this_thread::sleep_for(cpu::ExpertPool::kSpinBeforeSleep + std::chrono::milliseconds(15));
-            const int n = 3;
-            std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
-            std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
-            for (int e = 0; e < n; ++e) {
-                cpu::ExpertJobMulti& j = jobs[(size_t) e];
-                j.blob = fm.blobs[(size_t) e].data();
-                j.nt = 2;
-                float* o[MAXT];
-                for (int t = 0; t < 2; ++t) {
-                    j.nact[t] = fm.nact[(size_t) t].data();
-                    j.act[t] = &fm.actq[(size_t) t];
-                    j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
-                    o[t] = want[(size_t) e * MAXT + (size_t) t].data();
-                }
-                serial_expert(fm, j.blob, 2, o);
-            }
-            pool.run_split_multi_native(fm.f, jobs.data(), n);
-            ++checked;
-            for (int e = 0; e < n; ++e)
-                for (int t = 0; t < 2; ++t)
-                    if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
-                        std::printf("MISMATCH after sleep, gu %d down %d expert %d token %d\n", fm.gu, fm.d, e, t);
-                        ++bad;
-                        e = n;
-                        break;
-                    }
         }
     }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
 
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
+        cpu::ExpertPool pool(W);
         for (const Format& fm : formats) {
             for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
                 const int n = shape.first, nt = shape.second, reps = n > 32 ? 40 : 200;

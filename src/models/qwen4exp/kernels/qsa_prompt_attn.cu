@@ -400,22 +400,24 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 // ---- v3 (int8 KV; adapted from Infernix, Apache-2.0, see THIRD_PARTY_LICENSES): each warp owns whole 16-cell tiles (cells w, w+4, ... of the list), runs q.k and p.v over all
 // 256 dims with a single FP16 MMA (FP32 accumulate) and keeps its own online softmax and output accumulators in
 // registers. Warps never sync during the loop; one merge at the end combines the four partial softmaxes. Each warp
-// gathers its own tiles with cp.async into a private double-buffered stage.
+// gathers its own tiles with cp.async into a private stage, one tile at a time.
 constexpr int TILE = 16;                   // cells per warp tile
 constexpr int NWARP = THREADS / 32;
 constexpr int QROW = HD * 2;               // bytes of one FP16 q row
 constexpr int KROW = HD;                   // bytes of one int8 K or V row
 constexpr int STAGE_BYTES = 2 * TILE * KROW + 2 * TILE * 8;   // K codes, V codes, K scales, V scales (4 halves a cell)
-constexpr int OSTRIDE = HD + 16;           // merge row stride in floats
+constexpr int OSTRIDE = HD / 2 + 16;       // merge row stride in floats (half of a row's dims at a time)
 
+// One stage per warp keeps the block small enough that two blocks share a multiprocessor: while a warp waits for its
+// tile's gather, the other block's warps compute.
 struct Smem3 {
     alignas(16) unsigned char q[16 * QROW];
-    alignas(16) unsigned char stage[NWARP][2][STAGE_BYTES];
+    alignas(16) unsigned char stage[NWARP][STAGE_BYTES];
     float qmax[NWARP];
     float mw[NWARP][16];
     float lw[NWARP][16];
 };
-static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * 2 * STAGE_BYTES, "merge rows overlay the stages");
+static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * STAGE_BYTES, "merge rows overlay the stages");
 
 // 16-byte chunk c of row r lives at c ^ (r & 7): the rows one ldmatrix reads hit distinct banks.
 __device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
@@ -545,7 +547,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
     __syncthreads();
 
     const int n_tiles = (n + TILE - 1) / TILE;
-    unsigned char* stg = &S.stage[warp][0][0];
+    unsigned char* stg = &S.stage[warp][0];
     auto cell_of = [&](int tile) -> int {
         const int c = tile * TILE + (lane & 15);
         return c < n ? __ldg(ids + c) : -1;
@@ -585,23 +587,19 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
-    int cell_a = my_tiles > 0 ? cell_of(warp) : -1;
-    int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
-    if (my_tiles > 0) issue(cell_a, 0);
-    cp_async_commit();
-    cell_a = cell_b;
-    cell_b = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;
+    int cell_a = my_tiles > 0 ? cell_of(warp) : -1;            // this tile's cell for the lane
+    int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;    // the next one's
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
     for (int j = 0; j < my_tiles; ++j) {
-        const int st = j & 1, tile = warp + j * NWARP;
-        if (j + 1 < my_tiles) issue(cell_a, st ^ 1);
+        const int tile = warp + j * NWARP;
+        issue(cell_a, 0);
         cp_async_commit();
         cell_a = cell_b;
-        cell_b = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
-        cp_async_wait1();
+        cell_b = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
+        cp_async_wait0();
         __syncwarp();
-        const unsigned char* k_s = stg + st * STAGE_BYTES;
+        const unsigned char* k_s = stg;
         const unsigned char* v_s = k_s + TILE * KROW;
         const __half* ksc = reinterpret_cast<const __half*>(v_s + TILE * KROW);
         const __half* vsc = ksc + TILE * 4;
@@ -745,42 +743,47 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         M1 = fmaxf(M1, S.mw[w][gid + 8]);
     }
     const float f0 = m0 == -INFINITY ? 0.0f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.0f : ex2(m1 - M1);
-    float* mrg = reinterpret_cast<float*>(&S.stage[0][0][0]);
+    float* mrg = reinterpret_cast<float*>(&S.stage[0][0]);
+    // dims [0, 128), then [128, 256): every warp's rows of the half through the stages, then their sum
 #pragma unroll
-    for (int b = 0; b < 16; ++b) {
-        const int d = 16 * b + 4 * lid;
-        float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE + d;
-        *reinterpret_cast<float4*>(r0) =
-            make_float4(o[b][0][0] * f0, o[b][1][0] * f0, o[b][0][1] * f0, o[b][1][1] * f0);
-        if (gid + 8 < G) {
-            float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE + d;
-            *reinterpret_cast<float4*>(r1) =
-                make_float4(o[b][0][2] * f1, o[b][1][2] * f1, o[b][0][3] * f1, o[b][1][3] * f1);
+    for (int half = 0; half < 2; ++half) {
+        if (half) __syncthreads();                    // the first half's sums have read the rows
+#pragma unroll
+        for (int bb = 0; bb < 8; ++bb) {
+            const int b = 8 * half + bb, d = 16 * bb + 4 * lid;
+            float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE + d;
+            *reinterpret_cast<float4*>(r0) =
+                make_float4(o[b][0][0] * f0, o[b][1][0] * f0, o[b][0][1] * f0, o[b][1][1] * f0);
+            if (gid + 8 < G) {
+                float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE + d;
+                *reinterpret_cast<float4*>(r1) =
+                    make_float4(o[b][0][2] * f1, o[b][1][2] * f1, o[b][0][3] * f1, o[b][1][3] * f1);
+            }
         }
-    }
-    __syncthreads();
-    for (int i = t; i < G * HD / 4; i += THREADS) {
-        const int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
-        float L = 0.0f;
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-        float Mr = -INFINITY;
+        __syncthreads();
+        for (int i = t; i < G * (HD / 2) / 4; i += THREADS) {
+            const int r = i / (HD / 8), dh = (i % (HD / 8)) * 4, d = (HD / 2) * half + dh;
+            float L = 0.0f;
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            float Mr = -INFINITY;
 #pragma unroll
-        for (int w = 0; w < NWARP; ++w) Mr = fmaxf(Mr, S.mw[w][r]);
+            for (int w = 0; w < NWARP; ++w) Mr = fmaxf(Mr, S.mw[w][r]);
 #pragma unroll
-        for (int w = 0; w < NWARP; ++w) {
-            const float mw = S.mw[w][r];
-            L += mw == -INFINITY ? 0.0f : S.lw[w][r] * ex2(mw - Mr);
-            const float4 v = *reinterpret_cast<const float4*>(mrg + ((size_t) w * G + r) * OSTRIDE + d);
-            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-        }
-        const float inv = L > 0.0f ? 1.0f / L : 0.0f;
-        const float4 o = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
-        if (out16 == nullptr) {
-            *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) = o;
-        } else {
-            const float4 g = *reinterpret_cast<const float4*>(gate + (size_t) r * 2 * HD + HD + d);
-            *reinterpret_cast<ushort4*>(out16 + (size_t) r * HD + d) =
-                make_ushort4(gated16(o.x, g.x), gated16(o.y, g.y), gated16(o.z, g.z), gated16(o.w, g.w));
+            for (int w = 0; w < NWARP; ++w) {
+                const float mw = S.mw[w][r];
+                L += mw == -INFINITY ? 0.0f : S.lw[w][r] * ex2(mw - Mr);
+                const float4 v = *reinterpret_cast<const float4*>(mrg + ((size_t) w * G + r) * OSTRIDE + dh);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+            const float4 o = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+            if (out16 == nullptr) {
+                *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) = o;
+            } else {
+                const float4 g = *reinterpret_cast<const float4*>(gate + (size_t) r * 2 * HD + HD + d);
+                *reinterpret_cast<ushort4*>(out16 + (size_t) r * HD + d) =
+                    make_ushort4(gated16(o.x, g.x), gated16(o.y, g.y), gated16(o.z, g.z), gated16(o.w, g.w));
+            }
         }
     }
 }

@@ -11,6 +11,7 @@
 //      sub-batches: off the tile grid, a batch of one, the chunk's tail);
 //   4. int8 KV: the gated output (qsa_prompt_attn_batch_gated) bitwise equal to the output then the prompt path's
 //      gate_attn, and both timed;
+// with a hash of each output (to compare the kernel's bits across builds);
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -43,6 +44,12 @@ template <typename T> T* up(const std::vector<T>& h) {
     return d;
 }
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
+uint64_t fnv(const void* p, size_t n) {   // FNV-1a: an output's bits, to compare builds
+    const uint8_t* b = (const uint8_t*) p;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
@@ -168,6 +175,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size());
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+    std::printf("  %s ctx %lld, %lld queries: output hash %016llx\n", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16",
+                (long long) ctx, (long long) nq, (unsigned long long) fnv(nw.data(), nw.size() * 4));
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, ref_scale = 0;
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
@@ -277,7 +286,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         size_t bad = 0;
         for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
         gated_ok = bad == 0;
+        std::printf("  int8 gated ctx %lld: output hash %016llx\n", (long long) ctx,
+                    (unsigned long long) fnv(a.data(), a.size() * 2));
         float ms_g = 0, ms_s = 0;
+        for (int r = 0; r < 3; ++r) {   // the clocks back up after the host-side comparison
+            gated_run();
+            separate_run();
+        }
         cudaEventRecord(e0);
         for (int r = 0; r < reps; ++r) gated_run();
         cudaEventRecord(e1);

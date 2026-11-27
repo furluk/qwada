@@ -59,6 +59,7 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 |---|---|---|
 | 稠密投影 | fp16 权重与激活，cuBLAS，fp32 累加 | fp16 激活 |
 | 路由专家，MMQ | q8_1 激活，int8 mma | int8 激活舍入（每种 MMQ 格式） |
+| 路由专家，融合 int8 kernel（6,144 token 起的 chunk；gate/up 为 IQ2_XXS 至 IQ4_XS、down 为 Q2_0、IQ4_NL 或 Q5_0 的层） | 激活与 H 每 32 值 int8，int8 mma | int8 激活舍入；相对 FP64 参考的误差与 MMQ 相同（[Ada](ada.md#q5_0-down-的融合-prompt-专家)） |
 | 路由专家，NVFP4 | E2M1 码经 16 项 int8 表进入 tile；q8_1 激活，int8 mma，每 16 值子块精确 int32；尾部缩放因子在 SwiGLU 步骤中以 fp32 施加 | int8 激活舍入，与其他 MMQ 格式相同 |
 | 路由专家，CPU 池（小于 6,144 token 的 chunk） | ggml 点积，与 decode 的 RAM 层相同 | 上述 CPU 舍入 |
 | Attention | int8 KV：q 与 p 取 fp16，一次 fp16 mma，fp32 累加 | 输出与 FP64 参考相差在 1.5e-3 以内 |

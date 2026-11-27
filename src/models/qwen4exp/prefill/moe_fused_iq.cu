@@ -4,29 +4,31 @@
 // The arithmetic.  An activation block of 32 values is x = d_x * a, a = round(x / d_x) in -127..127, stored in natural
 // order (per 64 values: 64 codes, then {d_0, d_1} and 8 unused bytes - 80 bytes, the Q2_0 path's size).  A weight
 // block of 32 (or 16) values is w = d_w * q with q an int8: the i-quants' codebook entries with their signs applied
-// (IQ2_XXS / IQ2_XS / IQ2_S: 0..43, IQ3_XXS: 0..62, IQ3_S: 0..15, IQ4_XS / IQ4_NL: -127..113), Q2_0's code - 1.  So
+// (IQ2_XXS / IQ2_XS / IQ2_S: 0..43, IQ3_XXS: 0..62, IQ3_S: 0..15, IQ4_XS / IQ4_NL: -127..113), Q2_0's code - 1,
+// Q5_0's 5-bit code - 16.  So
 //     sum w x = d_w * d_x * sum q a,     |sum q a| <= 32 * 127 * 127 < 2^22,
 // and the int32 dot becomes a float exactly with one float add: the mma starts from C = 0x4B400000 (the bits of
 // 1.5 * 2^23), so as_float(D) - 1.5 * 2^23 is the dot.  Per output and 32 values: that add, d_w * d_x, one fma (the
 // formats with a scale per 16 values: two dots, each times its d_w, then d_x).  d_w is llama.cpp's own: IQ2_XXS
 // d (2s + 1) / 8, IQ2_XS / IQ2_S d (2s + 1) / 8 per 16, IQ3_XXS d (2s + 1) / 4, IQ3_S d (2s + 1), IQ4_XS d (s - 32),
-// IQ4_NL and Q2_0 d (dequantize_row_* in ggml-quants.c, mmq-load-tiles.cuh).
+// IQ4_NL, Q2_0 and Q5_0 d (dequantize_row_* in ggml-quants.c, mmq-load-tiles.cuh).
 //
 // The load stage.  Per 64 values of K (a stage), a thread decodes one 32-value sub-block of one of the work item's
 // weight rows: its block bytes are read from the blob with 16-bit loads (the GGUF blocks are 2-byte aligned: 66 / 74 /
-// 82 / 98 / 110 / 136 / 18 bytes) one stage ahead into registers (and two 256-value blocks ahead into L2), then turned
-// into 32 int8 and the sub-block's scales in shared memory, double-buffered.  The codebooks live in shared memory (up
-// to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments come by
-// ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
-// (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
+// 82 / 98 / 110 / 136 / 18 / 22 bytes) one stage ahead into registers (and two 256-value blocks ahead into L2), then
+// turned into 32 int8 and the sub-block's scales in shared memory, double-buffered.  The codebooks live in shared
+// memory (up to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments
+// come by ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the
+// epilogues (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 //
-// v2 (IQ3_XXS gate/up, IQ4_NL down).  The kernels above decode a stage's weights into shared
+// v2 (IQ3_XXS gate/up, IQ4_NL or Q5_0 down).  The kernels above decode a stage's weights into shared
 // memory for 64 routed rows, read each weight from global memory with 16-bit loads that touch one line per row, and
 // pay three float operations per output and 32 values.  v2 instead:
 //   - copies each weight row's raw GGUF bytes with 16-byte cp.async (from the 16-byte aligned chunks around them;
 //     the bytes keep their offset within 16) - coalesced, no decode stage in between;
 //   - decodes the weights straight into the mma A fragments (lane (g, t) needs entries t and 4 + t of rows g and
-//     g + 8 of a 32-value sub-block: two codebook words with their signs, or one IQ4_NL word through the table);
+//     g + 8 of a 32-value sub-block: two codebook words with their signs, one IQ4_NL word through the table, or one
+//     Q5_0 word of nibbles with the block's high bits);
 //   - gives every warp its own 32 weight rows against all the item's routed rows (up to 128, 16 n8 tiles), so each
 //     weight is decoded once per item and no warp waits for another's decode;
 //   - takes the dot's scale in one fma: d_w is a half times a small integer, so 1.5 * 2^23 * d_w is exact and
@@ -78,16 +80,20 @@ constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and o
 // the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_XS = GGML_TYPE_IQ4_XS,
-              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0;
+              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0, T_Q5_0 = GGML_TYPE_Q5_0;
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
-              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18, "the block layouts this file decodes");
+              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q5_0) == 22,
+              "the block layouts this file decodes");
 
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
-         : t == T_IQ4_XS ? 136 : 18;
+         : t == T_IQ4_XS ? 136 : t == T_Q5_0 ? 22 : 18;
 }
+// 32-value blocks (a down stage of 64 values is two of them); the register words a sub-block's raw bytes take
+__host__ __device__ constexpr bool blocks32(int t) { return t == T_IQ4_NL || t == T_Q5_0; }
+__host__ __device__ constexpr int raw_words(int t) { return t == T_Q5_0 ? 6 : 5; }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
@@ -188,10 +194,13 @@ __device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uin
     lo = __byte_perm(tmp[0], tmp[1], 0x6420);
     hi = __byte_perm(tmp[0], tmp[1], 0x7531);
 }
+// Q5_0's code - 16 per byte is the low nibble where the high bit is set, else the nibble - 16 = the nibble | 0xF0:
+// 0xF0 in byte k where bit k of `nh` (the four values' high bits, inverted) is set
+__device__ __forceinline__ uint32_t q5_neg(uint32_t nh) { return (((nh & 15u) * 0x00204081u) & 0x01010101u) * 0xF0u; }
 
 // Raw bytes of sub-block `ib` of the block at `bp` (IQ: the 256-value super-block, ib 0..7; Q2_0: the 64-value block,
-// ib 0..1; IQ4_NL: the 32-value block).
-template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[5]) {
+// ib 0..1; IQ4_NL, Q5_0: the 32-value block).
+template <int T, int R> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[R]) {
     if constexpr (T == T_IQ2_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     } else if constexpr (T == T_IQ2_XS) {
@@ -213,14 +222,20 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
 #pragma unroll
         for (int k = 0; k < 4; ++k) w[k] = ld32(bp + 2 + 4 * k);
         w[4] = ld16(bp);
+    } else if constexpr (T == T_Q5_0) {   // d, qh (the high bits), qs (value j low, j + 16 high nibble)
+        static_assert(R >= 6, "a Q5_0 block takes six words");
+#pragma unroll
+        for (int k = 0; k < 4; ++k) w[k] = ld32(bp + 6 + 4 * k);
+        w[4] = ld32(bp + 2);
+        w[5] = ld16(bp);
     } else {   // Q2_0
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     }
 }
 
 // The sub-block as 32 int8 (q[0..7], natural order) and its scales (s0: values 0-15, s1: 16-31).
-template <int T>
-__device__ __forceinline__ void convert(const uint32_t (&w)[5], const uint8_t* grid, const uint32_t (&kv)[4],
+template <int T, int R>
+__device__ __forceinline__ void convert(const uint32_t (&w)[R], const uint8_t* grid, const uint32_t (&kv)[4],
                                         uint32_t (&q)[8], float& s0, float& s1) {
     if constexpr (T == T_IQ2_XXS) {
         const uint2* g = (const uint2*) grid;
@@ -276,6 +291,14 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[5], const uint8_t* g
 #pragma unroll
         for (int k = 0; k < 4; ++k) table16(w[k], kv, q[k], q[4 + k]);
         s0 = s1 = T == T_IQ4_XS ? half_at(w[4]) * (float) ((int) (w[4] >> 16) - 32) : half_at(w[4]);
+    } else if constexpr (T == T_Q5_0) {
+        const uint32_t nh = ~w[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            q[k] = (w[k] & 0x0F0F0F0Fu) | q5_neg(nh >> (4 * k));
+            q[4 + k] = ((w[k] >> 4) & 0x0F0F0F0Fu) | q5_neg(nh >> (16 + 4 * k));
+        }
+        s0 = s1 = half_at(w[5]);
     } else {   // Q2_0: code - 1 via a byte table {-1, 0, 1, 2}
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -332,6 +355,14 @@ __device__ __forceinline__ void dec_iq3xxs(const uint8_t* sm, uint32_t ro, int i
 __device__ __forceinline__ void dec_iq4nl(const uint8_t* sm, uint32_t bo, uint32_t t, const uint32_t (&kv)[4],
                                           uint32_t& lo, uint32_t& hi, float& dw) {
     table16(lds32_2a(sm, bo + 2 + 4 * t), kv, lo, hi);
+    dw = half_at(lds16(sm, bo));
+}
+// Q5_0 block at shared offset `bo`: the same values from lane t's word of nibbles and the block's high bits
+__device__ __forceinline__ void dec_q5_0(const uint8_t* sm, uint32_t bo, uint32_t t, uint32_t& lo, uint32_t& hi,
+                                         float& dw) {
+    const uint32_t qs = lds32_2a(sm, bo + 6 + 4 * t), nh = ~lds32_2a(sm, bo + 2);
+    lo = (qs & 0x0F0F0F0Fu) | q5_neg(nh >> (4 * t));
+    hi = ((qs >> 4) & 0x0F0F0F0Fu) | q5_neg(nh >> (16 + 4 * t));
     dw = half_at(lds16(sm, bo));
 }
 #endif
@@ -406,7 +437,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
             if (GU) return wrow + (s >> 2) * bs;
-            return WT == T_IQ4_NL ? wrow + (2 * s + uj) * BS : wrow + s * BS;
+            return blocks32(WT) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
         auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
         // the weight bytes into L2 ahead of the register loads (one stage ahead only - less than a DRAM round trip):
@@ -434,7 +465,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                 if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
             }
         };
-        auto put = [&](const uint32_t (&raw)[5], int buf) {
+        auto put = [&](const uint32_t (&raw)[raw_words(WT)], int buf) {
             if (!dec) return;
             uint32_t q[8];
             float s0, s1;
@@ -450,7 +481,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
             if (s < NS) load_act(s);
             cp_commit();
         }
-        uint32_t raw[5] = {0, 0, 0, 0, 0};
+        uint32_t raw[raw_words(WT)] = {};
         auto load = [&](int s) {
             if (MIX && urow) load_unit<WU>(unit(s), sub(s), raw);
             else load_unit<WT>(unit(s), sub(s), raw);
@@ -579,7 +610,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 // features per m16 tile as above; down: 256 outputs) x up to 128 routed rows of one expert (group()'s 64-row tiles
 // in pairs).  8 warps, warp w: weight rows 32 w.. (two m16 tiles) x all the item's routed rows (16 n8 tiles).  Along
 // K: chunks of 128 values (the activations: codes and d_x per 32, two stages) and units of raw weight bytes (an
-// IQ3_XXS super-block = two chunks, or four IQ4_NL blocks = one chunk, two buffers), one barrier per chunk.
+// IQ3_XXS super-block = two chunks, or four IQ4_NL or Q5_0 blocks = one chunk, two buffers), one barrier per chunk.
 constexpr int V2_THREADS = 256;
 constexpr int V2_WR = 256;                                  // weight rows per item
 constexpr int V2_NR = 128;                                  // routed rows per item
@@ -587,10 +618,11 @@ constexpr int V2_CSTR = 144;                                // bytes per routed 
 constexpr int V2_ACT = V2_NR * V2_CSTR + 4 * V2_NR * 4;     // a chunk: codes [NR][CSTR], then d_x [4][NR]
 constexpr int V2_PF = 2;                                    // raw units into L2 ahead
 static_assert(V2_THREADS == V2_WR, "a thread per weight row for the L2 prefetches");
-template <bool GU> struct V2 {
+template <bool GU, int DT = T_IQ4_NL> struct V2 {          // DT: the down rows' format
     static constexpr int K = GU ? GU_ROWS_K : D_ROWS_K;
     static constexpr int NC = K / 128;                      // chunks
-    static constexpr int RB = GU ? 98 : 72;                 // raw bytes of a row per unit
+    static constexpr int DB = block_bytes(DT);              // bytes per down block
+    static constexpr int RB = GU ? 98 : 4 * DB;             // raw bytes of a row per unit
     static constexpr int CPR = GU ? 2 : 1;                  // chunks per unit
     static constexpr int NU = NC / CPR;
     // bytes per row of a raw buffer: >= 14 + RB (the offset within 16), a multiple of 16, 28 words (rows g = 0..7
@@ -610,14 +642,14 @@ template <bool GU> struct V2 {
     static_assert(8 * V2_NR * 4 <= V2_ACT, "the H scale exchange fits in a chunk stage");
 };
 
-// GU: IQ3_XXS gate/up against the tokens' activations, SwiGLU, H to int8 per 32 features into `out`.  !GU: IQ4_NL
-// down against H, FP32 into `dm`.  `ctr`: the launch's item counter, zero at the start.
-template <bool GU>
+// GU: IQ3_XXS gate/up against the tokens' activations, SwiGLU, H to int8 per 32 features into `out`.  !GU: down rows
+// of format DT (IQ4_NL or Q5_0) against H, FP32 into `dm`.  `ctr`: the launch's item counter, zero at the start.
+template <bool GU, int DT = T_IQ4_NL>
 __global__ void __launch_bounds__(V2_THREADS, 1)
 v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
           const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm, int* __restrict__ ctr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = V2<GU>;
+    using C = V2<GU, DT>;
     extern __shared__ __align__(16) uint8_t smem[];
     int* srow = (int*) (smem + C::OFF_SROW);                   // the activation row of each routed row
     int* misc = (int*) (smem + C::OFF_MISC);                   // [0] an item, [1] the next item
@@ -629,7 +661,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         for (int i = tid; i < 256; i += V2_THREADS) ((uint32_t*) (smem + C::OFF_GRID))[i] = gs[i];
     }
     [[maybe_unused]] uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (!GU) {
+    if constexpr (!GU && DT == T_IQ4_NL) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
     }
@@ -763,7 +795,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                         uint32_t lo, hi;
                         float d;
                         if constexpr (GU) dec_iq3xxs(smem, pr[i][hh], 4 * (c & 1) + j, t, sgrid, dd[i][hh], lo, hi, d);
-                        else dec_iq4nl(smem, pr[i][hh] + 18 * j, t, kv, lo, hi, d);
+                        else if constexpr (DT == T_Q5_0) dec_q5_0(smem, pr[i][hh] + C::DB * j, t, lo, hi, d);
+                        else dec_iq4nl(smem, pr[i][hh] + C::DB * j, t, kv, lo, hi, d);
                         a[i][hh] = lo;
                         a[i][2 + hh] = hi;
                         dw[i][hh] = d;
@@ -886,18 +919,19 @@ template <int T, bool GU, int WW, int TU = T> bool setup_ww(int& occ) {
 template <int T, bool GU, int TU = T> bool setup_one(int& occ) {
     return setup_ww<T, GU, 4, TU>(occ) && setup_ww<T, GU, 2, TU>(occ);
 }
-template <bool GU> bool setup_v2(int& occ) {
+template <bool GU, int DT = T_IQ4_NL> bool setup_v2(int& occ) {
+    using C = V2<GU, DT>;
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, v2_kernel<GU>) != cudaSuccess || fa.ptxVersion < 80) return false;
-    if (cudaFuncSetAttribute(v2_kernel<GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, V2<GU>::SMEM) != cudaSuccess)
+    if (cudaFuncGetAttributes(&fa, v2_kernel<GU, DT>) != cudaSuccess || fa.ptxVersion < 80) return false;
+    if (cudaFuncSetAttribute(v2_kernel<GU, DT>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess)
         return false;
     int o = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, v2_kernel<GU>, V2_THREADS, V2<GU>::SMEM) != cudaSuccess ||
-        o < 1)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, v2_kernel<GU, DT>, V2_THREADS, C::SMEM) != cudaSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
     basalt::log::info("basalt", "prompt experts, v2 %s kernel: %d registers, %zu bytes local, %d bytes shared",
-                 GU ? "gate/up" : "down", fa.numRegs, (size_t) fa.localSizeBytes, V2<GU>::SMEM);
+                      GU ? "gate/up" : DT == T_Q5_0 ? "Q5_0 down" : "down", fa.numRegs, (size_t) fa.localSizeBytes,
+                      C::SMEM);
     return true;
 }
 
@@ -915,7 +949,7 @@ const DevInfo& dev_info() {
     int occ = 1 << 20;
     d.ok = setup_one<T_IQ2_XXS, true>(occ) && setup_one<T_IQ2_XS, true>(occ) && setup_one<T_IQ2_S, true>(occ) &&
            setup_one<T_IQ3_XXS, true>(occ) && setup_one<T_IQ3_S, true>(occ) && setup_one<T_IQ4_XS, true>(occ) &&
-           setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ);
+           setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ) && setup_one<T_Q5_0, false>(occ);
     d.occ = d.ok ? occ : 1;
     int mocc = 1 << 20;
     d.mix_ok = d.ok;
@@ -943,7 +977,7 @@ int v2_occ() {
     if (d.v2 < 0) {
         d.v2 = 0;
         int occ = 1 << 20;
-        if (setup_v2<true>(occ) && setup_v2<false>(occ)) {
+        if (setup_v2<true>(occ) && setup_v2<false>(occ) && setup_v2<false, T_Q5_0>(occ)) {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
@@ -963,7 +997,7 @@ int* v2_counters(const void* scratch, int64_t n, int n_expert) {
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
-bool d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
+bool d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q5_0; }
 
 template <int T, bool GU, int TU = T>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
@@ -983,10 +1017,11 @@ bool mix_covered(int tg, int tu) {
     }
 }
 
-template <bool GU>
+template <bool GU, int DT = T_IQ4_NL>
 void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
                const int32_t* src, void* out, float* dm, int* ctr, cudaStream_t s) {
-    v2_kernel<GU><<<grid, V2_THREADS, V2<GU>::SMEM, s>>>(b, g, tb, (const uint8_t*) act, src, (uint8_t*) out, dm, ctr);
+    v2_kernel<GU, DT><<<grid, V2_THREADS, V2<GU, DT>::SMEM, s>>>(b, g, tb, (const uint8_t*) act, src, (uint8_t*) out,
+                                                                 dm, ctr);
 }
 
 // The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
@@ -1037,9 +1072,10 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t) d.sms * (mix ? d.mix_occ : d.occ));
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t) d.sms * d.occ);
-    // v2: IQ3_XXS gate/up and IQ4_NL down, each on its own (H is the same either way)
-    const int occ2 = (g.gu_type == T_IQ3_XXS || g.d_type == T_IQ4_NL) ? v2_occ() : 0;
-    const bool v2_gu = occ2 > 0 && g.gu_type == T_IQ3_XXS && !mix, v2_d = occ2 > 0 && g.d_type == T_IQ4_NL;
+    // v2: IQ3_XXS gate/up and IQ4_NL or Q5_0 down, each on its own (H is the same either way)
+    const bool d2 = g.d_type == T_IQ4_NL || g.d_type == T_Q5_0;
+    const int occ2 = (g.gu_type == T_IQ3_XXS || d2) ? v2_occ() : 0;
+    const bool v2_gu = occ2 > 0 && g.gu_type == T_IQ3_XXS && !mix, v2_d = occ2 > 0 && d2;
     int* ctr = nullptr;
     if (occ2 > 0) {
         ctr = v2_counters(scratch, n, n_expert);
@@ -1068,8 +1104,10 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     }
     if (v2_d) {
         const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<false>::NFB, (int64_t) d.sms * occ2);
-        launch_v2<false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
+        if (g.d_type == T_Q5_0) launch_v2<false, T_Q5_0>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
+        else launch_v2<false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
     } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
+    else if (g.d_type == T_Q5_0) launch<T_Q5_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     ck(cudaGetLastError(), "experts_native");
 }

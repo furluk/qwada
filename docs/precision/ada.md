@@ -29,6 +29,7 @@ Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hard
 |---|---|---|
 | MMQ prompt experts | Existing integer MMA tiles, without programmatic dependent launch; all configured formats retained | No arithmetic or tile-selection changes intended. Cross-device equality is not assumed. |
 | NVFP4 prompt experts | Integer MMQ at all prompt sizes, not native FP4 tensor instructions | Activations use MMQ's q8_1 rounding instead of E2M1/UE4M3 rounding for long prompts. This changes numerics relative to upstream's native FP4 path. Weight bytes remain in the same format. |
+| Fused prompt experts, Q5_0 down | The fused int8 prompt kernels, both the per-stage decode and v2, read Q5_0 down blocks: the high bits go into the weight bytes as in decode. A pack whose every layer they cover keeps only their MoE buffers, and its chunks from 16,384 tokens stream through the 384-slot ring, as MMQ packs do. | From 6,144 tokens per chunk, Q5_0 down layers leave MMQ: int8 activations and H per 32 values, summed in another order. Against an FP64 reference, `prefill_fused_iq_test` gives the same relative RMS error as MMQ: 1.43e-2 for IQ3_XXS / Q5_0 and 1.45e-2 for IQ4_XS / Q5_0. Fused and MMQ outputs differ by 1.5e-4. BF16 quality comparison is pending ([details](#fused-prompt-experts-with-q5_0-down)). |
 | Dense tensor-core projections and QSA middle | Local async-copy staging and supported integer MMA instructions | Must compare scale application and reduction order to the reference and test token-width invariance. |
 | Fused hyper-connection read | Cooperative async copies replace tensor-map transfers; hc8 storage and the unfused implementation remain | Copy/layout equivalence and unchanged arithmetic are design intentions, not measured bitwise identity. Selecting this read instead of the unfused read can change numerics. |
 | Fused GDN recurrence and norm | Four column groups in one block, with local shared-memory exchange instead of distributed shared memory | Each rank's arithmetic and the order of norm partials are intended to match the reference. Requires output/state parity and synchronization validation. The separate recurrence/norm path remains. |
@@ -137,6 +138,33 @@ Windows Release development ABBA runs with `--ple-io ram` used UD-IQ4_XS, int8 K
 Each build ran two sessions per mode; the adaptive runs allowed up to 160 swaps per round.
 CPU expert time fell by 1.2–2.5 ms per window with placement pinned and by 1.2–1.5 ms with adaptive swaps.
 On a processor with one L3 cache, and on Linux, where the engine reads no cache layout, the pool and the warm-up are unchanged.
+
+### Fused prompt experts with Q5_0 down
+
+UD-IQ4_XS has 33 layers with Q5_0 down rows. On MMQ, such a layer's streamed chunk adds a host sync for the grouping, a gather into 16-expert group buffers and q8_1 of every routed slot.
+`prefill_fused_iq_test` timed one layer at 16,384 tokens with 512 experts in VRAM:
+
+- IQ3_XXS / Q5_0: 16.5 ms on MMQ, 8.4 ms fused on v2.
+- IQ4_XS / Q5_0: 16.8 ms on MMQ, 11.8 ms fused.
+
+With every layer covered, a 32,768-token chunk borrows 3,573 cache slots (8.2 GiB) instead of 4,798 (11.0 GiB).
+Reads remain bound by expert copies over PCIe. Shorter MoE halves help where the 384-slot ring keeps the copy engine busy: at 16,384 tokens and above.
+At that size, a 256-slot ring made a 17,008-token read 4.2% slower. A 640-slot ring was 0.8–1.6% slower than 384, because its extra borrowed slots cost more copies than its depth saves.
+
+Windows Release development ABBA runs used UD-IQ4_XS, int8 KV, 262,144 context, 16 pool workers, `--ple-io ram` and 6,648 GPU expert slots on a Ryzen 9 3950X and one RTX 4090 at **450 W**.
+Each warm session read fresh real-text prompts and answered with one token.
+
+| Prompt tokens | Read on MMQ, ms | Read fused, ms |
+|---:|---:|---:|
+| 8,914 | 2,137 | 2,103 |
+| 17,558 | 2,883 | 2,627 |
+| 20,031 | 3,254 | 2,953 |
+| 26,037 | 4,144 | 3,747 |
+| 26,940 | 4,294 | 3,894 |
+
+With placement pinned, four prompts of 7,113 to 17,010 tokens each produced 64 greedy tokens.
+Two continuations matched MMQ's. Two differed from the first token, and all four were coherent.
+MMQ reading in 6,144-token chunks also changed two of its continuations: one in the same way as the fused path, the other from token 25.
 
 ### 0.3.1 paths
 

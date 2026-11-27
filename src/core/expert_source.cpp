@@ -714,8 +714,7 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         // an expert held in RAM is not read from the file
-        if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
-            continue;
+        if (held_in_ram((size_t) l * (size_t) n_expert_ + (size_t) e)) continue;
         if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
     }
     return true;
@@ -752,10 +751,8 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr || fd_ < 0) return false;
-    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     // a blob held in RAM (the complement, or a staged exchange) is not read from the file
-    if (complement_ready_ && (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)))
-        return false;
+    if (held_in_ram((size_t) layer * (size_t) n_expert_ + (size_t) expert)) return false;
     fd = fd_;
     offset = file_off_ + (uint64_t) (b - base_);
     return true;
@@ -1615,13 +1612,21 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    if (base_ == nullptr || ids == nullptr || n <= 0 || layer < 0 || layer >= n_layers_ ||
+        !basalt::platform::read_ahead_enabled())
+        return;
+    // only the blobs read from the file: a layer whose experts are all held in RAM wakes no helper
+    const size_t row = (size_t) layer * (size_t) n_expert_;
+    const auto from_file = [&](int32_t e) { return e >= 0 && e < n_expert_ && !held_in_ram(row + (size_t) e); };
+    const int64_t need = std::count_if(ids, ids + n, from_file);
+    if (need == 0) return;
     std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
     {
         std::lock_guard<std::mutex> g(w.mu);
-        if (w.q.size() + (size_t) n > AdviseWorker::kMaxQueued) return;
-        for (int64_t i = 0; i < n; ++i) w.q.emplace_back((int32_t) layer, ids[i]);
+        if (w.q.size() + (size_t) need > AdviseWorker::kMaxQueued) return;
+        for (int64_t i = 0; i < n; ++i)
+            if (from_file(ids[i])) w.q.emplace_back((int32_t) layer, ids[i]);
     }
     w.cv.notify_one();
 }

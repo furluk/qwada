@@ -473,6 +473,11 @@ private:
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<const uint8_t*> override_;    ///< staged exchanges: an evicted expert read from its exchange buffer
+    /// Blob `index` is served from RAM (the complement or a staged exchange), never read from the file.
+    bool held_in_ram(size_t index) const {
+        return complement_ready_ &&
+               (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr));
+    }
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };
     std::vector<Exchange> staged_;
     bool xcopied_ = false;   // copy_exchanges finished staged_

@@ -547,6 +547,45 @@ __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__
     const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
     q[i] = qf[t * 24 * 512 + h * 512 + d];
 }
+// split_q, rms_rows and rope of one query head per block: rms_rows_kernel's thread per column and block_sum, then
+// rope_kernel's arithmetic for pair d (columns d and d + 32) in threads 0-31
+template <bool TAB>
+__global__ void __launch_bounds__(256) q_norm_rope_kernel(const float* __restrict__ qf, const float* __restrict__ w,
+                                                          float eps, float* __restrict__ q, int64_t pos0,
+                                                          float theta_scale, float freq_scale, float corr_low,
+                                                          float corr_high, float ext_factor, float mscale,
+                                                          const int32_t* __restrict__ mtab,
+                                                          basalt::kernels::RopeTab rt) {
+    __shared__ float sh[32];
+    __shared__ float y[64];
+    const int64_t row = blockIdx.x;             // t * 24 + h
+    const int64_t t = row / 24, h = row % 24;
+    const int d = threadIdx.x;
+    const float v = qf[t * 24 * 512 + h * 512 + d];
+    float ss = 0.0f;
+    ss += v * v;
+    const float s = rsqrtf(block_sum(ss, sh) / 256.0f + eps);
+    const float x = s * v * w[d];
+    float* p = q + row * 256;
+    if (d < 64) y[d] = x;
+    __syncthreads();
+    if (d < 32) {
+        const int pair = d;
+        float c, sn;
+        if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+                                                  sn))) {
+            const float theta_extrap =
+                (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                               pair, c, sn);
+        }
+        const float a = y[pair], b = y[pair + 32];
+        p[pair] = a * c - b * sn;
+        p[pair + 32] = a * sn + b * c;
+    } else if (d >= 64) {
+        p[d] = x;
+    }
+}
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -810,6 +849,26 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
     check("split_q");
+}
+void q_norm_rope(const float* q_full, const float* w_norm, float eps, float* q, int64_t T, int64_t pos0,
+                 const basalt::kernels::RopeScaling& scaling, void* stream) {
+    if (T <= 0) return;
+    if (const char* why = basalt::kernels::rope_scaling_invalid(scaling)) {
+        basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
+    if (rt.cos != nullptr)
+        q_norm_rope_kernel<true><<<(unsigned) (T * 24), 256, 0, (cudaStream_t) stream>>>(
+            q_full, w_norm, eps, q, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+            k.attn_factor, basalt::kernels::mrope_table(), rt);
+    else
+        q_norm_rope_kernel<false><<<(unsigned) (T * 24), 256, 0, (cudaStream_t) stream>>>(
+            q_full, w_norm, eps, q, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+            k.attn_factor, basalt::kernels::mrope_table(), rt);
+    check("q_norm_rope");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
     gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);

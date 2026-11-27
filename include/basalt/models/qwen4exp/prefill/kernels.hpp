@@ -91,6 +91,9 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
           const basalt::kernels::RopeScaling& scaling, void* stream);
 /// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
+/// split_q, rms_rows (w_norm, 256 columns) and rope (24 heads of 256) in one pass: the three calls' bits.
+void q_norm_rope(const float* q_full, const float* w_norm, float eps, float* q, int64_t T, int64_t pos0,
+                 const basalt::kernels::RopeScaling& scaling, void* stream);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream);
 

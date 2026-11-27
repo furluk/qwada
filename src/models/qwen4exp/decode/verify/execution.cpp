@@ -255,6 +255,9 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         const int n = T;
         progress_at("verify window: the CPU experts of layer", l);
         if (dm_ != nullptr) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
+            // with the L3 shares the warm-up ends with the ring: the host's plan, activations and jobs read it from RAM,
+            // and the warm-up's reads would slow them
+            if (dm_->warm != nullptr && warm_pool_->domains() > 1) warm_pool_->idle_stop();
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
             sink_.ext_kind = R.kind;
             if (pool != nullptr)
@@ -298,7 +301,16 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
-            w.blob = nullptr;
+            for (CpuWarm::Next& c : w.next) c.v.store(0, std::memory_order_relaxed);
+            w.n_blobs = 0;
+            w.t0_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            w.delay_ns = 0;
+            if (w.row_bytes_per_ns > 0) {   // the layer's CPU rows the combine reads now
+                const int32_t* kind = dm_->h_ring[k].kind;
+                int64_t rows = 0;
+                for (int i = 0; i < n * (int) ss.k && kind != nullptr; ++i) rows += kind[i] < 0 ? 1 : 0;
+                w.delay_ns = rows * g.n_embd * (int64_t) sizeof(float) / w.row_bytes_per_ns;
+            }
             warm_pool_->idle_start(&warm_job, &w);
         }
         const double ms_layer = ms_since(b);

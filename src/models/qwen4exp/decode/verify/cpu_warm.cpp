@@ -10,6 +10,7 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -55,6 +56,7 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
 }
 
 // every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
+// max_blobs of them, best first
 void warm_select(CpuWarm& c) {
     const int NE = c.n_expert, K = std::min(c.k, 16);
     float score[512] = {};
@@ -79,14 +81,41 @@ void warm_select(CpuWarm& c) {
             score[e] += w[j] / sum;
         }
     }
-    int best = -1;
-    for (int e = 0; e < NE; ++e)
-        if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    const int want = std::min(c.max_blobs, (int) CpuWarm::kMaxBlobs);
+    int best[CpuWarm::kMaxBlobs];
+    int nb = 0;
+    for (int e = 0; e < NE; ++e) {
+        if (score[e] <= 0.0f || (nb == want && score[e] <= score[best[want - 1]])) continue;
+        int j = nb < want ? nb++ : want - 1;
+        while (j > 0 && score[best[j - 1]] < score[e]) { best[j] = best[j - 1]; --j; }
+        best[j] = e;
+    }
+    c.n_blobs = 0;
+    for (int i = 0; i < nb; ++i)
+        if (const uint8_t* b = c.src->resident_blob(c.layer, best[i])) c.blobs[c.n_blobs++] = b;
 }
+
+namespace {
+// one load per 64-byte line of [p, p + n), stopping when `stop` reads true (checked every 4 KB)
+uint64_t warm_lines(const uint8_t* p, size_t n, const std::atomic<bool>& stop, bool& halted) {
+    uint64_t x = 0;
+    for (size_t o = 0; o < n; o += 4096) {
+        if (stop.load(std::memory_order_relaxed)) { halted = true; return x; }
+        const size_t m = std::min<size_t>(4096, n - o);
+        for (size_t q = 0; q + 8 <= m; q += 64) x += *(const volatile uint64_t*) (p + o + q);
+    }
+    return x;
+}
+}  // namespace
 
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     CpuWarm& c = *(CpuWarm*) ctx;
+    if (c.delay_ns > 0)   // nothing read until the delay is over
+        while (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() <
+               c.t0_ns + c.delay_ns) {
+            if (stop.load(std::memory_order_relaxed)) return;
+            _mm_pause();
+        }
     warm_logits(c, c.n_expert * w / W, c.n_expert * (w + 1) / W, stop);
     if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
         if (!stop.load(std::memory_order_relaxed)) warm_select(c);
@@ -97,20 +126,45 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
             _mm_pause();
         }
     }
-    // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
-    // rows, so a read the doorbell cuts short has warmed the start of the computation
-    if (c.blob == nullptr) return;
+    if (c.n_blobs == 0) return;
+    const basalt::kernels::cpu::NativeFmt& f = (*c.fmt)[(size_t) c.layer];
+    const int D = c.pool != nullptr ? c.pool->domains() : 1, d = basalt::kernels::cpu::ExpertPool::thread_domain();
     uint64_t x = 0;
-    for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
-        const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
-        const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
-        for (size_t o = b0; o < b1; o += 4096) {
-            if (stop.load(std::memory_order_relaxed)) { part = 2; break; }
-            const uint8_t* p = c.blob + o;
-            const size_t n = std::min<size_t>(4096, b1 - o);
-            for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+    bool halted = false;
+    if (D > 1 && d >= 0) {
+        // the share's gate, up and down rows of each expert, likeliest first, in chunks the share's threads claim: the
+        // rows this cache's threads compute, so the lines they read come from their own L3
+        const size_t g0 = (size_t) c.pool->domain_row(d, (int) f.n_ff), g1 = (size_t) c.pool->domain_row(d + 1, (int) f.n_ff);
+        const size_t d0 = (size_t) c.pool->domain_row(d, (int) f.n_embd), d1 = (size_t) c.pool->domain_row(d + 1, (int) f.n_embd);
+        const size_t off[3] = {g0 * f.gu_row, f.up_off + g0 * f.up_row, f.down_off + d0 * f.d_row};
+        const size_t len[3] = {(g1 - g0) * f.gu_row, (g1 - g0) * f.up_row, (d1 - d0) * f.d_row};
+        const size_t per_blob = len[0] + len[1] + len[2];
+        constexpr size_t kChunk = 32 << 10;
+        for (;;) {
+            const size_t at = (size_t) c.next[d].v.fetch_add(1, std::memory_order_relaxed) * kChunk;
+            if (at >= per_blob * (size_t) c.n_blobs) break;
+            const size_t bi = at / per_blob;
+            size_t o = at - bi * per_blob, n = std::min(kChunk, per_blob - o);
+            for (int s = 0; s < 3 && n > 0; ++s) {   // the chunk may straddle the gate, up and down runs
+                if (o >= len[s]) { o -= len[s]; continue; }
+                const size_t take = std::min(n, len[s] - o);
+                x += warm_lines(c.blobs[bi] + off[s] + o, take, stop, halted);
+                n -= take;
+                o = 0;
+                if (halted) break;
+            }
+            if (halted) break;
         }
+    } else {
+        // this worker's part of each expert, likeliest first: the gate and up rows first (computed first), then the
+        // down rows, so a read the doorbell cuts short has warmed the start of the computation
+        for (int i = 0; i < c.n_blobs && !halted; ++i)
+            for (int part = 0; part < 2 && !halted; ++part) {
+                const size_t r0 = part == 0 ? 0 : f.down_off, r1 = part == 0 ? f.down_off : f.bytes;
+                const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
+                const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
+                x += warm_lines(c.blobs[i] + b0, b1 - b0, stop, halted);
+            }
     }
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads
 }

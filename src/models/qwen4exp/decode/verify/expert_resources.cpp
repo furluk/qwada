@@ -100,10 +100,12 @@ bool Verifier::dm_init(std::string& err) {
         d->pin = nullptr;
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
+    // with the pool's L3 shares every cache reads the rows it computes, so any pack; else one blob size throughout
+    const bool l3 = warm_pool_ != nullptr && warm_pool_->domains() > 1;
     const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 &&
-                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
-                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
-                          });
+                          (l3 || std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
+                               return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
+                           }));
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
@@ -189,8 +191,12 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes = lay.fmt[0].bytes;
-        w->down_off = lay.fmt[0].down_off;
+        w->fmt = &lay.fmt;
+        w->pool = warm_pool_;
+        // with the L3 shares three experts, read once the GPU has had the time to read the layer's CPU rows from RAM:
+        // its reads would queue behind the warm-up's
+        w->max_blobs = l3 ? 3 : 1;
+        w->row_bytes_per_ns = l3 ? 25 : 0;
         w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
         d->warm = w;
     }
@@ -243,7 +249,10 @@ bool Verifier::dm_init(std::string& err) {
         served += ")";
     }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
-    if (d->warm != nullptr)
+    if (d->warm != nullptr && warm_pool_->domains() > 1)
+        basalt::log::info("basalt verify", "the CPU pool warms its %d likeliest next-layer experts between doorbells, "
+                          "each L3 cache its own rows", d->warm->max_blobs);
+    else if (d->warm != nullptr)
         basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
     return true;
 }

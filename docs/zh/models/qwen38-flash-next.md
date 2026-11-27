@@ -24,8 +24,8 @@
 - **专家：** 主卡的缓存持有被路由最多的那部分，其余在系统 RAM，自适应层随会话变化搬动它们
   （[自适应层](../configuration/adaptive.md)）。
 - **RAM：** 在 RAM 副本之前，每个槽位的 checkpoint 块被分配，页锁定提示词缓冲的 RAM 被留出：最大块上的 PLE 行、
-  一层拆分的交接、以及提示词拆分的权重、交接和 staging。每个缓冲创建时就占住自己的 RAM；没有缓冲占用的部分在补充
-  之前先还回去。副本之后在驱动页跟踪之外留出 `--ram-reserve-mib`（专家留在 SSD 时打印
+  一层拆分的交接、提示词拆分的权重、交接和 staging，以及每轮 checkpoint 复制所经过的缓冲。每个缓冲创建时就占住自己的
+  RAM；没有缓冲占用的部分在补充之前先还回去。副本之后在驱动页跟踪之外留出 `--ram-reserve-mib`（专家留在 SSD 时打印
   `RAM floor X GiB of N GiB free`）。
 - **卡：** 主卡之后的每张卡都是专家层，最多三张。匹配的卡可以改为拆分各层（[GPU](../configuration/gpus.md)）。
 - **弹性 KV：** `--max-context` 超过 32,768 时（且未使用 `--kv-resident`、`--vram-elastic` 或层拆分），每个会话

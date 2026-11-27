@@ -147,7 +147,14 @@ void full_session(int fmt, int mode, int experts) {
         check(deferral.save(deferred,ss,g,err) && deferral.pending()==deferred.state_a.data(),"issue deferred checkpoint save");
         cuda_check(cudaMemset(ss.gdn_state,0x5a,sizes.gdn));
         cuda_check(cudaDeviceSynchronize());
+        // a second save while the first is in flight finishes the first before it reuses the buffers
+        ConversationCheckpoint second;
+        second.ids=checkpoint.ids;
+        check(deferral.save(second,ss,g,err) && deferral.pending()==second.state_a.data(),"issue a second deferred save");
         check(deferral.finish(err) && deferral.pending()==nullptr,"finish deferred checkpoint save");
+        check(second.state_a.size()==sizes.gdn &&
+              std::all_of(second.state_a.begin(),second.state_a.end(),[](uint8_t v) { return v==0x5a; }),
+              "the second deferred save holds the state it was issued on");
         check(deferred.state_a.size()==checkpoint.state_a.size() &&
               std::equal(deferred.state_a.begin(),deferred.state_a.end(),checkpoint.state_a.begin()) &&
               std::equal(deferred.state_b.begin(),deferred.state_b.end(),checkpoint.state_b.begin()) &&

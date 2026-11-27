@@ -54,16 +54,19 @@ bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const Sess
 bool conversation_checkpoint_save_layers(ConversationCheckpoint& checkpoint, const SessionState& part,
                                          const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi, std::string& error);
 /// Saves a checkpoint's GDN recurrences off the caller's critical path: the device state is copied into a spare
-/// device buffer at device bandwidth, and a helper thread moves it to the checkpoint's host bytes while the caller
-/// carries on.  The checkpoint's `gdn` bytes are valid only once finish() has returned true; nothing may read,
-/// move-from or free them before then.  The caller synchronizes the device before save(), as for a plain save.
+/// device buffer at device bandwidth, and a helper thread moves it through a page-locked buffer to the checkpoint's
+/// host bytes while the caller carries on.  The checkpoint's `gdn` bytes are valid only once finish() has returned
+/// true; nothing may read, move-from or free them before then.  The caller synchronizes the device before save(), as
+/// for a plain save.
 class ConversationCheckpointDeferral {
 public:
     ConversationCheckpointDeferral() = default;
     ~ConversationCheckpointDeferral();
     ConversationCheckpointDeferral(const ConversationCheckpointDeferral&) = delete;
     ConversationCheckpointDeferral& operator=(const ConversationCheckpointDeferral&) = delete;
-    /// Allocates the spare buffer on the current device; save() falls back to a plain save without one.
+    /// Allocates the spare buffer on the current device and the page-locked one (host_alloc: a host_plan hold of
+    /// `bytes` made earlier gives its RAM); save() falls back to a plain save without the spare, to a copy straight
+    /// into the checkpoint's bytes without the page-locked one.
     bool reserve(size_t bytes, std::string& error);
     bool save(ConversationCheckpoint& checkpoint, const SessionState& session, const ModelGeometry& g,
               std::string& error);
@@ -74,6 +77,7 @@ public:
 
 private:
     void* spare_ = nullptr;
+    void* pinned_ = nullptr;
     void* stream_ = nullptr;
     size_t cap_ = 0;
     std::thread worker_;

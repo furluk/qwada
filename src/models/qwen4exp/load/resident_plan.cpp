@@ -12,6 +12,7 @@ int resident_plan(Context& context) {
     auto& expert_total_bytes = *context.expert_total_bytes;
     auto& ss = *context.ss;
     auto& stages = *context.stages;
+    auto& multi_gpu = *context.multi_gpu;
     auto& srcp = *context.srcp;
     auto& pool_store = *context.pool_store;
     auto& auto_resident_bytes = *context.auto_resident_bytes;
@@ -150,8 +151,9 @@ int resident_plan(Context& context) {
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
-    // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, and
-    // the checkpoint blocks of every slot holding all the checkpoints it keeps
+    // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, the
+    // checkpoint blocks of every slot holding all the checkpoints it keeps, and the deferred checkpoint copy's
+    // page-locked buffer
     {
         const int64_t chunk_max = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
         bool ok = true;
@@ -163,14 +165,15 @@ int resident_plan(Context& context) {
         }
         if (ok && o.serve && o.prompt_cache > 0) {
             const size_t keep = (size_t) (o.prompt_cache + 1) * (size_t) std::max(o.batch, 1);
-            auto reserve = [&](const basalt::core::SessionState& u) {
+            auto reserve = [&](const basalt::core::SessionState& u, bool deferral) {
                 basalt::core::ConversationStateSizes z;
                 std::string ze;
                 return !basalt::core::conversation_session_sizes(g, u, z, ze) ||
-                       basalt::core::CheckpointBytes::allocator_type::reserve(z.gdn, keep);
+                       (basalt::core::CheckpointBytes::allocator_type::reserve(z.gdn, keep) &&
+                        (!deferral || basalt::core::host_plan(z.gdn)));
             };
-            ok = reserve(ss);
-            for (size_t i = 0; ok && i < stages.size(); ++i) ok = reserve(stages[i]->ss);
+            ok = reserve(ss, !multi_gpu);
+            for (size_t i = 0; ok && i < stages.size(); ++i) ok = reserve(stages[i]->ss, false);
         }
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }

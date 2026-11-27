@@ -22,9 +22,10 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
 - **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated and the RAM of the page-locked prompt buffers
-  is held: the PLE rows at the largest chunk, a layer split's hand-offs, and the prompt split's weights, hand-offs and staging.
-  Each buffer takes its held RAM when it is made; what none takes goes back before the top-up. The copy then leaves
-  `--ram-reserve-mib` free beside the driver's page tracking (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
+  is held: the PLE rows at the largest chunk, a layer split's hand-offs, the prompt split's weights, hand-offs and staging, and
+  the buffer each turn's checkpoint is copied through. Each buffer takes its held RAM when it is made; what none takes goes
+  back before the top-up. The copy then leaves `--ram-reserve-mib` free beside the driver's page tracking
+  (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
 - **Cards:** every card after the main one is an expert tier, up to three. Matched cards may split the layers instead
   ([GPUs](../configuration/gpus.md)).
 - **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or a layer split), each session

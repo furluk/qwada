@@ -29,6 +29,18 @@ struct CpuTopology {
 /// ordered for `affinity`. `skip_first` takes the first one out of `worker_cores` and names it `host_core`.
 CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity = CpuAffinity::All);
 
+/// One L3 cache and the physical cores it serves: per core its logical processors, the one `detect_cpu_topology` names
+/// first.  A core reaches lines another core of its cache holds at cache speed, those of another cache no faster than
+/// RAM.
+struct L3Domain {
+    std::vector<std::vector<int>> cores;
+};
+/// The machine's L3 caches in the order the OS lists them; empty where the platform does not report them (Linux).
+std::vector<L3Domain> l3_domains();
+
+/// Runs the calling thread on processor `cpu` alone; false when the OS refuses (on Linux: always).
+bool pin_current_thread(int cpu);
+
 /// What the machine's processor is called and how many physical cores it has, for a benchmark row. `name` is the
 /// vendor string as the OS gives it (empty when it gives none); `physical_cores` counts every core the OS lists,
 /// whether or not this process may run on it (0 when unknown).

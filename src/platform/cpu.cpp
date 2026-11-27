@@ -159,6 +159,54 @@ CpuInfo cpu_info() {
     return info;
 }
 
+std::vector<L3Domain> l3_domains() {
+    std::vector<L3Domain> out;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+    if (len == 0) return out;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return out;
+    std::vector<std::vector<int>> cores;                 // each core's logical processors
+    std::vector<std::vector<GROUP_AFFINITY>> caches;     // each L3's processors
+    for (const char *p = buf.data(), *end = buf.data() + len; p < end;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) {
+            std::vector<int> lps;
+            for (WORD g = 0; g < e->Processor.GroupCount; ++g)
+                for (int bit = 0; bit < 64; ++bit)
+                    if (e->Processor.GroupMask[g].Mask & (KAFFINITY(1) << bit))
+                        lps.push_back((int) (e->Processor.GroupMask[g].Group * 64 + bit));
+            if (!lps.empty()) cores.push_back(std::move(lps));
+        } else if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+            const WORD n = e->Cache.GroupCount != 0 ? e->Cache.GroupCount : 1;
+            caches.emplace_back(e->Cache.GroupMasks, e->Cache.GroupMasks + n);
+        }
+        p += e->Size;
+    }
+    for (const auto& masks : caches) {
+        L3Domain d;
+        for (const auto& lps : cores) {
+            const int first = lps.front();
+            for (const GROUP_AFFINITY& ga : masks)
+                if (ga.Group == first / 64 && (ga.Mask & (KAFFINITY(1) << (first % 64)))) {
+                    d.cores.push_back(lps);
+                    break;
+                }
+        }
+        if (!d.cores.empty()) out.push_back(std::move(d));
+    }
+    return out;
+}
+
+bool pin_current_thread(int cpu) {
+    if (cpu < 0) return false;
+    GROUP_AFFINITY ga{};
+    ga.Group = (WORD) (cpu / 64);
+    ga.Mask = KAFFINITY(1) << (cpu % 64);
+    return SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr) != 0;
+}
+
 #else
 // --------------------------------------------------------------------------------------------- Linux
 
@@ -315,6 +363,10 @@ CpuInfo cpu_info() {
     if (info.physical_cores == 0) info.physical_cores = (int) detect_cpu_topology(false).worker_cores.size();
     return info;
 }
+
+std::vector<L3Domain> l3_domains() { return {}; }
+
+bool pin_current_thread(int) { return false; }
 
 #endif
 

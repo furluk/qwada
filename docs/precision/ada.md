@@ -39,6 +39,7 @@ Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hard
 | CPU Q5_0 × Q8_0 expert down projection | F16C converts the weight and activation scales together. Their FP32 product, the fused multiply-adds, and the final reduction retain their order. | At 640 inputs and 2,560 outputs, `iq_avx2_test` matches the original kernel's frozen hash across windows of 1–8 tokens. Maximum absolute error against a dequantized double-precision dot product was 3.11 × 10⁻⁶. The UD-IQ4_XS pack produced identical greedy output across 900 tokens on three fixtures with 6,411 expert slots pinned. |
 | GPU Q5_0 expert down projection | Integer multiplication spreads four packed high bits into their respective weight bytes before the existing dot product. | Grouped output matched the per-entry CUDA kernel bit for bit at 640 inputs and 2,560 outputs. |
 | CPU expert activations | Once a layer's batch starts, the pool's threads quantize its token activations, one token per thread. Gate/up tasks wait behind a release/acquire gate and prefetch their rows meanwhile. | The quantizers, inputs and outputs are unchanged; only the thread differs. With the pool quantizing, `pool_native_test` matches single-thread output bit for bit for 1–130 experts. With placement pinned, UD-IQ4_XS produced identical greedy output across 900 tokens on three fixtures. |
+| Decode L2 prefetch order | While a combine waits for the CPU tier, the lazy prefetch reads the next layer's hyper-connection read matrices into L2 first: the attention read's 8-bit copies, the FFN read's, the router and the shared expert's gate row. The mixer's weights follow in the order it reads them, including a GDN layer's recurrence weights. | Prefetch order only; kernels, inputs and reduction order are unchanged. With placement pinned, UD-IQ4_XS produced identical greedy output across 900 tokens on three fixtures. |
 | Weight prefetch | Per-cache-line prefetch replaces bulk prefetch | No model arithmetic changes intended. Profile independently; no speed claim is made. |
 | Native GR RMSNorm weight prefetch | Loads gamma values before the original input reduction for supported row widths, then uses them in the output pass; the input accumulation loop is unchanged | `native_gr_norm_parity` matches the previous kernel bitwise and compares against a double-precision CPU reference. Development A/B at 450 W: 2560 columns, baseline→prefetch 2.769→2.493 µs; 4096 columns, 2.615→2.683 µs. Results vary by width; no end-to-end speed claim. Technique follows NInfer Apache-2.0 commit `9954867a`; no source was copied. |
 | Native MMQ expert gather and output map | One grouped gather handles each native expert group after waits on its staged slots; identity row destinations are derived from expert bounds instead of a per-run iota buffer | Weight bytes and MMQ arithmetic are unchanged. Grouped/per-expert parity passed; IQ4_XS focused memcheck and racecheck reported zero errors and hazards. A deployed-pack memcheck completed a 511-token prefill and reached verify capture, then timed out without a sanitizer summary; it is incomplete. |
@@ -80,6 +81,23 @@ They measured two changes together: the read-ahead helper wakes only for experts
 
 The runs started with the same 6,648 GPU expert slots and the same placement. Each build ran three pinned sessions and two adaptive sessions, with up to 160 swaps per round.
 Host planning fell by 0.19–0.31 ms per window. In the adaptive runs, two sessions of the same build differed by up to 0.85 ms per window, more than either build differed from the other.
+
+### Decode L2 prefetch
+
+Compute capability 8.9 has no programmatic dependent launch; the engine logs none in any captured window. Each decode kernel therefore starts after the previous one ends and stages no weights early.
+In a trace of a pinned conversation session, a layer's first hyper-connection read took 20.4 µs at one token. In `hc_fused_parity` the same read takes 12.1 µs with its matrices in L2 and 27.7 µs without.
+
+Windows Release development ABBA runs used UD-IQ4_XS, int8 KV, 262,144 context, spec 8 and 6,648 GPU expert slots on a Ryzen 9 3950X and one RTX 4090 at **450 W**.
+GPU-reach is the time the host waits for the GPU between layers.
+
+| Fixture | Pinned GPU-reach ms/window | Pinned ms/window | Adaptive GPU-reach ms/window | Adaptive ms/window |
+|---|---:|---:|---:|---:|
+| Conversation | 6.38 → 6.11 | 35.72 → 35.74 | 7.26 → 7.05 | 26.56 → 26.68 |
+| Structured output | 8.88 → 8.59 | 138.50 → 137.98 | 8.47 → 8.22 | 42.81 → 44.49 |
+| Prose | 6.09 → 5.81 | 31.42 → 32.00 | 7.09 → 6.97 | 21.22 → 21.13 |
+
+Each build ran two sessions per mode; the adaptive runs allowed up to 160 swaps per round.
+Two sessions of one build differed by at most 0.12 ms in GPU-reach. Their CPU expert time differed by up to 2.0 ms for the same work, which is more than the change, so the window times do not resolve it.
 
 ### 0.3.1 paths
 

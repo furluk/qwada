@@ -55,34 +55,24 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         DmPlan* P = v_.dm_->plan;
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
-        // projection weights into L2 while this layer's combine waits
+        // weights into L2 while this layer's combine waits
         const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
         if (lz_next) {
             GdnLazyPf pf;
             {
                 const LayerView nv(wt, l + 1);
-                const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
-                const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
-                                           "indexer.k_proj.weight", "attn_output.weight"};
                 const bool qsa = is_qsa_layer(g, l + 1);
-                const int nr = qsa ? 6 : 3;
                 int r = 0;
                 auto add = [&](const void* p, uint64_t b) {
                     if (p == nullptr || (b & ~15ull) == 0) return;
                     if (r == kLazyPfRanges) { note_fallback("lazy L2 prefetch list full: a range is left out", kLazyPfRanges, qsa ? 1 : 0); return; }
                     pf.p[r] = p; pf.n[r++] = b & ~15ull;
                 };
-                for (int i = 0; i < nr; ++i) {
-                    const WeightRef* w = nv.get(qsa ? names_qsa[i] : names_gdn[i]);
-                    if (w == nullptr) continue;
-                    if (w->native_data != nullptr)
-                        add(w->native_data, (uint64_t) iq_row_bytes(w->native_type, w->ne0) * (uint64_t) w->ne1);
-                    else
-                        add(w->data, w->bytes);
-                }
-                // then the FFN read's matrices: its 8-bit copies (codes and scales are one range), the router and
-                // the shared expert's gate row
-                for (const char* nm : {"hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight"}) {
+                // the hyper-connection reads' matrices first, their 8-bit copies (codes and scales are one range): each
+                // phase of a read waits on its loads, so L2 shortens them the most.  The attention read's, the FFN
+                // read's, its router and the shared expert's gate row.
+                for (const char* nm : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_up.weight",
+                                       "hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight"}) {
                     const WeightRef* w = nv.get(nm);
                     basalt::kernels::Hc8View hv;
                     if (w != nullptr && basalt::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
@@ -90,6 +80,20 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 for (const char* nm : {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"}) {
                     const WeightRef* w = nv.get(nm);
                     if (w != nullptr) add(w->data, w->bytes);
+                }
+                // then the mixer's weights in the order it reads them (a GDN layer's recurrence weights before its
+                // output projection)
+                const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_conv1d.weight", "ssm_alpha.weight",
+                                           "ssm_beta.weight", "ssm_out.weight"};
+                const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
+                                           "indexer.k_proj.weight", "attn_output.weight"};
+                for (int i = 0; i < 6; ++i) {
+                    const WeightRef* w = nv.get(qsa ? names_qsa[i] : names_gdn[i]);
+                    if (w == nullptr) continue;
+                    if (w->native_data != nullptr)
+                        add(w->native_data, (uint64_t) iq_row_bytes(w->native_type, w->ne0) * (uint64_t) w->ne1);
+                    else
+                        add(w->data, w->bytes);
                 }
                 pf.ids = v_.ids_; pf.n_ids = n * (int) K; pf.n_expert = (int) g.n_expert; pf.ptab = v_.dm_->ptab0 + l * g.n_expert;
             }

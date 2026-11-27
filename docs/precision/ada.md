@@ -30,6 +30,7 @@ Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hard
 | MMQ prompt experts | Existing integer MMA tiles, without programmatic dependent launch; all configured formats retained | No arithmetic or tile-selection changes intended. Cross-device equality is not assumed. |
 | NVFP4 prompt experts | Integer MMQ at all prompt sizes, not native FP4 tensor instructions | Activations use MMQ's q8_1 rounding instead of E2M1/UE4M3 rounding for long prompts. This changes numerics relative to upstream's native FP4 path. Weight bytes remain in the same format. |
 | Fused prompt experts, Q5_0 down | The fused int8 prompt kernels, both the per-stage decode and v2, read Q5_0 down blocks: the high bits go into the weight bytes as in decode. A pack whose every layer they cover keeps only their MoE buffers, and its chunks from 16,384 tokens stream through the 384-slot ring, as MMQ packs do. | From 6,144 tokens per chunk, Q5_0 down layers leave MMQ: int8 activations and H per 32 values, summed in another order. Against an FP64 reference, `prefill_fused_iq_test` gives the same relative RMS error as MMQ: 1.43e-2 for IQ3_XXS / Q5_0 and 1.45e-2 for IQ4_XS / Q5_0. Fused and MMQ outputs differ by 1.5e-4. BF16 quality comparison is pending ([details](#fused-prompt-experts-with-q5_0-down)). |
+| Prompt attention layers | The block selection scores as many queries per launch as the scores buffer holds at the chunk's own block count, and a batch below 4,096 blocks per query takes the reference top-k. One kernel splits, normalizes and rotates the query heads. With unrotated int8 KV, the attention kernel applies the output gate and writes the FP16 rows the output projection reads. | Kernels, inputs and reduction order are unchanged. The query path and the gated output are bitwise equal to the separate kernels (`prefill_qsa_q_test`, `qsa_prompt_attn_parity`), and the selections are identical (`qsa_topk_parity`). Greedy continuations of four long prompts were identical ([details](#prompt-attention-layers)). |
 | Dense tensor-core projections and QSA middle | Local async-copy staging and supported integer MMA instructions | Must compare scale application and reduction order to the reference and test token-width invariance. |
 | Fused hyper-connection read | Cooperative async copies replace tensor-map transfers; hc8 storage and the unfused implementation remain | Copy/layout equivalence and unchanged arithmetic are design intentions, not measured bitwise identity. Selecting this read instead of the unfused read can change numerics. |
 | Fused GDN recurrence and norm | Four column groups in one block, with local shared-memory exchange instead of distributed shared memory | Each rank's arithmetic and the order of norm partials are intended to match the reference. Requires output/state parity and synchronization validation. The separate recurrence/norm path remains. |
@@ -165,6 +166,24 @@ Each warm session read fresh real-text prompts and answered with one token.
 With placement pinned, four prompts of 7,113 to 17,010 tokens each produced 64 greedy tokens.
 Two continuations matched MMQ's. Two differed from the first token, and all four were coherent.
 MMQ reading in 6,144-token chunks also changed two of its continuations: one in the same way as the fused path, the other from token 25.
+
+### Prompt attention layers
+
+In a 16,676-token read, the ring filled during each of the 12 attention layers' attention halves and the expert copies stopped for 7–26 ms.
+Per attention layer at that length:
+
+- Block selection: 66 launches of 256 queries became 5 of about 4,000, 4.4 → 2.3 ms.
+- Query split, norm and rotary: 2.3 → 1.0 ms.
+- Attention with its output gate: 13.8 → 13.4 ms.
+
+Windows Release development ABBA runs used the setup above at **450 W**; warm sessions read fresh prompts:
+
+| Prompt tokens | Read with separate passes, ms | Read fused, ms |
+|---:|---:|---:|
+| 18,481 | 2,765 | 2,680 |
+| 19,068 | 2,822 | 2,767 |
+| 24,554 | 3,542 | 3,494 |
+| 31,663 | 4,541 | 4,461 |
 
 ### 0.3.1 paths
 

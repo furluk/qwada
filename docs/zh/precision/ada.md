@@ -28,6 +28,7 @@ Ampere 尚未经过验证。sm_86 构建可以编译；Ampere 硬件上仍未完
 | MMQ prompt 专家 | 现有整数 MMA tile，不使用 programmatic dependent launch；保留全部已配置格式 | 不打算改动算术或 tile 选择。不假定跨设备相等。 |
 | NVFP4 prompt 专家 | 所有 prompt 尺寸都走整数 MMQ，而非原生 FP4 tensor 指令 | 长 prompt 下激活改用 MMQ 的 q8_1 舍入，而不是 E2M1/UE4M3 舍入。这使数值相对上游的原生 FP4 路径发生变化。权重字节保持同一格式。 |
 | 融合 prompt 专家，Q5_0 down | 融合 int8 prompt kernel（逐 stage 解码与 v2 两种）读取 Q5_0 down block：高位按 decode 的做法写入权重字节。各层都被覆盖的 pack 只保留这些 kernel 的 MoE 缓冲，其 16,384 token 起的 chunk 与 MMQ pack 一样经 384 槽环流式传输。 | 从每 chunk 6,144 token 起，Q5_0 down 层不再走 MMQ：激活与 H 每 32 值 int8，求和顺序不同。相对 FP64 参考，`prefill_fused_iq_test` 给出与 MMQ 相同的相对 RMS 误差：IQ3_XXS / Q5_0 为 1.43e-2，IQ4_XS / Q5_0 为 1.45e-2。融合与 MMQ 的输出相差 1.5e-4。BF16 质量对比待完成（[详情](#q5_0-down-的融合-prompt-专家)）。 |
+| Prompt 注意力层 | 块选择每次启动评分的查询数，取 scores 缓冲在该 chunk 自身块数下能容纳的最大值；每个查询少于 4,096 个块的批次走参考 top-k。一个 kernel 完成查询头的拆分、归一化与旋转。未旋转的 int8 KV 下，注意力 kernel 自行施加输出门控，并写出输出投影读取的 FP16 行。 | kernel、输入与归约顺序不变。查询路径与门控输出与各个独立 kernel 逐位相同（`prefill_qsa_q_test`、`qsa_prompt_attn_parity`），选择结果相同（`qsa_topk_parity`）。四个长 prompt 的贪心续写完全一致（[详情](#prompt-注意力层)）。 |
 | 稠密 tensor-core 投影与 QSA 中段 | 本地异步 copy 搬运与受支持的整数 MMA 指令 | 必须对照参考实现比较缩放因子的施加与归约顺序，并测试 token 宽度不变性。 |
 | 融合的超连接读取 | 用协作式异步 copy 取代 tensor-map 传输；hc8 存储与未融合实现保留 | copy/布局等价与算术不变只是设计意图，而非实测的逐位一致。选择这一读取而非未融合读取可能改变数值。 |
 | 融合的 GDN 递推与归一化 | 一个 block 处理四组列，以本地共享内存交换代替分布式共享内存 | 每个 rank 的算术与 norm 部分和的顺序都设计为与参考一致。需要输出/状态一致性与同步性验证。独立的递推/归一化路径保留。 |
@@ -163,6 +164,24 @@ Windows Release 开发 ABBA 运行使用 UD-IQ4_XS、int8 KV、262,144 上下文
 在固定布局下，四个 7,113 至 17,010 token 的 prompt 各生成 64 个贪心 token。
 两个续写与 MMQ 的相同。两个从第一个 token 起就不同，四个都连贯。
 MMQ 以 6,144 token 的 chunk 读取时也改变了它的两个续写：一个与融合路径的改变相同，另一个从第 25 个 token 起不同。
+
+### Prompt 注意力层
+
+在一次 16,676 token 的读取中，12 个注意力层各自的注意力半层运行期间环被填满，专家拷贝停顿 7–26 毫秒。
+在该长度下，每个注意力层：
+
+- 块选择：66 次 256 个查询的启动变为 5 次约 4,000 个查询的启动，4.4 → 2.3 毫秒。
+- 查询的拆分、归一化与旋转：2.3 → 1.0 毫秒。
+- 注意力连同其输出门控：13.8 → 13.4 毫秒。
+
+Windows Release 开发 ABBA 运行使用上述配置，**450 W**；预热会话读取新的 prompt：
+
+| Prompt token | 分开各步读取，毫秒 | 融合读取，毫秒 |
+|---:|---:|---:|
+| 18,481 | 2,765 | 2,680 |
+| 19,068 | 2,822 | 2,767 |
+| 24,554 | 3,542 | 3,494 |
+| 31,663 | 4,541 | 4,461 |
 
 ### 0.3.1 路径
 

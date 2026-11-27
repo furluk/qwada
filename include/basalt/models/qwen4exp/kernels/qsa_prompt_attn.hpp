@@ -31,5 +31,11 @@ namespace basalt::kernels {
 /// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+/// For int8 KV: the output gated in the kernel instead of written, out16 [q, head, d] = fp16(attn * sigmoid(
+/// q_full [q, head, HD + d])) with q_full's rows of 2 HD floats per head (q | gate) - the bits of
+/// qsa_prompt_attn_batch then the prompt path's gate_attn.  false (nothing launched) for the other KV formats.
+bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
+                                 void* stream);
 
 }  // namespace basalt::kernels

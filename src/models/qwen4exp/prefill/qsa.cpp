@@ -103,17 +103,22 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV (or a shape it does not take): the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
-    // V dequantized from its q4_0 blocks to fp16 at gather)
-    if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                            m.attn, T, m.cs))
-        for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-            const int64_t nb = std::min(m.attn_batch, T - t0);
-            basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
-                                                   m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
-                                                   s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
-        }
-    if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
-    gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+    // V dequantized from its q4_0 blocks to fp16 at gather).  Unrotated int8 KV: the kernel applies the output gate
+    // itself (gate_attn's bits), so the FP32 output is neither written nor read back.
+    const bool gated = !st.kv_rot && !st.kv_hybrid &&
+                       basalt::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                                                    m.attn_h, T, m.cs);
+    if (!gated) {
+        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
+            for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
+                const int64_t nb = std::min(m.attn_batch, T - t0);
+                basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                                                       m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
+                                                       s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+            }
+        if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+    }
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
     ++qsa_index;
     return true;

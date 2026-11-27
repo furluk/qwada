@@ -9,12 +9,15 @@
 //   2. the new and old outputs agree to a relative 1e-4 of the output scale (int8 KV: 2e-3);
 //   3. a query's output is bitwise the same when it is computed in a different batch at a different position (nine
 //      sub-batches: off the tile grid, a batch of one, the chunk's tail);
+//   4. int8 KV: the gated output (qsa_prompt_attn_batch_gated) bitwise equal to the output then the prompt path's
+//      gate_attn, and both timed;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -243,8 +246,56 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         same &= eq;
         cudaFree(d_sub);
     }
+    // 4. int8: the gate in the kernel against the output then gate_attn
+    bool gated_ok = true;
+    if (fmt == 1) {
+        std::vector<float> qfull((size_t) (nq * NH * 2 * HD));
+        std::mt19937 grng(9);
+        std::normal_distribution<float> gnd(0.0f, 2.0f);
+        for (float& v : qfull) v = gnd(grng);
+        const float* d_qfull = up(qfull);
+        uint16_t *d_g = nullptr, *d_ref = nullptr;
+        ck(cudaMalloc(&d_g, nq * NH * HD * 2), "malloc");
+        ck(cudaMalloc(&d_ref, nq * NH * HD * 2), "malloc");
+        auto gated_run = [&]() {
+            if (!k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qfull, d_g, nq, nullptr)) {
+                std::fprintf(stderr, "qsa_prompt_attn_batch_gated refused the pools\n");
+                std::exit(2);
+            }
+        };
+        auto separate_run = [&]() {
+            new_run();
+            basalt::prefill::gate_attn(d_new, d_qfull, d_ref, nq, nullptr);
+        };
+        ck(cudaMemset(d_g, 0xff, nq * NH * HD * 2), "memset");
+        gated_run();
+        separate_run();
+        ck(cudaDeviceSynchronize(), "gated");
+        std::vector<uint16_t> a((size_t) (nq * NH * HD)), b(a.size());
+        ck(cudaMemcpy(a.data(), d_g, a.size() * 2, cudaMemcpyDeviceToHost), "down");
+        ck(cudaMemcpy(b.data(), d_ref, b.size() * 2, cudaMemcpyDeviceToHost), "down");
+        size_t bad = 0;
+        for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
+        gated_ok = bad == 0;
+        float ms_g = 0, ms_s = 0;
+        cudaEventRecord(e0);
+        for (int r = 0; r < reps; ++r) gated_run();
+        cudaEventRecord(e1);
+        ck(cudaEventSynchronize(e1), "time");
+        cudaEventElapsedTime(&ms_g, e0, e1);
+        cudaEventRecord(e0);
+        for (int r = 0; r < reps; ++r) separate_run();
+        cudaEventRecord(e1);
+        ck(cudaEventSynchronize(e1), "time");
+        cudaEventElapsedTime(&ms_s, e0, e1);
+        std::printf("  int8 gated ctx %lld: %zu of %zu values differ from the output then gate_attn; %.3f -> %.3f "
+                    "ms per chunk (%.2fx)\n", (long long) ctx, bad, a.size(), ms_s / reps, ms_g / reps, ms_s / ms_g);
+        cudaFree((void*) d_qfull);
+        cudaFree(d_g);
+        cudaFree(d_ref);
+    }
     const bool ok1 = fmt == 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (fmt == 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+    const bool ok2 = (fmt == 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gated_ok;
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
                 ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,

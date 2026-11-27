@@ -493,18 +493,30 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
     even = *reinterpret_cast<const uint32_t*>(&ve);
     odd = *reinterpret_cast<const uint32_t*>(&vo);
 }
+// the prompt path's output gate: fp16(a * sigmoid(g)), gate_attn's arithmetic
+__device__ __forceinline__ unsigned short gated16(float a, float g) {
+    return __half_as_ushort(__float2half_rn(a * (1.0f / (1.0f + expf(-g)))));
+}
 
+// `out16` set: instead of `attn`, out16 [q, head, d] = gated16(attn, gate [q, head, d] of rows of 2 HD floats)
 __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
                                                                  int page_size, float scale_log2,
-                                                                 float* __restrict__ attn, int cap) {
+                                                                 float* __restrict__ attn, int cap,
+                                                                 const float* __restrict__ gate,
+                                                                 uint16_t* __restrict__ out16) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3& S = *reinterpret_cast<Smem3*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if (out16 != nullptr) {
+        out16 += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        gate += (size_t) qi * n_head * 2 * HD + (size_t) kvh * G * 2 * HD;
+    } else {
+        attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    }
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -762,13 +774,20 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
             acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
         }
         const float inv = L > 0.0f ? 1.0f / L : 0.0f;
-        *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) =
-            make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+        const float4 o = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+        if (out16 == nullptr) {
+            *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) = o;
+        } else {
+            const float4 g = *reinterpret_cast<const float4*>(gate + (size_t) r * 2 * HD + HD + d);
+            *reinterpret_cast<ushort4*>(out16 + (size_t) r * HD + d) =
+                make_ushort4(gated16(o.x, g.x), gated16(o.y, g.y), gated16(o.z, g.z), gated16(o.w, g.w));
+        }
     }
 }
 
 bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate = nullptr,
+               uint16_t* out16 = nullptr) {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device (a layer split runs this on several)
     int dev = 0;
     cudaGetDevice(&dev);
@@ -787,7 +806,8 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
         prompt_attn_i8_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, out16 ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
+            out16 ? gate + q0 * s.n_head * 2 * HD : nullptr, out16 ? out16 + q0 * s.n_head * HD : nullptr);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -851,6 +871,19 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (!pools.k_pool || !pools.v_pool) return false;
     return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
+}
+
+bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
+                                 void* stream) {
+    if (n_q <= 0) return true;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+        !q_full || !out16)
+        return false;
+    if (pools.k_q4 != nullptr || pools.v_q4 != nullptr || pools.k_q == nullptr || !pools.v_q || !pools.k_scale ||
+        !pools.v_scale)
+        return false;
+    return launch_i8(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, q_full, out16);
 }
 
 }  // namespace basalt::kernels

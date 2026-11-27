@@ -81,20 +81,24 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                          EPS, ib, s, st.max_cells,
                                                          basalt::kernels::rope_scaling(), m.cs);
     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
-    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-        const int64_t nb = std::min(m.sel_batch, T - t0);
+    // A query's scores are a row of the chunk's last query's block count (the most any query of the chunk has: they
+    // rise with the position), so the scores buffer holds as many queries at a time as fit at that pitch.
+    const int64_t pitch = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
+                                                           basalt::kernels::kStepNBid)] + 1;
+    const int64_t per = std::max<int64_t>(m.sel_batch, std::min<int64_t>(T, m.sel_batch * m.max_blocks / pitch));
+    for (int64_t t0 = 0; t0 < T; t0 += per) {
+        const int64_t nb = std::min(per, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
-        // the grid reaches the batch's last query's n_bid (they rise with the position)
+        // the grid reaches the batch's last query's n_bid
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
         if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
-                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                             m.cs, active))
+                                                             steps0, nb, pitch, s, m.sel_scores, m.cs, active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
-                                              m.max_blocks, s, m.sel_scores, m.cs, active);
-        basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                        m.sel_ids + t0 * m.cap, m.cs, active);
+                                              pitch, s, m.sel_scores, m.cs, active);
+        basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s, m.sel_ids + t0 * m.cap, m.cs,
+                                        active);
     }
     const basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                        : core::qsa_attn_pools(st);

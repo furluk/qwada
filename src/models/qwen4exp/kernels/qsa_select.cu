@@ -1197,8 +1197,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
     const int64_t reach = max_blocks;
     const int64_t fit = (int64_t) TK_T * TK_PER;
-    constexpr int64_t kWideMinBlocks = 4608;   // a prompt batch below ~18K cells is faster on the reference kernel
-    if (reach > fit && active_blocks > 0 && active_blocks < kWideMinBlocks) {
+    // a prompt batch whose queries hold fewer blocks than these is faster on the reference kernel than on the register
+    // kernel (rows that fit it) or the wide one
+    constexpr int64_t kRegMinBlocks = 4096, kWideMinBlocks = 4608;
+    if (active_blocks > 0 && active_blocks < (reach > fit ? kWideMinBlocks : kRegMinBlocks)) {
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }

@@ -89,6 +89,10 @@ int main() {
     in.adapt_line = "1/96/0.85 250 252 tok/s (band 1.0%)";
     CHECK(format_report(in).find("tok/s (measured)\n  adapt test  1/96/0.85 250 252 tok/s (band 1.0%)\n  suggested:") !=
           std::string::npos);
+    CHECK(rep.find("draft test") == std::string::npos);   // not run: no line
+    in.draft_line = "1.75 180 182 | 1.00 170 tok/s (band 3.0%)";
+    CHECK(format_report(in).find("(band 1.0%)\n  draft test  1.75 180 182 | 1.00 170 tok/s (band 3.0%)\n  suggested:") !=
+          std::string::npos);
 
     // the config line names the cards as given, not as the engine sees them
     {

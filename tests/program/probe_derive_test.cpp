@@ -66,6 +66,17 @@ int main() {
                              {1, 96, 0.85, true, 255}}, 0.01) ==
           "1/96/0.85 250 252 | 64/256/0.70 190 | saved profile 255 tok/s (band 1.0%)");
 
+    // the draft threshold's scale: the given scale ran first and last
+    std::vector<DraftTrial> dt = {{1.75, 180}, {1.0, 170}, {1.5, 184}, {2.0, 183}, {1.75, 182}};
+    CHECK(suggest_draft(1.75, 181, 0.03, dt).empty());   // 184 is inside the band
+    dt[1].tps = 190;
+    CHECK(suggest_draft(1.75, 181, 0.03, dt) == "--draft-threshold-scale 1.00 (draft test +5%)");
+    dt[0].tps = dt[4].tps = 0;
+    CHECK(suggest_draft(1.75, 0, 0.03, dt).empty());
+    CHECK(suggest_draft(1.0, 170, 0.03, {{1.0, 170}, {1.0, 200}}).empty());   // only the given scale ran
+    CHECK(format_draft_line({{1.75, 180}, {1.0, 170}, {2.0, 185.4}, {1.75, 182}}, 0.03) ==
+          "1.75 180 182 | 1.00 170 | 2.00 185 tok/s (band 3.0%)");
+
     std::printf(g_fail ? "probe_derive_test: FAILED\n" : "probe_derive_test: ok\n");
     return g_fail ? 1 : 0;
 }

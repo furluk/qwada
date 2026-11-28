@@ -115,4 +115,32 @@ std::string format_adapt_line(const std::vector<AdaptTrial>& trials, double band
     return s + fmt(" tok/s (band %.1f%%)", band * 100.0);
 }
 
+namespace {
+bool same_scale(double a, double b) { return std::fabs(a - b) < 1e-6; }
+}  // namespace
+
+std::string suggest_draft(double base, double base_tps, double band, const std::vector<DraftTrial>& trials) {
+    const DraftTrial* best = nullptr;
+    for (const auto& t : trials)
+        if (!same_scale(t.scale, base) && t.tps > 0 && (best == nullptr || t.tps > best->tps)) best = &t;
+    if (best == nullptr || !(base_tps > 0) || best->tps <= base_tps * (1.0 + band)) return "";
+    return fmt("--draft-threshold-scale %.2f (draft test %+.0f%%)", best->scale, (best->tps / base_tps - 1.0) * 100.0);
+}
+
+std::string format_draft_line(const std::vector<DraftTrial>& trials, double band) {
+    std::string s;
+    std::vector<bool> done(trials.size(), false);
+    for (size_t i = 0; i < trials.size(); ++i) {
+        if (done[i]) continue;
+        if (!s.empty()) s += " | ";
+        s += fmt("%.2f", trials[i].scale);
+        for (size_t j = i; j < trials.size(); ++j)
+            if (!done[j] && same_scale(trials[j].scale, trials[i].scale)) {
+                s += fmt(" %.0f", trials[j].tps);
+                done[j] = true;
+            }
+    }
+    return s + fmt(" tok/s (band %.1f%%)", band * 100.0);
+}
+
 }  // namespace basalt::program

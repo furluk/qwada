@@ -42,7 +42,8 @@ constexpr float kDraftCumBase0 = 0.35f;
 inline float& draft_cum_cpu_mb() { static float v = 0.0f; return v; }
 
 /// The threshold's multiplier (--draft-threshold-scale): how much each extra verified token costs against the rest of
-/// the window, which the pack's bytes alone do not tell (RAM speed, the GPU's time per layer).  Set at start.
+/// the window, which the pack's bytes alone do not tell (RAM speed, the GPU's time per layer).  Set at start;
+/// `PROBE set draft=F` changes it between requests.
 constexpr float kDraftThresholdScale = 1.75f;
 inline float& draft_cum_user_scale() { static float v = kDraftThresholdScale; return v; }
 

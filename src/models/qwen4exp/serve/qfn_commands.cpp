@@ -29,7 +29,7 @@ void QfnRuntime::script_command(const std::string& line) {
 }
 
 void QfnRuntime::probe_command(const std::string& line, std::string& perr) {
-if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F: live values for the next requests
+if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F draft=F: live values for the next requests
         {
             if (ba_job) { ba_thr.join(); ba_job = false; }
             std::istringstream kvs(line.substr(10));
@@ -39,6 +39,7 @@ if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F: live v
                 const double v = eq == std::string::npos ? -1.0 : std::atof(kv.c_str() + eq + 1);
                 if (key == "workers" && v >= 1) pool.set_active_workers((int) v);
                 else if (key == "share" && v >= 0 && v <= 1) sp.set_cpu_share(v);
+                else if (key == "draft" && v >= 0) basalt::core::draft_cum_user_scale() = (float) v;
                 else perr = "PROBE: bad setting " + kv;
             }
             if (perr.empty()) std::printf("PROBE end workers=%d\n", pool.active_workers());

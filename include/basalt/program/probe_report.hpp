@@ -53,6 +53,7 @@ struct ReportInput {
     std::vector<std::string> suggested;   ///< values measured to beat the defaults here: a flag and its measured reason
     double wall_s = -1;          ///< total wall time of the run in seconds; negative: not printed
     std::string adapt_line;      ///< the adaptive-tier settings' sequence rates (format_adapt_line); empty: not run
+    std::string draft_line;      ///< the draft-threshold scales' rates (format_draft_line); empty: not run
 };
 
 std::string format_report(const ReportInput& in);

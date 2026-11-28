@@ -130,6 +130,7 @@ std::string format_report(const ReportInput& in) {
             if (f.name == name) o += fmt(" %s %.0f", name, f.cold);
     o += " tok/s (measured)\n";
     if (!in.adapt_line.empty()) o += "  adapt test  " + in.adapt_line + "\n";
+    if (!in.draft_line.empty()) o += "  draft test  " + in.draft_line + "\n";
     for (const auto& s : in.suggested) o += "  suggested: " + s + "\n";
     o += "  config: " + in.config + "\n";
     if (in.wall_s >= 0) o += fmt("  wall  %.1f s\n\n", in.wall_s);

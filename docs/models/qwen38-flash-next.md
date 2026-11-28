@@ -46,7 +46,7 @@ On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the
 `--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least. `--draft-threshold-scale` (default 1.75) sets how sure the drafts must be: higher drafts less, which pays when the
-CPU reads experts from slow RAM.
+CPU reads experts from slow RAM. `basalt-probe` measures other values ([probe](../probe.md#suggested-values)).
 
 ## Parallel slots
 

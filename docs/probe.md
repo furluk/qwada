@@ -34,11 +34,15 @@ Printed only when a value beats the built-in default by more than the measured n
 - **`--adapt-every`, `--adapt-swaps`, `--adapt-decay`**: tried from the start placement (`PROBE adapt`) with a prose-then-struct switch.
   `64 / 256 / 0.7`, `1 / 160` and a small round (swaps 12, the default cadence) are tested against the engine's own, which runs twice to set the noise band.
 - **`--prefill-cpu-share F`**: 8192-token chunks at share 0, 1 and the balance. Printed only when at least 8% faster.
+- **`--draft-threshold-scale F`**: 1.0, 1.5 and 2.0 against the engine's own, which runs twice to set the noise band; each run
+  decodes conv, struct and prose, from the start placement when the tiers adapt. Measured rather than derived from the RAM rate
+  in the first line: the best value also depends on the GPU's time per layer and on how much of the pack is in RAM.
 - **`--expert-profile-save FILE`**: suggested when a saved profile is faster beyond the band.
 
 ## Engine command: `PROBE rates`
 
 With `--serve`, `PROBE rates` on stdin between requests answers in about half a second with `PROBE begin rates v1`, lines
 `PROBE <section> key=value` (sections `gpu`, `host`, `pack`, `link`, `gpu_mem`, `host_mem`, `cpu_expert`, `peer`, `copy`) and
-`PROBE end ms=`. It changes no engine state. `PROBE set workers=K share=F` sets the pool's worker count and the prompt CPU share;
+`PROBE end ms=`. It changes no engine state. `PROBE set workers=K share=F draft=F` sets the pool's worker count, the prompt CPU
+share and the draft threshold's scale;
 `PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` resets the tiers and sets the adaptive settings for the next request.

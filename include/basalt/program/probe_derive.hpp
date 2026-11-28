@@ -59,4 +59,17 @@ std::string suggest_saved_profile(const std::string& file, double base_tps, doub
 /// "1/96/0.85 251 252 | 64/256/0.70 190 | saved profile 255 tok/s (band 1.0%)", in trial order.
 std::string format_adapt_line(const std::vector<AdaptTrial>& trials, double band);
 
+/// One draft-threshold scale the probe ran (PROBE set draft=F), and the fixtures' decode rate at it.
+struct DraftTrial {
+    double scale = 0;
+    double tps = 0;
+};
+
+/// The suggestion for --draft-threshold-scale: the fastest trial at a scale other than `base` when it beats
+/// `base_tps` by more than `band`, as the flag and the gain; empty otherwise.
+std::string suggest_draft(double base, double base_tps, double band, const std::vector<DraftTrial>& trials);
+
+/// "1.75 182 181 | 1.00 170 | 2.00 185 tok/s (band 3.0%)", in trial order.
+std::string format_draft_line(const std::vector<DraftTrial>& trials, double band);
+
 }  // namespace basalt::program

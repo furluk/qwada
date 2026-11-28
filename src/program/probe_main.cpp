@@ -1,7 +1,7 @@
 // basalt-probe: Basalt's built-in tuner, first stage. It starts the engine as a child process (like basalt-bench),
 // asks it for the machine's rates (PROBE rates), measures cold decode speed on the three standard fixtures at
-// the engine's context, and prints a short report with the values it suggests. Manual only: it prints and saves
-// nothing.
+// the engine's context, tries the settings it can suggest, and prints a short report with the values that won. Manual
+// only: it prints and saves nothing.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -60,8 +61,8 @@ void usage() {
         "  -- ARGS...            engine flags, as for basalt-bench (--kv, --spec, ...)\n"
         "\n"
         "It runs conv, struct and prose once each (cold: the first request after load counts), %lld tokens each,\n"
-        "greedy, then the adaptive tier's settings, each from the start placement. Nothing is saved; a\n"
-        "--expert-profile-save file is compared, not written.\n",
+        "greedy, then the adaptive tier's settings and the draft threshold's scale, each from the start placement.\n"
+        "Nothing is saved; a --expert-profile-save file is compared, not written.\n",
         BASALT_BENCH_FIXTURES, kTokens);
 }
 
@@ -164,6 +165,37 @@ bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
     return true;
 }
 
+// One draft-threshold scale (PROBE set draft=F) on conv, struct and prose, each as in the cold pass. `reset` puts the
+// tiers back at their start placement first (PROBE adapt); empty when they do not move. Fills `t.tps`.
+constexpr double kDraftTried[] = {1.0, 1.5, 2.0};
+constexpr double kDraftBandFloor = 0.03;
+bool draft_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures, const std::string& reset, DraftTrial& t,
+                 std::string& err) {
+    std::vector<std::string> blk;
+    if (!reset.empty() && !eng.command(reset, "PROBE end", blk, err)) return false;
+    char cmd[64];
+    std::snprintf(cmd, sizeof cmd, "PROBE set draft=%.4f", t.scale);
+    if (!eng.command(cmd, "PROBE end", blk, err)) return false;
+    long long gen = 0, accepted = 0, offered = 0;
+    double dms = 0, rate[3] = {0, 0, 0};
+    for (size_t i = 0; i < 3; ++i) {
+        Done d;
+        if (!eng.request(" temperature=0 top_p=0.95 top_k=20", kTokens, fixtures[i], d) || d.generated <= 0) {
+            err = d.err.empty() ? "no tokens generated" : d.err;
+            return false;
+        }
+        gen += d.generated;
+        dms += d.decode_ms;
+        accepted += d.accepted;
+        offered += d.offered;
+        rate[i] = d.decode_ms > 0 ? (double) d.generated * 1000.0 / d.decode_ms : 0.0;
+    }
+    t.tps = dms > 0 ? (double) gen * 1000.0 / dms : 0.0;
+    basalt::log::raw("  draft %.2f: %.1f tok/s (conv %.1f, struct %.1f, prose %.1f; %lld of %lld drafts accepted)\n",
+                     t.scale, t.tps, rate[0], rate[1], rate[2], accepted, offered);
+    return true;
+}
+
 // The prefill CPU share, measured live: 8k-token chunks (the fixtures cycled, rotated so no chunk shares a prefix with
 // another) timed at share 0 (all GPU) and 1 (all CPU), then at the share that balances the two and at the default,
 // ABBA. Ends the engine's share at the last value set. Returns the balance share, or -1 when it cannot be measured.
@@ -225,7 +257,8 @@ int main(int argc, char** argv) {
         std::string answer;
         return engine_plan(engine_bin, {args[0], args[1], "--gpu", "0", flag, value}, plan_log, answer) == 0;
     };
-    const bool adapt_flags = model_takes("--adapt-swaps", "96"), share_flag = model_takes("--prefill-cpu-share", "0.6");
+    const bool adapt_flags = model_takes("--adapt-swaps", "96"), share_flag = model_takes("--prefill-cpu-share", "0.6"),
+               draft_flag = model_takes("--draft-threshold-scale", "1.75");
     if (o.fixtures.empty()) {
         std::string answer;
         (void) engine_plan(engine_bin, {args[0], args[1], "--gpu", "0"}, plan_log, answer);
@@ -388,13 +421,20 @@ int main(int argc, char** argv) {
     }
     // 5. the adaptive tier's settings from the start placement; the first one runs again last for the noise band
     std::string adapt_line;
+    // the user's adaptive settings from the start placement, for the draft test
+    std::string adapt_reset = adapt_on ? "PROBE adapt swaps=" + std::to_string(base_swaps) : std::string();
     if (adapt_on) {
         const auto ta = Clock::now();
         std::vector<AdaptTrial> trials;
         AdaptTrial base_t{0, base_swaps, 0, false, 0};
         std::string aerr;
         bool ok = adapt_trial(eng, ids, saved_profile, base_t, aerr);
-        if (ok) trials.push_back(base_t);
+        if (ok) {
+            trials.push_back(base_t);
+            char b[96];
+            std::snprintf(b, sizeof b, "PROBE adapt swaps=%d every=%d decay=%.4f", base_t.swaps, base_t.every, base_t.decay);
+            adapt_reset = b;
+        }
         for (AdaptTrial t : kAdaptTried) {
             if (!ok) break;
             if (t.decay <= 0) t.decay = base_t.decay;
@@ -422,6 +462,37 @@ int main(int argc, char** argv) {
                               std::chrono::duration<double>(Clock::now() - ta).count());
         }
     }
+    // 6. the draft threshold's scale, each from the start placement; the given one runs first and again last for
+    // the noise band
+    std::string draft_line;
+    if (draft_flag && info_num("spec") >= 2) {
+        const auto td = Clock::now();
+        const std::string given = arg_value(args, "--draft-threshold-scale");
+        const double base = given.empty() ? (double) basalt::core::kDraftThresholdScale : std::atof(given.c_str());
+        std::vector<DraftTrial> trials;
+        std::string derr;
+        bool ok = true;
+        const auto run = [&](double scale) {
+            DraftTrial t{scale, 0};
+            ok = ok && draft_trial(eng, ids, adapt_reset, t, derr);
+            if (ok) trials.push_back(t);
+        };
+        run(base);
+        for (double s : kDraftTried)
+            if (std::fabs(s - base) > 1e-6) run(s);
+        run(base);
+        if (!ok) {
+            basalt::log::warn("basalt-probe", "draft test: %s", derr.c_str());
+        } else {
+            const double band = adapt_band(trials.front().tps, trials.back().tps, kDraftBandFloor),
+                         base_tps = (trials.front().tps + trials.back().tps) / 2.0;
+            const std::string sd = suggest_draft(base, base_tps, band, trials);
+            if (!sd.empty()) suggested.push_back(sd);
+            draft_line = format_draft_line(trials, band);
+            basalt::log::info("basalt-probe", "draft test: %zu runs in %.1f s", trials.size(),
+                              std::chrono::duration<double>(Clock::now() - td).count());
+        }
+    }
     eng.stop();
     basalt::log::info("basalt-probe", "%.1f s after READY", std::chrono::duration<double>(Clock::now() - t_ready).count());
 
@@ -434,6 +505,7 @@ int main(int argc, char** argv) {
     in.suggested = suggested;
     in.speeds = speeds;
     in.adapt_line = adapt_line;
+    in.draft_line = draft_line;
     in.config = format_config(user_args, gpu_given);
     // total wall time from program start, engine launch included
     in.wall_s = std::chrono::duration<double>(Clock::now() - t_start).count();

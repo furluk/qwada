@@ -28,7 +28,7 @@ token 预算也是"冷"的一部分：tier 会持续适应，更长的请求会�
 只有当某个取值比内置默认值好出超过实测噪声时才打印：
 
 - **`--pool-workers N`**：与实测最快 CPU 专家耗时相差 2% 以内的最少工作线程数。
-- **`--adapt-every`、`--adapt-swaps`、`--adapt-decay`**：从起始放置开始、以先 prose 后 struct 的切换来尝试（`PROBE adapt`）。把 `64 / 256 / 0.7`、`1 / 160` 以及一个小轮次（swaps 12，即默认节奏）与引擎自身的设置对比；引擎自身跑两次以确定噪声带。
+- **`--adapt-every`、`--adapt-swaps`、`--adapt-decay`**：从起始放置开始、以先 prose 后 struct 的切换来尝试（`PROBE adapt`）。把 `64 / 256 / 0.7`、`1 / 160` 以及一个小轮次（swaps 12，沿用引擎自身的节奏与 decay）与引擎自身的设置对比；引擎自身跑两次以确定噪声带。
 - **`--prefill-cpu-share F`**：在份额 0、1 与平衡点下的 8192-token chunk。至少快 8% 才打印。
 - **`--draft-threshold-scale F`**：把 1.0、1.5 与 2.0 与引擎自身的取值对比，引擎自身跑两次以确定噪声带；每次运行都解码 conv、struct 与 prose，tier 自适应时从起始放置开始。它是测出来的，而不是由第一行的 RAM 速率推算：最佳值还取决于 GPU 每层的耗时，以及 pack 有多少留在 RAM 中。
 - **`--expert-profile-save FILE`**：当保存的 profile 快得超出噪声带时建议。

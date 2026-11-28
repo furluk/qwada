@@ -287,6 +287,7 @@ int main(int argc, char** argv) {
     const std::string swaps_given = arg_value(args, "--adapt-swaps"), every_given = arg_value(args, "--adapt-every");
     const int base_swaps = swaps_given.empty() ? kDefaultSwaps : std::atoi(swaps_given.c_str());
     bool adapt_on = adapt_flags && base_swaps > 0 && (every_given.empty() || std::atoi(every_given.c_str()) > 0);
+    // a cadence or decay of 0 runs at the engine's own
     const AdaptTrial kAdaptTried[] = {{64, 256, 0.70, false, 0}, {1, 160, 0, false, 0}, {0, 12, 0, false, 0}};
     if (adapt_on) {
         int most = base_swaps;
@@ -437,6 +438,7 @@ int main(int argc, char** argv) {
         }
         for (AdaptTrial t : kAdaptTried) {
             if (!ok) break;
+            if (t.every <= 0) t.every = base_t.every;
             if (t.decay <= 0) t.decay = base_t.decay;
             if (t.every == base_t.every && t.swaps == base_t.swaps && std::fabs(t.decay - base_t.decay) < 1e-6) continue;
             ok = adapt_trial(eng, ids, saved_profile, t, aerr);

@@ -415,9 +415,10 @@ int main(int argc, char** argv) {
         if (share_flag && rates.pool_workers > 0 && engine_ctx >= kChunk + 16) {
             std::vector<ShareTrial> trials;
             const double star = measure_share(eng, ids, base, trials);
-            const double gain = share_gain(trials, base, star);
-            basalt::log::info("basalt-probe", "prefill share: balance %.2f, %+.1f%% over %.2f", star, gain * 100.0, base);
-            if (star >= 0 && gain > kShareMinGain) suggested.push_back(suggest_share(star, base, gain));
+            const double gain = share_gain(trials, base, star), margin = share_margin(trials, base, star);
+            basalt::log::info("basalt-probe", "prefill share: balance %.2f, %+.1f%% over %.2f (slowest against fastest "
+                              "chunk %+.1f%%)", star, gain * 100.0, base, margin * 100.0);
+            if (star >= 0 && gain > kShareMinGain && margin > 0) suggested.push_back(suggest_share(star, base, gain));
         }
     }
     // 5. the adaptive tier's settings from the start placement; the first one runs again last for the noise band

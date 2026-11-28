@@ -33,8 +33,14 @@ double mean_ms_at(const std::vector<ShareTrial>& trials, double share);
 /// Speed gain of `candidate` over `base` (mean chunk times), as a fraction; 0 when either is missing.
 double share_gain(const std::vector<ShareTrial>& trials, double base, double candidate);
 
+/// How much faster the slowest chunk at `candidate` is than the fastest chunk at `base`, as a fraction (negative when
+/// they overlap); 0 when either is missing. A disturbance only ever slows a chunk, so a share is faster only when it
+/// wins chunk for chunk.
+double share_margin(const std::vector<ShareTrial>& trials, double base, double candidate);
+
 /// The suggestion lines for the report. `workers` is empty when the pick is the pool's current count; the share one is
-/// empty unless the candidate beat the default by more than `min_gain` in the live chunks.
+/// empty when the candidate is the default (the probe prints it only when share_gain clears its bar and share_margin
+/// is above 0).
 std::string suggest_workers(const ProbeRates& rates, const WorkerPick& pick);
 std::string suggest_share(double candidate, double base, double gain);
 

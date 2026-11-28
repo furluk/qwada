@@ -45,6 +45,17 @@ int main() {
     CHECK(share_gain(t, 0.6, 0.3) == 0.0);
     CHECK(suggest_share(0.5, 0.6, 0.037) == "--prefill-cpu-share 0.50 (prefill +4%)");
     CHECK(suggest_share(0.6, 0.6, 0.1).empty());
+    // the margin: the candidate's slowest chunk against the default's fastest
+    CHECK(std::fabs(share_margin(t, 0.6, 0.5) - (1900.0 / 1900.0 - 1.0)) < 1e-9);
+    CHECK(std::fabs(share_margin(t, 0.5, 0.6) - (1860.0 / 2000.0 - 1.0)) < 1e-9);
+    CHECK(share_margin(t, 0.6, 0.3) == 0.0 && share_margin(t, 0.3, 0.6) == 0.0);
+    // two probe runs: an 11% mean gain built from slowed chunks, which the margin refuses
+    const std::vector<ShareTrial> r1 = {{0.0, 2742}, {1.0, 2906}, {0.45, 2506}, {0.5, 2259}, {0.5, 2032}, {0.45, 2236}};
+    const std::vector<ShareTrial> r2 = {{0.0, 2750}, {1.0, 2935}, {0.45, 2502}, {0.5, 2269}, {0.5, 2033}, {0.45, 2257}};
+    CHECK(share_gain(r1, 0.45, 0.5) > 0.08 && share_margin(r1, 0.45, 0.5) < 0.0);
+    CHECK(share_gain(r2, 0.45, 0.5) > 0.08 && share_margin(r2, 0.45, 0.5) < 0.0);
+    const std::vector<ShareTrial> won = {{0.0, 2700}, {1.0, 2900}, {0.45, 2250}, {0.5, 2010}, {0.5, 2030}, {0.45, 2240}};
+    CHECK(share_gain(won, 0.45, 0.5) > 0.08 && share_margin(won, 0.45, 0.5) > 0.0);
 
     // the adaptive tier: the band from two baseline passes, at least the floor
     CHECK(std::fabs(adapt_band(250, 255, 0.01) - 5.0 / 252.5) < 1e-9);

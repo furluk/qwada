@@ -55,6 +55,16 @@ double share_gain(const std::vector<ShareTrial>& trials, double base, double can
     return a > 0 && b > 0 ? a / b - 1.0 : 0.0;
 }
 
+double share_margin(const std::vector<ShareTrial>& trials, double base, double candidate) {
+    double fastest_base = 0, slowest_cand = 0;
+    for (const auto& t : trials) {
+        if (!(t.ms > 0)) continue;
+        if (std::fabs(t.share - base) < 1e-9 && (fastest_base == 0 || t.ms < fastest_base)) fastest_base = t.ms;
+        if (std::fabs(t.share - candidate) < 1e-9) slowest_cand = std::max(slowest_cand, t.ms);
+    }
+    return fastest_base > 0 && slowest_cand > 0 ? fastest_base / slowest_cand - 1.0 : 0.0;
+}
+
 std::string suggest_workers(const ProbeRates& rates, const WorkerPick& pick) {
     const int cur = rates.active_workers > 0 ? rates.active_workers : rates.pool_workers;
     if (pick.workers <= 0 || pick.workers >= cur) return "";

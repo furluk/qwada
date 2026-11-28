@@ -34,8 +34,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Long prompts
 
-- `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). The CPU computes 0.6 of the prompt experts that stream
-  (`--prefill-cpu-share`).
+- `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). In a chunk under 6,144 tokens on one card the CPU
+  computes up to 0.6 of the experts that stream, those with the fewest rows (`--prefill-cpu-share`); longer chunks stream them all.
 - A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
 - With several cards, a long prompt can be read as a pipeline over them ([GPUs](../configuration/gpus.md#long-prompts-across-the-cards)).
 - Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).

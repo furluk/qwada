@@ -105,6 +105,15 @@ int dispatch(Context& context) {
         const double total = (double) (b_vram + b_peer + b_ram + b_top + b_file);
         if (total <= 0.0) return;
         basalt::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top) / (double) (g.n_layers * g.n_expert) / 1e6);
+        if (o.spec >= 2) {
+            const float th = basalt::core::draft_cum_base(), top = basalt::core::draft_cum_acc(1.0f);
+            if (th > top)
+                basalt::log::warn("basalt mtp", "draft threshold %.2f is above the best draft's acceptance %.2f: no drafts "
+                                  "are verified (--draft-threshold-scale)", (double) th, (double) top);
+            else
+                basalt::log::info("basalt mtp", "draft threshold %.2f (--draft-threshold-scale %.2f)", (double) th,
+                                  (double) basalt::core::draft_cum_user_scale());
+        }
         constexpr double kGiB = 1073741824.0;
         auto pct = [&](uint64_t b) { return 100.0 * (double) b / total; };
         // RAM is the loaded copy (the bytes the loader reports); the top-up added after the load is shown beside it

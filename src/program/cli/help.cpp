@@ -118,6 +118,8 @@ void usage() {
                  "                       of acceptance against a threshold adapted per request); 0 or 1 = no\n"
                  "                       speculation (default: the pack's drafter decides, 8 with an MTP drafter;\n"
                  "                       0 without a drafter)\n"
+                 "  --draft-threshold-scale F  scale that threshold (default 1.75): higher verifies fewer drafts, which pays\n"
+                 "                       when the CPU reads experts from slow RAM; 0 fills every window\n"
                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
                  "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"
                  "                       (docs/precision/qwen38-flash-next.md#relaxed-drafting).\n"

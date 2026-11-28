@@ -40,10 +40,16 @@ constexpr float kDraftCumBase0 = 0.35f;
 /// token adds distinct experts the CPU must read from RAM, so a pack that leaves more bytes in RAM pays more per extra
 /// token; the rule's threshold rises with it.  Fixed by the pack and its placement, never by timing.
 inline float& draft_cum_cpu_mb() { static float v = 0.0f; return v; }
+
+/// The threshold's multiplier (--draft-threshold-scale): how much each extra verified token costs against the rest of
+/// the window, which the pack's bytes alone do not tell (RAM speed, the GPU's time per layer).  Set at start.
+constexpr float kDraftThresholdScale = 1.75f;
+inline float& draft_cum_user_scale() { static float v = kDraftThresholdScale; return v; }
+
 inline float draft_cum_scale() {
     constexpr float kLoMb = 1.1f, kHiMb = 3.5f, kMax = 1.5f;
     const float t = (draft_cum_cpu_mb() - kLoMb) / (kHiMb - kLoMb);
-    return 1.0f + (kMax - 1.0f) * (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t);
+    return draft_cum_user_scale() * (1.0f + (kMax - 1.0f) * (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t));
 }
 inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale(); }
 

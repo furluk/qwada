@@ -142,6 +142,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `suffix-draft` | engine | token | 3（`0` 表示只做 MTP） | 仅 Flash-Next。提示词查重：用至少 N 个 token 的更早重复填充窗口。 |
 | `mtp-max-t` | engine | 整数 | 0（= `spec`） | 仅 Flash-Next。限制 MTP 自身的窗口。 |
 | `mtp-window` | engine | cell | 32768（`0` 表示全部） | 仅 Flash-Next。drafter 只看最后 N 个 cell。 |
+| `draft-threshold-scale` | engine | 数字，0 或更大 | 1.75 | 仅 Flash-Next。窗口在 draft 的联合接受概率不低于 0.35 乘以此值（留在 RAM 的专家字节越多，再乘以 1 到 1.5）时保留它们。越高则校验的 draft 越少，CPU 从较慢的 RAM 读取专家时更划算；`0` 让每个窗口都填满。启动行 `draft threshold` 显示结果。 |
 | `relaxed-drafting` | engine（`[P]`） | `true` 或 0 到 1 | 关闭 | 仅 Flash-Next。**改变输出。** 采样时保留模型给出概率不低于 P 的 draft。贪婪、`logit_bias`、JSON 和工具调用保持精确。[精度](../precision/qwen38-flash-next.md#宽松起草) |
 | `route-tail-skip` | engine（`[R]`） | `true` 或 1 到 9 | 关闭 | 仅 Flash-Next。**改变输出。** 若某专家在每个窗口条目里排在 R 或更后且没有 GPU 持有它，就跳过它。需要设备端 MoE tail。[精度](../precision/qwen38-flash-next.md#有损路由标志) |
 | `route-prior` | engine（`[LAMBDA]`） | `true` 或 0 到 16 | 关闭 | 仅 Flash-Next。**改变输出。** 给已持有的专家的路由 logit 加上 LAMBDA。需要设备端 MoE tail。[精度](../precision/qwen38-flash-next.md#有损路由标志) |

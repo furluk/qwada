@@ -2,11 +2,13 @@
 #include "models/qwen4exp/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -115,6 +117,16 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             { code = 2; return true; }
         }
         o.read_live_chunk = n;
+    }
+    else if (a == "--draft-threshold-scale") {
+        const char* v = args.next("--draft-threshold-scale");
+        char* e = nullptr;
+        const float f = std::strtof(v, &e);
+        if (e == v || *e != '\0' || !std::isfinite(f) || f < 0.0f) {
+            basalt::log::error("basalt", "--draft-threshold-scale needs a number of 0 or more");
+            { code = 2; return true; }
+        }
+        basalt::core::draft_cum_user_scale() = f;
     }
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));

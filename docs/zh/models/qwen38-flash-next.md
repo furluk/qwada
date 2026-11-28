@@ -44,7 +44,8 @@
 
 pack 带 MTP drafter 时开启。`--spec N` 设置窗口（默认 8：最后一个被接受的 token 加最多 7 个 draft）。`--spec 0`
 关闭。`--suffix-draft`（默认 3）还会用上下文里更早的一处重复来填满窗口。输出与纯解码完全一致
-（[精度](../precision/qwen38-flash-next.md#起草不改变输出)）。结构化输出 draft 得最好，散文最差。
+（[精度](../precision/qwen38-flash-next.md#起草不改变输出)）。结构化输出 draft 得最好，散文最差。`--draft-threshold-scale`（默认
+1.75）设定 draft 需要多有把握：越高 draft 越少，CPU 从较慢的 RAM 读取专家时更划算。
 
 ## 并行槽位
 

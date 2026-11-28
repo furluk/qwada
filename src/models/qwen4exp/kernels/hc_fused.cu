@@ -381,9 +381,10 @@ __device__ void cn_issue(const HcFusedArgs& a, int d, int tid, char* smem) {
 }
 // x of the half-stream for every token into shared memory as two planes per token ([T][2][CN_W / 8] float4: floats 0-3,
 // then 4-7 of each chunk of eight); with `ss`, the half-stream's sum of R'^2 per token (thread order, then the warps in
-// order) into cns.
+// order) into cns.  Item d's rows are requested once the inputs' loads are issued: requested first, their copies fill
+// the SM's memory queue ahead of the loads.
 template <int T>
-__device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss) {
+__device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss, int d) {
     constexpr int NV = CN_W / 4 / THREADS + 1;   // float4 per thread and token: tid, then THREADS + tid when in range
     const int c = hs >> 1, lane = tid & 31, warp = tid >> 5;
     float4 r[T][NV], bb[T][NV], g[NV];
@@ -402,6 +403,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                                      : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
+    cn_issue(a, d, tid, smem);
     float4* X = reinterpret_cast<float4*>(smem + CN_XOFF);
 #pragma unroll
     for (int k = 0; k < T; ++k) {
@@ -589,18 +591,37 @@ __device__ void hc_up_copy(const HcFusedArgs& a, UpSlice sl, int tid, char* smem
     cp_commit();
 }
 
-// Before the down items are done: R' for the slice and R' * w_norm.
+// Before the down items are done: R' for the slice and R' * w_norm.  The slice's 8-bit rows (hc_up_copy) are requested
+// once the inputs' loads are issued: requested first, their copies fill the SM's memory queue ahead of the loads.
 template <int T>
-__device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
+__device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
+    constexpr int NI = (T * HC * UPCM_SL + THREADS - 1) / THREADS;   // elements per thread (nc <= UPCM_SL)
     const int nc = sl.nc;
     const UpSmem u = up_smem(smem, nc, T);
-    for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
+    float rv[NI], bo[NI], ip[NI], wn[NI];
+#pragma unroll
+    for (int j = 0; j < NI; ++j) {
+        const int idx = tid + THREADS * j;
+        rv[j] = bo[j] = ip[j] = wn[j] = 0.0f;
+        if (idx >= T * HC * nc) continue;
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         const int i = c * N + sl.c0 + dd;
-        float rv = a.R[(size_t) k * D + i];
-        if (a.apply) rv = fmaf(a.bo_prev[(size_t) k * N + sl.c0 + dd], 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
-        u.rp[idx] = rv;
-        u.px[idx] = rv * a.w_norm[i];
+        rv[j] = a.R[(size_t) k * D + i];
+        if (a.apply) {
+            bo[j] = a.bo_prev[(size_t) k * N + sl.c0 + dd];
+            ip[j] = a.inj_prev[k * HC + c];
+        }
+        wn[j] = a.w_norm[i];
+    }
+    hc_up_copy(a, sl, tid, smem, sc);
+#pragma unroll
+    for (int j = 0; j < NI; ++j) {
+        const int idx = tid + THREADS * j;
+        if (idx >= T * HC * nc) continue;
+        float r = rv[j];
+        if (a.apply) r = fmaf(bo[j], 2.0f * sigmoidf_(ip[j] / (float) HC), r);
+        u.rp[idx] = r;
+        u.px[idx] = r * wn[j];
     }
 }
 
@@ -954,12 +975,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     __syncthreads();
     int item = s_item;
     const unsigned tag = s_tag;
-    bool staged = false;   // the first down item's rows were requested before the wait
     unsigned qpeek = 0;    // an up item: the queue's claim count seen while it runs
-    if (item < it.up) {    // the item's weights do not depend on the previous kernel
-        cn_issue(a, item, tid, smem);
-        staged = true;
-    }
     if (L.early) pdl_launch_dependents();
     pdl_wait();
     stamp<DBG>(dbg, b, 1, tid);
@@ -967,10 +983,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         if (item < it.up) {
             const int d = item;
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 1;
-            if (!staged) cn_issue(a, d, tid, smem);
             const CnRows w = cn_rows(a, d);
             if (w.q != nullptr) {
-                cn_x<T>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
+                cn_x<T>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS, d);
                 stamp<DBG>(dbg, b, 2, tid);
                 cn_dot<T>(w, tid, smem, L.cnp);
             }
@@ -980,8 +995,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const UpSlice sl = up_slice(item - it.up, it.nu);
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
             uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
-            hc_up_copy(a, sl, tid, smem, sc8);   // ahead of R'
-            hc_up_pre<T>(a, sl, tid, smem);
+            hc_up_pre<T>(a, sl, tid, smem, sc8);   // with the slice's copy
             // the down items' sums, once every down item is done, in a copy after the slice's shared memory
             const int lst_off = (((up_smem_bytes<T>(sl.nc) + 15) & ~15) + 127) & ~127;
             const unsigned lst_p = (unsigned) (T * CN_HS * CN_ROWS * 4), lst_s = (unsigned) (T * CN_HS * 4);
@@ -1072,7 +1086,6 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                     hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), static_cast<HcQ81*>(a.xq_sh), q,
                                          tid & 31);
         }
-        staged = false;
         __syncthreads();
         // every item already claimed (an up item saw as many claims as items): the next claim could only return past the end
         if (tid == 0) s_item = item >= it.up && item < it.rt && qpeek >= (unsigned) it.end ? it.end : (int) atomicAdd(&sy->q.v, 1u);

@@ -196,10 +196,13 @@ bool draft_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
     return true;
 }
 
-// The prefill CPU share, measured live: 8k-token chunks (the fixtures cycled, rotated so no chunk shares a prefix with
-// another) timed at share 0 (all GPU) and 1 (all CPU), then at the share that balances the two and at the default,
-// ABBA. Ends the engine's share at the last value set. Returns the balance share, or -1 when it cannot be measured.
-constexpr long long kChunk = 8192;
+// The prefill CPU share, measured live on chunks of kShareChunk tokens, below the size from which every expert streams
+// to the GPU and the share no longer applies.  A chunk is the fixtures cycled from its own offset (no chunk shares a
+// prefix with another) and then the last fixture whole, so each ends as a chat does: the read stops at its last turn
+// boundary and the few tokens after it ride in the first window.  Timed at share 0 (all on the GPU) and 1 (all the CPU
+// can take), then at the share that balances the two and at the default, ABBA. Ends the engine's share at the last
+// value set. Returns the balance share, or -1 when it cannot be measured.
+constexpr long long kShareChunk = 2048;
 constexpr double kWorkerTolerance = 0.02, kShareMinGain = 0.08;
 double measure_share(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures, double base, std::vector<ShareTrial>& trials) {
     std::vector<int64_t> pool;
@@ -212,9 +215,12 @@ double measure_share(Engine& eng, const std::vector<std::vector<int64_t>>& fixtu
         char cmd[64];
         std::snprintf(cmd, sizeof cmd, "PROBE set share=%.3f", share);
         if (!eng.command(cmd, "PROBE end", blk, err)) return false;
-        std::vector<int64_t> ids((size_t) kChunk);
+        const std::vector<int64_t>& last = fixtures.back();
+        const size_t body = last.size() < (size_t) kShareChunk ? (size_t) kShareChunk - last.size() : 0;
+        std::vector<int64_t> ids(body);
         const size_t off = (size_t) (1 + 1531 * idx++);
-        for (size_t j = 0; j < ids.size(); ++j) ids[j] = pool[(off + j) % pool.size()];
+        for (size_t j = 0; j < body; ++j) ids[j] = pool[(off + j) % pool.size()];
+        ids.insert(ids.end(), last.begin(), last.end());
         Done d;
         if (!eng.request(" temperature=0", 1, ids, d) || d.prompt_ms <= 0) { err = d.err; return false; }
         basalt::log::raw("  chunk share %.2f: %.0f ms (%.0f tok/s)%s%s\n", share, d.prompt_ms, 1000.0 * (double) d.prompt / d.prompt_ms,
@@ -412,7 +418,7 @@ int main(int argc, char** argv) {
         }
         const std::string given = arg_value(args, "--prefill-cpu-share");
         const double base = given.empty() ? 0.6 : std::atof(given.c_str());
-        if (share_flag && rates.pool_workers > 0 && engine_ctx >= kChunk + 16) {
+        if (share_flag && rates.pool_workers > 0 && engine_ctx >= kShareChunk + 16) {
             std::vector<ShareTrial> trials;
             const double star = measure_share(eng, ids, base, trials);
             const double gain = share_gain(trials, base, star), margin = share_margin(trials, base, star);

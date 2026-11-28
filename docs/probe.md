@@ -33,8 +33,9 @@ Printed only when a value beats the built-in default by more than the measured n
 - **`--pool-workers N`**: the fewest workers within 2% of the fastest measured CPU expert time.
 - **`--adapt-every`, `--adapt-swaps`, `--adapt-decay`**: tried from the start placement (`PROBE adapt`) with a prose-then-struct switch.
   `64 / 256 / 0.7`, `1 / 160` and a small round (swaps 12 at the engine's own cadence and decay) are tested against the engine's own, which runs twice to set the noise band.
-- **`--prefill-cpu-share F`**: 8192-token chunks at share 0, 1 and the balance, two each at the balance and the engine's own.
-  Printed only when at least 8% faster and faster chunk for chunk: a disturbance only ever slows a chunk.
+- **`--prefill-cpu-share F`**: 2048-token chunks, short enough for the share to apply (from 6,144 tokens every expert streams to
+  the GPU), each ending in a fixture's assistant header as a chat does; share 0, 1 and the balance, two each at the balance and the
+  engine's own. Printed only when at least 8% faster and faster chunk for chunk: a disturbance only ever slows a chunk.
 - **`--draft-threshold-scale F`**: 1.0, 1.5 and 2.0 against the engine's own, which runs twice to set the noise band; each run
   decodes conv, struct and prose, from the start placement when the tiers adapt. Measured rather than derived from the RAM rate
   in the first line: the best value also depends on the GPU's time per layer and on how much of the pack is in RAM.

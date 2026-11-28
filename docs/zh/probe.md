@@ -35,4 +35,4 @@ token 预算也是"冷"的一部分：tier 会持续适应，更长的请求会�
 
 ## 引擎命令：`PROBE rates`
 
-在 `--serve` 模式下，在请求之间向 stdin 发送 `PROBE rates`，大约半秒后返回 `PROBE begin rates v1`、若干 `PROBE <section> key=value` 行（section 有 `gpu`、`host`、`pack`、`link`、`gpu_mem`、`host_mem`、`cpu_expert`、`peer`、`copy`）以及 `PROBE end ms=`。它不改变引擎状态。`PROBE set workers=K share=F draft=F` 设定池的工作线程数、prompt CPU 份额与 draft 阈值的缩放；`PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` 重置 tier 并为下一个请求设定自适应设置。
+在 `--serve` 模式下，在请求之间向 stdin 发送 `PROBE rates`，一到两秒后返回 `PROBE begin rates v1`、若干 `PROBE <section> key=value` 行（section 有 `wake`、`gpu`、`host`、`pack`、`link`、`gpu_mem`、`host_mem`、`cpu_expert`、`peer`、`copy`）以及 `PROBE end ms=`。它先让每张卡持续拷贝，直到 NVML 报告其链路处于最高代数、显存频率接近最大值（最多 2 秒）：空闲卡较慢的链路与显存会左右这些数值。它不改变引擎状态。`PROBE set workers=K share=F draft=F` 设定池的工作线程数、prompt CPU 份额与 draft 阈值的缩放；`PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` 重置 tier 并为下一个请求设定自适应设置。

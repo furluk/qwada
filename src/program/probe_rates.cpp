@@ -64,6 +64,7 @@ public:
         maxwid_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetMaxPcieLinkWidth");
         plim_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetPowerManagementLimit");
         clk_ = lib_.sym<int (*)(void*, int, unsigned*)>("nvmlDeviceGetClockInfo");
+        maxclk_ = lib_.sym<int (*)(void*, int, unsigned*)>("nvmlDeviceGetMaxClockInfo");
         ok_ = init_ != nullptr && by_bus_ != nullptr && init_() == 0;
     }
     ~Nvml() { if (ok_ && shut_ != nullptr) shut_(); }
@@ -71,8 +72,12 @@ public:
     Nvml& operator=(const Nvml&) = delete;
 
     struct Info {
-        int gen = -1, width = -1, max_gen = -1, max_width = -1, sm_mhz = -1;
+        int gen = -1, width = -1, max_gen = -1, max_width = -1, sm_mhz = -1, mem_mhz = -1, max_mem_mhz = -1;
         double power_w = -1;
+        /// The link at its full generation and the memory clock near its maximum: the card's working state.
+        bool working() const {
+            return gen > 0 && gen >= max_gen && mem_mhz > 0 && max_mem_mhz > 0 && mem_mhz >= 0.9 * max_mem_mhz;
+        }
     };
     Info info(int dev) const {
         Info r;
@@ -86,6 +91,8 @@ public:
         if (maxwid_ && maxwid_(h, &v) == 0) r.max_width = (int) v;
         if (plim_ && plim_(h, &v) == 0) r.power_w = v / 1000.0;
         if (clk_ && clk_(h, 1, &v) == 0) r.sm_mhz = (int) v;
+        if (clk_ && clk_(h, 2, &v) == 0) r.mem_mhz = (int) v;
+        if (maxclk_ && maxclk_(h, 2, &v) == 0) r.max_mem_mhz = (int) v;
         return r;
     }
 
@@ -101,6 +108,7 @@ private:
     int (*maxwid_)(void*, unsigned*) = nullptr;
     int (*plim_)(void*, unsigned*) = nullptr;
     int (*clk_)(void*, int, unsigned*) = nullptr;
+    int (*maxclk_)(void*, int, unsigned*) = nullptr;
 };
 
 // ------------------------------------------------------------------------------------------------ steps
@@ -122,6 +130,53 @@ struct Probe {
         std::fprintf(out, "\n");
     }
 };
+
+// 0: every card in its working state first.  Between requests a card idles at a slower link generation and memory
+// clock and climbs back only after a while under load, so device-to-device copies keep each card busy until NVML
+// reports it working, at most kWakeMs (kBlindMs when NVML reports nothing).
+void step_wake(Probe& P) {
+    constexpr size_t kBytes = 64ull << 20;
+    constexpr double kWakeMs = 2000.0, kBlindMs = 1000.0;
+    struct Card {
+        int dev = 0;
+        DevBuf a, b;
+        Stream st;
+        bool ok = false, done = false;
+        double ms = 0;
+        Nvml::Info n;
+    };
+    Nvml nvml;
+    std::vector<std::unique_ptr<Card>> cards;
+    for (int d : P.devs) {
+        cards.push_back(std::make_unique<Card>());
+        Card& c = *cards.back();
+        c.dev = d;
+        c.ok = c.a.alloc(d, kBytes) && c.b.alloc(d, kBytes) && c.st.make(d);
+        c.n = nvml.info(d);
+        c.done = !c.ok || c.n.working();
+    }
+    const auto t0 = ProbeClock::now();
+    for (bool busy = true; busy;) {
+        for (auto& c : cards) {
+            if (c->done) continue;
+            core::OnDevice od(c->dev);
+            for (int i = 0; i < 4; ++i) cudaMemcpyAsync(c->b.p, c->a.p, kBytes, cudaMemcpyDeviceToDevice, c->st.s);
+        }
+        busy = false;
+        for (auto& c : cards) {
+            if (c->done) continue;
+            cudaStreamSynchronize(c->st.s);
+            c->n = nvml.info(c->dev);
+            c->ms = us_since(t0) / 1e3;
+            c->done = c->n.working() || c->ms >= (c->n.gen > 0 ? kWakeMs : kBlindMs);
+            busy = busy || !c->done;
+        }
+    }
+    for (const auto& c : cards) {
+        if (!c->ok) P.line("wake", "dev=%d ms=n/a", c->dev);
+        else P.line("wake", "dev=%d ms=%.0f link_gen=%d mem_mhz=%d", c->dev, c->ms, c->n.gen, c->n.mem_mhz);
+    }
+}
 
 // 1: facts
 void step_facts(Probe& P) {
@@ -457,6 +512,7 @@ bool probe_rates(const ProbeEnv& env, std::FILE* out, std::string& err) {
         fn();
         P.line("step", "name=%s ms=%.0f", name, us_since(t0) / 1e3);
     };
+    timed("wake", [&] { step_wake(P); });
     timed("facts", [&] { step_facts(P); });
     timed("links", [&] { step_links(P); });
     timed("gpu_mem", [&] { step_gpu_mem(P); });

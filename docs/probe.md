@@ -41,8 +41,9 @@ Printed only when a value beats the built-in default by more than the measured n
 
 ## Engine command: `PROBE rates`
 
-With `--serve`, `PROBE rates` on stdin between requests answers in about half a second with `PROBE begin rates v1`, lines
-`PROBE <section> key=value` (sections `gpu`, `host`, `pack`, `link`, `gpu_mem`, `host_mem`, `cpu_expert`, `peer`, `copy`) and
-`PROBE end ms=`. It changes no engine state. `PROBE set workers=K share=F draft=F` sets the pool's worker count, the prompt CPU
-share and the draft threshold's scale;
+With `--serve`, `PROBE rates` on stdin between requests answers in one to two seconds with `PROBE begin rates v1`, lines
+`PROBE <section> key=value` (sections `wake`, `gpu`, `host`, `pack`, `link`, `gpu_mem`, `host_mem`, `cpu_expert`, `peer`, `copy`)
+and `PROBE end ms=`. It first keeps each card copying until NVML reports its link at the full generation and its memory clock
+near the maximum (at most 2 s): an idle card's slower link and memory would set the figures. It changes no engine state.
+`PROBE set workers=K share=F draft=F` sets the pool's worker count, the prompt CPU share and the draft threshold's scale;
 `PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` resets the tiers and sets the adaptive settings for the next request.

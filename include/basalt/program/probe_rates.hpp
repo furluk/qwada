@@ -52,9 +52,10 @@ struct ProbeEnv {
     int top_k = 10;                             ///< routed experts per token
 };
 
-/// Measures hardware facts, each PCIe link both ways, GPU memory bandwidth, host memory bandwidth by CPU worker
-/// count, the CPU expert rate, the peer's round trip and per-entry cost, and the copy costs into each tier.  Writes
-/// the block to `out` as lines `PROBE <section> key=value ...` from `PROBE begin rates` to `PROBE end ms=<wall>`.
+/// Brings every card to its working state, then measures hardware facts, each PCIe link both ways, GPU memory
+/// bandwidth, host memory bandwidth by CPU worker count, the CPU expert rate, the peer's round trip and per-entry
+/// cost, and the copy costs into each tier.  Writes the block to `out` as lines `PROBE <section> key=value ...` from
+/// `PROBE begin rates` to `PROBE end ms=<wall>`.
 /// False (with `err`) only when nothing could be measured; a step that cannot run says so in the block.
 bool probe_rates(const ProbeEnv& env, std::FILE* out, std::string& err);
 

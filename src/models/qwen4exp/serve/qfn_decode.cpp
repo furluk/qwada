@@ -121,6 +121,8 @@ void QfnRequest::decode_state_begin() {
 void QfnRequest::decode_stats_begin() {
     // --decode-timing: where a request's decode time goes (one line per request)
     dec_timing = basalt::core::diagnostics().decode_timing;
+    runtime_.pool.set_timeline(dec_timing);
+    (void) runtime_.pool.take_timeline();   // from this request's decode on
 
     ds0 = dec_snap();
     dt_run = 0;

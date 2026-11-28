@@ -130,6 +130,20 @@ public:
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
 
+    /// --decode-timing: where the batches start_split_multi_native starts spend their time, summed until taken.  Per
+    /// batch: the setup before its publish and the time from the publish to its last part.  Per thread that took a
+    /// part: the time from the publish to its first claim, its gate/up and down parts without their waits, its waits
+    /// for the batch's activations and for an expert's intermediate (prefetching meanwhile), and the time from its last
+    /// part to the batch's end.  Also every stop of the idle work.
+    struct Timeline {
+        int64_t batches = 0, threads = 0, experts = 0, bytes = 0, stops = 0;
+        double setup_us = 0, wall_us = 0, latest_first_us = 0, stop_us = 0;
+        double first_us = 0, gu_us = 0, down_us = 0, inputs_us = 0, ready_us = 0, tail_us = 0;
+    };
+    /// Host thread only, between batches.
+    void set_timeline(bool on) { timeline_on_ = on; }
+    Timeline take_timeline();
+
     /// The L3 shares of a native batch (1 without `l3_split`): share `d` of `domains()` covers rows
     /// [domain_row(d, rows), domain_row(d + 1, rows)) of every expert's gate/up rows (rows = n_ff) and down rows
     /// (rows = n_embd).
@@ -265,8 +279,18 @@ private:
     static int claim_from(std::atomic<uint64_t>& head, uint32_t epoch);
     /// A native batch's tasks by share: every gate/up list before any down list, the thread's own share first.
     void drain_domains(int id, uint32_t epoch);
-    void run_gu_task(int e, int r0, int r1);
-    void run_down_task(int e, int r0, int r1);
+    // --decode-timing: a thread's marks in the timed batch, ns; `first` and `last` from its publish
+    struct alignas(64) Mark {
+        int64_t first = -1, last = 0, gu = 0, down = 0, inputs = 0, ready = 0;
+        int parts = 0;
+    };
+    /// The part that ran from `t0`: its time into `m`.
+    void mark_part(Mark& m, int64_t t0, bool gu) const;
+    /// After the timed batch's last part: every thread's marks into the timeline, then cleared.
+    void take_marks();
+    // `mk`: the calling thread's marks in a timed batch, or null
+    void run_gu_task(int e, int r0, int r1, Mark* mk);
+    void run_down_task(int e, int r0, int r1, Mark* mk);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
@@ -276,6 +300,12 @@ private:
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
+    // --decode-timing: per worker, then the host; whether timing is on and the started batch is timed (published with
+    // it); its publish and setup
+    std::unique_ptr<Mark[]> marks_;
+    bool timeline_on_ = false, timed_ = false;
+    int64_t pub_ns_ = 0, setup_ns_ = 0;
+    Timeline tl_;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

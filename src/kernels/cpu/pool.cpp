@@ -61,6 +61,10 @@ int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 }  // namespace
 
 void ExpertPool::diag(std::FILE* f) const {
@@ -153,6 +157,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool l3_split)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    marks_.reset(new Mark[(size_t) n_ + 1]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
@@ -342,13 +347,17 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
-            if ((int) i < n * pg) {
+            Mark* mk = timed_ ? &marks_[(size_t) (id >= 0 ? id : n_)] : nullptr;
+            const int64_t t0 = mk != nullptr ? now_ns() : 0;
+            const bool gu = (int) i < n * pg;
+            if (gu) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                run_gu_task(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
+                run_gu_task(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff), mk);
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
-                run_down_task(e, part_row(part, pd, (int) nfmt_->n_embd), part_row(part + 1, pd, (int) nfmt_->n_embd));
+                run_down_task(e, part_row(part, pd, (int) nfmt_->n_embd), part_row(part + 1, pd, (int) nfmt_->n_embd), mk);
             }
+            if (mk != nullptr) mark_part(*mk, t0, gu);
         }
         done_.fetch_add(1, std::memory_order_release);
     }
@@ -373,15 +382,22 @@ void ExpertPool::drain_domains(int id, uint32_t epoch) {
                 else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
                 const int e = ci / parts, lp = ci % parts;
                 const int r0 = R0 + part_row(lp, parts, R), r1 = R0 + part_row(lp + 1, parts, R);
-                if (phase == 0) run_gu_task(e, r0, r1);
-                else run_down_task(e, r0, r1);
+                Mark* mk = timed_ ? &marks_[(size_t) (id >= 0 ? id : n_)] : nullptr;
+                const int64_t t0 = mk != nullptr ? now_ns() : 0;
+                if (phase == 0) run_gu_task(e, r0, r1, mk);
+                else run_down_task(e, r0, r1, mk);
+                if (mk != nullptr) mark_part(*mk, t0, phase == 0);
                 done_.fetch_add(1, std::memory_order_release);
             }
         }
 }
 
-void ExpertPool::run_gu_task(int e, int r0, int r1) {
-    if (inputs_.load(std::memory_order_acquire) == 0) wait_inputs(e, r0, r1);
+void ExpertPool::run_gu_task(int e, int r0, int r1, Mark* mk) {
+    if (inputs_.load(std::memory_order_acquire) == 0) {
+        const int64_t w0 = mk != nullptr ? now_ns() : 0;
+        wait_inputs(e, r0, r1);
+        if (mk != nullptr) mk->inputs += now_ns() - w0;
+    }
     native_gu_range(e, r0, r1);
     FusedExpert& fe = fused_[(size_t) e];
     if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -390,15 +406,58 @@ void ExpertPool::run_gu_task(int e, int r0, int r1) {
     }
 }
 
-void ExpertPool::run_down_task(int e, int r0, int r1) {
+void ExpertPool::run_down_task(int e, int r0, int r1, Mark* mk) {
     // every gate/up task is claimed before any down task, so this waits only for tasks already running; the wait
     // would leave the memory bus idle, so it first pulls this part's down rows into the cache
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+        const int64_t w0 = mk != nullptr ? now_ns() : 0;
         prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
                              (size_t) (r1 - r0) * nfmt_->d_row);
         if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
+        if (mk != nullptr) mk->ready += now_ns() - w0;
     }
     native_down_range(e, r0, r1);
+}
+
+void ExpertPool::mark_part(Mark& m, int64_t t0, bool gu) const {
+    const int64_t t1 = now_ns();
+    if (m.first < 0) m.first = t0 - pub_ns_;
+    (gu ? m.gu : m.down) += t1 - t0;
+    m.last = t1 - pub_ns_;
+    ++m.parts;
+}
+
+void ExpertPool::take_marks() {
+    // every part's marks landed before its `done`, which wait_done has seen; no claim of this batch is left
+    const int64_t end = now_ns() - pub_ns_;
+    ++tl_.batches;
+    tl_.experts += pend_n_;
+    tl_.bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
+    tl_.setup_us += (double) setup_ns_ / 1e3;
+    tl_.wall_us += (double) end / 1e3;
+    int64_t latest = 0;
+    for (int i = 0; i <= n_; ++i) {
+        Mark& m = marks_[(size_t) i];
+        if (m.parts > 0) {
+            ++tl_.threads;
+            latest = (std::max)(latest, m.first);
+            tl_.first_us += (double) m.first / 1e3;
+            tl_.gu_us += (double) (m.gu - m.inputs) / 1e3;
+            tl_.down_us += (double) (m.down - m.ready) / 1e3;
+            tl_.inputs_us += (double) m.inputs / 1e3;
+            tl_.ready_us += (double) m.ready / 1e3;
+            tl_.tail_us += (double) (end - m.last) / 1e3;
+        }
+        m = Mark{};
+    }
+    tl_.latest_first_us += (double) latest / 1e3;
+    timed_ = false;
+}
+
+ExpertPool::Timeline ExpertPool::take_timeline() {
+    const Timeline t = tl_;
+    tl_ = Timeline{};
+    return t;
 }
 
 int ExpertPool::part_row(int part, int parts, int rows) const {
@@ -526,6 +585,7 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx) {
 
 void ExpertPool::idle_stop() {
     if (!idle_live_) return;
+    const int64_t t0 = timeline_on_ ? now_ns() : 0;
     idle_halt_.store(true, std::memory_order_release);
     // no job of the idle batch can be claimed from here on (a late worker's claim fails), and the claimed ones end
     // before the next batch resets `done`
@@ -541,6 +601,10 @@ void ExpertPool::idle_stop() {
     wait_done((int) claimed);
     idle_live_ = false;
     mode_ = 0;
+    if (timeline_on_) {
+        ++tl_.stops;
+        tl_.stop_us += (double) (now_ns() - t0) / 1e3;
+    }
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
@@ -604,6 +668,11 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     mode_ = 8;
     njobs_ = tasks;
     inputs_.store(quantize ? 0 : 1, std::memory_order_relaxed);   // published with the batch
+    timed_ = timeline_on_;
+    if (timed_) {
+        pub_ns_ = now_ns();
+        setup_ns_ = pub_ns_ - std::chrono::duration_cast<std::chrono::nanoseconds>(pend_t0_.time_since_epoch()).count();
+    }
     pend_epoch_ = begin_batch(tasks, dom_n_ > 1);
     pend_tasks_ = tasks;
     pend_n_ = n;
@@ -618,6 +687,7 @@ void ExpertPool::finish_split_multi_native() {
     if (inputs_.load(std::memory_order_acquire) == 0) quantize_inputs();   // the tokens no worker has taken yet
     drain(-1, pend_epoch_);
     wait_done(pend_tasks_);
+    if (timed_) take_marks();
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();

@@ -30,7 +30,7 @@
 | `--gpu-stages` | CLI | 给每层的三个图计时，打印后退出。不与层拆分同用。 |
 | `--profile` | serve | 每个请求的 GPU 阶段时间。不用于 A/B 计时。 |
 | `--wait-stats` | serve | decode 循环中主机等待的时间。 |
-| `--decode-timing` | serve | 每个请求一行，说明 decode 时间花在哪。 |
+| `--decode-timing` | serve | 每个请求两行：decode 时间花在哪，以及 CPU 池的批次（每个线程的首次领取、gate/up 与 down 耗时、等待，以及最后一部分之后的空闲；层间工作的停止）。 |
 | `--draft-log FILE` | serve | 每个校验窗口一行（宽度、接受数、时间）。 |
 
 ## 转储与投机测试

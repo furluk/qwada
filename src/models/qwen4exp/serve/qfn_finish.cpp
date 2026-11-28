@@ -29,6 +29,20 @@ Flow QfnRequest::complete_begin() {
                      runtime_.drive.d.peer == nullptr ? "" : (", peer GPU " + fmt2((d1.peer - ds0.peer) / (w * L)) +
                                                      " (the pool waits " + fmt2((d1.peer_wait - ds0.peer_wait) / w) +
                                                      " ms/window for it)").c_str());
+        const basalt::kernels::cpu::ExpertPool::Timeline pt = runtime_.pool.take_timeline();
+        if (pt.batches > 0 && pt.threads > 0) {
+            const double b = (double) pt.batches, th = (double) pt.threads;
+            basalt::log::info("basalt decode timing", "CPU pool: %lld batches of %.1f experts, %.2f MB; %.1f us from "
+                                 "publish to last part (%.1f GB/s), setup %.1f us; per thread (%.1f a batch): first "
+                                 "claim at %.1f us (the last thread's at %.1f), gate/up %.1f us, down %.1f us, waiting "
+                                 "for the activations %.1f us and for an intermediate %.1f us, idle after its last part "
+                                 "%.1f us; %lld idle-work stops of %.1f us",
+                              (long long) pt.batches, (double) pt.experts / b, (double) pt.bytes / b / 1e6,
+                              pt.wall_us / b, pt.wall_us > 0 ? (double) pt.bytes / pt.wall_us / 1e3 : 0.0,
+                              pt.setup_us / b, th / b, pt.first_us / th, pt.latest_first_us / b, pt.gu_us / th,
+                              pt.down_us / th, pt.inputs_us / th, pt.ready_us / th, pt.tail_us / th,
+                              (long long) pt.stops, pt.stops > 0 ? pt.stop_us / (double) pt.stops : 0.0);
+        }
         const std::string evr = basalt::core::decode_events().report();
         if (!evr.empty()) basalt::log::raw("%s\n", evr.c_str());
         const std::string pr = runtime_.ver.profile_report();

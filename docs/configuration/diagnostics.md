@@ -30,7 +30,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with a layer split. |
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
 | `--wait-stats` | serve | Host wait times in the decode loop. |
-| `--decode-timing` | serve | One line per request on where decode time went. |
+| `--decode-timing` | serve | Two lines per request: where decode time went, and the CPU pool's batches (per thread its first claim, gate/up and down time, waits and idle time after its last part; the stops of the work between layers). |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
 
 ## Dumps and speculation tests

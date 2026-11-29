@@ -74,6 +74,12 @@ def make_handler(target: Service | Router):
         def log_message(self, fmt, *args):
             pass
 
+        def end_headers(self):
+            # HTTP/1.0 already means this connection ends, but say it: a pooling client that has put its next
+            # request on the socket before the close arrives reads a truncated reply instead of opening a new one.
+            self.send_header("Connection", "close")
+            super().end_headers()
+
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
             if not super().parse_request():

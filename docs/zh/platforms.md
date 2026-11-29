@@ -53,6 +53,7 @@ Windows 上：`py -3 -m venv .venv`，然后 `.venv\Scripts\pip install -r requi
   `expert-cache` 并调高 `vram-reserve-mib`。
 - CUDA 报告的空闲 VRAM 是 Windows 给每个程序的预算，低于卡上实际拥有的，因此自动专家缓存停在卡的容量之前。负的
   `vram-reserve-mib` 会超出这个预算（[运行](running.md)）。
+- 另一个程序在已满的卡上分配内存，会让 Windows 把引擎内存移到系统 RAM，直到引擎重启（[运行](running.md#gpu-上的其他程序)）。
 - Windows 上没有测量过质量，也没有面向它的官方基准数字。请把 Windows 问题报为打了 `windows` 标签的 issue。
 
 ## 在 Windows 上构建

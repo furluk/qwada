@@ -67,8 +67,8 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - `--vram-reserve-mib 0` leaves no extra VRAM free after the engine's own allocations. The auto expert cache still budgets allocations made after sizing. Nonzero values below 256 MiB on Windows and WSL2 (128 MiB on Linux) are refused; a shared GPU with less free VRAM can page memory and stall requests.
 - A negative `--vram-reserve-mib` (Windows, one GPU) sizes the expert cache that many MiB past the free VRAM the driver
   reports, which Windows keeps below what the card has. The start log then gives the card's own free VRAM
-  (`N MiB free on the card`) and warns below 320 MiB. Too far past it, Windows pages the cache and requests slow down or
-  stall.
+  (`N MiB free on the card`, a warning below 320 MiB) and the other programs that hold memory on it. What is left is small,
+  so another program's allocation moves engine memory to system RAM ([other programs on the GPU](#other-programs-on-the-gpu)).
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). When some experts stay in the file, the
@@ -81,6 +81,13 @@ Basalt refuses settings that would leave the machine without memory, and never s
   repeats it and the stats page turns its Experts block amber.
 - The disk tier keeps its floor a GiB above the reserve.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
+
+## Other programs on the GPU
+
+On Windows, a program that allocates on the engine's card when the card is full makes the driver move engine memory to system
+RAM. The memory stays there, and requests run slower until the engine restarts; the log says `the driver moved N MiB of engine
+memory to system RAM` and names the program that grew. The engine's budget leaves other programs some room on the card at a
+reserve of 0 or more; a negative reserve uses most of it.
 
 ## Vision: `--vision`
 

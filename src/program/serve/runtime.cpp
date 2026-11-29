@@ -47,7 +47,61 @@ int Runtime::execute() {
     if (const int code = announce()) return code;
     if (const int code = init_after_input()) return code;
     report_card_free();
+    watch_vram();
     return run_requests();
+}
+
+// The engine's own memory on the card, every few seconds from here on. A driver that pages device memory moves part of
+// it to system RAM when another program needs room on the card: the card's share drops and the system memory's grows
+// by as much, and every request after runs slower. A move that goes on over several looks is reported once it stops,
+// with the program that grew most meanwhile (named while it still runs).
+void Runtime::watch_vram() const {
+    namespace bp = basalt::platform;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    const uint64_t luid = basalt::core::device_luid(dev);
+    std::vector<bp::GpuProcess> first;
+    if (!bp::gpu_processes(luid, first, false)) return;   // the OS keeps no such counters
+    std::thread([luid, first] {
+        const int64_t self = bp::process_id();
+        std::vector<bp::GpuProcess> last = first, now, start;
+        auto held = [](const std::vector<bp::GpuProcess>& ps, int64_t pid) {
+            for (const bp::GpuProcess& p : ps)
+                if (p.pid == pid) return p;
+            return bp::GpuProcess{};
+        };
+        int64_t moved = 0, grew = 0;
+        std::string who;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            if (!bp::gpu_processes(luid, now, false)) continue;
+            const bp::GpuProcess a = held(last, self), b = held(now, self);
+            const int64_t drop = (int64_t) a.dedicated - (int64_t) b.dedicated;
+            const int64_t rise = (int64_t) b.shared - (int64_t) a.shared;
+            if (a.pid != 0 && b.pid != 0 && drop >= ((int64_t) kMovedMib << 20) && rise >= drop / 2) {
+                if (moved == 0) start = last;
+                moved += std::min(drop, rise);
+                for (const bp::GpuProcess& p : now) {
+                    const int64_t g = (int64_t) p.dedicated - (int64_t) held(start, p.pid).dedicated;
+                    if (p.pid == self || g <= grew) continue;
+                    grew = g;
+                    who = "pid " + std::to_string((long long) p.pid);
+                    std::vector<bp::GpuProcess> named;
+                    if (bp::gpu_processes(luid, named, true) && !held(named, p.pid).name.empty())
+                        who = held(named, p.pid).name;
+                }
+            } else if (moved > 0) {
+                const std::string by = who.empty() ? std::string()
+                                                   : ", " + who + " took " + std::to_string((long long) (grew >> 20)) +
+                                                         " MiB on the card";
+                basalt::log::warn("basalt serve", "the driver moved %lld MiB of engine memory to system RAM%s; requests "
+                                  "run slower until the engine restarts", (long long) (moved >> 20), by.c_str());
+                moved = grew = 0;
+                who.clear();
+            }
+            last.swap(now);
+        }
+    }).detach();
 }
 
 int Runtime::run_requests() {

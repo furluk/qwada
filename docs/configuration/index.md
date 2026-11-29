@@ -104,7 +104,7 @@ Command line `--name`; the Where column says which config block takes it.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `vram-reserve-mib` | engine | MiB: `0`, at least 256 (128 on Linux), or negative (Windows, one GPU) | 700 (lowered to 300 on a card with too few slots) | VRAM kept free on the main card beyond the engine's own allocations. `0` leaves no extra free VRAM; cache sizing still budgets allocations made after it. A negative value sizes the expert cache that many MiB past the free VRAM the driver reports ([running](../running.md)). A GPU shared with other programs may stall when filled. |
+| `vram-reserve-mib` | engine | MiB: `0`, at least 256 (128 on Linux), or negative (Windows, one GPU) | 700 (lowered to 300 on a card with too few slots) | VRAM kept free on the main card beyond the engine's own allocations. `0` leaves no extra free VRAM; cache sizing still budgets allocations made after it. A negative value sizes the expert cache that many MiB past the free VRAM the driver reports ([running](../running.md)). On a full card, another program's allocation moves engine memory to system RAM until a restart. |
 | `resident-experts` | engine | switch | on with a profile | Flash-Next only. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
 | `resident-budget-gib` | engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
 | `mmap-experts` | engine | switch | off | Flash-Next only. Use a file mapping instead of the RAM copy. |

@@ -41,6 +41,10 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 // The device's PCI bus id as the runtime spells it ("0000:01:00.0"); false when it cannot say.
 bool device_pci_bus_id(int ordinal, std::string& id);
 
+// The id the OS gives the device's adapter (the runtime's LUID, low part first), for the OS's per-process GPU counters;
+// 0 where the OS has none.
+uint64_t device_luid(int ordinal);
+
 // Fixed facts of the device for splitting work between cards: its PCIe link's byte rate in one direction (the generation
 // the card and the system reach, the width it runs at, the per-lane rate of that generation) and its SM count times its
 // highest SM clock. Read from the driver, never timed, so a placement prices the same on every start; 0 when unknown.

@@ -14,6 +14,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/gpu.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -73,6 +74,12 @@ inline constexpr int kVramFloorMib = 128;
 // The card's own free memory a negative reserve leaves once the windows are captured, below which it warns: the stall
 // floor and what the first requests still allocate.
 inline constexpr int kCardFreeMib = 320;
+// At a negative reserve's start, another program holding this much on the card is warned about: what it allocates
+// there next comes out of the card's free memory, and past it out of the engine's.
+inline constexpr int kOtherProgramMib = 64;
+// The engine's memory on the card dropping by this much between two looks, with at least half as much more of it in
+// system memory, is the driver having moved it there; it does not come back by itself.
+inline constexpr int kMovedMib = 64;
 inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
 // A reserve of 0 keeps no floor, and a negative one sizes the expert cache past the driver's free figure (a driver that
 // pages GPU memory reports one below the card's own): the card's free memory is then checked instead.
@@ -92,6 +99,7 @@ public:
     int init_protocol();
     int announce();
     void report_card_free() const;
+    void watch_vram() const;
     // ---- start and end
     virtual int init_before_input() = 0;
     virtual int init_after_input() = 0;

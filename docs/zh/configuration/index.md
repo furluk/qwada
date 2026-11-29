@@ -102,7 +102,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
-| `vram-reserve-mib` | engine | MiB：`0`、至少 256（Linux 上 128），或负数（Windows，单 GPU） | 700（卡上槽位太少时降到 300） | 主卡上除引擎自身分配外保留的空闲 VRAM。`0` 不额外保留空闲 VRAM；缓存定容仍计入随后发生的分配。负值让专家缓存的定容超出驱动报告的空闲 VRAM 那么多 MiB（[运行](../running.md)）。与其他程序共用的 GPU 被占满时可能卡住。 |
+| `vram-reserve-mib` | engine | MiB：`0`、至少 256（Linux 上 128），或负数（Windows，单 GPU） | 700（卡上槽位太少时降到 300） | 主卡上除引擎自身分配外保留的空闲 VRAM。`0` 不额外保留空闲 VRAM；缓存定容仍计入随后发生的分配。负值让专家缓存的定容超出驱动报告的空闲 VRAM 那么多 MiB（[运行](../running.md)）。卡已满时，其他程序的分配会让引擎内存被移到系统 RAM，直到重启。 |
 | `resident-experts` | engine | 开关 | 有 profile 时开启 | 仅 Flash-Next。把 GPU 不持有的专家放进页锁定 RAM。RAM 不够时退回文件映射。 |
 | `resident-budget-gib` | engine | GiB | auto | 最多 N GiB 的专家放进 RAM，最热的优先。 |
 | `mmap-experts` | engine | 开关 | 关闭 | 仅 Flash-Next。用文件映射代替 RAM 副本。 |

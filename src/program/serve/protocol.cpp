@@ -256,18 +256,43 @@ int Runtime::init_protocol() {
 }
 
 // Past the driver's free figure (a negative reserve), the card's own free memory once the windows are captured is what
-// stays between the engine and paging.
+// stays between the engine and paging, and the other programs on the card are what can take it.
 void Runtime::report_card_free() const {
     int dev = 0;
     uint64_t card_b = 0;
-    if (o.vram_reserve_mib >= 0 || cudaGetDevice(&dev) != cudaSuccess || !basalt::core::device_card_free(dev, card_b))
-        return;
-    const long long card_mib = (long long) (card_b >> 20);
-    if (card_mib >= kCardFreeMib)
-        basalt::log::info("basalt serve", "%lld MiB free on the card (--vram-reserve-mib %d)", card_mib, o.vram_reserve_mib);
+    if (o.vram_reserve_mib >= 0 || cudaGetDevice(&dev) != cudaSuccess) return;
+    if (basalt::core::device_card_free(dev, card_b)) {
+        const long long card_mib = (long long) (card_b >> 20);
+        if (card_mib >= kCardFreeMib)
+            basalt::log::info("basalt serve", "%lld MiB free on the card (--vram-reserve-mib %d)", card_mib, o.vram_reserve_mib);
+        else
+            basalt::log::warn("basalt", "only %lld MiB free on the card, requests may stall; raise --vram-reserve-mib (%d)",
+                              card_mib, o.vram_reserve_mib);
+    }
+    std::vector<basalt::platform::GpuProcess> procs;
+    if (!basalt::platform::gpu_processes(basalt::core::device_luid(dev), procs, true)) return;
+    const int64_t self = basalt::platform::process_id();
+    std::sort(procs.begin(), procs.end(), [](const auto& a, const auto& b) { return a.dedicated > b.dedicated; });
+    std::string list;
+    uint64_t total = 0, top = 0;
+    int listed = 0;
+    for (const basalt::platform::GpuProcess& p : procs) {
+        if (p.pid == self || (p.dedicated >> 20) == 0) continue;
+        total += p.dedicated;
+        top = std::max(top, p.dedicated);
+        if (++listed > 5) continue;
+        list += (list.empty() ? "" : ", ") + (p.name.empty() ? "pid " + std::to_string((long long) p.pid) : p.name) +
+                " " + std::to_string((unsigned long long) (p.dedicated >> 20)) + " MiB";
+    }
+    if (listed > 5) list += ", ...";
+    if (listed == 0)
+        basalt::log::info("basalt serve", "no other program holds memory on the card");
+    else if ((top >> 20) >= (uint64_t) kOtherProgramMib)
+        basalt::log::warn("basalt", "other programs hold %llu MiB on the card (%s); engine memory may move to system RAM",
+                          (unsigned long long) (total >> 20), list.c_str());
     else
-        basalt::log::warn("basalt", "only %lld MiB free on the card, requests may stall; raise --vram-reserve-mib (%d)",
-                          card_mib, o.vram_reserve_mib);
+        basalt::log::info("basalt serve", "other programs hold %llu MiB on the card (%s)", (unsigned long long) (total >> 20),
+                          list.c_str());
 }
 
 int Runtime::announce() {

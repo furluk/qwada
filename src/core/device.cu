@@ -63,6 +63,18 @@ bool device_pci_bus_id(int ordinal, std::string& id) {
     return true;
 }
 
+uint64_t device_luid(int ordinal) {
+    cudaDeviceProp p{};
+    if (ordinal < 0 || cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (p.luidDeviceNodeMask == 0) return 0;   // undefined where the OS has no adapter id
+    uint64_t v = 0;
+    std::memcpy(&v, p.luid, sizeof v);
+    return v;
+}
+
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
     std::string bus;

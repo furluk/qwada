@@ -1,6 +1,8 @@
 #include "gpu.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/gpu.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
@@ -34,12 +36,25 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     for (const std::string& s : choice.notes) basalt::log::info("basalt", "%s", s.c_str());
     if (!choice.warning.empty()) basalt::log::warn("basalt", "%s", choice.warning.c_str());
     bp::apply_gpus(visible, choice.cards);
+    // before CUDA starts: a card an ended run hid from CUDA programs (--exclusive-cuda) would be hidden from this one
+    for (const std::string& s : basalt::platform::cuda_recover()) basalt::log::info("basalt", "%s", s.c_str());
     int seen = 0;
     if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {
         basalt::log::error("basalt", "gpu %s: CUDA sees %d of the %zu GPUs chosen", o.gpu.empty() ? "0" : o.gpu.c_str(),
                            seen, choice.cards.size());
         return 2;
     }
+    // CUDA has started, so this process keeps its cards; programs that start CUDA from now on do not see them
+    if (o.exclusive_cuda)
+        for (int d = 0; d < (int) choice.cards.size(); ++d) {
+            std::string bus, note, err = "the card has no PCI bus id";
+            if (!basalt::core::device_pci_bus_id(d, bus) || !basalt::platform::cuda_claim(bus, note, err)) {
+                basalt::log::error("basalt", "--exclusive-cuda: %s", err.c_str());
+                return 2;
+            }
+            if (note.empty()) note = bus + " hidden from CUDA programs started from now on (--exclusive-cuda)";
+            basalt::log::info("basalt", "%s", note.c_str());
+        }
     bp::RoleInputs ri;
     for (int i : choice.cards) ri.cards.push_back((size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{});
     ri.max_expert_tiers = max_expert_tiers;   // the device-planned tail's peer windows

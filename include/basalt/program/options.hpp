@@ -74,6 +74,8 @@ struct CommonOptions {
     /// --gpu: the cards this run uses (gpu_select.hpp); empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
     std::string gpu;
     bool gpu_plan = false;
+    /// --exclusive-cuda: CUDA programs started while this run lasts do not see its cards (platform::cuda_claim).
+    bool exclusive_cuda = false;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the adapter's community-row name, for --gpu-plan

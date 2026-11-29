@@ -54,8 +54,8 @@ through the platform file calls.
   `vram-reserve-mib` for reproducible output.
 - The free VRAM CUDA reports is the budget Windows gives each program, below what the card has, so the auto expert cache stops short
   of the card. A negative `vram-reserve-mib` goes past the budget ([running](running.md)).
-- Another program that allocates on a full card makes Windows move engine memory to system RAM until the engine restarts
-  ([running](running.md#other-programs-on-the-gpu)).
+- Another program that allocates on a full card makes Windows move engine memory to system RAM until the engine restarts.
+  `exclusive-cuda` keeps CUDA programs started later off the engine's GPUs, except in WSL2 or containers ([running](running.md#other-programs-on-the-gpu---exclusive-cuda)).
 - Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
 
 ## Building on Windows

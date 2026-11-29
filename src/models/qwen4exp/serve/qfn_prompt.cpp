@@ -140,6 +140,7 @@ Flow QfnRequest::read_to(int64_t to) {
             // the destructors on it could hang until the watchdog: leave at once
             if (cudaPeekAtLastError() != cudaSuccess) {
                 std::fflush(stdout);
+                basalt::platform::cuda_release();   // no atexit on this exit
                 std::_Exit(1);
             }
             return Flow::error;

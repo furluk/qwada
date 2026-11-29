@@ -68,7 +68,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - A negative `--vram-reserve-mib` (Windows, one GPU) sizes the expert cache that many MiB past the free VRAM the driver
   reports, which Windows keeps below what the card has. The start log then gives the card's own free VRAM
   (`N MiB free on the card`, a warning below 320 MiB) and the other programs that hold memory on it. What is left is small,
-  so another program's allocation moves engine memory to system RAM ([other programs on the GPU](#other-programs-on-the-gpu)).
+  so another program's allocation moves engine memory to system RAM ([other programs on the GPU](#other-programs-on-the-gpu---exclusive-cuda)).
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). When some experts stay in the file, the
@@ -82,12 +82,19 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The disk tier keeps its floor a GiB above the reserve.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 
-## Other programs on the GPU
+## Other programs on the GPU: `--exclusive-cuda`
 
 On Windows, a program that allocates on the engine's card when the card is full makes the driver move engine memory to system
 RAM. The memory stays there, and requests run slower until the engine restarts; the log says `the driver moved N MiB of engine
 memory to system RAM` and names the program that grew. The engine's budget leaves other programs some room on the card at a
 reserve of 0 or more; a negative reserve uses most of it.
+
+`--exclusive-cuda` hides the engine's GPUs from CUDA programs that start while it runs, such as another inference server or PyTorch.
+Once the engine has started CUDA, it adds its cards to the NVIDIA driver's global "CUDA - GPUs" setting, and it takes them out when
+it ends. Those programs see no GPU and run on the CPU or fail. Programs already running keep their GPU. Graphics programs (games,
+browsers, the desktop) and CUDA programs in WSL2 or Docker containers do not read the setting. A vision sidecar on the same GPU must
+start before the engine. An engine that is killed leaves the setting in place; the next engine start removes it, as does NVIDIA
+Control Panel > Manage 3D settings > CUDA - GPUs. Windows only.
 
 ## Vision: `--vision`
 

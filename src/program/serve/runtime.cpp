@@ -111,6 +111,7 @@ int Runtime::run_requests() {
             if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
                 std::fflush(stdout);
+                basalt::platform::cuda_release();   // no atexit on this exit
                 std::_Exit(1);
             }
             return 1;

@@ -48,6 +48,8 @@ void usage() {
                  "                       set): exactly these, the first the main card; the engine gives the rest their\n"
                  "                       roles.  auto = every Ada card, the fastest as main.  Default: GPU 0 alone\n"
                  "  --gpu-plan           print the --gpu choice as one JSON line and exit (no model needed)\n"
+                 "  --exclusive-cuda     Windows: CUDA programs started while the engine runs do not see its GPUs, except\n"
+                 "                       in WSL2 or containers (the driver's CUDA - GPUs setting, put back at the end)\n"
                  "  --mtp-window N       the drafter attends to the last N cells (default 32768; 0 = every cell)\n"
                  "  --stop-eos           stop when the model emits an end-of-turn token\n"
                  "  --eos-ids LIST       the end-of-turn token ids for --stop-eos (default the pack's); implies it\n"

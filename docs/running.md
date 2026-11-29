@@ -67,7 +67,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - `--vram-reserve-mib 0` leaves no extra VRAM free after the engine's own allocations. The auto expert cache still budgets allocations made after sizing. Nonzero values below 256 MiB on Windows and WSL2 (128 MiB on Linux) are refused; a shared GPU with less free VRAM can page memory and stall requests.
 - A negative `--vram-reserve-mib` (Windows, one GPU) sizes the expert cache that many MiB past the free VRAM the driver
   reports, which Windows keeps below what the card has. The start log then gives the card's own free VRAM
-  (`N MiB free on the card`) and warns below 256 MiB. Too far past it, Windows pages the cache and requests slow down or
+  (`N MiB free on the card`) and warns below 320 MiB. Too far past it, Windows pages the cache and requests slow down or
   stall.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less

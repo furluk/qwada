@@ -263,7 +263,7 @@ void Runtime::report_card_free() const {
     if (o.vram_reserve_mib >= 0 || cudaGetDevice(&dev) != cudaSuccess || !basalt::core::device_card_free(dev, card_b))
         return;
     const long long card_mib = (long long) (card_b >> 20);
-    if (card_mib >= kVramStallMib)
+    if (card_mib >= kCardFreeMib)
         basalt::log::info("basalt serve", "%lld MiB free on the card (--vram-reserve-mib %d)", card_mib, o.vram_reserve_mib);
     else
         basalt::log::warn("basalt", "only %lld MiB free on the card, requests may stall; raise --vram-reserve-mib (%d)",

@@ -70,6 +70,9 @@ enum class Flow { proceed, next, quit, error };
 // a streaming state's residency map).
 inline constexpr int kVramStallMib = 256;
 inline constexpr int kVramFloorMib = 128;
+// The card's own free memory a negative reserve leaves once the windows are captured, below which it warns: the stall
+// floor and what the first requests still allocate.
+inline constexpr int kCardFreeMib = 320;
 inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
 // A reserve of 0 keeps no floor, and a negative one sizes the expert cache past the driver's free figure (a driver that
 // pages GPU memory reports one below the card's own): the card's free memory is then checked instead.

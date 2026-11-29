@@ -182,7 +182,7 @@ void usage() {
                  "                       (default 700; 0 = none; otherwise at least 256 on Windows, 128 on Linux).\n"
                  "                       Negative, on Windows with one GPU: the tier goes that many MiB past the\n"
                  "                       driver's free figure, into the card's own free memory (a warning when less\n"
-                 "                       than 256 MiB of it is left)\n"
+                 "                       than 320 MiB of it is left)\n"
                  "  --peer-exclusive     with --resident-experts: experts on the peer are held only there, not\n"
                  "                       also in RAM (less RAM).  The peer is filled from the file; swaps move\n"
                  "                       peer-held experts between the GPUs and RAM through host memory.  Auto when not set\n"

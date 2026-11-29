@@ -40,6 +40,12 @@ DynLib DynLib::open_nvml() {
     return lib;
 }
 
+DynLib DynLib::open_nvapi() {
+    DynLib lib;
+    lib.h_ = (void*) LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return lib;
+}
+
 void* DynLib::address(const char* name) const {
     return h_ == nullptr ? nullptr : (void*) GetProcAddress((HMODULE) h_, name);
 }
@@ -55,6 +61,8 @@ DynLib DynLib::open_nvml() {
     lib.h_ = dlopen("libnvidia-ml.so.1", RTLD_NOW);
     return lib;
 }
+
+DynLib DynLib::open_nvapi() { return DynLib(); }   // the driver ships no such library here
 
 void* DynLib::address(const char* name) const { return h_ == nullptr ? nullptr : dlsym(h_, name); }
 

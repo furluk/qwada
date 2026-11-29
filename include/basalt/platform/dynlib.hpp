@@ -21,6 +21,10 @@ public:
     /// cannot stand in for the driver's.
     static DynLib open_nvml();
 
+    /// The NVIDIA driver's interface library (NVAPI), where the driver has one: from the system directory only, for
+    /// the same reason. Empty on a platform without it.
+    static DynLib open_nvapi();
+
     explicit operator bool() const { return h_ != nullptr; }
 
     /// The function `name`, or null when the library has no such symbol.

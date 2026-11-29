@@ -112,7 +112,8 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         e = "expected: VRAM [reserve_mib]";
         return false;
     }
-    if (reserve != 0 && reserve < vram_floor_mib() && !for_sleep) {
+    // (a negative reserve comes only from the start, through `VRAM` alone)
+    if (reserve > 0 && reserve < vram_floor_mib() && !for_sleep) {
         e = "VRAM: use 0 or at least " + std::to_string(vram_floor_mib()) + " MiB";
         return false;
     }

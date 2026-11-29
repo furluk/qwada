@@ -71,7 +71,9 @@ enum class Flow { proceed, next, quit, error };
 inline constexpr int kVramStallMib = 256;
 inline constexpr int kVramFloorMib = 128;
 inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
-inline int vram_floor_mib(int reserve_mib) { return reserve_mib == 0 ? 0 : vram_floor_mib(); }
+// A reserve of 0 keeps no floor, and a negative one sizes the expert cache past the driver's free figure (a driver that
+// pages GPU memory reports one below the card's own): the card's free memory is then checked instead.
+inline int vram_floor_mib(int reserve_mib) { return reserve_mib <= 0 ? 0 : vram_floor_mib(); }
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {
@@ -86,6 +88,7 @@ public:
     int shutdown();
     int init_protocol();
     int announce();
+    void report_card_free() const;
     // ---- start and end
     virtual int init_before_input() = 0;
     virtual int init_after_input() = 0;

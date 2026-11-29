@@ -7,6 +7,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -150,7 +151,15 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
         basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
         return 2;
     }
-    if (o.vram_reserve_given && o.vram_reserve_mib < min_vram_reserve_mib) {
+    // a negative reserve sizes CUDA0's expert cache past the driver's free figure: only where an allocation past it
+    // succeeds (a driver that pages device memory), and with no second card
+    if (o.vram_reserve_given && o.vram_reserve_mib < 0 &&
+        (!basalt::platform::gpu_memory_pages() || multi_gpu || o.peer_device >= 1)) {
+        basalt::log::error("basalt", "--vram-reserve-mib %d: a negative reserve needs one GPU whose driver pages device "
+                           "memory", o.vram_reserve_mib);
+        return 2;
+    }
+    if (o.vram_reserve_given && o.vram_reserve_mib > 0 && o.vram_reserve_mib < min_vram_reserve_mib) {
         basalt::log::error("basalt", "--vram-reserve-mib %d: use 0 or at least %d", o.vram_reserve_mib,
                            min_vram_reserve_mib);
         return 2;

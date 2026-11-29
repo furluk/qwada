@@ -1,5 +1,6 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "state.hpp"
+#include "basalt/core/device.hpp"
 
 namespace basalt::program::serve {
 
@@ -252,6 +253,21 @@ int Runtime::init_protocol() {
         }
     }
     return 0;
+}
+
+// Past the driver's free figure (a negative reserve), the card's own free memory once the windows are captured is what
+// stays between the engine and paging.
+void Runtime::report_card_free() const {
+    int dev = 0;
+    uint64_t card_b = 0;
+    if (o.vram_reserve_mib >= 0 || cudaGetDevice(&dev) != cudaSuccess || !basalt::core::device_card_free(dev, card_b))
+        return;
+    const long long card_mib = (long long) (card_b >> 20);
+    if (card_mib >= kVramStallMib)
+        basalt::log::info("basalt serve", "%lld MiB free on the card (--vram-reserve-mib %d)", card_mib, o.vram_reserve_mib);
+    else
+        basalt::log::warn("basalt", "only %lld MiB free on the card, requests may stall; raise --vram-reserve-mib (%d)",
+                          card_mib, o.vram_reserve_mib);
 }
 
 int Runtime::announce() {

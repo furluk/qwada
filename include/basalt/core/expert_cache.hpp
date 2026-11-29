@@ -100,6 +100,9 @@ public:
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
     /// tail can be lent to the elastic KV pools one granule at a time (`shrink`/`grow`, same rules as above).
     void set_elastic_tail(int64_t tail_bytes) { tail_req_ = tail_bytes > 0 ? tail_bytes : 0; }
+    /// With `bytes` set before `open`/`open_sized`, the check against the free figure allows that much more: a driver
+    /// that pages device memory reports a free figure below the card's own, and the cache may be sized past it.
+    void allow_past_free(int64_t bytes) { past_free_ = bytes > 0 ? bytes : 0; }
     /// The bytes of the granule-sized tail (0 when there is none).
     int64_t elastic_bytes() const;
     bool segmented() const { return !segs_.empty(); }
@@ -197,6 +200,7 @@ private:
     std::vector<int64_t> seg_size_;   // each segment's size (the last one may be shorter)
     std::vector<int64_t> seg_off_;    // each segment's offset in the arena
     int64_t tail_req_ = 0;   // the elastic tail asked for (0: none)
+    int64_t past_free_ = 0;   // what `open` may allocate past the free figure (allow_past_free)
     int64_t head_end_ = 0;   // where the granule-sized tail segments start
     int64_t mapped_segs_ = 0;   // segments [0, mapped_segs_) are backed
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident

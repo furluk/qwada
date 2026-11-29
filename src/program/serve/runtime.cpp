@@ -46,6 +46,7 @@ int Runtime::execute() {
     if (const int code = init_protocol()) return code;
     if (const int code = announce()) return code;
     if (const int code = init_after_input()) return code;
+    report_card_free();
     return run_requests();
 }
 

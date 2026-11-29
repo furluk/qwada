@@ -51,6 +51,8 @@ Windows 上：`py -3 -m venv .venv`，然后 `.venv\Scripts\pip install -r requi
   `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` 下的 `TdrDelay`。
 - 同时驱动桌面的卡，其空闲 VRAM 会在不同次启动间浮动，贪心输出可能因运行而异。要可复现的输出，请固定
   `expert-cache` 并调高 `vram-reserve-mib`。
+- CUDA 报告的空闲 VRAM 是 Windows 给每个程序的预算，低于卡上实际拥有的，因此自动专家缓存停在卡的容量之前。负的
+  `vram-reserve-mib` 会超出这个预算（[运行](running.md)）。
 - Windows 上没有测量过质量，也没有面向它的官方基准数字。请把 Windows 问题报为打了 `windows` 标签的 issue。
 
 ## 在 Windows 上构建

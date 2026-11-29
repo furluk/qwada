@@ -6,6 +6,9 @@ namespace basalt::models::qwen4exp::generate {
 int cache_size(Context& context) {
     auto& o = *context.o;
     const int free_floor_mib = vram_floor_mib(o.vram_reserve_mib);
+    // a negative reserve: CUDA0's cache runs that far past the driver's free figure, and nothing is kept free
+    const int keep_mib = std::max(o.vram_reserve_mib, 0);
+    const int64_t past_b = (int64_t) (keep_mib - o.vram_reserve_mib) << 20;
     auto& peer_streamed_share = *context.peer_streamed_share;
     auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
@@ -98,7 +101,7 @@ int cache_size(Context& context) {
             if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
         }
-        const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
+        const int64_t reserve_b = std::max<int64_t>((int64_t) keep_mib << 20,
                                                     late_room + ((int64_t) free_floor_mib << 20));
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) {
@@ -133,11 +136,14 @@ int cache_size(Context& context) {
         }
         const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
-        int64_t slots = ((int64_t) free_b - reserve) / blob;
+        int64_t slots = ((int64_t) free_b + past_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         // a reserve raised to hold the late room says what was asked
-        const std::string raised = reserve_b > ((int64_t) o.vram_reserve_mib << 20)
+        const std::string raised = past_b > 0
+            ? ", " + std::to_string(past_b >> 20) + " MiB past the free figure (--vram-reserve-mib " +
+                  std::to_string(o.vram_reserve_mib) + ")"
+            : reserve_b > ((int64_t) keep_mib << 20)
             ? " (" + std::to_string(o.vram_reserve_mib) + " asked, raised to hold " + std::to_string(late_room >> 20) +
                   " MiB that loads into it and the " + std::to_string(free_floor_mib) + " MiB floor)"
             : std::string();
@@ -148,7 +154,7 @@ int cache_size(Context& context) {
         // The batch slots' sessions came out of the same VRAM: say when that leaves the cache short of the expert set
         // (experts then swap in and out per token) or of half of what it would hold without them.
         if (slot_kv_cuda0 > 0) {
-            int64_t without = ((int64_t) free_b + (int64_t) slot_kv_cuda0 - reserve) / blob;
+            int64_t without = ((int64_t) free_b + (int64_t) slot_kv_cuda0 + past_b - reserve) / blob;
             if (!profile.empty()) without = std::min<int64_t>(without, (int64_t) profile.size());
             const bool swaps = !profile.empty() && o.expert_cache < (int64_t) profile.size() && without >= (int64_t) profile.size();
             if (without > 0 && (swaps || o.expert_cache * 2 < without))
@@ -237,7 +243,8 @@ int cache_size(Context& context) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
         uint64_t used = 0;
-        size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const int64_t room = (int64_t) free_b + past_b - ((int64_t) keep_mib << 20);
+        const size_t free_room = room > 0 ? (size_t) room : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {
             const uint64_t b = (lay.blob_bytes(pr.first) + 255) / 256 * 256;
@@ -302,6 +309,7 @@ int cache_size(Context& context) {
         // it is short of the reserve the cache is reopened smaller.
         int failed = 0;
         int zero_reads = 0;
+        xcache.allow_past_free(past_b);
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
             {
@@ -327,7 +335,7 @@ int cache_size(Context& context) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            const int64_t want = (int64_t) o.vram_reserve_mib << 20;
+            const int64_t want = (int64_t) keep_mib << 20;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (the free figure read before the allocation can run high), later ones a quarter

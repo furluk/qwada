@@ -77,8 +77,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vram-reserve-mib") {
             const std::string v = next("--vram-reserve-mib");
             const auto result = std::from_chars(v.data(), v.data() + v.size(), o.vram_reserve_mib);
-            if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || o.vram_reserve_mib < 0) {
-                basalt::log::error("basalt", "--vram-reserve-mib needs a nonnegative integer");
+            if (result.ec != std::errc{} || result.ptr != v.data() + v.size()) {
+                basalt::log::error("basalt", "--vram-reserve-mib needs an integer");
                 return 2;
             }
             o.vram_reserve_given = true;

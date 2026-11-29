@@ -54,6 +54,10 @@ DeviceRates device_rates(int ordinal);
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);
 
+// The card's own free memory, as its driver keeps it (NVML) rather than the process's share: under a driver that pages
+// device memory the runtime's free figure is a budget below it.  False when the driver cannot say.
+bool device_card_free(int ordinal, uint64_t& free_bytes);
+
 // Whether the runtime still serves every card in `ordinals`: a free-memory query and a 1 MiB allocation on each. A
 // process that has page-locked more host memory than the driver backs can lose both on every card while the cards
 // have room; `why` is the first failure, as `device_memory` words it.

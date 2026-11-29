@@ -48,7 +48,7 @@ GPU 专家在每个层级上运行同样的 kernel，所以同一个专家在任
 会改变末位。做一致性检查时请固定 `--adapt-swaps 0 --peer-adapt-swaps 0`。
 `PROBE adapt` 恢复 GPU 驻留时，备用槽位必须与专家的 blob 大小匹配。
 
-`--vram-reserve-mib 0` 允许自动定容将更多专家留在 VRAM 中。专家位置变化可能改变舍入。
+`--vram-reserve-mib 0`，或 Windows 上的负值，允许自动定容将更多专家留在 VRAM 中。专家位置变化可能改变舍入。
 
 ### Prefill
 

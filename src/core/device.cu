@@ -92,6 +92,25 @@ DeviceRates device_rates(int ordinal) {
     return r;
 }
 
+bool device_card_free(int ordinal, uint64_t& free_bytes) {
+    std::string bus;
+    if (!device_pci_bus_id(ordinal, bus)) return false;
+    const platform::DynLib lib = platform::DynLib::open_nvml();
+    if (!lib) return false;
+    struct NvmlMemory { unsigned long long total, free, used; };   // nvmlMemory_t
+    const auto init = lib.sym<int (*)()>("nvmlInit_v2");
+    const auto shut = lib.sym<int (*)()>("nvmlShutdown");
+    const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
+    const auto mem = lib.sym<int (*)(void*, NvmlMemory*)>("nvmlDeviceGetMemoryInfo");
+    if (!init || !by_bus || !mem || init() != 0) return false;
+    void* h = nullptr;
+    NvmlMemory m{};
+    const bool ok = by_bus(bus.c_str(), &h) == 0 && mem(h, &m) == 0;
+    if (shut) shut();
+    if (ok) free_bytes = m.free;
+    return ok;
+}
+
 namespace {
 
 std::string device_fault(const char* call, cudaError_t e, int ordinal) {

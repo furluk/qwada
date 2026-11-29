@@ -52,6 +52,8 @@ through the platform file calls.
 - A display-attached GPU can hit the driver's timeout (TDR). Raise `TdrDelay` under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.
+- The free VRAM CUDA reports is the budget Windows gives each program, below what the card has, so the auto expert cache stops short
+  of the card. A negative `vram-reserve-mib` goes past the budget ([running](running.md)).
 - Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
 
 ## Building on Windows

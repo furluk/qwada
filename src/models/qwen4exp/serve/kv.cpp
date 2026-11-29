@@ -260,7 +260,9 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     const int64_t before = xcache.slots();
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
+    // the cells never go past the free figure (a negative reserve is the expert cache's): past it they take its slots
+    const int64_t keep_b = (int64_t) std::max(o.vram_reserve_mib, 0) << 20;
+    int64_t room = std::max<int64_t>(0, (int64_t) free_b - keep_b);
     if (!shrink && add > room) { e.clear(); return false; }
     // the KV of idle conversations whose time is up goes before the expert cache's slots, any idle one's before
     // a refusal
@@ -270,7 +272,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         if (got > 0) {
             parked += got;
             cudaMemGetInfo(&free_b, &total_b);
-            room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
+            room = std::max<int64_t>(0, (int64_t) free_b - keep_b);
         }
         return got >= 0;
     };

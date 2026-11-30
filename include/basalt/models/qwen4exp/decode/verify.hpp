@@ -25,6 +25,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/job_runner.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -264,7 +265,7 @@ public:
     bool landed_ok() const;
     /// The windows from the next on wait for `round`'s copies (queued on the window stream).
     bool landed_need(uint32_t round, std::string& err);
-    /// `f` runs on the calling thread of the next `run`, right after the window's graph is launched.
+    /// `f` runs on the window's driver thread (drv_) right after the next `run` launches the window's graph.
     void set_post_launch(std::function<void()> f) { post_launch_ = std::move(f); }
     /// runs it now if no window has since (a request ending)
     void flush_post_launch() { if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); } }
@@ -445,6 +446,13 @@ private:
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
     /// one, -1 = an error.
     int serve_poll(PoolMultiFn pool, void* user, std::string& err);
+    /// The window's driver calls after its launch, on drv_: `first`, a flush of the stream, then `post` (either may be
+    /// empty).
+    void drv_after_launch(std::function<void()> first, std::function<void()> post);
+    /// The last stream query's result, and the next query queued on drv_; cudaErrorNotReady while one is in flight.
+    cudaError_t drv_query();
+    /// Waits for drv_'s calls (once the window needs no ring served); false when one of them failed.
+    bool drv_join(std::string& err);
     struct WindowFlight {
         int T = 0;
         int64_t pos0 = 0;
@@ -745,6 +753,13 @@ private:
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    // The driver calls from a window's launch until its last ring is served run on their own thread: past the
+    // driver's free figure (a negative reserve) a driver call can wait for the running window, which waits for the
+    // host to serve its rings.  Declared last: it stops before the members its calls use.
+    JobRunner drv_;
+    std::atomic<int> drv_query_{(int) cudaErrorNotReady};
+    std::atomic<bool> drv_failed_{false};
+    std::string drv_err_;
 };
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.

@@ -165,7 +165,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
-    (void) cudaStreamQuery(cs_);
+    drv_after_launch(nullptr, nullptr);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
@@ -183,7 +183,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
+                const cudaError_t q = drv_query();
                 if (q != cudaErrorNotReady && *seq < want) {
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
@@ -223,6 +223,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         ms_pool += ms_since(b);
     }
     progress_at("verify batch: waiting for the GPU to finish the window", R);
+    drv_.join();   // the window needs no ring served now
     const cudaError_t se = cudaStreamSynchronize(cs_);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;

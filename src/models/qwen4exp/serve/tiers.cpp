@@ -497,10 +497,10 @@ bool QfnRuntime::xq_advance(bool wait) {
                 }
                 cudaEventRecord(adapt_ev, adapt_stream);
             };
-            // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
-            // waits for that thread to serve its rings: such a round's copies are queued here, before the window. Past
-            // the driver's free figure (a negative reserve) a copy into a slot the driver has to page in holds the
-            // thread the same way.
+            // a copy from pageable RAM holds the thread that queues it until the copy runs, and past the driver's free
+            // figure (a negative reserve) a copy into a slot the driver has to page in can wait for the running window,
+            // whose gate/up launches wait for the copies' landed words: such a round's copies are queued here, before
+            // the window
             if (o.vram_reserve_mib >= 0 &&
                 std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
                 ver.set_post_launch(std::move(copies));

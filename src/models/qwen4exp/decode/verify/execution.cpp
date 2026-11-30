@@ -151,17 +151,22 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
-    if (early_sample) {
-        SamplerParams sp = sampling_;
-        sp.counter = (uint64_t) pos0;
-        if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
-            return false;
-        sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
-                            probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
-    }
-    (void) cudaStreamQuery(cs_);
-    if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); }
+    std::function<void()> sample;
+    if (early_sample)
+        sample = [this, T, pos0, sampled, probe] {
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) pos0;
+            if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+            if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, drv_err_)) {
+                drv_failed_.store(true, std::memory_order_relaxed);
+                return;
+            }
+            sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
+                                probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        };
+    std::function<void()> post = std::move(post_launch_);
+    post_launch_ = nullptr;
+    drv_after_launch(std::move(sample), std::move(post));
     gm.mark(15);
     fl_.T = T;
     fl_.pos0 = pos0;
@@ -231,7 +236,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             const auto now = Clock::now();
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
+                const cudaError_t q = drv_query();
                 if (q != cudaErrorNotReady && *seq < want) {
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
@@ -348,6 +353,36 @@ void Verifier::ar_handoff() {
     *(volatile uint32_t*) (h_flag_ + 8) = 1;
 }
 
+void Verifier::drv_after_launch(std::function<void()> first, std::function<void()> post) {
+    drv_.join();
+    drv_failed_.store(false, std::memory_order_relaxed);
+    drv_query_.store((int) cudaErrorNotReady, std::memory_order_relaxed);
+    drv_.run([this, first = std::move(first), post = std::move(post)] {
+        const OnDevice on_device(device_);
+        if (first) first();
+        drv_query_.store((int) cudaStreamQuery(cs_), std::memory_order_relaxed);
+        if (post) post();
+    });
+}
+
+cudaError_t Verifier::drv_query() {
+    if (!drv_.finished()) return cudaErrorNotReady;
+    drv_.join();
+    const cudaError_t q = (cudaError_t) drv_query_.load(std::memory_order_relaxed);
+    drv_.run([this] {
+        const OnDevice on_device(device_);
+        drv_query_.store((int) cudaStreamQuery(cs_), std::memory_order_relaxed);
+    });
+    return q;
+}
+
+bool Verifier::drv_join(std::string& err) {
+    drv_.join();
+    if (!drv_failed_.load(std::memory_order_relaxed)) return true;
+    err = drv_err_;
+    return false;
+}
+
 bool Verifier::ar_plan_intact(std::string& err) {
     if (!ar_on() || ar_forced_ || h_plan_err_ == nullptr || *(volatile uint32_t*) h_plan_err_ == 0) return true;
     *(volatile uint32_t*) h_plan_err_ = 0;   // the table changed under the window
@@ -369,6 +404,8 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
     // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
+    std::string drv_err;
+    const bool drv_ok = drv_join(drv_err);   // the window needs no ring served now
     const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
@@ -378,6 +415,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (!drv_ok) { err = drv_err; return false; }
     if (!ar_plan_intact(err)) return false;
     constexpr int64_t wstat_every = 200;   // windows per report
     if (dm_ != nullptr && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {

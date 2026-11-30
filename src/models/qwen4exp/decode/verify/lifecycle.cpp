@@ -33,6 +33,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 Verifier::~Verifier() {
+    drv_.join();
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     for (auto& slot : g_live) {

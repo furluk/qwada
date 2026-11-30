@@ -411,6 +411,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+    # the generic off switch ("reasoning": {"enabled": false}) and the top-level one (vLLM, DashScope) beat any
+    # effort; true is the route's default
+    if reasoning.get("enabled") is False or req.get("enable_thinking") is False:
+        kwargs = {"enable_thinking": False}
     return _late_system_to_user(messages), tools, kwargs
 
 

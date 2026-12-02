@@ -427,7 +427,7 @@ def sampling_option(key: str):
 
     def parse(text: str):
         try:
-            value = float(text)
+            value = int(text) if key == "seed" else float(text)
         except ValueError:
             raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}") from None
         if not ok(value):

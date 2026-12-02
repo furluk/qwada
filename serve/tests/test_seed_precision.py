@@ -2,17 +2,17 @@
 import argparse
 import unittest
 
-from serve.config import sampling_option
+from serve.config import build_parser, sampling_option
 
 
 class SeedPrecision(unittest.TestCase):
     def test_the_endpoints_of_the_seed_range_survive_the_parse(self):
         for text in ("0", "7", "9223372036854775807", "-9223372036854775808", "18446744073709551615"):
             with self.subTest(text=text):
-                self.assertEqual(sampling_option("seed")(text), int(text))
+                self.assertEqual(build_parser().parse_args(["--seed", text]).seed, int(text))
 
     def test_seeds_outside_the_range_are_rejected(self):
-        for text in ("18446744073709551616", "-9223372036854775809"):
+        for text in ("18446744073709551616", "-9223372036854775809", "9" * 400):
             with self.subTest(text=text):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     sampling_option("seed")(text)

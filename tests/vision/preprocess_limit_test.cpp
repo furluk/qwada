@@ -1,4 +1,5 @@
-// tests/vision/preprocess_limit_test.cpp - the decode guard refuses a picture past the pixel budget before decoding.
+// tests/vision/preprocess_limit_test.cpp - the decode guard refuses a picture past the pixel budget before decoding,
+// and fit_size keeps every picture's canvas within the token budget.
 //
 // A PNG's IHDR alone says how many pixels the file claims, so the refusal happens without allocating a pixel buffer.
 // The IDAT below is a stored deflate block of the one row a 1x1 image has, which keeps the accepted case a real
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt::vision;
@@ -116,6 +118,22 @@ int main() {
     check(img.w == 1 && img.h == 1 && img.rgb.size() == 3 && img.rgb[0] == 255 && img.rgb[1] == 0,
           "the decoded pixels are the image's");
     check(err.empty(), "a decoded image has no error");
+
+    // fit_size keeps every shape within max_tokens merged tokens, and a picture already inside keeps its canvas.
+    const Geometry g;
+    const int u = g.patch * g.merge;
+    const std::pair<int, int> shapes[] = {{1048576, 1}, {1, 1048576}, {200000, 3}, {5, 300000}, {2048, 2048},
+                                          {1920, 1080}, {1080, 20000}};
+    for (const auto& [w, h] : shapes) {
+        const Size s = fit_size(w, h, g);
+        const int64_t tokens = (int64_t) (s.w / u) * (s.h / u);
+        std::printf("fit %7d x %-7d -> %7d x %-7d %lld tokens\n", w, h, s.w, s.h, (long long) tokens);
+        check(s.w >= u && s.h >= u && s.w % u == 0 && s.h % u == 0, "a canvas of whole merge cells");
+        check(tokens <= g.max_tokens, "a canvas within max_tokens");
+    }
+    check(fit_size(2048, 2048, g) == Size{2048, 2048}, "a picture at the budget keeps its canvas");
+    check(fit_size(1920, 1080, g) == Size{1920, 1088}, "a picture inside the budget keeps its rounded canvas");
+    check(fit_size(1048576, 1, g) == Size{131072, 32}, "a one-row picture gets the whole budget along its length");
 
     if (failures == 0) std::printf("preprocess limit: ok\n");
     return failures == 0 ? 0 : 1;

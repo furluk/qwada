@@ -60,6 +60,13 @@ Size fit_size(int w, int h, const Geometry& g) {
         hb = ceil_f((float) h * beta);
         wb = ceil_f((float) w * beta);
     }
+    // an axis held at one merge cell (a picture far wider than tall, or the reverse) can leave the canvas past the
+    // budget: the longer axis then takes only what the shorter one leaves
+    if ((int64_t) hb * wb > max_px) {
+        int& longer = hb >= wb ? hb : wb;
+        const int shorter = hb >= wb ? wb : hb;
+        longer = (int) std::max<int64_t>(f, max_px / shorter / f * f);
+    }
     return {wb, hb};
 }
 

@@ -222,12 +222,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     in.kind = !native ? BatchInputs::kQ8_1
             : basalt::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type) ? BatchInputs::kAny   // a native Q2_0 pack: the Q2_0 kernels' activations
             : BatchInputs::kNative;
-    in.n = (int) H;
+    in.n = (int) d.n_embd;
     in.n_tok = any_cpu ? (int) n_tok : 0;
     for (int64_t t = 0; t < in.n_tok; ++t) {
         bool cpu = false;   // a token whose experts all run on a GPU, or are dropped by the route tail skip, needs none
         for (int64_t j = t * k; j < (t + 1) * k; ++j) cpu |= kind[j] < 0 && ids[j] >= 0;
-        in.x[t] = cpu ? x_f + (size_t) t * H : nullptr;
+        in.x[t] = cpu ? x_f + (size_t) t * d.n_embd : nullptr;
         in.nact[t] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
         in.act[t] = &d.act_multi[(size_t) t];
     }
@@ -237,9 +237,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
             const int64_t e = ids[i];
-            float* row = out + (size_t) i * H;
+            float* row = out + (size_t) i * d.n_embd;
             if (e < 0 && ext) {             // dropped by the route tail skip: no work, no contribution
-                std::memset(row, 0, (size_t) H * sizeof(float));
+                std::memset(row, 0, (size_t) d.n_embd * sizeof(float));
                 continue;
             }
             if (e < 0 || e >= d.n_expert) {
@@ -258,7 +258,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 // ext: the GPU reads only the CPU rows
                 if (!(ext || (kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
-                    std::memset(row, 0, (size_t) H * sizeof(float));
+                    std::memset(row, 0, (size_t) d.n_embd * sizeof(float));
                 continue;
             }
             ++d.cache_refused;

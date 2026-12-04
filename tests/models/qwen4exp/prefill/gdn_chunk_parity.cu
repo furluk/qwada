@@ -1,7 +1,8 @@
 // tests/models/qwen4exp/prefill/gdn_chunk_parity.cu - the prompt path's chunked DeltaNet recurrence (gdn_recurrence,
 // src/models/qwen4exp/prefill/gdn_chunked.cu) against the token-serial FP32 kernel it replaced and a double-precision CPU reference.
 //
-// Synthetic inputs of the model's shape (16 key heads, 48 value heads, head size 128, q/k not yet normalized), a
+// Synthetic inputs of the model's shape (16 key heads, 48 value heads - GDN_TEST_HV, 32 in the build for
+// Qwen4-35B-A3B - head size 128, q/k not yet normalized), a
 // non-zero state as after an earlier chunk.  Checked: the output before the norm and the state after the chunk, for
 // every value head against the old kernel and for three heads against the CPU reference; and the split check (the
 // same tokens in two calls, the second starting off the 16-token grid, against one call).
@@ -11,6 +12,7 @@
 //   gdn_chunk_parity [seed]          the checks
 //   gdn_chunk_parity --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -25,7 +27,11 @@
 
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+#ifndef GDN_TEST_HV
+#define GDN_TEST_HV 48
+#endif
+constexpr int S = 128, HK = 16, HV = GDN_TEST_HV, C = 2 * HK * S + HV * S;
+static_assert(HV == basalt::models::qwen4exp::kFlash.gdn_v || HV == basalt::models::qwen4exp::kA3b.gdn_v, "a built shape's value heads");
 constexpr float EPS = 1e-6f;
 
 void ck(cudaError_t e, const char* what) {
@@ -343,7 +349,7 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
     // CPU reference for three heads (one per value-head group)
     const auto h = down(in.h, (size_t) T * C), gate = down(in.gate, (size_t) T * HV), beta = down(in.beta, (size_t) T * HV),
                st0 = down(in.state0, st_n);
-    const std::vector<int> heads = mode ? std::vector<int>{0, 1, 17, 47} : std::vector<int>{0, 17, 47};
+    const std::vector<int> heads = mode ? std::vector<int>{0, 1, 17, HV - 1} : std::vector<int>{0, 17, HV - 1};
     for (int head : heads) {
         std::vector<double> ro, rs;
         cpu_head(h, gate, beta, st0, head, T, ro, rs);
@@ -413,8 +419,8 @@ void bench(int64_t T) {
             if (i >= warm) tm[v].push_back(ms);
         }
     const float r0 = median(tm[0]), r1 = median(tm[1]);
-    // the chunked form's tensor-core work per layer: 48 heads x T x (K S, Q S, K^T Delta: 3 x 2 x 128 x 128)
-    const double tf = 48.0 * (double) T * 3 * 2 * 128 * 128 * 1e-12;
+    // the chunked form's tensor-core work per layer: HV heads x T x (K S, Q S, K^T Delta: 3 x 2 x 128 x 128)
+    const double tf = (double) HV * (double) T * 3 * 2 * 128 * 128 * 1e-12;
     std::printf("  T = %6lld one layer: old (l2 + recurrence + norm) %7.2f ms, new (prepare + chunks + norm) %7.2f ms  "
                 "%.2fx; x36 layers: %.0f -> %.0f ms (%.1f TFLOP/s on the state products)\n",
                 (long long) T, r0, r1, r0 / r1, 36 * r0, 36 * r1, tf / (r1 * 1e-3));
@@ -433,7 +439,10 @@ int main(int argc, char** argv) {
     }
     cudaDeviceProp p{};
     ck(cudaGetDeviceProperties(&p, 0), "props");
-    std::printf("gdn_chunk_parity on %s (sm_%d%d), seed %llu\n", p.name, p.major, p.minor, (unsigned long long) seed);
+    namespace Q = basalt::models::qwen4exp;
+    Q::active_shape_index_ref() = HV == Q::kA3b.gdn_v ? Q::kA3bShape : Q::kFlashShape;
+    std::printf("gdn_chunk_parity on %s (sm_%d%d), %d value heads, seed %llu\n", p.name, p.major, p.minor, HV,
+                (unsigned long long) seed);
     int fails = 0;
     if (do_bench) {
         for (int64_t T : {4096, 16384, 32768}) bench(T);

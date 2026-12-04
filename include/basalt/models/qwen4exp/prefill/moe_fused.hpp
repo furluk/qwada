@@ -29,9 +29,9 @@ constexpr int kMaxBatch = 128;
 bool built();
 /// built(), and the current device has int8 tensor cores (mma.sync with s8 operands at m16n8k32).
 bool available();
-/// available(): the Q2_0 fused experts.
+/// available() and Flash-Next's widths: the Q2_0 fused experts.
 bool enabled();
-/// available(): the native i-quant fused kernels.
+/// available() and Flash-Next's widths: the native i-quant fused kernels.
 bool requested();
 
 /// Bytes of `rows` activation rows of `cols` values (a multiple of 64) in the kernels' int8 form: per 64 values 64

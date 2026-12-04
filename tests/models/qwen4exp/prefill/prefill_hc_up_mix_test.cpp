@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,7 +30,8 @@ namespace K = basalt::kernels;
 
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+constexpr int HC = 4;
+int N = 2560, D = N * HC, LR = 320;   // the active shape's
 
 uint16_t bf16(float x) {
     uint32_t u;
@@ -101,11 +103,7 @@ uint64_t hash_out(const Out& o, int64_t T) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+int run_shape(bool bench) {
     const int64_t TM = 27798;   // one chunk of a long prompt
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -259,6 +257,21 @@ int main(int argc, char** argv) {
         std::printf("bench T=%lld: two steps %.1f us (%.1f TFLOP/s, %.0f GB/s); gr_up_mix %.1f us (%.1f TFLOP/s, %.0f GB/s), "
                     "x%.2f\n",
                     (long long) T, t2, fl / t2 / 1e6, by2 / t2 / 1e3, tf, fl / tf / 1e6, byf / tf / 1e3, t2 / tf);
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+    namespace Q = basalt::models::qwen4exp;
+    for (int i = 0; i < Q::kShapeCount; ++i) {
+        Q::active_shape_index_ref() = i;
+        N = Q::active_shape().embd; D = N * HC; LR = Q::active_shape().lr;
+        std::printf("-- hidden %d, rank %d\n", N, LR);
+        if (run_shape(bench)) return 1;
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "PASSED\n", g_fail);
     return g_fail ? 1 : 0;

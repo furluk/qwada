@@ -18,6 +18,7 @@
 // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -393,9 +394,9 @@ const DevInfo& dev_info() {
 
 bool built() { return true; }
 bool available() { return dev_info().cc >= 80; }
-// The fused prompt kernels run wherever they are available.
-bool enabled() { return available(); }
-bool requested() { return available(); }
+// The fused prompt kernels run wherever they are available, for Flash-Next's widths (another shape's experts take MMQ).
+bool enabled() { return available() && models::qwen4exp::shape_is_flash(); }
+bool requested() { return available() && models::qwen4exp::shape_is_flash(); }
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
 size_t group_bytes(int64_t n, int n_expert) {   // + 64: moe_fused_iq.cu's v2 item counters, past the tiles

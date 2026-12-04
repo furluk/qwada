@@ -19,12 +19,15 @@
 #include <string>
 #include <vector>
 
+#include "basalt/models/qwen4exp/shape.hpp"
+
 namespace P = basalt::prefill;
 namespace K = basalt::kernels;
 
 namespace {
 
-constexpr int H = 24, HD = 256;
+constexpr int HD = 256;
+int H = 24;   // the active shape's query heads
 int g_fail = 0;
 void expect(bool ok, const std::string& what) {
     if (!ok) { std::printf("FAIL: %s\n", what.c_str()); ++g_fail; }
@@ -38,12 +41,7 @@ bool ck(cudaError_t e, const char* what) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool bench = true;
-    for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--no-bench") == 0) bench = false;
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+int run_shape(bool bench) {
     constexpr int64_t TM = 16384;
     std::mt19937 rng(20261127);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -123,6 +121,22 @@ int main(int argc, char** argv) {
     cudaFree(d_a);
     cudaFree(d_b);
     cudaStreamDestroy(st);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    bool bench = true;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--no-bench") == 0) bench = false;
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+    namespace Q = basalt::models::qwen4exp;
+    for (int i = 0; i < Q::kShapeCount; ++i) {
+        Q::active_shape_index_ref() = i;
+        H = Q::active_shape().heads;
+        std::printf("-- %d query heads\n", H);
+        if (run_shape(bench)) return 1;
+    }
     std::printf("prefill_qsa_q_test: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;
 }

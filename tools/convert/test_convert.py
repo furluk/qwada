@@ -362,15 +362,13 @@ class ConvertTest(unittest.TestCase):
 
 
 class DrafterTest(unittest.TestCase):
-    """The draft layer's sections at tiny dimensions."""
+    """The draft layer's sections at tiny dimensions (unequal widths, as every model's are)."""
 
-    H, FF, NE = 64, 64, 2
+    H, FF, NE = 128, 64, 2
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.src = Path(self.tmp.name)
-        self._dims = (S.MTP_H, S.MTP_FF, S.MTP_NE)
-        S.MTP_H, S.MTP_FF, S.MTP_NE = self.H, self.FF, self.NE
         rng = np.random.default_rng(1)
         manifest, self.vals = [], {}
 
@@ -389,7 +387,6 @@ class DrafterTest(unittest.TestCase):
         (self.src / "mtp-manifest.json").write_text(json.dumps(manifest))
 
     def tearDown(self):
-        S.MTP_H, S.MTP_FF, S.MTP_NE = self._dims
         self.tmp.cleanup()
 
     def test_dense(self):
@@ -421,14 +418,24 @@ class DrafterTest(unittest.TestCase):
         self.assertTrue(all(len(b) == size for b in blobs))
         # layout: the gate/up code plane first (rows interleaved: gate r, up r), then the down codes, then the scales
         gu = self.vals["mtp.layers.0.mlp.experts.gate_up_proj"][1]
-        q_gate0 = S.q2_0(gu[0]).reshape(1, 18)
-        q_up0 = S.q2_0(gu[self.FF]).reshape(1, 18)
+        nb = self.H // 64                                     # Q2_0 blocks per gate/up row
+        q_gate0 = S.q2_0(gu[0]).reshape(nb, 18)
+        q_up0 = S.q2_0(gu[self.FF]).reshape(nb, 18)
         codes = np.frombuffer(blobs[1], dtype=np.uint8)
-        self.assertEqual(codes[0:16].tobytes(), q_gate0[0, 2:].tobytes())
-        self.assertEqual(codes[16:32].tobytes(), q_up0[0, 2:].tobytes())
-        scales_at = 2 * self.FF * 16 + self.H * (self.FF // 64) * 16
-        self.assertEqual(blobs[1][scales_at:scales_at + 2], q_gate0[0, :2].tobytes())
-        self.assertEqual(blobs[1][scales_at + 2:scales_at + 4], q_up0[0, :2].tobytes())
+        self.assertEqual(codes[0:16 * nb].tobytes(), q_gate0[:, 2:].tobytes())
+        self.assertEqual(codes[16 * nb:32 * nb].tobytes(), q_up0[:, 2:].tobytes())
+        scales_at = 2 * self.FF * nb * 16 + self.H * (self.FF // 64) * 16
+        self.assertEqual(blobs[1][scales_at:scales_at + 2 * nb], q_gate0[:, :2].tobytes())
+        self.assertEqual(blobs[1][scales_at + 2 * nb:scales_at + 4 * nb], q_up0[:, :2].tobytes())
+
+    def test_expert_shapes_that_disagree_are_refused(self):
+        man = json.loads((self.src / "mtp-manifest.json").read_text())
+        for t in man:
+            if t["name"].endswith("down_proj"):
+                t["shape"] = [self.NE, self.FF, self.H]           # down with its widths swapped
+        (self.src / "mtp-manifest.json").write_text(json.dumps(man))
+        with self.assertRaises(S.ConvertError):
+            S.Mtp(self.src)
 
     def test_q2_0_is_a_valid_quantization(self):
         x = np.random.default_rng(2).standard_normal(256).astype(np.float32)

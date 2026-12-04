@@ -64,13 +64,29 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (Verifier* v = this; v != nullptr; v = v->next_)
         if (v->lb_ > 0 && v->h_flag_ != nullptr) *(volatile uint32_t*) (v->h_flag_ + 12) = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    // a failed step lets go of the GPU waits of every stage it launched, so no graph spins on a doorbell
+    auto release_from = [](Verifier* first, Verifier* stop) {
+        for (Verifier* s = first; s != stop; s = s->next_) {
+            s->release_gpu_waits(5000);
+            (void) s->peer_released();
+        }
+    };
     for (Verifier* v = this; v != nullptr; v = v->next_)
-        if (!v->run_begin(T, tokens, pos0, err)) return false;
+        if (!v->run_begin(T, tokens, pos0, err)) {
+            release_from(this, v);
+            return false;
+        }
     void* u = user;
     for (Verifier* v = this; v != nullptr; v = v->next_) {
-        if (!v->run_serve(pool, u, err)) return false;
+        if (!v->run_serve(pool, u, err)) {
+            release_from(v, nullptr);
+            return false;
+        }
         if (v->next_ == nullptr && served) served();
-        if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) return false;
+        if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) {
+            release_from(v->next_, nullptr);
+            return false;
+        }
         u = v->next_user_;
     }
     return true;
@@ -134,11 +150,18 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     set_head_keep(head_keep());
-    if (!hs_launch(T, err)) return false;
+    if (!hs_launch(T, err)) {
+        if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        return false;
+    }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) {
+        if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        err = std::string("verify: launch: ") + cudaGetErrorString(le);
+        return false;
+    }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // a sampled or penalized request's head sampling queued behind the window now, not after a sync
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
@@ -180,7 +203,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (ar_on()) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
             ms_host += ms_since(tp);
         }
         ar_handoff();
@@ -189,7 +216,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const bool ple_early = ple_side_ && do_ple;
     if (ple_early) {
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+            release_gpu_waits(5000);
+            (void) peer_released();
+            return false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         *(volatile uint32_t*) (h_flag_ + 8) = 1;
@@ -238,8 +269,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 fl_.last_flush = now;
                 const cudaError_t q = drv_query();
                 if (q != cudaErrorNotReady && *seq < want) {
+                    const bool drained = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
+                          released_note(drained) + peer_released();
                     return -1;
                 }
             }
@@ -290,7 +323,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple && !ple_early) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return -1;
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return -1;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             _mm_sfence();
             ms_host += ms_since(tp);

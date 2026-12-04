@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "models/qwen4exp/meta.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -11,7 +12,7 @@ int model(Context& context) {
     auto& rope_cfg = *context.rope_cfg;
     auto& err = *context.err;
 
-    basalt::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
+    basalt::core::ModelGeometry g;   // the model file's metadata sets it below
     int64_t K = 10;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
@@ -24,12 +25,15 @@ int model(Context& context) {
         std::string gguf_rope_type;
         double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
         {
-            // the model file is the authority on its own MoE shape (a pruned variant has fewer experts);
-            // everything else in the geometry is unchanged
+            // the model file is the authority on its own geometry (a pruned variant has fewer experts)
             try {
                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
+                const std::string refused = geometry_from_meta(model_gguf, g);
+                if (!refused.empty()) {
+                    basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
+                    return 1;
+                }
+                K = g.n_expert_used;
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.rope.freq_base")) gguf_rope_base = v->num();
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.rope.scaling.type")) gguf_rope_type = v->s;
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.rope.scaling.factor")) gguf_rope_factor = v->num();
@@ -117,9 +121,8 @@ int model(Context& context) {
                                  "--serve also takes 0) and --prefill CHUNK", o.model.c_str());
             return 2;
         }
-        const basalt::core::ModelGeometry g0;
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g0.n_embd, 248320, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

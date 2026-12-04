@@ -43,6 +43,9 @@ struct ModelGeometry {
     int64_t head_dim = 256;
     int64_t idx_q_heads = 4;
     int64_t idx_key_dim = 128;
+    int64_t idx_top_k = 2048;      ///< the indexer's budget in cells (a whole number of blocks)
+    int64_t idx_block = 4;         ///< cells pooled into one indexer key
+    int64_t n_rot = 64;            ///< rotated dims of an attention head (and of the indexer head)
 
     // gated residual, on every layer
     int64_t hc = 4;
@@ -51,6 +54,12 @@ struct ModelGeometry {
     // MoE, on every layer
     int64_t n_expert = 512;
     int64_t n_ff = 640;
+    int64_t n_expert_used = 10;    ///< experts the router picks per token (`expert_used_count`)
+
+    // per-layer embeddings (PLE): the layer it feeds, the table's row width and the id that ends a document
+    int64_t ple_layer = 1;
+    int64_t ple_dim = 160;
+    int64_t ple_eos = 248044;
 
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.

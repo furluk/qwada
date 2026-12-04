@@ -88,6 +88,13 @@ int run() {
     }
     // the experts the copy holds, and what they read now
     std::vector<std::pair<int64_t, int64_t>> probe = {{0, held}, {0, experts - 1}, {1, held + 7}, {1, experts - 1}};
+    // a driver that maps registered memory at another device address: the copy keeps its registration through a
+    // sleep there (unpin_complement refuses), so there is no repin to test
+    if (src.device_alias(probe[0].first, probe[0].second) != src.blob(probe[0].first, probe[0].second)) {
+        require(!src.unpin_complement(err), "an unpin where the device alias is not the host address is refused");
+        std::puts("the device alias is not the host address on this driver: the copy stays registered, skipped");
+        return 77;
+    }
     std::vector<std::vector<uint8_t>> bytes;
     for (const auto& [l, e] : probe) {
         require(src.has_resident(l, e) && registered(src.blob(l, e)), "a resident expert is registered after the load");

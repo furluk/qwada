@@ -1,7 +1,9 @@
 """Tests for convert.py and model_sections.py on a tiny synthetic model, drafter and side files.
 
     python3 -m unittest discover -s tools/convert -p 'test_convert.py'"""
+import contextlib
 import hashlib
+import io
 import json
 import struct
 import subprocess
@@ -112,6 +114,17 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(m.read("vision/mmproj"), self.mmproj)
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
+
+    def test_dry_run_plans_the_written_layout(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            convert.convert(self.args(dry_run=True))
+        self.assertFalse((self.t / "out.basalt").exists())
+        plan = {f[0]: (int(f[1]), int(f[2])) for f in map(str.split, out.getvalue().splitlines())
+                if len(f) == 3 and f[1].isdigit() and f[2].isdigit()}
+        convert.convert(self.args())
+        m = self.model()
+        self.assertIn("hc8", plan)
+        self.assertEqual(plan, {n: m.section(n) for n in m.names()})
 
     def test_experts_and_layout(self):
         convert.convert(self.args())

@@ -155,6 +155,7 @@ class DryWriter:
     def __init__(self):
         self.pos = 64 << 10
         self.entries: list[tuple[str, int, int, bytes]] = []
+        self.kept: dict[str, bytes] = {}   # sections given as bytes (the indexes the hc8 plan reads back)
 
     def _start(self, name):
         if any(e[0] == name for e in self.entries):
@@ -169,6 +170,7 @@ class DryWriter:
         return size
 
     def add_bytes(self, name, data):
+        self.kept[name] = bytes(data)
         self.add_size(name, len(data))
 
     def add_file(self, name, src, offset=0, size=None):
@@ -218,19 +220,26 @@ class Job:
         self._report(name, n, time.time() - t)
 
     def hc8(self):
-        """The `hc8` section, from the `dense` and `mtp/dense` sections already written."""
+        """The `hc8` section, from the `dense` and `mtp/dense` sections already written (a dry run: its size, from the
+        indexes, with the matrices read as zeros)."""
         t = time.time()
-        self.w.f.flush()
         at = {e[0]: (e[1], e[2]) for e in self.w.entries}
-        with open(self.w.path, "rb") as f:
-            def read(name, off, size):
-                f.seek(at[name][0] + off)
-                return f.read(size)
+
+        def build(read):
             whole = lambda n: read(n, 0, at[n][1]) if n in at else None
             try:
-                data = H.section(read, whole("dense.index"), whole("mtp/dense.index"))
+                return H.section(read, whole("dense.index"), whole("mtp/dense.index"))
             except H.Hc8Error as e:
                 raise S.ConvertError(f"hc8: {e}")
+        if self.dry:
+            data = build(lambda name, off, size: self.w.kept[name][off:off + size] if name in self.w.kept else bytes(size))
+        else:
+            self.w.f.flush()
+            with open(self.w.path, "rb") as f:
+                def read(name, off, size):
+                    f.seek(at[name][0] + off)
+                    return f.read(size)
+                data = build(read)
         self.w.add_bytes("hc8", data)
         self._report("hc8", len(data), time.time() - t)
 

@@ -40,6 +40,10 @@ class Arch:
         """Layers the source counts that are a drafter's, not the model's: left out of the pack."""
         return []
 
+    def draft_vocab(self, kv: dict) -> bytes | None:
+        """The drafter's shipped draft vocabulary (int32 ids) for this model, when there is one."""
+        return None
+
     def license(self, kv: dict) -> dict:
         raise NotImplementedError
 

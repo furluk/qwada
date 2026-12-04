@@ -328,7 +328,8 @@ def convert(a) -> None:
         experts = S.Experts(model)
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
-        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
+        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else \
+            arch.draft_vocab(kv) if mtp is not None else None
         if base is not None:
             if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv.get("tokenizer.ggml.tokens"):
                 die(f"{a.sections_from}s vocabulary differs from the GGUFs; its drafter and vision sections would not fit")

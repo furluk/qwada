@@ -40,15 +40,18 @@ and is refused as cut short otherwise; the shards of a split model are still che
 
 The GGUF holds the hyper-connection matrices and the GDN alpha and beta rows quantized; the engine reads them in BF16.
 `mtp_fetch.py --part form` range-reads the checkpoint's BF16 originals (about 0.8 GB, at a pinned commit), and
-`--form-source` takes each one only where the GGUF's values agree with it within their quantization:
+`--form-source` takes each one only where the GGUF's values agree with it within their quantization. The drafter comes
+from the same checkpoint (`--part mtp`, about 1.7 GB), not from the GGUF's draft layer; `--mtp-source` packs it with
+the model's draft vocabulary ([qwen4-mtp.txt](../data/draft-vocab/qwen4-mtp.txt)):
 
 ```sh
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out qwen4-form
+python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out qwen4-mtp
 python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --no-vision \
-    --form-source qwen4-form --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
+    --form-source qwen4-form --mtp-source qwen4-mtp --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
 ```
 
-The pack carries the Apache License 2.0 and has no drafter.
+The pack carries the Apache License 2.0.
 
 ## Flash-Next NVFP4 pack
 

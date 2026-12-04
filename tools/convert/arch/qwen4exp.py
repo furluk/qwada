@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import struct
 from pathlib import Path
 
 from . import Arch, register
@@ -11,6 +12,7 @@ LICENSE_TEXT = (Path(__file__).resolve().parent.parent / "qwen-community-license
 # Qwen's LICENSE file of Qwen/Qwen4-35B-A3B
 APACHE_TEXT = (Path(__file__).resolve().parent.parent / "qwen4-apache-2.0.txt").read_text(encoding="utf-8")
 QWEN4_35B_WIDTH = 2048   # embedding_length of Qwen4-35B-A3B, the Apache-2.0 model of this architecture
+QWEN4_DRAFT_VOCAB = Path(__file__).resolve().parents[3] / "data" / "draft-vocab" / "qwen4-mtp.txt"
 
 # float form the engine reads each dense tensor in; other forms are converted and recorded in meta.conversions:
 #   F32 -> BF16 when exactly BF16 (low 16 bits zero)              exact, by default
@@ -84,6 +86,24 @@ class Qwen4Exp(Arch):
         checkpoint's mtp.* tensors (--mtp-source)."""
         n, k = int(kv.get("qwen4exp.block_count", 0)), int(kv.get("qwen4exp.nextn_predict_layers", 0))
         return list(range(n - k, n))
+
+    def draft_vocab(self, kv):
+        """Qwen4-35B-A3B's draft vocabulary (data/draft-vocab/qwen4-mtp.txt) when the source's vocabulary is the one it
+        was made for."""
+        if kv.get("qwen4exp.embedding_length") != QWEN4_35B_WIDTH:
+            return None
+        text = QWEN4_DRAFT_VOCAB.read_text(encoding="utf-8")
+        m = re.search(r"n_vocab=(\d+)", text)
+        n_vocab = len(kv.get("tokenizer.ggml.tokens") or [])
+        if not m or int(m.group(1)) != n_vocab:
+            print(f"no draft vocabulary: {QWEN4_DRAFT_VOCAB.name} is for {m.group(1) if m else '?'} tokens, the model "
+                  f"has {n_vocab}", flush=True)
+            return None
+        ids = [int(x) for line in text.splitlines() if not line.startswith("#") for x in line.split()]
+        if not ids or min(ids) < 0 or max(ids) >= n_vocab:
+            from model_sections import ConvertError
+            raise ConvertError(f"{QWEN4_DRAFT_VOCAB}: an id lies outside the vocabulary")
+        return struct.pack(f"<{len(ids)}i", *ids)
 
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy): the source's

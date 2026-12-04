@@ -75,6 +75,15 @@ class DraftLicenseName(unittest.TestCase):
         self.assertEqual(ARCH.draft_layers({"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1}), [40])
         self.assertEqual(ARCH.draft_layers({"qwen4exp.block_count": 48}), [])
 
+    def test_the_draft_vocabulary_is_the_models(self):
+        kv = {"qwen4exp.embedding_length": 2048, "tokenizer.ggml.tokens": [""] * 248320}
+        ids = np.frombuffer(ARCH.draft_vocab(kv), dtype="<i4")
+        descent = int(np.argmax(ids[1:] < ids[:-1])) + 1         # the base tier ends at the first descent
+        self.assertTrue((np.diff(ids[:descent]) > 0).all() and (np.diff(ids[descent:]) > 0).all())
+        self.assertTrue(ids.min() >= 0 and ids.max() < 248320)
+        self.assertIsNone(ARCH.draft_vocab({**kv, "qwen4exp.embedding_length": 2560}))   # Flash-Next's
+        self.assertIsNone(ARCH.draft_vocab({**kv, "tokenizer.ggml.tokens": [""] * 1000}))
+
     def test_license(self):
         lic = ARCH.license({"general.license": "apache-2.0", "general.quantized_by": "Someone"})
         self.assertEqual(lic, {"name": "Apache License 2.0", "text": qwen4exp.APACHE_TEXT, "quantized_by": "Someone"})

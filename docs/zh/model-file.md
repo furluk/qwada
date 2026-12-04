@@ -28,15 +28,16 @@ llama.cpp 转换器生成的 GGUF 可能含有合并的权重（`attn_qkv_gate`�
 
 ## Qwen4-35B-A3B pack
 
-GGUF 以量化形式存放超连接矩阵与 GDN 的 alpha、beta 行；引擎以 BF16 读取它们。`mtp_fetch.py --part form` 以范围读取的方式取回 checkpoint 的 BF16 原始值（约 0.8 GB，固定在一个 commit），`--form-source` 只在 GGUF 的值与原始值在其量化误差内一致时才采用该原始值：
+GGUF 以量化形式存放超连接矩阵与 GDN 的 alpha、beta 行；引擎以 BF16 读取它们。`mtp_fetch.py --part form` 以范围读取的方式取回 checkpoint 的 BF16 原始值（约 0.8 GB，固定在一个 commit），`--form-source` 只在 GGUF 的值与原始值在其量化误差内一致时才采用该原始值。drafter 来自同一 checkpoint（`--part mtp`，约 1.7 GB），而非 GGUF 的 draft 层；`--mtp-source` 把它连同模型的 draft 词表（[qwen4-mtp.txt](../../data/draft-vocab/qwen4-mtp.txt)）一起打包：
 
 ```sh
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out qwen4-form
+python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out qwen4-mtp
 python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --no-vision \
-    --form-source qwen4-form --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
+    --form-source qwen4-form --mtp-source qwen4-mtp --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
 ```
 
-该 pack 带有 Apache License 2.0，且没有 drafter。
+该 pack 带有 Apache License 2.0。
 
 ## Flash-Next NVFP4 pack
 

@@ -23,6 +23,9 @@ Inputs
   --mtp-dense-sha256 SHA256 expected SHA-256 of dense bytes for a dense-only --sections-from graft
   --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
 
+A GGUF from llama.cpp's converter may hold a merged weight (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject): each is
+split back into its two tensors. Draft (nextn) layers it counts in block_count are left out.
+
 From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --checkpoint DIR   NVIDIA Model Optimizer's NVFP4 safetensors (config.json, the model-NNNNN-of-NNNNN shards, the FP8
                      n-gram table file, tokenizer files, generation_config.json, README.md). The routed experts keep
@@ -299,6 +302,14 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset())
+        source_kv = {k: v for g in model.files for k, v in g.metadata.items()}
+        arch.split_source(model, source_kv)
+        draft = set(arch.draft_layers(source_kv))
+        if draft:
+            gone = [n for n in model.where if (m := re.match(r"blk\.(\d+)\.", n)) and int(m.group(1)) in draft]
+            for n in gone:
+                del model.where[n]
+            print(f"left out: draft layer {', '.join(map(str, sorted(draft)))} ({len(gone)} tensors)", flush=True)
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
@@ -858,14 +869,16 @@ def main():
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
     arch = A.for_architecture(source_architecture(Path(a.gguf[0])))
+    from gguf_reader import GGUFFile
+    first_kv = GGUFFile(Path(a.gguf[0])).metadata
     if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
+        a.name = a.name or arch.default_name(a.gguf[0], first_kv, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
-        warn_unofficial()
+        if "flash" in str(first_kv.get("general.name", "flash")).lower():   # the official packs are Flash-Next's
+            warn_unofficial()
     else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
+        a.name = a.name or arch.default_name(a.gguf[0], first_kv)
     convert(a)
 
 

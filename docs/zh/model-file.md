@@ -16,6 +16,8 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 
 `--help` 说明每个输入。`--compat-bf16` 用于转换以其他类型存储 BF16 投影的 GGUF。这样构建、又没有官方调校 drafter 的 pack 会比官方文件慢。
 
+llama.cpp 转换器生成的 GGUF 可能含有合并的权重（`attn_qkv_gate`、`ssm_beta_alpha`、`hc_*_down_inject`）：每个都会被拆回它的两个 tensor。它计入 `block_count` 的 draft（nextn）层会被略去。
+
 从分片下载中截出的单个文件会保留那次下载的 `split.count` 与 `split.tensors.count`，它们描述的是来源模型而非这个文件。当它声明的每个 tensor 都落在文件之内时，它按完整模型打开；否则以被截断为由拒绝；分片模型的各个分片仍会按这些键校验。
 
 ## Packs

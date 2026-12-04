@@ -53,7 +53,7 @@
 | 标志 | 所属程序 | 取值、默认值 | 作用 |
 | --- | --- | --- | --- |
 | `--ple-gguf` | engine | 路径，默认为模型文件 | 从这个 GGUF 而不是模型文件读取该表。 |
-| `--ple-io` | engine | `direct`、`ram`；默认 `direct` | `direct`：不带缓冲读取，表不进入 RAM 或文件缓存。`ram`：把文件连同整张表映射进 RAM。 |
+| `--ple-io` | engine | `direct`、`ram`；默认 `direct` | `direct`：不带缓冲读取，表不进入 RAM 或文件缓存。`ram`：启动时以不带缓冲的并行读取把整张表读入 RAM，然后锁定。 |
 | `--ple-row-cache` | engine | 行数，1048576 | 已取行的有界缓存，每行占一行自己的字节数；`0` 关闭。 |
 | `--ple-inflight` | engine | 整数，256 | 未完成的读取数。 |
 | `--ple-delay-us` | engine | 微秒，0 | 故障注入：每次行读取不会早于这个时间完成。 |

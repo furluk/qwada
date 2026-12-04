@@ -355,7 +355,8 @@ template <class T> void put(std::vector<uint8_t>& b, T v) {
 
 // PleTable::warm_rows on a synthetic one-tensor GGUF (Q8_0 rows): rows read ahead come back byte-identical to the
 // mapped table's, are served from the row cache (a read held back by injected delay is not waited for), and in
-// Mmap mode the call does nothing.
+// Mmap mode the call does nothing. The table read into RAM (`--ple-io ram`) holds the mapped table's rows; its
+// unaligned start and partial last block take the read's staging path.
 int warm_rows_check(const std::string& dir) {
     constexpr uint32_t N = 20000;
     const std::string path = dir + "/ple_warm_rows_selftest.gguf";
@@ -383,21 +384,27 @@ int warm_rows_check(const std::string& dir) {
         std::ofstream(path, std::ios::binary).write((const char*) b.data(), (std::streamsize) b.size());
     }
     std::string err;
-    k::PleTable mm, direct;
+    k::PleTable mm, direct, ram;
     k::PleIoOptions mo, dopt;
     mo.mode = k::PleIo::Mmap;
     dopt.cache_rows = 1u << 16;
+    k::PleIoOptions ro = mo;
+    ro.lock = true;
     CHECK(mm.open(path, err, mo), "mmap open: %s", err.c_str());
     CHECK(direct.open(path, err, dopt), "direct open: %s", err.c_str());
+    CHECK(ram.open(path, err, ro), "ram open: %s", err.c_str());
     constexpr size_t T = 64;
     std::vector<uint32_t> warmed(T * k::PLE_N_HEADS), cold(T * k::PLE_N_HEADS);
     for (auto& r : warmed) r = rng() % (N / 2);
     for (auto& r : cold) r = N / 2 + rng() % (N / 2);
-    std::vector<float> want(T * k::NG_N_EMBD), got(T * k::NG_N_EMBD);
+    std::vector<float> want(T * k::NG_N_EMBD), got(T * k::NG_N_EMBD), in_ram(T * k::NG_N_EMBD);
     CHECK(direct.cache_rows() == dopt.cache_rows && mm.cache_rows() == 0, "cache_rows: %llu / %llu",
           (unsigned long long) direct.cache_rows(), (unsigned long long) mm.cache_rows());
     CHECK(mm.warm_rows(warmed.data(), T, err), "mmap warm_rows: %s", err.c_str());   // no-op
     CHECK(mm.gather_rows(warmed.data(), T, want.data(), err), "mmap gather: %s", err.c_str());
+    CHECK(ram.gather_rows(warmed.data(), T, in_ram.data(), err), "ram gather: %s", err.c_str());
+    CHECK(!std::memcmp(want.data(), in_ram.data(), want.size() * sizeof(float)),
+          "rows in RAM differ from the mapped table's");
     CHECK(direct.warm_rows(warmed.data(), T, err), "warm_rows: %s", err.c_str());
     direct.set_injected_delay_us(100000);
     double t0 = now_us();
@@ -410,8 +417,17 @@ int warm_rows_check(const std::string& dir) {
     CHECK(now_us() - t0 >= 100000, "unwarmed rows were not read (%.0f us)", now_us() - t0);
     CHECK(mm.gather_rows(cold.data(), T, want.data(), err), "mmap gather: %s", err.c_str());
     CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)), "cold rows differ from the mapped table's");
+    CHECK(ram.gather_rows(cold.data(), T, in_ram.data(), err), "ram gather: %s", err.c_str());
+    CHECK(!std::memcmp(want.data(), in_ram.data(), want.size() * sizeof(float)),
+          "rows in RAM differ from the mapped table's");
+    uint32_t last[k::PLE_N_HEADS];   // the row in the table's partial last block
+    for (uint32_t& r : last) r = N - 1;
+    CHECK(mm.gather_rows(last, 1, want.data(), err) && ram.gather_rows(last, 1, in_ram.data(), err), "last row: %s",
+          err.c_str());
+    CHECK(!std::memcmp(want.data(), in_ram.data(), k::NG_N_EMBD * sizeof(float)), "the last row in RAM differs");
     mm.close();
     direct.close();
+    ram.close();
     std::filesystem::remove(path);
     std::printf("PleTable::warm_rows: %s\n", g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;

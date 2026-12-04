@@ -25,7 +25,7 @@ void usage() {
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --ple-gguf FILE     read the n-gram table from this GGUF instead of the model file\n"
                  "  --ple-io direct|ram  n-gram table reads. direct (default): 4 KiB SSD\n"
-                 "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start\n"
+                 "                       reads, the table stays out of the engine's memory; ram: the whole table read into locked RAM at start\n"
                  "  --ple-row-cache N    bounded cache of fetched rows, one row's bytes (default 1048576; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"

@@ -3,14 +3,17 @@
 // See include/basalt/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -130,6 +133,9 @@ struct PleTable::Impl {
     basalt::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
+    // `--ple-io ram`: the table read into this block; `data` points into it.
+    uint8_t* ram = nullptr;
+    uint64_t ram_bytes = 0;
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     static constexpr size_t kMaxPrefetch = 16;
@@ -151,6 +157,63 @@ struct PleTable::Impl {
         }
     }
 };
+
+namespace {
+
+// The table's file range read into page-aligned RAM by parallel reads around the OS file cache, then locked.
+// `data` is the table's first byte; false with `why` when the read fails (nothing is left allocated).
+bool read_table(const std::string& path, uint64_t pos, uint64_t need, uint8_t*& ram, uint64_t& ram_bytes,
+                const uint8_t*& data, bool& locked, std::string& why) {
+    constexpr uint64_t kPage = 4096;
+    constexpr uint64_t kRun = 256ull << 20;
+    const uint64_t a0 = pos / kPage * kPage;
+    const uint64_t span = pos + need - a0;
+    uint8_t* mem = basalt::core::alloc_ram(span);
+    if (mem == nullptr) {
+        why = "no memory for the table";
+        return false;
+    }
+    const int fd = basalt::platform::open_fd_utf8(path);
+    if (fd < 0) {
+        basalt::platform::free_aligned(mem);
+        why = "cannot open " + path;
+        return false;
+    }
+    basalt::core::LoadProgress prog("ngram", span);
+    basalt::core::RamLoad load;
+    load.fd = fd;
+    load.threads = 6;
+    load.progress = &prog;
+    // block-aligned runs straight into RAM; the table's last partial block goes through the staging
+    const auto add_run = [&](uint64_t off, uint64_t bytes) {
+        basalt::core::RamRun r;
+        r.dst = mem + off;
+        r.file_pos = a0 + off;
+        r.bytes = bytes;
+        r.progress = bytes;
+        load.groups.push_back({r});
+    };
+    const uint64_t body = span / kPage * kPage;
+    for (uint64_t off = 0; off < body; off += kRun) add_run(off, std::min(kRun, body - off));
+    if (body < span) add_run(body, span - body);
+    basalt::core::RamLoadStats st;
+    const bool ok = basalt::core::read_ram_runs(load, st, why);
+    basalt::platform::close_fd(fd);
+    if (!ok) {
+        basalt::platform::free_aligned(mem);
+        return false;
+    }
+    const basalt::platform::LockResult lr = basalt::platform::lock_resident(mem, span);
+    locked = lr.ok && lr.locked_bytes >= span;
+    if (!locked) basalt::log::warn("basalt", "PLE table lock incomplete (%s): its pages stay pageable", lr.note.c_str());
+    prog.finish();
+    ram = mem;
+    ram_bytes = span;
+    data = mem + (pos - a0);
+    return true;
+}
+
+}  // namespace
 
 PleTable::PleTable() : impl_(new Impl) {}
 PleTable::~PleTable() { close(); delete impl_; }
@@ -237,6 +300,17 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
+        std::string why;
+        if (read_table(gguf_path, impl_->file->data_start() + t->offset, need, impl_->ram, impl_->ram_bytes,
+                       impl_->data, impl_->locked, why)) {
+            delete impl_->file;   // the rows are read from RAM; the mapping is not kept
+            impl_->file = nullptr;
+            impl_->mode = io.mode;
+            return true;
+        }
+        basalt::log::warn("basalt", "PLE table read failed (%s): mapping and locking it instead", why.c_str());
+    }
+    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
@@ -299,7 +373,13 @@ void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
     impl_->pending = false;
-    impl_->locked = false;   // the unmap below releases the lock
+    if (impl_->ram != nullptr) {
+        if (impl_->locked) basalt::platform::unlock_resident(impl_->ram, impl_->ram_bytes);
+        basalt::platform::free_aligned(impl_->ram);
+        impl_->ram = nullptr;
+        impl_->ram_bytes = 0;
+    }
+    impl_->locked = false;   // the unmap below releases a mapped table's lock
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;

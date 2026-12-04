@@ -6,7 +6,10 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 MtpDrafter::~MtpDrafter() {
+    const OnDevice on_device(device_);   // the streams and buffers are on the drafter's card
     if (cs_) cudaStreamSynchronize(cs_);
+    if (cs2_) cudaStreamSynchronize(cs2_);
+    if (cs3_) cudaStreamSynchronize(cs3_);
     if (ev_done_) cudaEventDestroy(ev_done_);
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);

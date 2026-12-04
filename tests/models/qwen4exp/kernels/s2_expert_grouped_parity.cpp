@@ -3,6 +3,7 @@
 //
 //     build/s2_expert_grouped_parity            the checks below; exit 1 on any difference
 //     build/s2_expert_grouped_parity --bench    previous vs new kernel timings on engine-like shapes
+//     build/s2_expert_grouped_parity --shape a3b   the same at Qwen4-35B-A3B's widths (the kernels' 2048 / 512 copy)
 //
 // Random Q2_0 expert blobs (random codes, fp16 scales in a realistic range) and random Q8_0 activations.  Every entry
 // point of `s2_expert_grouped.hpp` that gained a new kernel runs twice from identical inputs and sentinel-filled
@@ -24,6 +25,8 @@
 // kernels agreeing on garbage would otherwise pass.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -43,14 +46,19 @@ namespace k = basalt::kernels;
 
 namespace {
 // The blob geometry, `cpu/expert.hpp`'s (restated as in the kernel).
-constexpr int H = 2560, FF = 640, NCH_GU = H / 32, NCH_D = FF / 32;
-constexpr size_t ROW_GU = H / 4, ROW_D = FF / 4, SC_GU = H / 64, SC_D = FF / 64;
-constexpr size_t O_D_CODES = 2ull * FF * ROW_GU;
-constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
-constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
-constexpr size_t BLOB = O_D_SCALES + (size_t) H * SC_D * 2;
-static_assert(BLOB == 1382400, "the Q2_0 expert blob is 1,382,400 bytes");
-constexpr size_t XROW = (size_t) NCH_GU * 34;   // one token's activation row of block_q8_0
+// the expert widths: Flash-Next's, or --shape a3b's (set_widths)
+int H = 2560, FF = 640, NCH_GU, NCH_D;
+size_t ROW_GU, ROW_D, SC_GU, SC_D, O_D_CODES, O_GU_SCALES, O_D_SCALES, BLOB, XROW;
+
+void set_widths(int h, int ff) {
+    H = h, FF = ff, NCH_GU = H / 32, NCH_D = FF / 32;
+    ROW_GU = H / 4, ROW_D = FF / 4, SC_GU = H / 64, SC_D = FF / 64;
+    O_D_CODES = 2ull * FF * ROW_GU;
+    O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
+    O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
+    BLOB = O_D_SCALES + (size_t) H * SC_D * 2;
+    XROW = (size_t) NCH_GU * 34;   // one token's activation row of block_q8_0
+}
 
 int g_fail = 0;
 
@@ -451,8 +459,11 @@ void check_all() {
 
     // ---- 7. slots BLOB + 4 bytes apart, and 8. an arena at an address that is 4 mod 8: per-hit fallback
     {
-        constexpr size_t STRIDE = BLOB + 4;
-        static_assert(STRIDE % 8 != 0, "the stride must defeat the uint2 code loads");
+        const size_t STRIDE = BLOB + 4;
+        if (STRIDE % 8 == 0) {   // the stride must defeat the uint2 code loads
+            std::printf("  slot stride %zu is a multiple of 8: the fallback is not exercised\n", STRIDE);
+            ++g_fail;
+        }
         const int nb = 8;
         uint8_t* d_arena = dalloc<uint8_t>((size_t) nb * STRIDE + 8);
         const int n_hits = 4;
@@ -632,15 +643,25 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    namespace q4 = basalt::models::qwen4exp;
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
-        else if (std::strcmp(argv[i], "--selftest") != 0) {
-            std::fprintf(stderr, "usage: s2_expert_grouped_parity [--selftest] [--bench]\n");
+        else if (std::strcmp(argv[i], "--shape") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "a3b") == 0) {
+            q4::active_shape_index_ref() = q4::kA3bShape;
+            ++i;
+        } else if (std::strcmp(argv[i], "--selftest") != 0) {
+            std::fprintf(stderr, "usage: s2_expert_grouped_parity [--selftest] [--bench] [--shape a3b]\n");
             return 2;
         }
     }
-    std::printf("s2_expert_grouped_parity: new expert kernels vs the previous ones, bitwise\n");
+    set_widths(q4::active_shape().embd, q4::active_shape().ff);
+    if (BLOB != basalt::kernels::cpu::q2_blob_bytes(H, FF)) {
+        std::fprintf(stderr, "the test's blob layout (%zu bytes) is not the engine's (%llu)\n", BLOB,
+                     (unsigned long long) basalt::kernels::cpu::q2_blob_bytes(H, FF));
+        return 1;
+    }
+    std::printf("s2_expert_grouped_parity: new expert kernels vs the previous ones, bitwise, at %d / %d\n", H, FF);
     check_all();
     if (do_bench) bench();
     std::printf("s2_expert_grouped_parity: %d failures\n%s\n", g_fail, g_fail ? "FAIL" : "PASS");

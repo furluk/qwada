@@ -988,6 +988,7 @@ add_executable(s2_expert_grouped_parity tests/models/qwen4exp/kernels/s2_expert_
 target_include_directories(s2_expert_grouped_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(s2_expert_grouped_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
+basalt_gpu_test(NAME s2_expert_grouped_parity_a3b COMMAND s2_expert_grouped_parity --selftest --shape a3b)
 
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test tests/platform/memory_test.cpp)

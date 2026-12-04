@@ -85,7 +85,9 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 A different limit can change the generated text.
 
 An image is resized (bicubic) straight to its canvas, without padding, at the sizes of the reference processor's
-`smart_resize`; `vision_resize_test` checks the sizes against transformers and the pixels against Pillow.
+`smart_resize`, at least 65,536 pixels (64 image tokens) as the processor's `shortest_edge` sets; `vision_resize_test` checks
+the sizes against transformers and the pixels against Pillow. Pixels are normalised as (v - 127.5) / 127.5, the processor's fused
+rescale and normalise.
 
 ## Measured costs
 

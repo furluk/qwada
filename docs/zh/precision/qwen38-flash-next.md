@@ -82,7 +82,7 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 
 `--vision-max-tokens` 会改变图像缩放和送入 prefill 的图像 token。设置不同的上限可能改变生成文本。
 
-图像以参考处理器 `smart_resize` 的尺寸直接（双三次）缩放到画布，不加填充；`vision_resize_test` 将尺寸与 transformers、像素与 Pillow 对照检查。
+图像以参考处理器 `smart_resize` 的尺寸直接（双三次）缩放到画布，不加填充，且按处理器的 `shortest_edge` 至少为 65,536 像素（64 个图像 token）；`vision_resize_test` 将尺寸与 transformers、像素与 Pillow 对照检查。像素按 (v - 127.5) / 127.5 归一化，即处理器合并后的缩放与归一化。
 
 ## 实测成本
 

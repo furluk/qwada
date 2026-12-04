@@ -110,12 +110,16 @@ bool QfnRuntime::kv_drain(std::string& e) {
 
 // maps the cache's tail again as far as the free VRAM above the reserve allows, and refills the slots it gets
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
-// layer's most-routed expert that no GPU holds and RAM does
-bool QfnRuntime::cache_regrow(std::string& e) {
+// layer's most-routed expert that no GPU holds and RAM does.  `released`: the VRAM the caller just gave back.  A
+// negative reserve runs the cache that far past the driver's free figure, which reads zero from the budget on however
+// far past it the process is: at zero the cache takes back only `released`.
+bool QfnRuntime::cache_regrow(int64_t released, std::string& e) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20);
+    int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20);
+    if (o.vram_reserve_mib < 0 && free_b < std::max<uint64_t>(basalt::core::vmm::granularity(), 1))
+        room = std::min(room, released);
     if (room <= 0) return true;
     std::string gerr;
     (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
@@ -257,7 +261,8 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
     if (shrink && !kv_drain(e)) return false;
-    const int64_t before = xcache.slots();
+    const int64_t before = xcache.slots(), cache_had = xcache.mapped_bytes();
+    const uint64_t kv_had = basalt::core::session_kv_mapped_bytes(s);
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     // the cells never go past the free figure (a negative reserve is the expert cache's): past it they take its slots
@@ -345,7 +350,9 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
     }
     if (!basalt::core::session_kv_map(s, cells, e)) { e = "elastic KV: " + e; return false; }
-    if (parked > 0 && !cache_regrow(e)) return false;   // the rest of what they held is the cache's again
+    // the rest of what they held is the cache's again: what they gave back and the cache gave up, less these cells
+    const int64_t kv_took = (int64_t) basalt::core::session_kv_mapped_bytes(s) - (int64_t) kv_had;
+    if (parked > 0 && !cache_regrow(parked + (cache_had - xcache.mapped_bytes()) - kv_took, e)) return false;
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
                          "slots, %lld experts displaced (%lld with a RAM copy, %lld routed of the rest), in %.1f ms",
@@ -363,8 +370,10 @@ bool QfnRuntime::kv_release(basalt::core::SessionState& s, int64_t cells, std::s
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = basalt::core::session_kv_cells(s);
+    const uint64_t mapped = basalt::core::session_kv_mapped_bytes(s);
     if (!basalt::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
-    if (!cache_regrow(e)) return false;
+    // the arenas give back whole extents, so a cut inside one frees nothing
+    if (!cache_regrow((int64_t) (mapped - basalt::core::session_kv_mapped_bytes(s)), e)) return false;
     // the slots are the experts' again: the homes above the loan go (see release_loan_homes), the loan keeps its own
     release_loan_homes("elastic KV");
     ++kv_moves;

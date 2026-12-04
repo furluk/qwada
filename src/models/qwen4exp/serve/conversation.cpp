@@ -406,7 +406,8 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
         return false;
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots();
-    if (park_idle(nullptr, 1, false, e) <= 0 || !cache_regrow(e)) return false;
+    const int64_t got = park_idle(nullptr, 1, false, e);
+    if (got <= 0 || !cache_regrow(got, e)) return false;
     basalt::log::info("basalt serve", "idle: the expert cache %lld -> %lld slots", (long long) before,
                       (long long) xcache.slots());
     return true;

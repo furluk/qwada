@@ -22,11 +22,15 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
     const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
+    uint64_t layers = nl->u64();
+    // llama.cpp counts the draft layers in block_count; the key counts the model's
+    const basalt::core::Json* nx = kv->get(arch->s + ".nextn_predict_layers");
+    if (nx != nullptr && nx->type == T::Int && !nx->neg && nx->u64() < layers) layers -= nx->u64();
+    return arch->s + "-" + std::to_string(layers) + "x" + std::to_string(ne->u64());
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
-    if (key != "qwen4exp-48x512") return {};
+    if (key != "qwen4exp-48x512" && key != "qwen4exp-40x256") return {};
     return {key + ".prof"};
 }
 

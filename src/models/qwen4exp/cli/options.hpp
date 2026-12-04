@@ -11,8 +11,8 @@ namespace basalt::kernels { struct RopeScaling; struct SamplerParams; }
 
 namespace basalt::models::qwen4exp::cli {
 
-// The name of the engine's expert profile for a model (data/profiles/<key>.prof): "<architecture>-<block_count>x
-// <expert_count>" from meta.gguf_kv; empty when the metadata does not say.
+// The name of the engine's expert profile for a model (data/profiles/<key>.prof): "<architecture>-<layers>x
+// <expert_count>" from meta.gguf_kv (layers: block_count less the draft layers); empty when the metadata does not say.
 std::string profile_key(const basalt::core::Json& meta);
 
 // The file names under data/profiles the engine ships for the pack `key` names; empty for any other pack.

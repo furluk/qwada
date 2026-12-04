@@ -29,6 +29,7 @@ Ampere 尚未经过验证。sm_86 构建可以编译；Ampere 硬件上仍未完
 | NVFP4 prompt 专家 | 所有 prompt 尺寸都走整数 MMQ，而非原生 FP4 tensor 指令 | 长 prompt 下激活改用 MMQ 的 q8_1 舍入，而不是 E2M1/UE4M3 舍入。这使数值相对上游的原生 FP4 路径发生变化。权重字节保持同一格式。 |
 | 融合 prompt 专家，Q5_0 down | 融合 int8 prompt kernel（逐 stage 解码与 v2 两种）读取 Q5_0 down block：高位按 decode 的做法写入权重字节。各层都被覆盖的 pack 只保留这些 kernel 的 MoE 缓冲，其 16,384 token 起的 chunk 与 MMQ pack 一样经 384 槽环流式传输。 | 从每 chunk 6,144 token 起，Q5_0 down 层不再走 MMQ：激活与 H 每 32 值 int8，求和顺序不同。相对 FP64 参考，`prefill_fused_iq_test` 给出与 MMQ 相同的相对 RMS 误差：IQ3_XXS / Q5_0 为 1.43e-2，IQ4_XS / Q5_0 为 1.45e-2。融合与 MMQ 的输出相差 1.5e-4。BF16 质量对比待完成（[详情](#q5_0-down-的融合-prompt-专家)）。 |
 | Prompt 注意力层 | 块选择每次启动评分的查询数，取 scores 缓冲在该 chunk 自身块数下能容纳的最大值；每个查询少于 4,096 个块的批次走参考 top-k。一个 kernel 完成查询头的拆分、归一化与旋转。未旋转的 int8 KV 下，注意力 kernel 自行施加输出门控，并写出输出投影读取的 FP16 行。其各 warp 把 tile 收集到各自的一个 stage 而不是两个，因此两个 block 可共享一个多处理器。 | kernel、输入与归约顺序不变。查询路径与门控输出与各个独立 kernel 逐位相同（`prefill_qsa_q_test`、`qsa_prompt_attn_parity`），选择结果相同（`qsa_topk_parity`）。单 stage kernel 的输出哈希与双缓冲版本相同。四个长 prompt 的贪心续写完全一致（[详情](#prompt-注意力层)）。 |
+| 32K token 上下文起的 prompt 块选择 | 最后一个查询有 8,192 个及以上块的选择调用，先用单遍 TF32 为每个块评分一次，再只对误差界触及该查询 top-k 截断的块用 3xTF32 重新评分（`qsa_two_pass.hpp`）。`--exp qsa_select_3x=1` 让每次调用都用 3xTF32 评分。 | 按构造，选出的 cell 与 3xTF32 评分器的相同；保留的单遍分数不会用于选择之外。`qsa_two_pass_test` 与 `qsa_two_pass_parity` 通过，`--exp qsa_two_pass_check=1` 在真实 prompt 上未发现差异，贪心续写完全一致（[详情](#两遍块评分)）。 |
 | 稠密 tensor-core 投影与 QSA 中段 | 本地异步 copy 搬运与受支持的整数 MMA 指令 | 必须对照参考实现比较缩放因子的施加与归约顺序，并测试 token 宽度不变性。 |
 | 融合的超连接读取 | 用协作式异步 copy 取代 tensor-map 传输；hc8 存储与未融合实现保留 | copy/布局等价与算术不变只是设计意图，而非实测的逐位一致。选择这一读取而非未融合读取可能改变数值。 |
 | 融合的 GDN 递推与归一化 | 一个 block 处理四组列，以本地共享内存交换代替分布式共享内存 | 每个 rank 的算术与 norm 部分和的顺序都设计为与参考一致。需要输出/状态一致性与同步性验证。独立的递推/归一化路径保留。 |
@@ -187,6 +188,27 @@ Windows Release 开发 ABBA 运行使用上述配置，**450 W**；预热会话�
 最后一列来自与融合版本的第二次 ABBA，融合版本在那次测得 2,675、2,770、3,495 与 4,466 毫秒；在 31,663 token 时其两个会话之一测得 4,470 毫秒。
 在上一个 tile 的 p.v 期间收集当前 tile 的 K 半部、在其自身 q.k 期间收集 V 半部，没有带来更多收益：第二个 block 已经掩盖了收集的延迟。
 相邻查询共享的 cell 太少，不值得共享 tile。在一次真实的 16,676 token 读取中，四个连续查询的选择并集是单个查询的 1.7–2.0 倍，所需的额外 tensor core 计算多于它省下的收集。
+
+### 两遍块评分
+
+块评分随上下文增长，因此从 32K token 上下文起，选择改用从 Strata 移植的两遍评分器。
+`qsa_two_pass_parity --bench`（每次调用 256 个查询）在 sm_89 上与 3xTF32 评分器相比：32K token 上下文 0.95 倍，128K 为 1.58 倍，256K 为 1.68 倍。
+
+使用 `--exp qsa_two_pass_check=1` 时，64K、128K 与 240K token 的 prompt 共有 414 万个查询与 3xTF32 评分器比较。
+没有查询选出不同的 cell，重新评分的 3.36 亿个块逐位一致，每个保留的单遍分数都在其误差界内（最多为界的 0.18）。
+
+Windows Release 开发 ABBA 运行使用上述配置，预留 -550 MiB，**450 W**。
+每个会话对每种长度读取两个新的真实文本 prompt，每个之后生成 16 个贪心 token；每格为四次读取的平均值。
+
+| Prompt token | 3xTF32 评分读取，毫秒 | 两遍评分读取，毫秒 |
+|---:|---:|---:|
+| 32,768 | 5,618 | 5,574 |
+| 65,536 | 9,363 | 9,281 |
+| 131,072 | 18,765 | 18,301 |
+| 245,760 | 37,368 | 35,479 |
+
+所有会话以及改动前的版本中，每个 prompt 之后的贪心 token 都完全一致。
+更短的上下文保留 3xTF32 评分器，decode 不使用这条路径。
 
 ### 0.3.1 路径
 

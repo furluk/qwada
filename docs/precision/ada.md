@@ -31,6 +31,7 @@ Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hard
 | NVFP4 prompt experts | Integer MMQ at all prompt sizes, not native FP4 tensor instructions | Activations use MMQ's q8_1 rounding instead of E2M1/UE4M3 rounding for long prompts. This changes numerics relative to upstream's native FP4 path. Weight bytes remain in the same format. |
 | Fused prompt experts, Q5_0 down | The fused int8 prompt kernels, both the per-stage decode and v2, read Q5_0 down blocks: the high bits go into the weight bytes as in decode. A pack whose every layer they cover keeps only their MoE buffers, and its chunks from 16,384 tokens stream through the 384-slot ring, as MMQ packs do. | From 6,144 tokens per chunk, Q5_0 down layers leave MMQ: int8 activations and H per 32 values, summed in another order. Against an FP64 reference, `prefill_fused_iq_test` gives the same relative RMS error as MMQ: 1.43e-2 for IQ3_XXS / Q5_0 and 1.45e-2 for IQ4_XS / Q5_0. Fused and MMQ outputs differ by 1.5e-4. BF16 quality comparison is pending ([details](#fused-prompt-experts-with-q5_0-down)). |
 | Prompt attention layers | The block selection scores as many queries per launch as the scores buffer holds at the chunk's own block count, and a batch below 4,096 blocks per query takes the reference top-k. One kernel splits, normalizes and rotates the query heads. With unrotated int8 KV, the attention kernel applies the output gate and writes the FP16 rows the output projection reads. Its warps gather their tiles into one stage each instead of two, so two blocks share a multiprocessor. | Kernels, inputs and reduction order are unchanged. The query path and the gated output are bitwise equal to the separate kernels (`prefill_qsa_q_test`, `qsa_prompt_attn_parity`), and the selections are identical (`qsa_topk_parity`). The single-stage kernel's outputs hash equal to the double-buffered one's. Greedy continuations of four long prompts were identical ([details](#prompt-attention-layers)). |
+| Prompt block selection from 32K tokens of context | A selection call whose last query has 8,192 blocks or more scores every block once in single-pass TF32, then scores again in 3xTF32 only the blocks whose error bound reaches the query's top-k cut-off (`qsa_two_pass.hpp`). `--exp qsa_select_3x=1` scores every call in 3xTF32. | The selected cells equal the 3xTF32 scorer's by construction; kept single-pass scores are not used past the selection. `qsa_two_pass_test` and `qsa_two_pass_parity` pass, `--exp qsa_two_pass_check=1` found no difference on real prompts, and greedy continuations were identical ([details](#two-pass-block-scores)). |
 | Dense tensor-core projections and QSA middle | Local async-copy staging and supported integer MMA instructions | Must compare scale application and reduction order to the reference and test token-width invariance. |
 | Fused hyper-connection read | Cooperative async copies replace tensor-map transfers; hc8 storage and the unfused implementation remain | Copy/layout equivalence and unchanged arithmetic are design intentions, not measured bitwise identity. Selecting this read instead of the unfused read can change numerics. |
 | Fused GDN recurrence and norm | Four column groups in one block, with local shared-memory exchange instead of distributed shared memory | Each rank's arithmetic and the order of norm partials are intended to match the reference. Requires output/state parity and synchronization validation. The separate recurrence/norm path remains. |
@@ -189,6 +190,27 @@ Windows Release development ABBA runs used the setup above at **450 W**; warm se
 The last column comes from a second ABBA against the fused build, which read 2,675, 2,770, 3,495 and 4,466 ms there; at 31,663 tokens one of its two sessions read 4,470 ms.
 Gathering a tile's K half under the previous tile's p.v, and its V half under its own q.k, gained nothing more: the second block already hides the gathers.
 Neighbouring queries share too few cells to share tiles. In a real 16,676-token read, the union of four consecutive queries' selections is 1.7–2.0 times one query's, which would cost more tensor-core work than the gathers it saves.
+
+### Two-pass block scores
+
+The block scores grow with the context, so from 32K tokens of context the selection takes the two-pass scorer ported from Strata.
+`qsa_two_pass_parity --bench` (256 queries a call) on sm_89, against the 3xTF32 scorer: 0.95x at 32K, 1.58x at 128K and 1.68x at 256K tokens of context.
+
+With `--exp qsa_two_pass_check=1`, prompts of 64K, 128K and 240K tokens compared 4.14 million queries with the 3xTF32 scorer.
+No query selected other cells, the 336 million blocks scored again matched bit for bit, and every kept single-pass score lay inside its bound (at most 0.18 of it).
+
+Windows Release development ABBA runs used the setup above with a -550 MiB reserve at **450 W**.
+Each session read two fresh real-text prompts per length, each followed by 16 greedy tokens; a cell is the mean of four reads.
+
+| Prompt tokens | Read with 3xTF32 scores, ms | Read with two-pass scores, ms |
+|---:|---:|---:|
+| 32,768 | 5,618 | 5,574 |
+| 65,536 | 9,363 | 9,281 |
+| 131,072 | 18,765 | 18,301 |
+| 245,760 | 37,368 | 35,479 |
+
+The greedy tokens after every prompt were identical in all sessions and in the build before the change.
+Shorter contexts keep the 3xTF32 scorer, and decode does not use this path.
 
 ### 0.3.1 paths
 

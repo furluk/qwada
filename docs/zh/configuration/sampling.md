@@ -25,6 +25,8 @@
 
 - **预算：** 开启 `answer-room` 且上限至少 1,024 token 时，思考被限制在上限减去 `min(max(512, cap // 4), cap // 2)`。
   8,192 token 的上限允许 6,144 个思考 token，剩下 2,048 个用于收束和答案。预留的空间不保证答案完整。
+- **Qwen4：** 思考强度写进它的 system 轮次，取 `xhigh`、`high`（默认值；`medium` 也是它）、`low` 或 `off`；`max` 即 `xhigh`。
+  `chat_template_kwargs.thinking` 是它对 `enable_thinking` 的叫法，且优先于后者。
 
 ## 思考循环
 

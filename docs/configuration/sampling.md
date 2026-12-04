@@ -25,6 +25,8 @@ Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the
 - **Budget:** with `answer-room` on and a cap of at least 1,024 tokens, thinking is limited to the cap minus `min(max(512, cap // 4), cap // 2)`.
   An 8,192-token cap allows 6,144 thinking tokens, and 2,048 remain for the close and the answer. Reserved space does not guarantee a
   complete answer.
+- **Qwen4:** the effort goes into its system turn as `xhigh`, `high` (its default; `medium` too), `low` or `off`; `max` is `xhigh`.
+  `chat_template_kwargs.thinking` is its own name for `enable_thinking` and wins over it.
 
 ## Thinking loops
 

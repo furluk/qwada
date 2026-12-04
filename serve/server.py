@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
+from serve.frontend import ChatTemplate  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
                           sampling_items, shared_line, slot_share, start_items, with_spec)
@@ -233,16 +234,17 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
-    # the model's exported template, else the bundled one
-    dialect = dialect_for(cfg.get("arch"))
+    # the model's exported template, else the bundled one; it also tells which dialect the model writes
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+    dialect = dialect_for(cfg.get("arch"), template)
+    renderer = dialect.template(template)
     if a.chat_template:
         try:
-            template = Path(a.chat_template).read_text(encoding="utf-8")
+            renderer = ChatTemplate(Path(a.chat_template).read_text(encoding="utf-8"))
         except OSError as e:
             fail(f"chat template unreadable: {a.chat_template}: {e}")
-    svc = Service(engine, tok, dialect.template(template),
+    svc = Service(engine, tok, renderer,
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect)

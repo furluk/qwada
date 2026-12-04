@@ -15,6 +15,7 @@ class Dialect:
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    strict_literals = False                 # message text never keeps a control tag (an encoder that reads it all as data)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
 
     def effort_level(self, level):
@@ -43,9 +44,11 @@ class Dialect:
         raise NotImplementedError
 
 
-def dialect_for(arch: str | None) -> Dialect:
-    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
+def dialect_for(arch: str | None, template: str | None = None) -> Dialect:
+    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one.
+    Flash-Next and Qwen4 are both architecture qwen4exp: the model's own chat `template` tells them apart."""
     if arch in ("qwen4exp", None):
+        from serve.models.qwen4 import Qwen4, is_qwen4_template
         from serve.models.qwen4exp import Qwen4Exp
-        return Qwen4Exp()
+        return Qwen4() if template is not None and is_qwen4_template(template) else Qwen4Exp()
     raise ValueError(f"no dialect for architecture {arch!r}")

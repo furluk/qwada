@@ -82,6 +82,8 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 
 `--vision-max-tokens` 会改变图像缩放和送入 prefill 的图像 token。设置不同的上限可能改变生成文本。
 
+图像以参考处理器 `smart_resize` 的尺寸直接（双三次）缩放到画布，不加填充；`vision_resize_test` 将尺寸与 transformers、像素与 Pillow 对照检查。
+
 ## 实测成本
 
 门槛：100 个 chunk，400 W + 180 W，层级固定。相对默认配置（Q6_K 稠密、int8 KV）配对，给出跨 chunk 的均值与 95%

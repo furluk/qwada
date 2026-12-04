@@ -122,8 +122,8 @@ int main() {
     // fit_size keeps every shape within max_tokens merged tokens, and a picture already inside keeps its canvas.
     const Geometry g;
     const int u = g.patch * g.merge;
-    const std::pair<int, int> shapes[] = {{1048576, 1}, {1, 1048576}, {200000, 3}, {5, 300000}, {2048, 2048},
-                                          {1920, 1080}, {1080, 20000}};
+    const std::pair<int, int> shapes[] = {{16777216, 1}, {1048576, 1}, {1, 1048576}, {200000, 3}, {5, 300000},
+                                          {2048, 2048}, {1920, 1080}, {1080, 20000}};
     for (const auto& [w, h] : shapes) {
         const Size s = fit_size(w, h, g);
         const int64_t tokens = (int64_t) (s.w / u) * (s.h / u);
@@ -133,7 +133,7 @@ int main() {
     }
     check(fit_size(2048, 2048, g) == Size{2048, 2048}, "a picture at the budget keeps its canvas");
     check(fit_size(1920, 1080, g) == Size{1920, 1088}, "a picture inside the budget keeps its rounded canvas");
-    check(fit_size(1048576, 1, g) == Size{131072, 32}, "a one-row picture gets the whole budget along its length");
+    check(fit_size(16777216, 1, g) == Size{131072, 32}, "a one-row picture past the budget gets all of it lengthwise");
 
     if (failures == 0) std::printf("preprocess limit: ok\n");
     return failures == 0 ? 0 : 1;

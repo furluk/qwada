@@ -84,6 +84,9 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 `--vision-max-tokens` changes image resizing and the image tokens fed to prefill.
 A different limit can change the generated text.
 
+An image is resized (bicubic) straight to its canvas, without padding, at the sizes of the reference processor's
+`smart_resize`; `vision_resize_test` checks the sizes against transformers and the pixels against Pillow.
+
 ## Measured costs
 
 Gate: 100 chunks, 400 W + 180 W, tiers pinned. Paired against the default (Q6_K dense, int8 KV),

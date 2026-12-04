@@ -15,6 +15,7 @@ checkpoint. Needs numpy.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import re
@@ -85,6 +86,35 @@ class Checkpoint:
         _, _, dt, sh, _ = self.t[name]
         if dt != dtype or (shape is not None and sh != list(shape)):
             raise S.ConvertError(f"{name} is {dt} {sh}, expected {dtype} {list(shape) if shape else ''}")
+
+
+class Fetched(Checkpoint):
+    """The tensors `mtp_fetch.py fetch --part form` wrote (one raw file each, `form-manifest.json`, `config.json`), read
+    like a checkpoint: the BF16 originals of the tensors the engine reads in BF16."""
+
+    def __init__(self, d):
+        self.dir = pathlib.Path(d)
+        mf, cfg = self.dir / "form-manifest.json", self.dir / "config.json"
+        for f in (mf, cfg):
+            if not f.is_file():
+                raise S.ConvertError(f"{f} not found (run tools/convert/mtp_fetch.py fetch --part form --out {self.dir})")
+        self.config = json.loads(cfg.read_text(encoding="utf-8"))
+        self.text = self.config.get("text_config", self.config)
+        self.manifest = json.loads(mf.read_text(encoding="utf-8"))
+        self.t, self.order = {}, []
+        for r in self.manifest:
+            p = self.dir / pathlib.PureWindowsPath(r["file"]).as_posix()
+            if not p.is_file() or p.stat().st_size != r["bytes"]:
+                raise S.ConvertError(f"{p}: missing or not {r['bytes']} bytes (run mtp_fetch.py fetch --part form again)")
+            self.t[r["name"]] = (p, 0, r["dtype"], list(r["shape"]), r["bytes"])
+            self.order.append(r["name"])
+
+    def record(self) -> dict:
+        """meta.conversions.form_source: where the originals came from and one hash over every tensor's."""
+        inv = self.dir / "form-inventory.json"
+        repo = json.loads(inv.read_text(encoding="utf-8")).get("repo") if inv.is_file() else None
+        digest = hashlib.sha256(json.dumps({r["name"]: r["sha256"] for r in self.manifest}, sort_keys=True).encode())
+        return {"repo": repo, "tensors": len(self.manifest), "sha256": digest.hexdigest()}
 
 
 # ------------------------------------------------------------------ routed experts
@@ -262,13 +292,14 @@ class Tensor:
         return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210}[self.type_name]
 
 
-def _index(how: str, n: int, first: int) -> np.ndarray | None:
+def _index(how: str, n: int, first: int, heads: tuple[int, int]) -> np.ndarray | None:
+    """`heads`: the GDN (value, key) head counts."""
     if how in ("heads", "negexp"):
-        return S.gdn_block_source()
+        return S.gdn_block_source(*heads)
     if how in ("vrows", "gconv"):
-        return S.gdn_index(n, first)
+        return S.gdn_index(n, first, *heads)
     if how in ("zrows", "vcols"):
-        return S.gdn_index(n, 0)
+        return S.gdn_index(n, 0, *heads)
     return None
 
 
@@ -280,9 +311,11 @@ class CheckpointDense:
     def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True):
         tc = ck.text
         self.ck, self.q6k = ck, q6k
-        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != S.GDN_V_HEADS \
+        self.heads = (int(tc["linear_num_value_heads"]), int(tc["linear_num_key_heads"]))
+        if self.heads[0] % self.heads[1] \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
+        self.qk_cut = 2 * self.heads[1] * S.GDN_HEAD   # the GDN qkv rows before the value heads
         self.qk_rows = int(tc["indexer_n_heads"]) * int(tc["indexer_head_dim"])
         self.tensors: dict[str, Tensor] = {}
         unknown = []
@@ -366,7 +399,7 @@ class CheckpointDense:
             x = x + np.float32(1)
         if t.how == "negexp":
             x = (-np.exp(x.astype(np.float64))).astype(np.float32)
-        idx = _index(t.how, x.shape[0], 2 * S.GDN_K_HEADS * S.GDN_HEAD)
+        idx = _index(t.how, x.shape[0], self.qk_cut, self.heads)
         if idx is not None:
             x = x[idx]
         return np.ascontiguousarray(x, dtype=np.float32)
@@ -400,7 +433,7 @@ class CheckpointDense:
         kind = {"vrows": "rows", "zrows": "rows", "vcols": "cols"}.get(t.how)
         for r in range(0, ne1, step):
             yield (str(p), off, ne0, ne1, r, min(step, ne1 - r), kind,
-                   2 * S.GDN_K_HEADS * S.GDN_HEAD if t.how == "vrows" else 0, t.type_name)
+                   self.qk_cut if t.how == "vrows" else 0, t.type_name, self.heads)
 
     def chunks(self, name, pool, depth: int = 64):
         for b in bounded_imap(pool, _quant_job, self.jobs(name), depth):
@@ -411,12 +444,12 @@ class CheckpointDense:
 
 def _quant_job(args):
     """Rows [row0, row0 + rows) of a BF16 matrix [ne1, ne0] (rows or columns in the GGUF order) as Q6_K or Q8_0."""
-    path, off, ne0, ne1, row0, rows, kind, first, ty = args
+    path, off, ne0, ne1, row0, rows, kind, first, ty, heads = args
     mm = np.memmap(path, dtype="<u2", mode="r", offset=off, shape=(ne1, ne0))
     if kind == "rows":
-        u = mm[S.gdn_index(ne1, first)[row0:row0 + rows]]
+        u = mm[S.gdn_index(ne1, first, *heads)[row0:row0 + rows]]
     elif kind == "cols":
-        u = mm[row0:row0 + rows][:, S.gdn_index(ne0, 0)]
+        u = mm[row0:row0 + rows][:, S.gdn_index(ne0, 0, *heads)]
     else:
         u = mm[row0:row0 + rows]
     x = S._bf16_to_f32(np.ascontiguousarray(u)).reshape(-1)

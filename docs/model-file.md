@@ -17,7 +17,7 @@ the command line) and no expert profile (the engine's own).
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--form-source DIR] [--compat-bf16] [--name NAME]
 ```
 
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
@@ -35,6 +35,20 @@ and is refused as cut short otherwise; the shards of a split model are still che
 - `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.
 - `engram`: the Engram table alone (IQ4_NL rows of 144 bytes), 2 MiB aligned.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
+
+## Qwen4-35B-A3B pack
+
+The GGUF holds the hyper-connection matrices and the GDN alpha and beta rows quantized; the engine reads them in BF16.
+`mtp_fetch.py --part form` range-reads the checkpoint's BF16 originals (about 0.8 GB, at a pinned commit), and
+`--form-source` takes each one only where the GGUF's values agree with it within their quantization:
+
+```sh
+python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out qwen4-form
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --no-vision \
+    --form-source qwen4-form --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
+```
+
+The pack carries the Apache License 2.0 and has no drafter.
 
 ## Flash-Next NVFP4 pack
 

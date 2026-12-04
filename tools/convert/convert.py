@@ -1,7 +1,8 @@
 """Build the single .basalt model file from the source GGUF shards.
 
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \\
-        [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
+        [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--form-source DIR] [--name NAME] [--compat-bf16]
+        [--no-vision] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --mtp-dense FILE --mtp-dense-index FILE \\
         --mtp-dense-sha256 SHA256 --out MODEL.basalt [--force]
@@ -22,6 +23,9 @@ Inputs
   --mtp-dense-index FILE  expected index text for a dense-only --sections-from graft
   --mtp-dense-sha256 SHA256 expected SHA-256 of dense bytes for a dense-only --sections-from graft
   --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
+  --form-source DIR  the checkpoint's BF16 originals from `mtp_fetch.py fetch --part form --out DIR`: a tensor the
+                     engine reads in BF16 that the GGUF holds quantized is taken from there (the GGUF's values must
+                     agree with it within their quantization)
 
 A GGUF from llama.cpp's converter may hold a merged weight (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject): each is
 split back into its two tensors. Draft (nextn) layers it counts in block_count are left out.
@@ -316,7 +320,11 @@ def convert(a) -> None:
             arch.check(kv, own)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
-        dense = S.Dense(model, a.compat_bf16, arch)
+        originals = None
+        if a.form_source:
+            import checkpoint as C
+            originals = C.CheckpointDense(C.Fetched(a.form_source), require_complete=False)
+        dense = S.Dense(model, a.compat_bf16, arch, originals)
         experts = S.Experts(model)
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
@@ -328,7 +336,7 @@ def convert(a) -> None:
         err = str(e)
     if err is not None:
         # Drop every view of the source files so they are unmapped (and deletable) before the process exits.
-        model = dense = experts = mtp = None
+        model = dense = experts = mtp = originals = None
         gc.collect()
         die(err)
 
@@ -425,7 +433,8 @@ def convert(a) -> None:
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
                                for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records,
+                                **({"form_source": originals.ck.record()} if originals is not None else {})},
                 "license": arch.license(kv),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
                                                   "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
@@ -452,7 +461,7 @@ def convert(a) -> None:
                 pass
             partial.unlink(missing_ok=True)
     if err is not None:
-        model = dense = experts = mtp = job = None
+        model = dense = experts = mtp = originals = job = None
         gc.collect()
         die(err)
     if dry:
@@ -823,6 +832,9 @@ def main():
     ap.add_argument("--mtp-dense-index", metavar="FILE", help="expected mtp/dense.index for a dense-only --sections-from graft")
     ap.add_argument("--mtp-dense-sha256", metavar="SHA256", help="expected SHA-256 for a dense-only --sections-from graft")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
+    ap.add_argument("--form-source", metavar="DIR",
+                    help="the checkpoint's BF16 originals (tools/convert/mtp_fetch.py fetch --part form) of tensors the "
+                         "GGUF holds quantized")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
@@ -840,12 +852,12 @@ def main():
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
     if a.requant_dense_q6k:
-        if a.sections_from or a.gguf or a.dense_q8_0:
+        if a.sections_from or a.gguf or a.dense_q8_0 or a.form_source:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
         return
     if a.sections_from and a.checkpoint:
-        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.mtp_dense_index or a.mtp_dense_sha256:
+        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.mtp_dense_index or a.mtp_dense_sha256 or a.form_source:
             ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, --workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")

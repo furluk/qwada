@@ -11,7 +11,7 @@
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--form-source DIR] [--compat-bf16] [--name NAME]
 ```
 
 `--help` 说明每个输入。`--compat-bf16` 用于转换以其他类型存储 BF16 投影的 GGUF。这样构建、又没有官方调校 drafter 的 pack 会比官方文件慢。
@@ -25,6 +25,18 @@ llama.cpp 转换器生成的 GGUF 可能含有合并的权重（`attn_qkv_gate`�
 - `dense`：F32 与 BF16 tensor。`gguf`：量化的非专家 tensor。`experts`：每层的路由专家。
 - `engram`：仅 Engram 表（144 字节的 IQ4_NL 行），按 2 MiB 对齐。
 - `vision/mmproj`：只在用 `--mmproj` 构建时才有；引擎与 `basalt-vision --model FILE.basalt` 都就地读取它。
+
+## Qwen4-35B-A3B pack
+
+GGUF 以量化形式存放超连接矩阵与 GDN 的 alpha、beta 行；引擎以 BF16 读取它们。`mtp_fetch.py --part form` 以范围读取的方式取回 checkpoint 的 BF16 原始值（约 0.8 GB，固定在一个 commit），`--form-source` 只在 GGUF 的值与原始值在其量化误差内一致时才采用该原始值：
+
+```sh
+python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out qwen4-form
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --no-vision \
+    --form-source qwen4-form --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
+```
+
+该 pack 带有 Apache License 2.0，且没有 drafter。
 
 ## Flash-Next NVFP4 pack
 

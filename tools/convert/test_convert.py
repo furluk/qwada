@@ -91,7 +91,7 @@ class ConvertTest(unittest.TestCase):
     def args(self, **kw):
         t = self.t
         d = dict(gguf=[str(self.gguf)], mmproj=str(t / "mmproj.gguf"), out=str(t / "out.basalt"), mtp_source=None, mtp_dense=None,
-                 draft_vocab=None, name="Tiny",
+                 draft_vocab=None, form_source=None, name="Tiny",
                  compat_bf16=False, no_vision=False, force=False, sections_from=None)
         d.update(kw)
         return type("A", (), d)()

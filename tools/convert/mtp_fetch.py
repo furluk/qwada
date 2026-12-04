@@ -1,13 +1,19 @@
-"""Fetch the MTP tensors from the BF16 checkpoint without downloading it.
+"""Fetch tensors from a BF16 checkpoint without downloading it.
 
-The source GGUF has no MTP head; the BF16 checkpoint has 31 `mtp.*` tensors across 28 shards. Safetensors headers
-list each tensor's byte range, so HTTP range requests read only the headers and those tensors.
+A source GGUF may lack the drafter (Flash-Next's has no MTP head) or hold tensors quantized that the engine reads in
+BF16; the BF16 checkpoint has them. Safetensors headers list each tensor's byte range, so HTTP range requests read only
+the headers and those tensors.
 
     python tools/convert/mtp_fetch.py inventory --out DIR          # headers only
     python tools/convert/mtp_fetch.py fetch --out DIR [--only SUBSTR]  # the tensors, resumable
     python tools/convert/mtp_fetch.py verify --out DIR             # against SHA256 (exit 3: bad ones)
 
-`fetch` writes one raw file per tensor plus `mtp-manifest.json` (dtype, shape, source shard, byte range, sha256).
+  --model NAME  the checkpoint: qwen3.8-flash-next (default) or qwen4-35b-a3b, each at a pinned commit
+  --part PART   mtp (default): the drafter's tensors, for convert.py --mtp-source; form: the language model's tensors
+                the engine reads in BF16, for convert.py --form-source (a GGUF may hold them quantized)
+
+`fetch` writes one raw file per tensor plus `PART-manifest.json` (dtype, shape, source shard, byte range, sha256);
+`--part form` also writes the checkpoint's config.json.
 
 A mirror that ignores Range answers 200 with the whole shard (possibly cut to length), which size and hash of the
 download alone would not catch. A range read therefore needs a 206 with the asked Content-Range, and every tensor
@@ -17,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -31,6 +38,16 @@ REVISION = PINNED_REVISION
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
 REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
 PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # the revision SHA256 covers
+# the checkpoints: repository and pinned commit (the SHA256 below are Flash-Next's MTP tensors')
+MODELS = {"qwen3.8-flash-next": ("Qwen/Qwen3.8-Flash-Next", PINNED_REVISION),
+          "qwen4-35b-a3b": ("Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920")}
+# the tensors each --part names; `form` is every language-model tensor tools/convert/checkpoint.py maps to a BF16 one
+PARTS = {
+    "mtp": r"mtp\..+",
+    "form": r"model\.language_model\.(hyper_connection_mixer\.input_mix_weight_(down|up)|layers\.\d+\.("
+            r"(attn|mlp)_hyper_connection\.(input_mix_weight_(down|up)|block_inject_weight)|linear_attn\.in_proj_[ab]"
+            r"|mlp\.(gate|shared_expert_gate)|ple\.(key|value)_proj|self_attn\.indexer\.index_qk_proj))\.weight",
+}
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 
@@ -168,38 +185,38 @@ def shard_header(shard):
     return 8 + n, header
 
 
-def inventory(out):
+def inventory(out, part="mtp"):
     index = json.loads(get(REPO + "model.safetensors.index.json"))["weight_map"]
-    mtp = {k: v for k, v in index.items() if k.startswith("mtp.")}
+    wanted = {k: v for k, v in index.items() if re.fullmatch(PARTS[part], k)}
     rows, total = [], 0
-    for shard in sorted(set(mtp.values())):
+    for shard in sorted(set(wanted.values())):
         base, header = shard_header(shard)
         for name, meta in header.items():
-            if name in mtp and mtp[name] == shard:
+            if name in wanted and wanted[name] == shard:
                 a, b = meta["data_offsets"]
                 rows.append(dict(name=name, shard=shard, dtype=meta["dtype"], shape=meta["shape"],
                                  start=base + a, end=base + b - 1, bytes=b - a))
                 total += b - a
-    missing = sorted(set(mtp) - set(r["name"] for r in rows))
+    missing = sorted(set(wanted) - set(r["name"] for r in rows))
     if missing:
         sys.exit("tensors named in the index but absent from their shard headers: %s" % missing)
     rows.sort(key=lambda r: r["name"])
     os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "mtp-inventory.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(out, part + "-inventory.json"), "w", encoding="utf-8") as f:
         json.dump(dict(repo=REPO, total_bytes=total, tensors=rows), f, indent=1)
-    lines = ["# MTP block in the BF16 checkpoint", "", "%d tensors, %.3f GB, in %d shards." % (len(rows), total / 1e9, len(set(r["shard"] for r in rows))), "",
+    lines = ["# %s tensors in the BF16 checkpoint" % part, "", "%d tensors, %.3f GB, in %d shards." % (len(rows), total / 1e9, len(set(r["shard"] for r in rows))), "",
              "| tensor | dtype | shape | MB |", "|---|---|---|---:|"]
     for r in rows:
         lines.append("| `%s` | %s | %s | %.1f |" % (r["name"], r["dtype"], "x".join(map(str, r["shape"])), r["bytes"] / 1e6))
     text = "\n".join(lines) + "\n"
-    with open(os.path.join(out, "mtp-inventory.md"), "w", encoding="utf-8") as f:
+    with open(os.path.join(out, part + "-inventory.md"), "w", encoding="utf-8") as f:
         f.write(text)
     print(text)
     return rows
 
 
-def fetch(out, only):
-    inv_path = os.path.join(out, "mtp-inventory.json")
+def fetch(out, only, part="mtp"):
+    inv_path = os.path.join(out, part + "-inventory.json")
     tdir = os.path.join(out, "tensors")
     inv = None
     if os.path.exists(inv_path):
@@ -210,7 +227,10 @@ def fetch(out, only):
             inv = None
     # byte ranges belong to one revision: an inventory from another repository or revision is read again
     same = isinstance(inv, dict) and inv.get("repo") == REPO
-    rows = inv["tensors"] if same else inventory(out)
+    rows = inv["tensors"] if same else inventory(out, part)
+    if part == "form":                              # convert.py reads the GDN and indexer geometry from it
+        with open(os.path.join(out, "config.json"), "wb") as f:
+            f.write(get(REPO + "config.json"))
     os.makedirs(tdir, exist_ok=True)
     manifest = []
     chunk = 64 << 20
@@ -245,7 +265,7 @@ def fetch(out, only):
                          "that ignores Range requests?)" % (r["name"], digest, want))
             print("%s: wrong bytes (sha256 %s...), fetching it again" % (r["name"], digest[:12]), file=sys.stderr)
         manifest.append(dict(r, file=os.path.relpath(path, out), sha256=digest))
-    with open(os.path.join(out, "mtp-manifest.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(out, part + "-manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
 
 
@@ -286,20 +306,22 @@ def main():
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
+    ap.add_argument("--model", choices=sorted(MODELS), default="qwen3.8-flash-next")
+    ap.add_argument("--part", choices=sorted(PARTS), default="mtp")
     ap.add_argument("--revision", help="read this revision of the checkpoint instead of the pinned one (e.g. main); "
                                        "its tensors are not hash-checked")
     a = ap.parse_args()
-    if a.revision:
-        global REVISION, REPO
-        REVISION = a.revision
-        REPO = REPO.replace("/resolve/%s/" % PINNED_REVISION, "/resolve/%s/" % a.revision)
+    global REVISION, REPO
+    repo, REVISION = MODELS[a.model]
+    REVISION = a.revision or REVISION
+    REPO = HF_ENDPOINT + "/%s/resolve/%s/" % (repo, REVISION)
     if a.cmd == "verify":                           # offline
-        bad = verify(a.out)
+        bad = verify(a.out) if a.part == "mtp" else []
         for name in bad:
             print("MTP tensor missing or corrupt: %s" % name, file=sys.stderr)
         sys.exit(BAD if bad else 0)
     resolve_repo()
-    inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only)
+    inventory(a.out, a.part) if a.cmd == "inventory" else fetch(a.out, a.only, a.part)
 
 
 if __name__ == "__main__":

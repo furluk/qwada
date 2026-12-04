@@ -199,14 +199,43 @@ def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool
     return "2", data, len(data), rec
 
 
+# the GGUF's quantized values against the checkpoint's BF16 ones, relative RMS: quantization stays far below this, another
+# tensor (or rows in another order) lands near 1
+ORIGINAL_TOL = 0.1
+
+
+def from_original(name: str, t, raw: np.ndarray, originals):
+    """A tensor the GGUF holds quantized, as the checkpoint's BF16 values (`originals`: checkpoint.CheckpointDense):
+        (index kind, bytes, destination bytes, record), or an error string when the GGUF's copy is not that tensor."""
+    o = originals.tensors[name]
+    if [int(d) for d in o.ne] != [int(d) for d in t.shape]:
+        return f"{name}: the checkpoint's is {list(o.ne)}, the GGUF's {[int(d) for d in t.shape]}"
+    try:
+        data = originals.bytes(name)
+    except ConvertError as e:
+        return str(e)
+    x = _bf16_to_f32(data.view("<u2")).astype(np.float64)
+    q = _dequantize(raw, t.type_name).astype(np.float64)
+    err = float(np.sqrt(np.mean((q - x) ** 2) / max(float(np.mean(x ** 2)), 1e-30)))
+    if not err <= ORIGINAL_TOL:
+        return (f"{name}: the GGUF's {t.type_name} values are {err:.3f} (relative RMS) from the checkpoint's "
+                f"{o.src}; not the same tensor")
+    rec = {"src_type": t.type_name, "dst_type": "BF16", "original": o.src,
+           "method": "the checkpoint's BF16 values (--form-source); the GGUF's agree within its quantization",
+           "exact": True, "max_abs_err": 0.0, "gguf_rel_rms_err": err}
+    return "4", data.tobytes(), len(data), rec
+
+
 class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
-        `index_text` is the `dense.index`."""
+        `index_text` is the `dense.index`. `originals` (checkpoint.CheckpointDense) supplies the BF16 values of
+        tensors the GGUF holds quantized."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN):
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, originals=None):
         self.model = model
         self.arch = arch
         self.compat_bf16 = compat_bf16
+        self.originals = originals
         self.todo = []
         self.rows: list[list[str]] = []
         self.records: list[dict] = []
@@ -220,12 +249,17 @@ class Dense:
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
             native = t.type_name not in FLOAT and arch.native(name, t.type_name)
-            if t.type_name not in FLOAT and not native and not compat_bf16:
+            if t.type_name not in FLOAT and not native and not compat_bf16 and not self._original(name, t):
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
             self.todo.append((name, t, p, native))
         if problems:
             more = f"\n... and {len(problems) - 8} more" if len(problems) > 8 else ""
             raise ConvertError("\n".join(problems[:8]) + more)
+
+    def _original(self, name, t) -> bool:
+        """The tensor is quantized in the source, BF16 in the pack, and the checkpoint's BF16 values are given."""
+        return self.originals is not None and t.type_name not in FLOAT and self.arch.form_of(name) == "BF16" \
+            and name in self.originals.tensors
 
     def chunks(self):
         at = 0
@@ -237,7 +271,8 @@ class Dense:
                 continue
             raw = self.model.bytes(name)
             try:
-                got = convert_tensor(name, t.type_name, raw, self.compat_bf16, self.arch)
+                got = from_original(name, t, raw, self.originals) if self._original(name, t) else \
+                    convert_tensor(name, t.type_name, raw, self.compat_bf16, self.arch)
             except ValueError as e:
                 got = str(e)
             if isinstance(got, str):
@@ -658,23 +693,24 @@ Q6K_TARGETS = [
     (re.compile(r"blk\.(\d+)\.attn_output\.weight"), "self_attn.o_proj"),
 ]
 Q6K_VALUES_PER_JOB = 1 << 22
-# The GGUF lists the 48 value heads (128 wide) as (ratio r, key head k) = r * 16 + k, the checkpoint as k * 3 + r.
-# The GGUF's GDN qkv rows after the q and k parts (4096), its z rows and its out-projection columns follow that order.
+# The GGUF lists the value heads (128 wide) as (ratio r, key head k) = r * K + k, the checkpoint as k * (V / K) + r
+# (Flash-Next: V 48, K 16). The GGUF's GDN qkv rows after the q and k parts, its z rows and its out-projection columns
+# follow that order.
 GDN_HEAD, GDN_V_HEADS, GDN_K_HEADS = 128, 48, 16
 GDN_QK_ROWS = 4096
 Q6K_LAYOUT = {"attn_qkv": "rows", "attn_gate": "rows", "ssm_out": "cols"}
 
 
-def gdn_block_source() -> np.ndarray:
-    j = np.arange(GDN_V_HEADS)
-    return (j % GDN_K_HEADS) * (GDN_V_HEADS // GDN_K_HEADS) + j // GDN_K_HEADS
+def gdn_block_source(v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS) -> np.ndarray:
+    j = np.arange(v_heads)
+    return (j % k_heads) * (v_heads // k_heads) + j // k_heads
 
 
-def gdn_index(n: int, first: int) -> np.ndarray:
+def gdn_index(n: int, first: int, v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS) -> np.ndarray:
     """Checkpoint index of each of the GGUF's n positions: identity below `first`, head-block reordered above."""
     idx = np.arange(n)
     blocks = (n - first) // GDN_HEAD
-    idx[first:] = first + (gdn_block_source()[:blocks, None] * GDN_HEAD + np.arange(GDN_HEAD)).reshape(-1)
+    idx[first:] = first + (gdn_block_source(v_heads, k_heads)[:blocks, None] * GDN_HEAD + np.arange(GDN_HEAD)).reshape(-1)
     return idx
 
 

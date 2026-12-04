@@ -2,6 +2,7 @@
 //
 //     build/native_expert_parity <shard.gguf> [layer ...]     real rows (a split model's shards are found by name)
 //     build/native_expert_parity --synthetic GU/DOWN ...      random weights quantized by ggml (e.g. q4_K/q5_1)
+//     build/native_expert_parity --shape 2048x512 --synthetic GU/DOWN ...   at another expert geometry
 //     build/native_expert_parity --q5_1-min                   the Q5_1 min term on crafted activations
 //     build/native_expert_parity --synthetic nvfp4/nvfp4      NVFP4: the CPU tier and the GPU's generic kernels
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
@@ -49,7 +50,7 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 namespace {
 constexpr int NT = 3, E = 7;
-constexpr int64_t H = 2560, FF = 640;
+int64_t H = 2560, FF = 640;   // the expert geometry: Flash-Next's, --shape's, or a GGUF's tensors
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
@@ -1300,9 +1301,21 @@ int check_q8k_quant() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // keep the trail on a crash
+    if (argc > 3 && std::string(argv[1]) == "--shape") {   // --shape EMBDxFF, before the mode
+        long long h = 0, ff = 0;
+        if (std::sscanf(argv[2], "%lldx%lld", &h, &ff) != 2 || h <= 0 || ff <= 0) {
+            std::fprintf(stderr, "--shape EMBDxFF, e.g. 2048x512\n");
+            return 2;
+        }
+        H = h;
+        FF = ff;
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 2) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
+                             "       native_expert_parity --shape EMBDxFF --synthetic GU/DOWN ...   (default 2560x640)\n"
                              "       native_expert_parity --cpu-synthetic GU/DOWN ...   (CPU tier only, e.g. q6_K/q8_0)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.basalt [layer ...]   (NVFP4)\n"
                              "       native_expert_parity --q5_1-min\n"
@@ -1356,6 +1369,12 @@ int main(int argc, char** argv) {
                 ++failures;
                 continue;
             }
+            // the bundled ggml quantizes the K and legacy types only; an i-quant blob would stay zeros
+            if (!ggml_get_type_traits((ggml_type) gu)->from_float_ref || !ggml_get_type_traits((ggml_type) dn)->from_float_ref) {
+                std::printf("%s: no quantizer for synthetic weights; check real rows (<shard.gguf> [layer ...])\n", arg.c_str());
+                ++failures;
+                continue;
+            }
             failures += check_blob(f, synthetic_blob(f, i), i, "synthetic", gpu());
         }
     } else if (mode == "--experts") {
@@ -1393,6 +1412,8 @@ int main(int argc, char** argv) {
                 if (t[r]) data[r] = model.shard(at).tensor_data(*t[r]);
             }
             if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+            H = (int64_t) t[0]->shape[0];   // gate is [n_embd, n_ff, n_expert]
+            FF = (int64_t) t[0]->shape[1];
             cpu::NativeFmt f;
             std::string err;
             if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {

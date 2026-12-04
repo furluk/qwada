@@ -18,7 +18,7 @@ int vision(Context& context) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     basalt::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) basalt::kernels::ple_n_embd());
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     {
@@ -40,6 +40,11 @@ int vision(Context& context) {
         if (!ple_table.open(o.ple_gguf.empty() ? o.model : o.ple_gguf, err, pio)) {
             return fatal_start_error(err);
         }
+        // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
+        if ((int64_t) ple_table.head_dim() * basalt::kernels::PLE_N_HEADS != g.n_embd)
+            return fatal_start_error(o.model + ": the n-gram table's rows are " + std::to_string(ple_table.head_dim()) +
+                                     " wide; the hidden size " + std::to_string(g.n_embd) + " needs " +
+                                     std::to_string(g.n_embd / basalt::kernels::PLE_N_HEADS));
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
@@ -106,7 +111,13 @@ int vision(Context& context) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = basalt::kernels::ple_artifact_consts();
+        // the hash constants are the model's own; the table rows they index are this pack's
+        try {
+            const std::string perr = basalt::kernels::ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ss.ple.consts);
+            if (!perr.empty()) return fatal_start_error(o.model + ": " + perr);
+        } catch (const std::exception& e) {
+            return fatal_start_error(o.model + ": " + e.what());
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -114,7 +125,7 @@ int vision(Context& context) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::ple_n_embd() * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, basalt::core::ple_run_scratch_bytes()) != cudaSuccess) {
             basalt::log::error("basalt generate", "the PLE buffers failed");
             return 1;

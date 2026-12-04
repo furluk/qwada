@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/kernels/ple_win_parity.cpp - native_ple_window against the verify window's per-row chain (native_gr_post,
-// ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows; then both forms
-// captured as graphs and timed at T = 1..4.
+// ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows, and one row of both
+// against a plain CPU reference; then both forms captured as graphs and timed at T = 1..4.  Once per built shape.
 //   ple_win_parity [iters]
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
@@ -11,6 +11,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,11 +46,59 @@ size_t ndiff(const std::vector<float>& a, const std::vector<float>& b) {
     for (size_t i = 0; i < a.size(); ++i) c += std::memcmp(&a[i], &b[i], 4) != 0;
     return c;
 }
-}  // namespace
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+// one row of the verify window in double: native_gr_post's write, the PLE block after its projections, the history advance
+void cpu_row(int N, const float* R, const float* bo, const float* inject, const float* key, const float* value,
+             const float* hist, const float* nk, const float* nq, const float* nc, const std::vector<uint16_t>& conv,
+             std::vector<double>& result, std::vector<double>& hist_out) {
+    const int H = k::NG_HC, D = H * N, HI = k::NG_HIST;
+    std::vector<double> hid((size_t) D), gated((size_t) D), norm((size_t) D);
+    auto rms = [&](const double* x) {
+        double ss = 0;
+        for (int d = 0; d < N; ++d) ss += x[d] * x[d];
+        return 1.0 / std::sqrt(ss / N + (double) k::NG_RMS_EPS);
+    };
+    for (int h = 0; h < H; ++h) {
+        const double wgt = 2.0 * sigmoid((double) inject[h] / H);
+        for (int d = 0; d < N; ++d) hid[(size_t) h * N + d] = (double) R[h * N + d] + (double) bo[d] * wgt;
+        std::vector<double> kx(key + (size_t) h * N, key + (size_t) (h + 1) * N);
+        const double sk = rms(kx.data()), sq = rms(hid.data() + (size_t) h * N);
+        double dot = 0;
+        for (int d = 0; d < N; ++d)
+            dot += kx[d] * sk * nk[h * N + d] * hid[(size_t) h * N + d] * sq * nq[h * N + d];
+        const double sc = dot / std::sqrt((double) N);
+        const double gate = sigmoid((sc > 0 ? 1.0 : sc < 0 ? -1.0 : 0.0) * std::sqrt(std::max(std::fabs(sc), 1e-6)));
+        for (int d = 0; d < N; ++d) gated[(size_t) h * N + d] = (double) value[d] * gate;
+        const double sg = rms(gated.data() + (size_t) h * N);
+        for (int d = 0; d < N; ++d) norm[(size_t) h * N + d] = gated[(size_t) h * N + d] * sg * nc[h * N + d];
+    }
+    result.assign((size_t) D, 0.0);
+    hist_out.assign((size_t) D * HI, 0.0);
+    for (int c = 0; c < D; ++c) {
+        double sum = 0;
+        for (int t = 0; t < 4; ++t) {
+            const double x = t == 3 ? norm[(size_t) c] : (double) hist[(size_t) c * HI + 3 * t];
+            sum += x * (double) __half2float(__ushort_as_half(conv[(size_t) c * 4 + t]));
+        }
+        result[(size_t) c] = hid[(size_t) c] + gated[(size_t) c] + sum * sigmoid(sum);
+        for (int r = 0; r + 1 < HI; ++r) hist_out[(size_t) c * HI + r] = hist[(size_t) c * HI + r + 1];
+        hist_out[(size_t) c * HI + HI - 1] = norm[(size_t) c];
+    }
+}
+// the largest difference over the largest reference value
+double rel_err(const std::vector<float>& got, const std::vector<double>& ref) {
+    double worst = 0, top = 1e-30;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        worst = std::max(worst, std::fabs((double) got[i] - ref[i]));
+        top = std::max(top, std::fabs(ref[i]));
+    }
+    return worst / top;
+}
 
-int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
-    constexpr int N = k::NG_N_EMBD, H = k::NG_HC, D = k::NG_HC_DIM, HS = k::NG_HIST * k::NG_HC_DIM, MT = 8;
+int run_shape(int iters) {
+    const int N = k::ple_n_embd(), H = k::NG_HC, D = k::ple_hc_dim(), HS = k::NG_HIST * D;
+    constexpr int MT = 8;
+    std::printf("-- hidden size %d\n", N);
     std::mt19937 rng(23);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto randv = [&](size_t n, float sc, float off) { std::vector<float> v(n); for (auto& x : v) x = off + sc * nd(rng); return v; };
@@ -117,6 +167,22 @@ int main(int argc, char** argv) {
                     std::printf("   first diff of %d at %zu: %.9g vs %.9g\n", j, i, out[0][j][i], out[1][j][i]);
                     break;
                 }
+    }
+    // one row of each form against the CPU reference
+    {
+        std::vector<double> ref_r, ref_h;
+        cpu_row(N, h_R.data(), h_bo.data(), h_inj.data(), h_key.data(), h_val.data(), h_hist.data(), h_nk.data(),
+                h_nq.data(), h_nc.data(), conv, ref_r, ref_h);
+        for (int v = 0; v < 2; ++v) {
+            reset();
+            if (v == 0) reference(1); else fused(1);
+            ck(cudaStreamSynchronize(st), "sync");
+            const double er = rel_err(down(R, (size_t) D), ref_r), eh = rel_err(down(hist, HS), ref_h);
+            const bool ok = er < 1e-5 && eh < 1e-5;
+            std::printf("CPU reference, %s: result %.2e  history %.2e  (relative to the largest value)%s\n",
+                        v == 0 ? "per-row chain" : "window", er, eh, ok ? "" : "  FAIL");
+            fail += !ok;
+        }
     }
     // segments of different sequences (a batch window): each segment over its own history equals the window of that
     // segment alone; every split of T rows, one-row segments included
@@ -251,6 +317,17 @@ int main(int argc, char** argv) {
         std::printf("bench: 8 rows in %zu segments  per-segment calls %.2f us  one segment-table call %.2f us\n",
                     lens.size(), 1000.0f * ms[0] / iters, 1000.0f * ms[1] / iters);
     }
-    std::printf("%s\n", fail ? "PLE WINDOW PARITY FAILED" : "PLE WINDOW PARITY OK (bitwise)");
+    return fail;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
+    int fail = 0;
+    for (int i = 0; i < basalt::models::qwen4exp::kShapeCount; ++i) {
+        basalt::models::qwen4exp::active_shape_index_ref() = i;
+        fail += run_shape(iters);
+    }
+    std::printf("%s\n", fail ? "PLE WINDOW PARITY FAILED" : "PLE WINDOW PARITY OK (bitwise, and near the CPU reference)");
     return fail ? 1 : 0;
 }

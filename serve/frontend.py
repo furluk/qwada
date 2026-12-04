@@ -982,8 +982,11 @@ class OutputParser:
         return out
 
     def _reasoning(self, text: str) -> Event:
-        """A reasoning event for text going out; remembers its last characters for the mention check."""
+        """A reasoning event for text going out; remembers its last characters for the mention check and tracks its
+        line and fences, so a quote the thinking opened in an earlier delta still holds a mention."""
         self.rtail = (self.rtail + text)[-THINK_QUOTE_WINDOW:] if text else self.rtail
+        if text:
+            self._track(text)
         return Event("reasoning", text)
 
     def _quoted_think_end(self, i: int) -> bool | None:
@@ -1064,7 +1067,9 @@ class OutputParser:
                     out.append(self._reasoning(self.buf[:i]))
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead = "content", True
-                self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
+                # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
+                # answer's fence lines pair up as the model wrote them.
+                self.line, self.ticks = "", 0
             elif self.state == "content":
                 if self.lead:                                   # newlines after </think> or a call
                     stripped = self.buf.lstrip("\n")

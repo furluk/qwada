@@ -33,11 +33,11 @@ GGUF 以量化形式存放超连接矩阵与 GDN 的 alpha、beta 行；引擎�
 ```sh
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out qwen4-form
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out qwen4-mtp
-python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --no-vision \
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mmproj mmproj-BF16.gguf \
     --form-source qwen4-form --mtp-source qwen4-mtp --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
 ```
 
-该 pack 带有 Apache License 2.0。
+`mmproj-BF16.gguf` 是同一 GGUF 下载中的视觉 projector。该 pack 带有 Apache License 2.0。
 
 ## Flash-Next NVFP4 pack
 

@@ -1,0 +1,40 @@
+# Qwen4-35B-A3B 精度
+
+[English](../../precision/qwen4-35b-a3b.md)
+
+Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。指南：[Qwen4-35B-A3B](../models/qwen4-35b-a3b.md)。
+
+它以自己的宽度运行 Flash-Next 的 kernel：每个阶段的舍入与 [Flash-Next](qwen38-flash-next.md#各阶段的舍入) 相同，
+本页只说明不同之处。在 Adamant 上测量（RTX 4090，450 W）。几何：隐藏宽度 2048，4 条超连接流，40 层（30 层 GDN，10 层 QSA），
+256 个专家，top-8。
+
+## 质量
+
+尚未对照 BF16 测量。门槛需要一个由能运行 Qwen4 的 llama.cpp 生成的 BF16 基准
+（[BF16 参考基准](quality.md#bf16-参考基准)）。
+
+## UD-IQ4_XS pack
+
+| Tensor | 格式 |
+|---|---|
+| 路由专家 | gate 与 up 为 IQ4_XS，down 为 Q4_K，逐字节沿用 GGUF 的块 |
+| 共享专家、QSA 投影、GDN out | Q8_0 |
+| GDN qkv 与 gate | Q5_K，由 GGUF 合并的 `attn_qkv_gate` 拆出 |
+| 路由器 | 按存储的 F32 |
+| Indexer、PLE key 与 value | 按存储的 BF16 |
+| 超连接矩阵、GDN alpha 与 beta | BF16：checkpoint 的原始值（`--form-source`），在 GGUF 的 Q8_0 与 Q6_K 值与其一致时采用 |
+| Token embedding、输出头 | Q5_K、Q6_K |
+| N-gram 表 | IQ4_NL，按下载所附 |
+
+没有 `--form-source` 时，转换器会拒绝 GGUF 中量化的超连接与 GDN alpha、beta tensor，除非给出 `--compat-bf16`；那样会改为
+转换它们的量化值。
+
+## 头
+
+- **验证头：** 精确。筛选 Flash-Next Q6_K 头的 2-bit 副本只为 2560 宽的行构建，因此近似尾部
+  （[Flash-Next](qwen38-flash-next.md#两阶段验证头)）不适用。
+- **Draft 头：** 主头中 draft 词表的那些行，精确打分，同样不用 2-bit 副本。
+
+## 起草不改变输出
+
+drafter 只负责提议，由验证决定。在 bring-up 提示词上，开启起草与 `--spec 0` 的贪心输出逐 token 相同。

@@ -1,0 +1,41 @@
+# Qwen4-35B-A3B precision
+
+[简体中文](../zh/precision/qwen4-35b-a3b.md)
+
+Where Qwen4-35B-A3B rounds. Method and reference: [quality](quality.md). Guide: [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md).
+
+It runs Flash-Next's kernels at its own widths: each stage rounds as on [Flash-Next](qwen38-flash-next.md#where-each-stage-rounds),
+and this page names what differs. Measured on Adamant (RTX 4090 at 450 W). Geometry: 2048 hidden, 4 hyper-connection streams,
+40 layers (30 GDN, 10 QSA), 256 experts, top-8.
+
+## Quality
+
+Not yet measured against BF16. The gate needs a BF16 base from a llama.cpp that runs Qwen4
+([the BF16 reference](quality.md#the-bf16-reference)).
+
+## The UD-IQ4_XS pack
+
+| Tensor | Format |
+|---|---|
+| Routed experts | IQ4_XS gate and up, Q4_K down, the GGUF's blocks byte for byte |
+| Shared expert, QSA projections, GDN out | Q8_0 |
+| GDN qkv and gate | Q5_K, split from the GGUF's merged `attn_qkv_gate` |
+| Router | F32 as stored |
+| Indexer, PLE key and value | BF16 as stored |
+| Hyper-connection matrices, GDN alpha and beta | BF16: the checkpoint's originals (`--form-source`), taken where the GGUF's Q8_0 and Q6_K values agree with them |
+| Token embedding, output head | Q5_K, Q6_K |
+| N-gram table | IQ4_NL, as shipped |
+
+Without `--form-source` the converter refuses the GGUF's quantized hyper-connection and GDN alpha and beta tensors unless
+`--compat-bf16` is given; that converts their quantized values instead.
+
+## Heads
+
+- **Verify head:** exact. The 2-bit copy that screens Flash-Next's Q6_K head is built for 2560-wide rows only, so the approximate
+  tail ([Flash-Next](qwen38-flash-next.md#two-stage-verify-head)) does not apply.
+- **Draft head:** the draft vocabulary's rows of the main head, scored exactly, again without the 2-bit copy.
+
+## Drafting does not change output
+
+The drafter proposes; verify decides. Greedy output on the bring-up prompts is the same token for token with drafting on and
+`--spec 0`.

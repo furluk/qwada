@@ -86,14 +86,14 @@ acceptance per content, not engine speed. No accuracy-reducing option is enabled
 
 ## Models
 
-| | Qwen3.8-Flash-Next |
-|---|---|
-| Packs | default `Qwen3.8-FN-NVFP4-DQ6_K`, [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) |
-| Context | default 8,192; `--max-context` sets it |
-| Drafting | MTP drafter in the pack, on; `--spec` default 8 |
-| Images | yes |
-| Guide | [guide](docs/models/qwen38-flash-next.md) |
-| Precision | [precision](docs/precision/qwen38-flash-next.md) |
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| Packs | default `Qwen3.8-FN-NVFP4-DQ6_K`, [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | built from Unsloth's GGUF ([model file](docs/model-file.md#qwen4-35b-a3b-pack)) |
+| Context | default 8,192; `--max-context` sets it | the same |
+| Drafting | MTP drafter in the pack, on; `--spec` default 8 | the same |
+| Images | yes | yes |
+| Guide | [guide](docs/models/qwen38-flash-next.md) | [guide](docs/models/qwen4-35b-a3b.md) |
+| Precision | [precision](docs/precision/qwen38-flash-next.md) | [precision](docs/precision/qwen4-35b-a3b.md) |
 
 All models compared: [models](docs/models/index.md).
 

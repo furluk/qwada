@@ -268,4 +268,5 @@ short quality fixture as coverage of every prompt path.
 The gate is not complete. Kernel parity and memory, race, initialization and
 synchronization checks pass on sm_89; end-to-end quality results and performance
 claims have not been established. The development measurements taken so far, with
-their power limit and configuration, are in the [README](../../README.md#measured-on-ada).
+their power limit and configuration, are in the [README](../../README.md#measured-on-ada). Qwen4-35B-A3B's gate is open
+too: it has no BF16 base yet ([precision](qwen4-35b-a3b.md#quality)).

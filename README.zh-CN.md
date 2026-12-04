@@ -61,14 +61,14 @@ bin/basalt serve --config basalt_config.json
 
 ## 模型
 
-| | Qwen3.8-Flash-Next |
-|---|---|
-| Packs | 默认 `Qwen3.8-FN-NVFP4-DQ6_K`，[Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) |
-| Context | 默认 8,192；`--max-context` 可设置 |
-| Drafting | pack 内置的 MTP drafter，开启；`--spec` 默认 8 |
-| Images | 支持 |
-| 指南 | [指南](docs/zh/models/qwen38-flash-next.md) |
-| 精度 | [精度](docs/zh/precision/qwen38-flash-next.md) |
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| Packs | 默认 `Qwen3.8-FN-NVFP4-DQ6_K`，[Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | 由 Unsloth 的 GGUF 构建（[模型文件](docs/zh/model-file.md#qwen4-35b-a3b-pack)） |
+| Context | 默认 8,192；`--max-context` 可设置 | 相同 |
+| Drafting | pack 内置的 MTP drafter，开启；`--spec` 默认 8 | 相同 |
+| Images | 支持 | 支持 |
+| 指南 | [指南](docs/zh/models/qwen38-flash-next.md) | [指南](docs/zh/models/qwen4-35b-a3b.md) |
+| 精度 | [精度](docs/zh/precision/qwen38-flash-next.md) | [精度](docs/zh/precision/qwen4-35b-a3b.md) |
 
 所有模型对比：[模型](docs/zh/models/index.md)。
 

@@ -702,6 +702,11 @@ target_include_directories(route_tail_skip_parity PRIVATE ${_gpu_include_directo
 target_link_libraries(route_tail_skip_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME route_tail_skip_parity COMMAND route_tail_skip_parity)
 set_tests_properties(route_tail_skip_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the fused router at 512x10 and 256x8 against a CPU reference and the generic top-k kernel (GPU, synthetic, no model)
+add_executable(native_router_parity tests/models/qwen4exp/kernels/native_router_parity.cpp)
+target_include_directories(native_router_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(native_router_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME native_router_parity COMMAND native_router_parity 200)
 # the residency-biased router against native_router (lambda 0, bitwise) and a double-precision CPU rule (GPU, synthetic,
 # no model; --bench times it beside the native router)
 add_executable(route_prior_parity tests/models/qwen4exp/kernels/route_prior_parity.cpp)

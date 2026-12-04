@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,9 +47,10 @@ struct Pools {
 };
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    const k::QsaShapes s = k::qsa_real_shapes();
+int run_shape(int iters) {
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = basalt::models::qwen4exp::active_shape().heads;
+    std::printf("-- %lld query heads\n", (long long) s.n_head);
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
     std::mt19937 rng(7);
@@ -251,7 +253,7 @@ int main(int argc, char** argv) {
                 // CPU double reference
                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
                 for (int h = 0; h < NH; ++h) {
-                    const int kvh = h / 12;
+                    const int kvh = h / (NH / H);
                     std::vector<double> sc;
                     std::vector<int> rowv;
                     for (int c = 0; c < w; ++c) {
@@ -393,6 +395,15 @@ int main(int argc, char** argv) {
                             mode, cold ? "cold" : "warm", tot / iters * 1000.0);
             }
         }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
+    for (int i = 0; i < basalt::models::qwen4exp::kShapeCount; ++i) {
+        basalt::models::qwen4exp::active_shape_index_ref() = i;
+        run_shape(iters);
     }
     std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");
     return g_fail ? 1 : 0;

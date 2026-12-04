@@ -25,6 +25,8 @@
 #include <vector>
 #include "basalt/log.hpp"
 
+#include "basalt/models/qwen4exp/shape.hpp"
+
 namespace basalt::kernels {
 namespace {
 
@@ -1376,7 +1378,8 @@ size_t hc8_bytes() {
     return g_hc8_bytes;
 }
 
-bool hc_fused_supported() { return dev_info().ok; }
+// built for Flash-Next's widths only: another shape reads its hyper-connections through the per-kernel path
+bool hc_fused_supported() { return models::qwen4exp::shape_is_flash() && dev_info().ok; }
 void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }

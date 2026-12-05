@@ -105,6 +105,11 @@ void DraftPolicy::observe_declined(const int32_t* proposal, int k, const int32_t
     count_lookup(match, agreed, agreed < m);
 }
 
+void DraftPolicy::new_request() {
+    ok_.fill(0.0);
+    bad_.fill(0.0);
+}
+
 void DraftPolicy::count_lookup(int match, int accepted, bool cut) {
     const int b = bucket(match);
     ok_[b] = kDecay * ok_[b] + accepted;

@@ -40,6 +40,9 @@ public:
     /// After a round that declined a lookup proposal (`k` drafts, `match`): the `n` tokens it committed show how
     /// many of those drafts verify would have accepted, up to `n`.
     void observe_declined(const int32_t* proposal, int k, const int32_t* committed, int n, int match);
+    /// A new request's text: the lookup rates start again from their priors; the round costs and the MTP's outcomes
+    /// stay.
+    void new_request();
 
     double lookup_rate(int match) const;   // current q for a match length
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens

@@ -97,6 +97,7 @@ void QfnRequest::decode_state_begin() {
     if (runtime_.o.suffix_draft > 0) {
         runtime_.sfx->reset();
         for (int64_t t : ids) runtime_.sfx->append((int32_t) t);
+        runtime_.policy->new_request();
     }
     sfx_windows = 0;
     sfx_drafts = 0;

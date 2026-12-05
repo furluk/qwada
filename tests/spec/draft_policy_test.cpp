@@ -8,7 +8,8 @@
 //   5. the policy never proposes a window beyond its cap;
 //   6. a declined proposal is scored against the committed tokens: a bucket written off by early misses is taken
 //      again once those tokens show its drafts would have held, and agreement up to the end of the committed tokens
-//      is not a miss.
+//      is not a miss;
+//   7. a new request starts the lookup rates again from their priors and keeps the measured costs.
 #include "basalt/spec/draft_policy.hpp"
 
 #include <cstdio>
@@ -75,6 +76,9 @@ int main() {
         for (int i = 0; i < 60; ++i) p.observe_declined(prop, 7, same, 3, 4);
         check(p.lookup_rate(4) > 0.9, "declined proposals the committed tokens confirm: the rate recovers");
         check(p.choose(3, 7, 4).lookup, "the recovered bucket's proposals are taken again");
+        const double c8 = p.cost_ms(8);
+        p.new_request();
+        check(p.lookup_rate(4) == 0.75 && p.cost_ms(8) == c8, "a new request: rates from the priors, costs kept");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

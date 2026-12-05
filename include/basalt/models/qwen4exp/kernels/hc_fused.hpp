@@ -10,9 +10,10 @@
 //   gate_sh = sigmoid(w_gate_sh . mixed)                                       (when w_gate_sh)
 //
 // One CTA per SM; the work is a queue of items in dependency order, handed on through counters in global memory
-// instead of kernel boundaries: 88 down items (the matrices' 8-bit rows over half-streams of the stream rows, each
-// forming R' and x itself), one up item per remaining CTA (its slice of w_up copied into shared memory), 81 router
-// items and the top-10 item.  A CTA claims items in order and waits only on earlier items, so the
+// instead of kernel boundaries: the down items (the matrices' 8-bit rows over half-streams of the stream rows, each
+// forming R' and x itself; 88 at Flash-Next's widths), one up item per remaining CTA (its slice of w_up copied into
+// shared memory), 81 router items and the top-10 item.  Built at each shape's widths; the router part at Flash-Next's
+// 512 experts and top-10 only.  A CTA claims items in order and waits only on earlier items, so the
 // read finishes even when other work holds some of the SMs.  The matrices are read from their 8-bit copies, so the
 // outputs are not the bf16 kernels' bits; every token's outputs are independent of the window width and its column.
 //
@@ -41,7 +42,7 @@ struct HcFusedArgs {
     float* inject_out = nullptr;        ///< [T][hc] (when w_inject)
     float* mixed = nullptr;             ///< [T][n_embd]
     float* xn = nullptr;                ///< scratch [T][hc * n_embd]
-    const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd], or null (no router)
+    const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd] (Flash-Next's shape), or null (no router)
     float* logits = nullptr;            ///< [T][512]
     int32_t* ids = nullptr;             ///< [T][10]
     float* weights = nullptr;           ///< [T][10]

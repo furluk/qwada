@@ -16,7 +16,7 @@ Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。�
 | 相同的 UD-IQ4_XS 权重 | PPL | 平均 KLD | top-1 一致 |
 |---|---|---|---|
 | llama.cpp（`llama-perplexity --kl-divergence`） | 7.5792 | 0.0666 | 89.84% |
-| Adamant pack | 7.5957 | 0.0637 | 89.98% |
+| Adamant pack | 7.5865 | 0.0637 | 89.91% |
 
 prefill 与长上下文检查尚未完成。
 

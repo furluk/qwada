@@ -16,7 +16,7 @@ path. Base PPL 7.5257 on the scored rows.
 | The same UD-IQ4_XS weights | PPL | Mean KLD | Same top-1 |
 |---|---|---|---|
 | llama.cpp (`llama-perplexity --kl-divergence`) | 7.5792 | 0.0666 | 89.84% |
-| Adamant pack | 7.5957 | 0.0637 | 89.98% |
+| Adamant pack | 7.5865 | 0.0637 | 89.91% |
 
 Prefill and long-context checks are open.
 

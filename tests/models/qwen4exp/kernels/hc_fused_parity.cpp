@@ -4,9 +4,10 @@
 // kRelTol of its largest value and pick the same experts; against itself it must be bitwise: repeated launches,
 // every window width, reversed token order and overlapped launches (--stress).  A read that counts its progress
 // against one that does not, its q8_1 rows against a CPU quantizer.  Then the time of both with the weights hot in L2
-// and cold (L2 overwritten before every read).
+// and cold (L2 overwritten before every read).  --shape a3b: Qwen4-35B-A3B's widths (2048, rank 256), whose read has no
+// router part.
 //
-//     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N]
+//     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N] [--shape a3b]
 //
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
 #include "basalt/core/diag.hpp"
@@ -17,6 +18,7 @@
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -54,6 +56,7 @@ int main(int argc, char** argv) {
     bool check_only = false;   // --check-only: stop after the output checks (for the sanitizers)
     int rot = 0, rotpad = 0, stress = 0;   // --rot N: the timing and stamp runs cycle through N weight sets (every read starts with its matrices out of L2)
     std::string block_list = "2:4,2:100,2:165,6:4,6:100,8:169";
+    bool a3b = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--tol") tol = true;
@@ -63,16 +66,19 @@ int main(int argc, char** argv) {
         else if (a == "--stress" && i + 1 < argc) stress = std::atoi(argv[++i]);
         else if (a == "--check-only") check_only = true;
         else if (a == "--block" && i + 1 < argc) block_list = argv[++i];
+        else if (a == "--shape" && i + 1 < argc) a3b = std::string(argv[++i]) == "a3b";
         else pos.push_back(a);
     }
     const int iters = pos.size() > 0 ? std::atoi(pos[0].c_str()) : 200;
     const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 8;
+    namespace Q4 = basalt::models::qwen4exp;
+    if (a3b) Q4::active_shape_index_ref() = Q4::kA3bShape;
     if (!K::hc_fused_supported()) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");
         return 1;
     }
     K::fused_gr_check();
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, TM = 8;
+    const int N = a3b ? 2048 : 2560, HC = 4, D = N * HC, LR = a3b ? 256 : 320, NE = 512, KT = 10, TM = 8;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -250,7 +256,7 @@ int main(int argc, char** argv) {
     std::vector<std::vector<float>> by_t(t_hi + 1);
     for (int T = t_lo; T <= t_hi; ++T)
         for (int mode = 0; mode < 3; ++mode) {   // 0: attention-side read, 1: FFN read + router, 2: the head's read
-            const bool inject = mode != 2, router = mode == 1;
+            const bool inject = mode != 2, router = mode == 1 && !a3b;
             for (int apply = 0; apply < 2; ++apply) {
                 std::vector<float> v[2];
                 for (int f = 0; f < 2; ++f) {
@@ -345,7 +351,7 @@ int main(int argc, char** argv) {
         cudaMemcpy(o[1].R, Rr.data(), Rr.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dbo, bor.data(), bor.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dinj, injr.data(), injr.size() * 4, cudaMemcpyHostToDevice);
-        run(1, TH, true, true, true);
+        run(1, TH, true, true, !a3b);
         cudaStreamSynchronize(s);
         const std::vector<float> vr = fetch(1, TH);
         cudaMemcpy(dbo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice);
@@ -366,7 +372,7 @@ int main(int argc, char** argv) {
 
     // a counting read (the MoE ring's block starts before it ends): the router items' and the top-10's counts land,
     // and every output - xq included - is the read's without them; xq is also checked against a CPU quantizer
-    {
+    if (!a3b) {
         const size_t qb = (size_t) TM * (N / 32) * 36;
         void* dxq = nullptr;
         void* dxq0 = nullptr;
@@ -449,7 +455,7 @@ int main(int argc, char** argv) {
     // native_quantize_q8_1's bytes, and the shared expert's projections from them (shared_expert_multi_rows, gate and
     // up on two streams) times gate_sh, one IEEE product per value, are shared_expert_multi's output bit for bit
     // (random Q6_K gate/up and Q8_0 down at the model's shapes, a random bf16 gate-input row)
-    {
+    if (!a3b) {
         const int FF = 640;
         std::mt19937 wr8(23);
         auto sane_half = [&]() {   // a normal fp16 in +-[2^-10, 2^-5)
@@ -593,7 +599,7 @@ int main(int argc, char** argv) {
                 const Out saved = o[1];
                 o[1] = so[i];
                 cudaMemcpyAsync(o[1].R, r.data(), r.size() * 4, cudaMemcpyHostToDevice, s);
-                run(1, T, true, true, true);
+                run(1, T, true, true, !a3b);
                 o[1] = saved;
             }
             cudaStreamSynchronize(s);
@@ -618,7 +624,7 @@ int main(int argc, char** argv) {
     // previous kernels leave them; the read alone timed)
     {
     for (int T = t_lo; T <= t_hi; ++T)
-        for (int router = 0; router < 2; ++router) {
+        for (int router = 0; router < (a3b ? 1 : 2); ++router) {
             const double bytes = 2.0 * LR * D * 2 + HC * D * 2 + (router ? (double) NE * N * 2 : 0.0);
             const double bytes_f = q8 ? (2.0 * LR * D + HC * D) * (1.0 + 2.0 / 32) + (router ? (double) NE * N * 2 : 0.0) : bytes;
             double hot[2], cold[2];
@@ -674,7 +680,7 @@ int main(int argc, char** argv) {
         // --stamp-reps N: the median over N reads of each phase's min/max over CTAs
         const int reps = stamp_reps;
         for (int T = t_lo; T <= t_hi; ++T) {
-            for (int rt = 0; rt < 2; ++rt)
+            for (int rt = 0; rt < (a3b ? 1 : 2); ++rt)
             for (int cold = 0; cold < 2; ++cold) {
                 if (rot && !cold) continue;
                 if (!rot && rt == 0) continue;
@@ -758,7 +764,7 @@ int main(int argc, char** argv) {
             while (*(volatile int*) h_started < k && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {}
             const int held = *(volatile int*) h_started;
             t0 = std::chrono::steady_clock::now();
-            run(1, T, true, true, true);
+            run(1, T, true, true, !a3b);
             bool done = false;
             while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3))
                 if (cudaStreamQuery(s) == cudaSuccess) { done = true; break; }

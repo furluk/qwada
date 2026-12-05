@@ -221,6 +221,15 @@ struct Prefill::Run::Chunk::Experts::Group {
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush
+    // At widths where MMQ reads no byte outside a matrix, a group buffer needs no zeroed tail, and a resident expert
+    // (one with no ring slot) whose gate and up rows lie as a group slot holds them is read where it lies: the
+    // products take its blob's address instead of a gathered copy.  Ring slots are gathered as before.
+    const bool mmq_exact = use_mmq && mmq::exact_width(mmq_gt, N) && mmq::exact_width(mmq_ut, N) &&
+                           mmq::exact_width(mmq_dt, FF);
+    const bool mmq_in_place = mmq_exact && lay.native && lay.fmt[(size_t) l].tail == 0 &&
+                              (mmq_ut != mmq_gt || lay.fmt[(size_t) l].up_off == mmq_gb) &&
+                              (lay.fmt[(size_t) l].up_off | lay.fmt[(size_t) l].down_off) % 16 == 0;
+    const uint8_t* in_place[MMQ_GROUP] = {};   // the open group's experts read where they lie (null: gathered)
 };
 
 }  // namespace basalt::prefill

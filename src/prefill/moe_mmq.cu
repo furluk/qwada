@@ -43,6 +43,7 @@ __global__ void copy16_group_kernel(GroupArgs ga, int first, int64_t na, int64_t
                                     uint4* __restrict__ gu_dst, uint4* __restrict__ d_dst) {
     const int q = first + (int) blockIdx.y;
     const uint4* src = (const uint4*) ga.blob[q];
+    if (src == nullptr) return;   // read in place
     uint4* ab = gu_dst + (int64_t) q * ga.gu_stride;
     uint4* cd = d_dst + (int64_t) q * ga.d_stride;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -211,6 +212,16 @@ bool fits(int t, int64_t w_rows) {
     return true;
 }
 
+bool exact_width(int t, int64_t w_cols) {
+    if (!supported(t)) return false;
+    for (int fb = 0; fb < 2; ++fb)
+        for (int J = 8; J <= 128; J += 8) {
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fb != 0);
+            if (c.type != GGML_TYPE_COUNT && w_cols % c.K_vram != 0) return false;
+        }
+    return true;
+}
+
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) (cols / ggml_blck_size((ggml_type) t)) * ggml_type_size((ggml_type) t);
 }
@@ -252,11 +263,18 @@ void Context::run(const Product& p, void* stream) {
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
     // the grid always covers max_rows; opt_rows only picks the tile width
     const int64_t opt = p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
-    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst,
+    mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst,
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, opt};
+                        p.max_rows, opt, {}};
+    if (p.w_expert[0] != nullptr) {
+        if (p.n > kGatherGroupMax) {
+            basalt::log::error("basalt", "prefill mmq: %d experts in place, at most %d", p.n, kGatherGroupMax);
+            std::exit(1);
+        }
+        for (int e = 0; e < p.n; ++e) a.x_table.p[e] = (const char*) p.w_expert[e];
+    }
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
@@ -295,8 +313,13 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
     if (up_bytes == 0) up_bytes = gate_bytes;
     uintptr_t a = (uintptr_t) gu_dst | (uintptr_t) d_dst | up_off | gate_bytes | up_bytes | down_off | d_bytes | gu_stride |
                   d_stride | tail_off | (uintptr_t) tail_dst;
-    for (int q = g.first; q < g.n; ++q) a |= (uintptr_t) g.blob[q];
+    int any = 0;
+    for (int q = g.first; q < g.n; ++q) {
+        a |= (uintptr_t) g.blob[q];
+        any += g.blob[q] != nullptr;
+    }
     if (a % 16 != 0) return false;
+    if (any == 0) return true;
     GroupArgs ga{};
     for (int q = g.first; q < g.n; ++q) ga.blob[q] = g.blob[q];
     ga.up_off = (int64_t) up_off / 16;

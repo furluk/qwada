@@ -38,6 +38,13 @@ void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64
 /// bytes `quantize` writes when given those ids.
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream);
 
+/// The most experts one product takes when each has its own address (Product::w_expert), and one group gather.
+constexpr int kGatherGroupMax = 16;
+
+/// MMQ's K loop ends at each row's end for weights of `ggml_type` with rows of `w_cols` values: it reads no byte
+/// outside a matrix, so a matrix needs no zeroed bytes after it and can be read where it lies.
+bool exact_width(int ggml_type, int64_t w_cols);
+
 /// One launch over n experts whose weights lie `expert_bytes` apart from `w`: for expert e, the activation rows
 /// [bounds[e], bounds[e+1]) of `xq` (bounds on the device, n+1 entries) times its [w_rows, w_cols] matrix into
 /// dst rows of the same indices (`ld_dst` floats apart). With bounds set and ids null, rows map contiguously;
@@ -57,6 +64,10 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// When w_expert[0] is set, expert e's matrix lies at w_expert[e] (n at most kGatherGroupMax) instead of
+    /// w + e * expert_bytes: a resident blob read in place.  The same bytes give the same outputs; each matrix must be
+    /// exact_width and aligned as a group slot is (16 bytes).
+    const void* w_expert[kGatherGroupMax] = {};
 };
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
@@ -86,9 +97,9 @@ void gather_native(const void* gate, const void* up, size_t gate_bytes, const vo
                    size_t up_bytes = 0);
 /// gather_native for an MMQ group's experts [first, n) in ONE launch: expert q's blob (`blob[q]`; gate at +0, up at
 /// +up_off, down at +down_off) to gu_dst + q * gu_stride and d_dst + q * d_stride - the same bytes as one gather_native
-/// each.  Every pointer, offset and size 16-byte aligned (false otherwise: nothing launched, gather one at a time).
-/// With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in its blob) goes to tail_dst + 16 q.
-constexpr int kGatherGroupMax = 16;
+/// each; a null blob (an expert read in place) is skipped.  Every pointer, offset and size 16-byte aligned (false
+/// otherwise: nothing launched, gather one at a time).  With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in
+/// its blob) goes to tail_dst + 16 q.
 struct GatherGroup {
     const uint8_t* blob[kGatherGroupMax] = {};
     int first = 0, n = 0;

@@ -51,6 +51,7 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
                                   m.grp_d, mmq_db, m.cs, sc ? f.bytes - f.tail : 0, sc, mmq_ub)) {
         for (int i = gg.first; i < gg.n; ++i) {   // not 16-byte aligned: one at a time
             const uint8_t* b = gg.blob[i];
+            if (b == nullptr) continue;   // read in place
             mmq::gather_native(b, b + f.up_off, mmq_gb, b + f.down_off, mmq_db,
                                m.grp_gu + i * mmq_gub, m.grp_d + i * mmq_db, m.cs,
                                sc ? b + f.bytes - f.tail : nullptr, sc ? sc + 4 * i : nullptr, mmq_ub);
@@ -66,15 +67,17 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* blob_dev, int slot) {
-    // gather the expert into its group slot (GGUF blocks, unchanged or converted)
+    // gather the expert into its group slot (GGUF blocks, unchanged or converted), or read it where it lies
     const size_t q = j % MMQ_GROUP;
+    in_place[q] = mmq_in_place && slot < 0 && (uintptr_t) blob_dev % 16 == 0 ? blob_dev : nullptr;
     if (group_gather) {
-        gg.blob[q] = blob_dev;
+        gg.blob[q] = in_place[q] != nullptr ? nullptr : blob_dev;
         gg.n = (int) q + 1;
         if (slot >= 0) gg_slots[gg_nslots++] = slot;
         if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
         flush();
         gg = mmq::GatherGroup{};
+    } else if (in_place[q] != nullptr) {   // the products read it where it lies
     } else if (lay.native) {
         const auto& f = lay.fmt[(size_t) l];
         mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gb, blob_dev + f.down_off,
@@ -92,17 +95,30 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
     int64_t maxr = 0;
     for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
-    // the zeroed tail after the group's last expert (see MMQ_TAIL)
-    cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
-    cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
+    // the zeroed tail after the group's last expert (see MMQ_TAIL), unless MMQ reads none past a matrix
+    if (!mmq_exact) {
+        cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
+        cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
+    }
+    // each expert's matrix where the products read it: in place, or its group slot
+    bool table = false;
+    for (int i = 0; i < ngx; ++i) table = table || in_place[i] != nullptr;
+    const size_t up_at = table ? lay.fmt[(size_t) l].up_off : 0, down_at = table ? lay.fmt[(size_t) l].down_off : 0;
+    const auto place = [&](mmq::Product& p, uint8_t* grp, size_t stride, size_t at, size_t blob_at) {
+        if (table)
+            for (int i = 0; i < ngx; ++i)
+                p.w_expert[i] = in_place[i] != nullptr ? in_place[i] + blob_at : grp + (size_t) i * stride + at;
+    };
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = nullptr;
     gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+    place(gu, m.grp_gu, mmq_gub, 0, 0);
     if (mmq_ut != mmq_gt) {   // gate rows and up rows of two types: a product each, into the two halves of GU
         gu.w_rows = FF;
         m.mmq_ctx->run(gu, m.cs);
         gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + FF;
+        place(gu, m.grp_gu, mmq_gub, mmq_gb, up_at);
     }
     m.mmq_ctx->run(gu, m.cs);
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
@@ -115,6 +131,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
     dn.ids = nullptr; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
     dn.ld_dst = N;
+    place(dn, m.grp_d, mmq_db, 0, down_at);
     m.mmq_ctx->run(dn, m.cs);
     return true;
 

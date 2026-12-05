@@ -164,12 +164,14 @@ inline int QfnRequest::draft_window() {
 }
 
 inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+        sfx_offer = 0;
         if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on) {
             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
             if (k > 0 && sbuf[0] == drafts[0]) {
                 const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
                 if (pk.lookup) { T = pk.t; from_sfx = true; }
+                else sfx_offer = k;
             }
         }
 }

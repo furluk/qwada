@@ -88,14 +88,27 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         cost_n_[t] += 1.0;
     }
     if (lookup) {
-        const int b = bucket(match);
-        ok_[b] = kDecay * ok_[b] + accepted;
-        bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
+        count_lookup(match, accepted, accepted < t - 1);
     } else {
         const double got = accepted + 1.0;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
     }
+}
+
+void DraftPolicy::observe_declined(const int32_t* proposal, int k, const int32_t* committed, int n, int match) {
+    const int m = std::min(k, n);
+    if (m <= 0) return;
+    int agreed = 0;
+    while (agreed < m && proposal[agreed] == committed[agreed]) ++agreed;
+    // past the committed tokens the outcome is unknown: counted as accepted so far, not cut
+    count_lookup(match, agreed, agreed < m);
+}
+
+void DraftPolicy::count_lookup(int match, int accepted, bool cut) {
+    const int b = bucket(match);
+    ok_[b] = kDecay * ok_[b] + accepted;
+    bad_[b] = kDecay * bad_[b] + (cut ? 1.0 : 0.0);
 }
 
 }  // namespace basalt::spec

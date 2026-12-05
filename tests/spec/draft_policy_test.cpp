@@ -5,7 +5,10 @@
 //   2. lookup drafts that are mostly rejected stop being taken (their bucket's rate falls);
 //   3. lookup drafts that are always accepted are taken, and the window grows with them;
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
-//   5. the policy never proposes a window beyond its cap.
+//   5. the policy never proposes a window beyond its cap;
+//   6. a declined proposal is scored against the committed tokens: a bucket written off by early misses is taken
+//      again once those tokens show its drafts would have held, and agreement up to the end of the committed tokens
+//      is not a miss.
 #include "basalt/spec/draft_policy.hpp"
 
 #include <cstdio>
@@ -57,6 +60,21 @@ int main() {
         check(k.lookup && k.t == 6, "an unmeasured size is probed for a confident lookup");
         for (int i = 0; i < 3; ++i) p.observe(true, 6, 5, 40, 3.0 * cost(6));   // it turns out very expensive
         check(!p.choose(4, 5, 40).lookup, "after the probes, the measured cost decides");
+    }
+    {
+        DraftPolicy p(8);
+        for (int i = 0; i < 50; ++i) p.observe(false, 3, 1, 0, cost(3));      // MTP windows of 3: 2 tokens each
+        for (int t = 2; t <= 8; ++t) p.observe(false, t, 1, 0, cost(t));
+        for (int i = 0; i < 6; ++i) p.observe(true, 8, 0, 4, cost(8));       // early short-match misses
+        check(!p.choose(3, 7, 4).lookup, "early misses: short-match proposals declined");
+        const int32_t prop[7] = {5, 6, 7, 8, 9, 10, 11};
+        const int32_t same[3] = {5, 6, 7}, off[3] = {4, 6, 7};
+        const double q0 = p.lookup_rate(4);
+        p.observe_declined(prop, 7, off, 3, 4);
+        check(p.lookup_rate(4) < q0, "a declined proposal the committed tokens contradict: a miss");
+        for (int i = 0; i < 60; ++i) p.observe_declined(prop, 7, same, 3, 4);
+        check(p.lookup_rate(4) > 0.9, "declined proposals the committed tokens confirm: the rate recovers");
+        check(p.choose(3, 7, 4).lookup, "the recovered bucket's proposals are taken again");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

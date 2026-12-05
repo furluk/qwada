@@ -221,13 +221,14 @@ int decode(Context& context) {
             }
             if (first_window) T = 1;
             bool from_sfx = false;
-            int sfx_match = 0;
+            int sfx_match = 0, sfx_offer = 0;
             if (o.suffix_draft > 0 && !first_window) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
                     const basalt::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
+                    else sfx_offer = k;
                 }
             }
             const bool timed_round = !first_window;
@@ -304,7 +305,10 @@ int decode(Context& context) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            if (timed_round) {
+                policy.observe(from_sfx, T, a, sfx_match, round_ms);
+                if (sfx_offer > 0) policy.observe_declined(sbuf.data(), sfx_offer, outv.data(), a + 1, sfx_match);
+            }
             if (rounds % 64 == 0)
                 basalt::log::info("basalt generate", "position %lld, %lld tokens, %lld rounds", (long long) p,
                              (long long) produced.size(), (long long) rounds);

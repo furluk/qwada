@@ -12,10 +12,13 @@
 //
 // and takes the lookup window only when its best E/cost beats the MTP's by `margin`. Costs are the measured round
 // times per window size (EMA; sizes not seen yet are scaled from seen ones by a prior shape), so the policy adapts
-// to the machine and the context length. It only chooses which drafts to verify: the output is unchanged.
+// to the machine and the context length. A proposal it declines is still scored against the tokens the round
+// committed, so a bucket's rate keeps learning while its windows are not taken. It only chooses which drafts to
+// verify: the output is unchanged.
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace basalt::spec {
 
@@ -34,6 +37,9 @@ public:
     Pick choose(int t_mtp, int lookup_k, int match) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
+    /// After a round that declined a lookup proposal (`k` drafts, `match`): the `n` tokens it committed show how
+    /// many of those drafts verify would have accepted, up to `n`.
+    void observe_declined(const int32_t* proposal, int k, const int32_t* committed, int n, int match);
 
     double lookup_rate(int match) const;   // current q for a match length
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
@@ -41,6 +47,7 @@ public:
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
+    void count_lookup(int match, int accepted, bool cut);
 
     int max_t_;
     double margin_;

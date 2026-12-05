@@ -79,6 +79,7 @@ public:
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
         runtime_.policy->observe(from_sfx, T, a, sfx_match,
                                  std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+        if (sfx_offer > 0) runtime_.policy->observe_declined(sbuf.data(), sfx_offer, outv.data(), a + 1, sfx_match);
     }
     void mark_loop_end() { basalt::core::decode_gaps().mark(17); }
     void shed_low() { runtime_.shed_if_low(); }
@@ -129,6 +130,7 @@ private:
     std::vector<float> dprob{};
     basalt::core::DraftCumAdapt cum_adapt{};   // this request's draft threshold
     std::vector<int32_t> sbuf{};
+    int sfx_offer = 0;   // the lookup proposal's drafts when the policy declined it, else 0
     int64_t sfx_windows{};
     int64_t sfx_drafts{};
     int64_t sfx_ok{};

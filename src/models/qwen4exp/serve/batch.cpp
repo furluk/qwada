@@ -94,6 +94,8 @@ bool QfnRuntime::batch_step() {
                 if (sl.sk > 0 && sl.sbuf[0] == sl.dr[0]) {
                     const basalt::spec::DraftPolicy::Pick pk = bpolicy->choose(T, sl.sk, sl.smatch);
                     if (pk.lookup) { T = pk.t; sl.from_sfx = true; }
+                } else {
+                    sl.sk = 0;
                 }
             }
             const int64_t room = slot_cap[(size_t) rows[sg]] - sl.p - 1;
@@ -310,8 +312,10 @@ bool QfnRuntime::batch_step() {
             sl.drafts_offered += Tw - 1;
             sl.drafts_accepted += a;
             if (sl.sfx) for (int e = 0; e < k; ++e) sl.sfx->append(outb[r0s[sg] + e]);
-            if (sl.windows > 0 && fin_of[sg] == nullptr)
+            if (sl.windows > 0 && fin_of[sg] == nullptr) {
                 bpolicy->observe(sl.from_sfx, Tw, a, sl.smatch, (msd(w0, w2) + bt_draft_last) * (double) Tw / (double) R);
+                if (!sl.from_sfx && sl.sk > 0) bpolicy->observe_declined(sl.sbuf, sl.sk, outb + r0s[sg], k, sl.smatch);
+            }
             ++sl.windows;
             bt_slotwin += 1;
             bt_tokens += k;

@@ -2,8 +2,8 @@
 //
 //     qsa_mid_parity [--bench]
 //
-// The QSA query projection's shape (2560 inputs, 24 heads of 256 query + 256 gate rows) for each format dense_tc takes
-// there, random blocks (fp16 scales rewritten as normal values), normal activations quantized to q8_1 once.  Checks:
+// The QSA query projection's shape at each model shape (n_embd inputs, 256 query + 256 gate rows per head) for each
+// format dense_tc takes there, random blocks (fp16 scales rewritten as normal values), normal activations quantized to q8_1 once.  Checks:
 //   - the query half then the gate half (on the launcher's grids, 64, 33 and 1 blocks) give dense_tc's output bit for
 //     bit, T = 1..8, and each half writes only its own rows;
 //   - the error of both against a double reference over the dequantized weights and the q8_1 columns.
@@ -14,6 +14,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 #include "basalt/cuda_target.hpp"
@@ -40,7 +41,14 @@ const Case CASES[] = {
     {"Q6_K", 14, 210, {208, -1}}, {"Q8_0", 8, 34, {0, -1}},   {"Q4_K", 12, 144, {0, 2}}, {"Q5_K", 13, 176, {0, 2}},
     {"IQ4_XS", 23, 136, {0, -1}}, {"Q3_K", 11, 110, {108, -1}}, {"Q2_0", 42, 18, {0, -1}},
 };
-constexpr int NIN = 2560, NOUT = 24 * 512, TM = 8;
+constexpr int TM = 8;
+
+struct Geo {
+    const char* name;
+    int nin, nout;
+};
+namespace Q4 = basalt::models::qwen4exp;
+const Geo GEOS[] = {{"Flash-Next", Q4::kFlash.embd, Q4::kFlash.heads * 512}, {"A3B", Q4::kA3b.embd, Q4::kA3b.heads * 512}};
 
 uint16_t sane_half(std::mt19937& rng) {
     const uint32_t r = rng();
@@ -55,7 +63,8 @@ double h2d(uint16_t h) {
     return (h >> 15) ? -v : v;
 }
 
-int run_case(const Case& c, cudaStream_t s, bool bench) {
+int run_case(const Case& c, const Geo& geo, cudaStream_t s, bool bench) {
+    const int NIN = geo.nin, NOUT = geo.nout;
     int fails = 0;
     std::mt19937 rng(4242u + (unsigned) c.type * 17u);
     const std::size_t wbytes = k::native_mmvq_weight_bytes(c.type, NIN, NOUT);
@@ -84,7 +93,7 @@ int run_case(const Case& c, cudaStream_t s, bool bench) {
     k::native_quantize_q8_1(dx, xq, NIN, TM, s);
     ck(cudaStreamSynchronize(s), "quantize");
     if (!k::qsa_qproj_half_supported(c.type, dw, NIN, NOUT)) {
-        std::printf("%-7s not taken by the halves (dense_tc does not tile this shape)\n", c.name);
+        std::printf("%-10s %-7s not taken by the halves (dense_tc does not tile this shape)\n", geo.name, c.name);
         cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yh);
         return 0;
     }
@@ -140,8 +149,8 @@ int run_case(const Case& c, cudaStream_t s, bool bench) {
             for (std::size_t i = 0; i < got.size(); ++i) diff += std::memcmp(&got[i], &ref[i], 4) != 0;
             if (wrong_rows || diff) {
                 ++fails;
-                std::printf("%-7s T %d blocks %3d: FAIL (%zu outputs differ from dense_tc, %zu gate rows written by the query half)\n",
-                            c.name, T, blocks, diff, wrong_rows);
+                std::printf("%-10s %-7s T %d blocks %3d: FAIL (%zu outputs differ from dense_tc, %zu gate rows written by the query half)\n",
+                            geo.name, c.name, T, blocks, diff, wrong_rows);
             }
             if (blocks == 0)
                 for (int j = 0; j < T; ++j)
@@ -152,8 +161,8 @@ int run_case(const Case& c, cudaStream_t s, bool bench) {
                     }
         }
     }
-    std::printf("%-7s halves vs dense_tc: %s (T 1..8, grids own/64/33/1); vs the double reference: dense_tc %.3g, halves %.3g (max |d| / max(1, |ref|))\n",
-                c.name, fails ? "FAIL" : "bitwise", worst_ref, worst_half);
+    std::printf("%-10s %-7s halves vs dense_tc: %s (T 1..8, grids own/64/33/1); vs the double reference: dense_tc %.3g, halves %.3g (max |d| / max(1, |ref|))\n",
+                geo.name, c.name, fails ? "FAIL" : "bitwise", worst_ref, worst_half);
     if (bench) {
         // copies of the weights past the L2, one per launch in turn
         int dev = 0, l2 = 0;
@@ -193,8 +202,8 @@ int run_case(const Case& c, cudaStream_t s, bool bench) {
                 cudaGraphExecDestroy(ge);
                 cudaGraphDestroy(g);
             }
-            std::printf("   bench %-7s T %d: dense_tc %6.2f us (%5.0f GB/s) | query half, block per SM %6.2f us (%5.0f GB/s) | gate half, its share %6.2f us (%5.0f GB/s)\n",
-                        c.name, T, 1e3 * ms[0], 2 * gb / ms[0] * 1e3, 1e3 * ms[1], gb / ms[1] * 1e3, 1e3 * ms[2], gb / ms[2] * 1e3);
+            std::printf("   bench %-10s %-7s T %d: dense_tc %6.2f us (%5.0f GB/s) | query half, block per SM %6.2f us (%5.0f GB/s) | gate half, its share %6.2f us (%5.0f GB/s)\n",
+                        geo.name, c.name, T, 1e3 * ms[0], 2 * gb / ms[0] * 1e3, 1e3 * ms[1], gb / ms[1] * 1e3, 1e3 * ms[2], gb / ms[2] * 1e3);
         }
         for (auto p : cw) cudaFree(p);
     }
@@ -220,7 +229,8 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     int fails = 0;
-    for (const Case& c : CASES) fails += run_case(c, s, bench && (c.type == 14 || c.type == 8));
+    for (const Geo& geo : GEOS)
+        for (const Case& c : CASES) fails += run_case(c, geo, s, bench && (c.type == 14 || c.type == 8));
     std::printf("qsa_mid_parity: %s\n", fails ? "FAIL" : "OK (bitwise)");
     return fails ? 1 : 0;
 }

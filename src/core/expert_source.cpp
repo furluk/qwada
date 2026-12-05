@@ -215,6 +215,18 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 
 namespace {
 
+// however the region was taken: registered with the driver, cudaHostAlloc'd, or alloc_aligned (and maybe locked)
+void free_home_region(const detail::HomeRegion& r) {
+    if (r.registered) {
+        (void) cudaHostUnregister(r.arena);
+    } else if (r.pinned) {
+        (void) cudaFreeHost(r.arena);
+        return;
+    }
+    if (r.locked > 0) basalt::platform::unlock_resident(r.arena, r.locked);
+    basalt::platform::free_aligned(r.arena);
+}
+
 bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current,
                              detail::CgroupMemoryStat& stat) {
     std::ifstream input(path / "memory.stat");
@@ -479,13 +491,7 @@ void FileExpertSource::close() {
             std::free(top_arena_);
         }
     }
-    for (const detail::HomeRegion& r : homes_) {
-        if (r.pinned) (void) cudaFreeHost(r.arena);
-        else {
-            if (r.locked > 0) basalt::platform::unlock_resident(r.arena, r.locked);
-            std::free(r.arena);
-        }
-    }
+    for (const detail::HomeRegion& r : homes_) free_home_region(r);
     homes_.clear();
     homes_pending_.clear();
     homes_next_ = 0;
@@ -1143,6 +1149,20 @@ const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
                                                                                  : nullptr;
 }
 
+// regions of a bounded size: one that no expert uses any more can then be returned on its own
+constexpr uint64_t kHomeRegionBytes = 96ull << 20;
+constexpr size_t kHomeAlign = 4096;
+
+bool FileExpertSource::homes_room(uint64_t total, std::string& err) const {
+    // the RAM left over keeps the homes reserve free above the reserve (what the guard stops a request at)
+    const uint64_t budget = basalt::platform::ram_budget();
+    if (total <= budget && homes_reserve_ <= budget - total) return true;
+    const uint64_t room = budget > homes_reserve_ ? budget - homes_reserve_ : 0;
+    err = "the experts the cache gives back need " + std::to_string((total + (1u << 20) - 1) >> 20) +
+          " MiB of RAM, and " + std::to_string(room >> 20) + " MiB are free above the RAM floor";
+    return false;
+}
+
 // Main thread only, between requests, after wait_commit / apply_pending / xq_drain: no pool, keep-alive or read-ahead
 // thread reads blob() or the offsets then.  Regions are appended in the offset space (homes_next_ only grows).
 bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>& experts, std::string& err,
@@ -1157,22 +1177,13 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
         total += layer_blob_bytes_[(size_t) l];
     }
     if (total == 0) return true;
-    // the RAM left over keeps the homes reserve free above the reserve (what the guard stops a request at)
-    const uint64_t budget = basalt::platform::ram_budget();
-    if (total > budget || homes_reserve_ > budget - total) {
-        const uint64_t room = budget > homes_reserve_ ? budget - homes_reserve_ : 0;
-        err = "the experts the cache gives back need " + std::to_string((total + (1u << 20) - 1) >> 20) +
-              " MiB of RAM, and " + std::to_string(room >> 20) + " MiB are free above the RAM floor";
-        return false;
-    }
-    // regions of a bounded size: one that no expert uses any more can then be returned on its own
-    constexpr uint64_t kRegionBytes = 96ull << 20;
+    if (!homes_room(total, err)) return false;
     if (homes_next_ < homes_start()) homes_next_ = homes_start();
     size_t k = 0;
     while (k < experts.size()) {
         uint64_t bytes = 0;
         size_t n = 0;
-        while (k + n < experts.size() && (n == 0 || bytes < kRegionBytes))
+        while (k + n < experts.size() && (n == 0 || bytes < kHomeRegionBytes))
             bytes += layer_blob_bytes_[(size_t) experts[k + n++].first];
         detail::HomeRegion r;
         r.bytes = bytes;
@@ -1191,7 +1202,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
             (void) cudaGetLastError();
         }
         if (r.arena == nullptr) {
-            r.arena = std::malloc((size_t) bytes);
+            r.arena = basalt::platform::alloc_aligned((size_t) bytes, kHomeAlign);
             if (r.arena == nullptr) {
                 err = "the RAM for the experts the cache gives back could not be allocated";
                 dst.clear();
@@ -1214,6 +1225,91 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
         k += n;
     }
     return true;
+}
+
+// A region is registered with the driver when the RAM copy is (the pool reads registered pages faster, and the GPU can
+// read them over the link), else locked in the working set when the copy is.
+bool FileExpertSource::homes_fill(HomesFill& f) const {
+    f.regions.clear();
+    f.at.clear();
+    f.err.clear();
+    if (!complement_ready_ || base_ == nullptr) { f.err = "no resident copy to give homes to"; return false; }
+    uint64_t total = 0;
+    for (const auto& [l, e] : f.experts) {
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) { f.err = "an expert outside the model"; return false; }
+        total += layer_blob_bytes_[(size_t) l];
+    }
+    if (total == 0 || !homes_room(total, f.err)) return total == 0;
+    const bool reg = complement_pinned_ || top_pinned_;
+    const bool lock = complement_locked_ > 0 || top_locked_ > 0;
+    size_t k = 0;
+    while (k < f.experts.size()) {
+        uint64_t bytes = 0;
+        size_t n = 0;
+        while (k + n < f.experts.size() && (n == 0 || bytes < kHomeRegionBytes))
+            bytes += layer_blob_bytes_[(size_t) f.experts[k + n++].first];
+        detail::HomeRegion r;
+        r.bytes = bytes;
+        r.arena = basalt::platform::alloc_aligned((size_t) bytes, kHomeAlign);
+        if (r.arena == nullptr) {
+            f.err = "the RAM for the experts the cache gives back could not be allocated";
+            homes_drop(f);
+            return false;
+        }
+        if (reg && cudaHostRegister(r.arena, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) ==
+                       cudaSuccess) {
+            void* alias = nullptr;
+            r.registered = true;
+            if (cudaHostGetDevicePointer(&alias, r.arena, 0) == cudaSuccess && alias != nullptr) {
+                r.device = (const uint8_t*) alias;
+                r.pinned = true;
+            }
+        }
+        (void) cudaGetLastError();
+        if (!r.registered && (reg || lock)) r.locked = basalt::platform::lock_resident(r.arena, bytes).locked_bytes;
+        f.regions.push_back(r);
+        uint64_t at = 0;
+        for (size_t m = 0; m < n; ++m) {
+            const auto& [l, e] = f.experts[k + m];
+            if (!copy_from_files(l, e, (uint8_t*) r.arena + (size_t) at)) {
+                f.err = "expert " + std::to_string(l) + "/" + std::to_string(e) + " could not be read from the file";
+                homes_drop(f);
+                return false;
+            }
+            f.at.emplace_back((uint32_t) (f.regions.size() - 1), at);
+            at += layer_blob_bytes_[(size_t) l];
+        }
+        k += n;
+    }
+    return true;
+}
+
+bool FileExpertSource::homes_adopt(HomesFill& f) {
+    if (!complement_ready_ || !homes_pending_.empty() || !staged_.empty()) return false;
+    if (homes_next_ < homes_start()) homes_next_ = homes_start();
+    const size_t first = homes_.size();
+    for (detail::HomeRegion r : f.regions) {
+        r.base = homes_next_;
+        homes_next_ += r.bytes;
+        homes_.push_back(r);
+    }
+    for (size_t k = 0; k < f.experts.size() && k < f.at.size(); ++k) {
+        const size_t i = (size_t) f.experts[k].first * (size_t) n_expert_ + (size_t) f.experts[k].second;
+        if (i >= complement_offsets_.size() || complement_offsets_[i] != kNoComplement ||
+            (!override_.empty() && override_[i] != nullptr))
+            continue;
+        complement_offsets_[i] = homes_[first + f.at[k].first].base + f.at[k].second;
+    }
+    f.regions.clear();
+    f.at.clear();
+    ++places_gen_;
+    return true;
+}
+
+void FileExpertSource::homes_drop(HomesFill& f) const {
+    for (const detail::HomeRegion& r : f.regions) free_home_region(r);
+    f.regions.clear();
+    f.at.clear();
 }
 
 void FileExpertSource::homes_commit() {
@@ -1252,11 +1348,7 @@ uint64_t FileExpertSource::homes_reclaim() {
                                              return f.first >= r.base && f.first - r.base < r.bytes;
                                          }),
                           spare_free_.end());
-        if (r.pinned) (void) cudaFreeHost(r.arena);
-        else {
-            if (r.locked > 0) basalt::platform::unlock_resident(r.arena, r.locked);
-            std::free(r.arena);
-        }
+        free_home_region(r);
         freed += r.bytes;
         homes_.erase(homes_.begin() + (ptrdiff_t) k);
     }

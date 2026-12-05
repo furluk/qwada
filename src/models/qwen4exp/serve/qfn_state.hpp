@@ -315,6 +315,11 @@ private:
     std::vector<float> img_rows{};
     std::vector<const float*> row_ptr{};
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
+    // RAM homes for the experts the elastic KV displaced with no RAM copy: (layer, expert) waiting for a fill, the
+    // fill (filled on homes_thr, adopted at a quiet point)
+    std::vector<std::pair<int32_t, int32_t>> homes_want{};
+    basalt::core::FileExpertSource::HomesFill homes_job{};
+    basalt::core::JobRunner homes_thr{};
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifyMaxT + 64;   // a decoding session's next window
@@ -417,6 +422,7 @@ private:
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
+    void homes_settle();   // at a quiet point: adopts a finished fill, starts one for homes_want
     bool cache_regrow(int64_t released, std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);

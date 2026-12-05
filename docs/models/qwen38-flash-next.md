@@ -30,7 +30,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   ([GPUs](../configuration/gpus.md)).
 - **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or a layer split), each session
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
-  not. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures.
+  not. The experts they displace keep a RAM copy: the lent slots' own, or one copied from the file beside the prompt read. An idle
+  conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures.
 
 ## Long prompts
 

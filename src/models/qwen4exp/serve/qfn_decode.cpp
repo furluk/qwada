@@ -74,6 +74,7 @@ QfnRequest::DecSnap QfnRequest::dec_snap() {
 Flow QfnRequest::decode_begin() {
     if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // the windows between prompt chunks swapped it
     if (!runtime_.peer_due_apply(runtime_.err)) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+    if (!runtime_.batch_on()) runtime_.homes_settle();   // the homes filled beside the prompt read
     return Flow::proceed;
 }
 

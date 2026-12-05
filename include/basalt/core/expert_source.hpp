@@ -121,8 +121,9 @@ struct HomeRegion {
     uint64_t base = 0, bytes = 0;
     void* arena = nullptr;
     const uint8_t* device = nullptr;   ///< the mapped device alias when page-locked through the driver
-    uint64_t locked = 0;               ///< bytes held in the working set (a malloc'd region)
-    bool pinned = false;
+    uint64_t locked = 0;               ///< bytes held in the working set (an alloc_aligned region)
+    bool pinned = false;               ///< page-locked through the driver, with `device`
+    bool registered = false;           ///< an alloc_aligned region registered with the driver (else cudaHostAlloc'd)
 };
 /// The region holding the `bytes` at `off`, or -1.
 int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint64_t bytes);
@@ -385,6 +386,21 @@ public:
     uint64_t homes_bytes() const;
     /// RAM above the reserve that a take leaves free (the engine's later allocations).
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
+    /// RAM homes filled beside the work.  `homes_fill`, from any thread with the main device current, allocates
+    /// regions for `f.experts` (registered with the driver when the RAM copy is) and copies each from the file; it
+    /// reads only the file and what the load fixed, and changes nothing a reader sees.
+    /// `homes_adopt`, at homes_take's points, makes the copies the homes of the experts that still have no RAM place
+    /// (false, `f` kept, while a take or an exchange is in flight); a region no expert took goes at the next
+    /// homes_reclaim.  `homes_drop` frees a fill that was not adopted.
+    struct HomesFill {
+        std::vector<std::pair<int32_t, int32_t>> experts;
+        std::vector<detail::HomeRegion> regions;         ///< bases set when adopted
+        std::vector<std::pair<uint32_t, uint64_t>> at;   ///< per expert: its region and its offset there
+        std::string err;
+    };
+    bool homes_fill(HomesFill& f) const;
+    bool homes_adopt(HomesFill& f);
+    void homes_drop(HomesFill& f) const;
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
@@ -455,6 +471,8 @@ private:
     uint64_t homes_next_ = 0;   // the next region's base (0: none yet)
     std::vector<std::pair<size_t, uint64_t>> homes_pending_;   // (expert index, place) of an uncommitted take
     uint64_t homes_start() const { return complement_bytes_ + top_bytes_; }
+    /// Whether `total` bytes of homes leave the homes reserve free; `err` says why not.
+    bool homes_room(uint64_t total, std::string& err) const;
     /// The host address of a blob of `bytes` at offset `off` (either region), or nullptr.
     const uint8_t* host_at(uint64_t off, uint64_t bytes) const;
     std::vector<uint64_t> complement_offsets_;

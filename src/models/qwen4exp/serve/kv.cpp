@@ -105,7 +105,44 @@ bool QfnRuntime::kv_drain(std::string& e) {
         e = std::string("elastic KV: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    homes_settle();
     return true;
+}
+
+// The experts the elastic KV displaced with no RAM copy get one beside the work: a worker copies them from the file
+// (homes_fill), and the next quiet point adopts the copies (kv_drain, a solo request's first window), so none is
+// made on the request's path.  Only between windows, with no adaptive round in flight.
+void QfnRuntime::homes_settle() {
+    if (homes_thr.joinable()) {
+        if (!homes_thr.finished()) return;
+        homes_thr.join();
+    }
+    if (!homes_job.experts.empty()) {
+        const size_t n = homes_job.experts.size();
+        if (!homes_job.err.empty()) {
+            basalt::log::info("basalt serve", "elastic KV: no RAM homes for %zu displaced experts: %s", n,
+                              homes_job.err.c_str());
+            src.homes_drop(homes_job);
+        } else {
+            if (xq_stage != 0 || !src.homes_adopt(homes_job)) return;
+            basalt::log::info("basalt serve", "elastic KV: %zu displaced experts in RAM homes (%.0f MiB held)", n,
+                              (double) src.homes_bytes() / 1048576.0);
+        }
+        homes_job.experts.clear();
+    }
+    if (homes_want.empty()) return;
+    for (const auto& [l, ex] : homes_want)
+        if (host_res[(size_t) ((int64_t) l * g.n_expert + ex)] < 0 && !src.has_resident(l, ex) && !(peer.valid() && peer.has(l, ex)))
+            homes_job.experts.emplace_back(l, ex);
+    homes_want.clear();
+    if (homes_job.experts.empty()) return;
+    homes_job.err.clear();
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    homes_thr.run([this, dev] {
+        const basalt::core::OnDevice on(dev);
+        (void) src.homes_fill(homes_job);
+    });
 }
 
 // maps the cache's tail again as far as the free VRAM above the reserve allows, and refills the slots it gets
@@ -324,9 +361,8 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        // The experts these cells displace keep no RAM copy: a tail's worth is several GiB copied on the request's
-        // path, and that burst is what pushes free RAM under the guard when slots grow together.  They are read from
-        // the file like any expert no tier holds.
+        // The experts these cells displace with no RAM copy are read from the file until homes_settle has given them
+        // one beside the work.
         if (!xcache.shrink(keep, e)) return false;
         const int64_t live = xcache.slots();
         std::vector<int32_t> off;
@@ -339,15 +375,17 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
                 const int64_t l = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
                 if (src.complement_ready() && src.has_resident(l, ex)) {
                     ++with_home;
-                } else if (!drive.d.usage.empty() && drive.d.usage[i] > 0.0f) {
-                    ++routed_no_home;
+                    continue;
                 }
+                if (srcp == &src && src.complement_ready()) homes_want.emplace_back((int32_t) l, (int32_t) ex);
+                if (!drive.d.usage.empty() && drive.d.usage[i] > 0.0f) ++routed_no_home;
             }
         res_upload();
         relend();
         // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
         // are left to the adaptive rounds
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
+        homes_settle();
     }
     if (!basalt::core::session_kv_map(s, cells, e)) { e = "elastic KV: " + e; return false; }
     // the rest of what they held is the cache's again: what they gave back and the cache gave up, less these cells

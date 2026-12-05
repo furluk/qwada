@@ -1,6 +1,8 @@
 // RAM homes of the resident expert copy (--vram-elastic): taking, releasing, reclaiming and compacting them after an
-// adaptive swap has happened, the refusals while an exchange is in flight, and the RAM reserve.  A synthetic expert
-// file and a small GPU expert cache; needs a CUDA device (exits 77 without one).
+// adaptive swap has happened, the refusals while an exchange is in flight, and the RAM reserve.  Homes filled beside
+// the work (the elastic KV): a fill from the file, its adoption, an expert that found a place meanwhile, the
+// refusals; with a pinned copy, filled homes are registered and the GPU reads them through their device alias.  A
+// synthetic expert file and a small GPU expert cache; needs a CUDA device (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/ggml/ggml.h"
@@ -139,6 +141,64 @@ int run() {
     require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
     src.homes_abort();
     require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
+
+    // homes filled beside the work: the copies come from the file, and nothing changes until they are adopted
+    FileExpertSource::HomesFill f;
+    for (int32_t l = 0; l < layers; ++l)
+        for (int32_t e = 0; e < held; ++e)
+            if (!src.has_resident(l, e)) f.experts.emplace_back(l, e);
+    require(f.experts.size() > 64, "fill list");
+    const uint64_t pre_fill = src.homes_bytes();
+    require(src.homes_fill(f) && f.err.empty(), "homes_fill: " + f.err);
+    require(f.at.size() == f.experts.size() && f.regions.size() >= 2, "the fill's places");
+    require(src.homes_bytes() == pre_fill && !src.has_resident(f.experts[0].first, f.experts[0].second),
+            "a fill changed what readers see before its adoption");
+    // one of them finds a place first (a take committed in between): the adoption leaves it there
+    const auto first = f.experts[0];
+    require(src.homes_take({first}, err, dst), "take beside a fill: " + err);
+    std::copy(src.blob(first.first, first.second), src.blob(first.first, first.second) + blob, dst[0]);
+    // an uncommitted take holds off the adoption, which keeps the fill
+    require(!src.homes_adopt(f) && !f.regions.empty(), "an adoption beside an uncommitted take");
+    src.homes_commit();
+    const uint64_t taken = src.homes_bytes();
+    require(src.homes_adopt(f) && f.regions.empty(), "homes_adopt");
+    for (const auto& [l, e] : f.experts)
+        require(src.has_resident(l, e) && src.equals_file(l, e, src.blob(l, e)), "an adopted expert reads its file bytes");
+    require(src.homes_bytes() > taken, "the adopted regions are held");
+    // a fill the reserve does not leave room for is refused and holds nothing
+    FileExpertSource::HomesFill g;
+    g.experts = {{0, (int32_t) held + 1}};
+    src.set_homes_reserve(~0ull >> 1);
+    require(!src.homes_fill(g) && !g.err.empty() && g.regions.empty(), "a fill past the reserve was accepted");
+    src.set_homes_reserve(0);
+    // a fill that is not adopted is dropped whole
+    const uint64_t held_bytes = src.homes_bytes();
+    require(src.homes_fill(g) && g.regions.size() == 1, "a one-expert fill");
+    src.homes_drop(g);
+    require(g.regions.empty() && src.homes_bytes() == held_bytes, "a dropped fill left a region");
+
+    // a pinned copy: the filled homes are registered too, and the GPU reads the file's bytes through their alias
+    FileExpertSource pin_src;
+    require(pin_src.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err), err);
+    require(pin_src.pin_cache_complement(cache, err, true, {}, -1, 0), err);
+    FileExpertSource::HomesFill p;
+    for (int32_t e = 0; e < 8; ++e) p.experts.emplace_back(1, e);
+    require(pin_src.homes_fill(p) && p.regions.size() == 1 && p.regions[0].registered && p.regions[0].pinned,
+            "a fill beside a pinned copy was not registered: " + p.err);
+    require(pin_src.homes_adopt(p), "pinned homes_adopt");
+    std::vector<uint8_t> back((size_t) blob);
+    for (int32_t e = 0; e < 8; ++e) {
+        const uint8_t* alias = pin_src.device_alias(1, e);
+        require(pin_src.pinned(1, e) && alias != nullptr, "an adopted registered home has no device alias");
+        require(cudaMemcpy(back.data(), alias, (size_t) blob, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    pin_src.equals_file(1, e, back.data()),
+                "the GPU read other bytes through a home's alias");
+    }
+    FileExpertSource::HomesFill q;
+    q.experts = {{0, 8}};
+    require(pin_src.homes_fill(q) && q.regions.size() == 1 && q.regions[0].registered, "a second registered fill");
+    pin_src.homes_drop(q);
+    require(q.regions.empty() && cudaGetLastError() == cudaSuccess, "dropping a registered fill");
     return 0;
 }
 

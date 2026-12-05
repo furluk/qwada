@@ -19,6 +19,7 @@
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -39,11 +40,17 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,
-                    int64_t active_blocks = -1);   ///< > 0: no query of the call has more than this many blocks (n_bid + 1;
+                    int64_t active_blocks = -1,    ///< > 0: no query of the call has more than this many blocks (n_bid + 1;
                                                    ///< the same contract as qsa_block_scores's). The register kernel is
                                                    ///< chosen by this, not by the capacity max_blocks (a long
                                                    ///< --max-context otherwise sends every short prompt to the slow one).
                                                                                                       ///< Omit it for captured graphs whose context can grow after capture.
+                    void* coop_scratch = nullptr);   ///< qsa_topk_coop_scratch_bytes(), zeroed once and owned by one
+                                                     ///< stream: on a device without thread-block clusters a call of up
+                                                     ///< to 16 queries runs on a cooperative grid of CTAs per query (the
+                                                     ///< same ids); null keeps one CTA per query
+/// The scratch the cooperative top-k keeps between calls (it leaves it zeroed).
+size_t qsa_topk_coop_scratch_bytes();
 /// The same ids on a thread-block cluster of 8 CTAs per query (needs thread-block clusters). qsa_block_topk takes it for calls
 /// of up to 16 queries. False (nothing launched) where it cannot run: a device without
 /// thread-block clusters, or a capacity whose keys do not fit one cluster's shared memory. Capturable.

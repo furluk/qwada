@@ -4,11 +4,13 @@
 // A case is a context under a capacity (the engine's --max-context; max_blocks = capacity / 4 + 2, and without an
 // active-block count the dispatch follows it), with consecutive queries at the context's end so that the tail block
 // holds 0 to 3 cells.  Three score sets per case: continuous, 64 levels (many ties at the threshold) and all equal
-// (the rule's ties go to the lowest index).  The dispatch is called as a decode window calls it (no block count) and as
+// (the rule's ties go to the lowest index).  The dispatch is called as a decode window calls it (no block count; with
+// the cooperative scratch, which a device without thread-block clusters runs on a cooperative grid, and without) and as
 // the prompt path does (with the call's largest block count).  The reference and the dispatched kernel are also timed.
 //
 // Usage: qsa_topk_parity --selftest
-//        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
+//        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1] [COOP=1]
+//        (COUNT=0: no block count; COOP=0: no cooperative scratch)
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 
@@ -53,7 +55,7 @@ std::vector<int32_t> cpu_cells(const float* scores, const int32_t* step, int64_t
     return selected;
 }
 
-bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted) {
+bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted, bool coop) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
@@ -79,6 +81,11 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     }
     int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr;
     float* d_scores = nullptr;
+    void* scratch = nullptr;
+    if (coop) {
+        ck(cudaMalloc(&scratch, k::qsa_topk_coop_scratch_bytes()), "malloc");
+        ck(cudaMemset(scratch, 0, k::qsa_topk_coop_scratch_bytes()), "memset");
+    }
     ck(cudaMalloc(&d_steps, steps.size() * 4), "malloc");
     ck(cudaMalloc(&d_scores, scores.size() * 4), "malloc");
     ck(cudaMalloc(&ids_ref, (size_t) (nq * cap) * 4), "malloc");
@@ -91,7 +98,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         ck(cudaMemset(ids_ref, 0xff, a.size() * 4), "memset");
         ck(cudaMemset(ids_new, 0xff, a.size() * 4), "memset");
         k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr);
-        k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
+        k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active, scratch);
         ck(cudaDeviceSynchronize(), "sync");
         ck(cudaMemcpy(a.data(), ids_ref, a.size() * 4, cudaMemcpyDeviceToHost), "down");
         ck(cudaMemcpy(b.data(), ids_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
@@ -113,7 +120,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         const int64_t width = middle_step[k::kStepWidth];
         const int64_t one_active = counted ? middle_step[k::kStepNBid] + 1 : -1;
         k::qsa_block_topk(d_scores + middle * max_blocks, d_steps + middle * k::kStepCount,
-                          1, max_blocks, cap, s, ids_new, nullptr, one_active);
+                          1, max_blocks, cap, s, ids_new, nullptr, one_active, scratch);
         std::vector<int32_t> single((size_t) width);
         ck(cudaMemcpy(single.data(), ids_new, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
         if (!std::equal(single.begin(), single.end(), b.begin() + middle * cap)) {
@@ -136,14 +143,16 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         return ms / (float) reps;
     };
     const float t_ref = timed([&] { k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr); });
-    const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
+    const float t_new =
+        timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active, scratch); });
     cudaEventDestroy(e0); cudaEventDestroy(e1);
-    cudaFree(d_steps); cudaFree(d_scores); cudaFree(ids_ref); cudaFree(ids_new);
+    cudaFree(d_steps); cudaFree(d_scores); cudaFree(ids_ref); cudaFree(ids_new); cudaFree(scratch);
     const bool ok = same_cont == nq && same_tied == nq && same_equal == nq;
-    std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
+    std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s%s: reference %.3f ms, "
                 "dispatched %.3f ms (%.1fx); identical ids: continuous %lld/%lld, 64 levels %lld/%lld, equal scores "
                 "%lld/%lld\n", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity, (long long) max_blocks,
-                (long long) nq, counted ? "with their block count" : "without a block count", t_ref, t_new, t_ref / t_new,
+                (long long) nq, counted ? "with their block count" : "without a block count",
+                coop ? ", cooperative scratch" : "", t_ref, t_new, t_ref / t_new,
                 (long long) same_cont, (long long) nq, (long long) same_tied,
                 (long long) nq, (long long) same_equal, (long long) nq);
     return ok;
@@ -160,15 +169,17 @@ int main(int argc, char** argv) {
                                     {524288, 524288}};
         bool ok = true;
         for (const auto& c : cases) {
-            ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
-            ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's
+            ok = run_case(c[0], 8, 3, c[1], false, true) && ok;    // a decode window's call
+            ok = run_case(c[0], 3, 3, c[1], false, true) && ok;
+            ok = run_case(c[0], 8, 3, c[1], false, false) && ok;   // without the scratch
+            ok = run_case(c[0], 64, 3, c[1], true, false) && ok;   // the prompt path's
         }
         std::printf("%s\n", ok ? "qsa_topk_parity: PASS" : "qsa_topk_parity: FAIL");
         return ok ? 0 : 1;
     }
     if (argc < 2) {
         std::fprintf(stderr, "usage: qsa_topk_parity --selftest | CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] "
-                             "[COUNT=1]\n");
+                             "[COUNT=1] [COOP=1]\n");
         return 2;
     }
     const int64_t ctx = std::atoll(argv[1]);
@@ -179,5 +190,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qsa_topk_parity: CONTEXT >= QUERIES > 0, REPS > 0, CAPACITY >= CONTEXT\n");
         return 2;
     }
-    return run_case(ctx, nq, reps, capacity, argc <= 5 || std::atoi(argv[5]) != 0) ? 0 : 1;
+    return run_case(ctx, nq, reps, capacity, argc <= 5 || std::atoi(argv[5]) != 0, argc <= 6 || std::atoi(argv[6]) != 0)
+               ? 0 : 1;
 }

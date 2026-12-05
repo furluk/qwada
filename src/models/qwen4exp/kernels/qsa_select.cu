@@ -303,6 +303,7 @@ constexpr int TK_T = 1024;
 constexpr int TK_PER = 33;
 constexpr int TK_PER_MAX = TK_PER;
 
+template <int NW = TK_T / 32>   // the CTA's warps
 __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int x = v;
@@ -314,7 +315,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     if (lane == 31) s_warp[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = s_warp[lane];
+        int w = lane < NW ? s_warp[lane] : 0;
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -457,6 +458,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 // neighbours at a time.  The cells are emitted ascending in the order (warp, row, lane): warp w holds the `per` rows
 // of 32 consecutive blocks from block w * 32 * per.  block_topk_kernel's selection rule (radix threshold, ties to the
 // lowest index): identical ids.
+constexpr int WIDE_U = 8;
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                int64_t cap, int32_t* __restrict__ ids) {
@@ -482,11 +484,19 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         __syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int64_t b = t; b < nb; b += TK_T) {
-            const int w = weight(b);
-            if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+        for (int64_t r = t; r < nb; r += (int64_t) TK_T * WIDE_U) {   // WIDE_U reads in flight, then their adds
+            uint32_t k[WIDE_U];
+            int w[WIDE_U];
+#pragma unroll
+            for (int u = 0; u < WIDE_U; ++u) {
+                const int64_t b = r + (int64_t) u * TK_T;
+                w[u] = b < nb ? weight(b) : 0;
+                k[u] = w[u] != 0 ? order_key(sc[b]) : 0u;
+            }
+#pragma unroll
+            for (int u = 0; u < WIDE_U; ++u)
+                if (w[u] != 0 && (k[u] & hi_mask) == (prefix & hi_mask))
+                    atomicAdd(&hist[warp][(k[u] >> shift) & 255], w[u]);
         }
         __syncthreads();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
@@ -560,6 +570,199 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
 }
 
+
+// ---- a decode window's call on a device without thread-block clusters: a cooperative grid sized by the capacity, of
+// which a query uses the fewest CTAs whose slices hold its blocks, each slice in registers (block_topk_reg_kernel's
+// per-thread layout inside it).  Each radix pass: a CTA adds its histogram's nonzero bins to the query's histogram in
+// the scratch, the query's CTAs meet at a barrier, and every CTA picks the digit from the totals (the same digit
+// everywhere).  Then each CTA posts its cells above and at the threshold; after a second barrier a CTA's first output
+// position is the cells above the threshold before it plus min(eq_budget, the tied cells before it) - the reference's
+// per-thread clamp, telescoped.  A query that one CTA holds needs neither the scratch nor a barrier.  The selection
+// rule is block_topk_kernel's: identical ids.  The cooperative launch keeps every CTA resident, so the barriers cannot
+// wait on a CTA that never runs.  The scratch is left as found (histograms zero, barrier counts zero).
+constexpr int CO_T = 512;                       // threads per CTA
+constexpr int CO_PER = 16;                      // blocks per thread: a CTA holds CO_T * CO_PER
+constexpr int CO_MAXG = 256;                    // CTAs per query the scratch has counts for
+constexpr int CO_MAXQ = 16;                     // queries per call the scratch holds
+
+struct CoopQuery {
+    int hist[4][256];                           // a pass's totals over the query's CTAs
+    int cnt[CO_MAXG][2];                        // per CTA: cells above the threshold, cells at it
+    unsigned bar_count, bar_gen;
+    unsigned pad[30];
+};
+
+// the query's CTAs: their writes before it are visible to all of them after it (the CTA barrier, then one thread's fence
+// and arrival)
+__device__ __forceinline__ void coop_barrier(CoopQuery* cq, unsigned n_cta) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        volatile unsigned* gen = &cq->bar_gen;
+        const unsigned g0 = *gen;
+        __threadfence();
+        if (atomicAdd(&cq->bar_count, 1u) == n_cta - 1) {
+            atomicExch(&cq->bar_count, 0u);
+            __threadfence();
+            atomicAdd(&cq->bar_gen, 1u);
+        } else {
+            while (*gen == g0) __nanosleep(32);
+        }
+        __threadfence();
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(CO_T) block_topk_coop_kernel(const float* __restrict__ scores,
+                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                               int64_t cap, int32_t* __restrict__ ids,
+                                                               CoopQuery* __restrict__ scratch) {
+    __shared__ int hist[CO_T / 32][256];
+    __shared__ int s_warp[33];
+    __shared__ int s_digit, s_above, s_gt_before, s_eq_before;
+    const int64_t qi = blockIdx.y;
+    const unsigned n_cta = gridDim.x, c = blockIdx.x;
+    CoopQuery* cq = scratch + qi;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (n_kv <= width) {                                // the identity, ascending: every CTA of the query returns here
+        for (int64_t j = (int64_t) c * CO_T + t; j < n_kv; j += (int64_t) n_cta * CO_T) out[j] = (int32_t) j;
+        return;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    // the query's CTAs: <= n_cta, which the host sizes by max_blocks
+    const unsigned n_use = (unsigned) ((nb + (int64_t) CO_T * CO_PER - 1) / ((int64_t) CO_T * CO_PER));
+    if (c >= n_use) return;
+    const bool multi = n_use > 1;
+    const int64_t slice = (nb + n_use - 1) / n_use;    // <= CO_T * CO_PER
+    const int64_t s0 = (int64_t) c * slice, s1 = s0 + slice < nb ? s0 + slice : nb;
+    const int64_t per = (slice + CO_T - 1) / CO_T;     // <= CO_PER
+    const int64_t b0 = s0 + (int64_t) t * per, b1 = b0 + per < s1 ? b0 + per : s1;
+    uint32_t key[CO_PER];
+#pragma unroll
+    for (int j = 0; j < CO_PER; ++j) key[j] = (b0 + j < b1) ? order_key(sc[b0 + j]) : 0u;
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    uint32_t prefix = 0;
+    int above = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+#pragma unroll
+        for (int j = 0; j < CO_PER; ++j) {
+            const int64_t b = b0 + j;
+            if (b >= b1) break;
+            const int w = weight(b);
+            if (w == 0) continue;
+            if ((key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
+        }
+        __syncthreads();
+        if (t < 256) {
+            int sum = 0;
+#pragma unroll
+            for (int w2 = 0; w2 < CO_T / 32; ++w2) sum += hist[w2][t];
+            if (!multi) hist[0][t] = sum;
+            else if (sum != 0) atomicAdd(&cq->hist[pass][t], sum);
+        }
+        if (multi) {
+            coop_barrier(cq, n_use);
+            if (t < 256) hist[0][t] = __ldcg(&cq->hist[pass][t]);
+        }
+        __syncthreads();
+        if (warp == 0) choose_topk_digit(hist[0], width, above, s_digit, s_above);
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+    const int64_t eq_budget = width - above;           // cells equal to thr that fit, lowest index first
+    int gt = 0, eq = 0;
+#pragma unroll
+    for (int j = 0; j < CO_PER; ++j) {
+        const int64_t b = b0 + j;
+        if (b >= b1) break;
+        const int w = weight(b);
+        if (w == 0) continue;
+        if (key[j] > thr) gt += w;
+        else if (key[j] == thr) eq += w;
+    }
+    int gt_cta, eq_cta;
+    const int gt_local = block_excl_scan<CO_T / 32>(gt, s_warp, gt_cta);
+    const int eq_local = block_excl_scan<CO_T / 32>(eq, s_warp, eq_cta);
+    if (multi) {
+        if (t == 0) { cq->cnt[c][0] = gt_cta; cq->cnt[c][1] = eq_cta; }
+        coop_barrier(cq, n_use);
+        if (warp == 0) {                               // the cells above and at the threshold in the CTAs before this one
+            int g = 0, e = 0;
+            for (unsigned j = (unsigned) lane; j < c; j += 32) { g += __ldcg(&cq->cnt[j][0]); e += __ldcg(&cq->cnt[j][1]); }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) { g += __shfl_xor_sync(0xffffffffu, g, o); e += __shfl_xor_sync(0xffffffffu, e, o); }
+            if (lane == 0) { s_gt_before = g; s_eq_before = e; }
+        }
+        if (c == 0)                                    // every CTA has read the histograms: zero them for the next call
+            for (int i = t; i < 4 * 256; i += CO_T) (&cq->hist[0][0])[i] = 0;
+    } else if (t == 0) {
+        s_gt_before = s_eq_before = 0;
+    }
+    __syncthreads();
+    const int64_t eq_before = (int64_t) s_eq_before + eq_local;
+    int64_t my_eq = eq_budget - eq_before;
+    if (my_eq < 0) my_eq = 0;
+    if (my_eq > eq) my_eq = eq;
+    const int64_t eq_taken_before = eq_budget < eq_before ? eq_budget : eq_before;   // tied cells written before
+    int64_t wpos = (int64_t) s_gt_before + gt_local + eq_taken_before;
+    int64_t eq_left = my_eq;
+#pragma unroll
+    for (int j = 0; j < CO_PER; ++j) {
+        const int64_t b = b0 + j;
+        if (b >= b1) break;
+        const int w = weight(b);
+        if (w == 0) continue;
+        if (key[j] > thr) {
+            for (int k = 0; k < w; ++k) out[wpos++] = (int32_t) (b * R + k);
+        } else if (key[j] == thr) {
+            for (int k = 0; k < w && eq_left > 0; ++k, --eq_left) out[wpos++] = (int32_t) (b * R + k);
+        }
+    }
+}
+
+// The cooperative top-k for a decode window, when the device can run it and the scratch is there; false launches nothing.
+bool topk_coop_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                      const QsaShapes& s, int32_t* ids, void* scratch, void* stream) {
+    if (scratch == nullptr || nq > CO_MAXQ || s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s))
+        return false;
+    const int64_t n_cta = (max_blocks + (int64_t) CO_T * CO_PER - 1) / ((int64_t) CO_T * CO_PER);
+    if (n_cta > CO_MAXG) return false;
+    static int resident_of[64] = {};                   // CTAs the device holds at once (-1: no cooperative launch)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (resident_of[dev] == 0) {
+        int coop = 0, sms = 0, per_sm = 0;
+        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_coop_kernel, CO_T, 0);
+        cudaGetLastError();
+        resident_of[dev] = coop != 0 && sms > 0 && per_sm > 0 ? sms * per_sm : -1;
+    }
+    if (n_cta * nq > resident_of[dev]) return false;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3((unsigned) n_cta, (unsigned) nq);
+    cfg.blockDim = dim3(CO_T);
+    cfg.stream = (cudaStream_t) stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeCooperative;
+    at[0].val.cooperative = 1;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, block_topk_coop_kernel, scores, steps, max_blocks, cap, ids,
+                                             (CoopQuery*) scratch);
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk coop: %s", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
 
 // Most queries a decode window scores in one call.
 constexpr int MQ = 8;
@@ -1192,13 +1395,17 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
     return topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream);
 }
 
+size_t qsa_topk_coop_scratch_bytes() { return sizeof(CoopQuery) * CO_MAXQ; }
+
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, void* coop_scratch) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else the same threads reading
     // them from memory; the same ids
     if (nq <= 0) return;
     // a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids
     if (nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
+    // without clusters, a cooperative grid of CTAs per query; the same ids
+    if (topk_coop_launch(scores, steps, nq, max_blocks, cap, s, ids, coop_scratch, stream)) return;
     const int64_t reach = max_blocks;
     const int64_t fit = (int64_t) TK_T * TK_PER;
     // a prompt batch whose queries hold fewer blocks than these is faster on the reference kernel than on the register

@@ -10,8 +10,15 @@ and this page names what differs. Measured on Adamant (RTX 4090 at 450 W). Geome
 
 ## Quality
 
-Not yet measured against BF16. The gate needs a BF16 base from a llama.cpp that runs Qwen4
-([the BF16 reference](quality.md#the-bf16-reference)).
+Against [the BF16 reference](quality.md#the-bf16-reference): 100 chunks, T 3, int8 KV, resident experts, through the decode
+path. Base PPL 7.5257 on the scored rows.
+
+| The same UD-IQ4_XS weights | PPL | Mean KLD | Same top-1 |
+|---|---|---|---|
+| llama.cpp (`llama-perplexity --kl-divergence`) | 7.5792 | 0.0666 | 89.84% |
+| Adamant pack | 7.5957 | 0.0637 | 89.98% |
+
+Prefill and long-context checks are open.
 
 ## The UD-IQ4_XS pack
 

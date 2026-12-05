@@ -10,8 +10,15 @@ Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。�
 
 ## 质量
 
-尚未对照 BF16 测量。门槛需要一个由能运行 Qwen4 的 llama.cpp 生成的 BF16 基准
-（[BF16 参考基准](quality.md#bf16-参考基准)）。
+对照 [BF16 参考基准](quality.md#bf16-参考基准)：100 个 chunk，T 3，int8 KV，常驻专家，经 decode 路径。
+被打分的行上基准 PPL 为 7.5257。
+
+| 相同的 UD-IQ4_XS 权重 | PPL | 平均 KLD | top-1 一致 |
+|---|---|---|---|
+| llama.cpp（`llama-perplexity --kl-divergence`） | 7.5792 | 0.0666 | 89.84% |
+| Adamant pack | 7.5957 | 0.0637 | 89.98% |
+
+prefill 与长上下文检查尚未完成。
 
 ## UD-IQ4_XS pack
 

@@ -28,6 +28,7 @@ Basalt 在同一段文本上把模型对照一个全精度参考打分，走的�
 | 模型 | 基准 | 基准 PPL |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next | unsloth 的 BF16 GGUF 经 `llama-perplexity`（llama.cpp 提交 436f6f89e），100 个 512 chunk，`-b 8192 -ub 8192` | 3.2749（在被打分的行上是 3.2733） |
+| Qwen4-35B-A3B | unsloth 的 BF16 GGUF 经 `llama-perplexity`（llama.cpp 提交 0a06981），100 个 512 chunk，`-b 8192 -ub 8192` | 7.5364（在被打分的行上是 7.5257） |
 
 官方 Flash-Next pack 对照这个基准的分数列在其
 [Hugging Face 页面](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt#quality) 上。该门槛是 100 个 chunk、T 3、

@@ -28,6 +28,7 @@ Every score is against the original model in BF16:
 | Model | Base | Base PPL |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next | unsloth's BF16 GGUF through `llama-perplexity` (llama.cpp commit 436f6f89e), 100 chunks of 512, `-b 8192 -ub 8192` | 3.2749 (3.2733 on the scored rows) |
+| Qwen4-35B-A3B | unsloth's BF16 GGUF through `llama-perplexity` (llama.cpp commit 0a06981), 100 chunks of 512, `-b 8192 -ub 8192` | 7.5364 (7.5257 on the scored rows) |
 
 The official Flash-Next packs are scored against this base on their
 [Hugging Face card](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt#quality). That gate is 100 chunks, T 3, int8 KV, resident

@@ -6,15 +6,14 @@
 //   rs[c] = rsqrt(mean(R'[c]^2) + eps),  xn = R' * w_norm * rs
 //   lo[k] = silu((w_down[k] . xn) / hc),  inject[c] = w_inject[c] . xn
 //   mixed[d] = mean_c xn[c,d] * sigmoid(w_up[c*n_embd + d] . lo),  R <- R'
-//   logits = w_router . mixed,  (ids, weights) = top-10 of softmax(logits)   (when w_router)
+//   logits = w_router . mixed,  (ids, weights) = top-k of softmax(logits)    (when w_router)
 //   gate_sh = sigmoid(w_gate_sh . mixed)                                       (when w_gate_sh)
 //
 // One CTA per SM; the work is a queue of items in dependency order, handed on through counters in global memory
 // instead of kernel boundaries: the down items (the matrices' 8-bit rows over half-streams of the stream rows, each
 // forming R' and x itself; 88 at Flash-Next's widths), one up item per remaining CTA (its slice of w_up copied into
-// shared memory), 81 router items and the top-10 item.  Built at each shape's widths; the router part at Flash-Next's
-// 512 experts and top-10 only.  A CTA claims items in order and waits only on earlier items, so the
-// read finishes even when other work holds some of the SMs.  The matrices are read from their 8-bit copies, so the
+// shared memory), 81 router items and the top-k item.  Built at each shape's widths, experts and picks.  A CTA claims
+// items in order and waits only on earlier items, so the read finishes even when other work holds some of the SMs.  The matrices are read from their 8-bit copies, so the
 // outputs are not the bf16 kernels' bits; every token's outputs are independent of the window width and its column.
 //
 // `pf` / `pf_bytes`: up to four ranges (e.g. the next read's weights) prefetched into L2 once this read is done.
@@ -42,10 +41,10 @@ struct HcFusedArgs {
     float* inject_out = nullptr;        ///< [T][hc] (when w_inject)
     float* mixed = nullptr;             ///< [T][n_embd]
     float* xn = nullptr;                ///< scratch [T][hc * n_embd]
-    const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd] (Flash-Next's shape), or null (no router)
-    float* logits = nullptr;            ///< [T][512]
-    int32_t* ids = nullptr;             ///< [T][10]
-    float* weights = nullptr;           ///< [T][10]
+    const uint16_t* w_router = nullptr; ///< bf16 [n_expert][n_embd] at the shape's own experts, or null (no router)
+    float* logits = nullptr;            ///< [T][n_expert]
+    int32_t* ids = nullptr;             ///< [T][top_k]
+    float* weights = nullptr;           ///< [T][top_k]
     /// mixed's q8_1 rows (36-byte blocks, [T][n_embd / 32]), or null: written by the router items, or without a
     /// router by the up slices
     void* xq = nullptr;
@@ -62,7 +61,7 @@ struct HcFusedArgs {
     bool next_early = false;
     /// A read with a router and xq may also count its progress for a kernel that starts before it ends (device, three
     /// words): each router item adds one to pub_ctr[0] once its share of xq is written (hc_fused_pub_arrivals() in
-    /// all), the top-10 adds one to pub_ctr[1] once the ids and weights are, and the last up slice adds one to
+    /// all), the top-k adds one to pub_ctr[1] once the ids and weights are, and the last up slice adds one to
     /// pub_ctr[2] once mixed is complete.  Null: no counts.
     unsigned* pub_ctr = nullptr;
     /// 8-bit copies of w_down / w_up / w_inject (int8, one f16 scale per 32 consecutive values of a row); null: found

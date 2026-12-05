@@ -232,7 +232,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             }
             if (par_ && dec_draft_hcf()) {   // the read with its write folded in, and the router when it is native
                 HcFusedArgs h = hcf_args(fa, T, xn_);
-                if (g.n_expert == 512 && K == 10) {
+                if (g.n_expert == basalt::models::qwen4exp::active_shape().n_expert &&
+                    K == basalt::models::qwen4exp::active_shape().top_k) {
                     h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                     routed = true;
                 }

@@ -120,7 +120,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
-    const bool read_router = router_multi && NE == 512 && K == 10;   // the fused read's router part: 512 x top-10
+    // the fused read's router part: the shape's own experts and picks (a pruned pack routes on its own)
+    const bool read_router = router_multi && NE == basalt::models::qwen4exp::active_shape().n_expert &&
+                             K == basalt::models::qwen4exp::active_shape().top_k;
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);

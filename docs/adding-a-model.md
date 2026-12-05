@@ -14,7 +14,7 @@ The router then needs one config entry. Nothing in the server names a model.
 
 ## Fixtures, flags and loading
 
-- Benchmark token ids go in `data/bench/<arch>`. `--quality` needs a BF16 reference.
+- Benchmark token ids go in `data/bench/<model>`, the name the adapter's `model_name` gives the pack. `--quality` needs a BF16 reference.
 - Flags: `parse_flag` and `finish_flags`. A flag a model lacks is the normal unknown-argument error. Token id flags default to the pack's tokens.
 - Report loads through `core::LoadProgress`. Use `core/ram_load` for the RAM tier.
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.

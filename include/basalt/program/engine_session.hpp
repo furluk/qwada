@@ -61,7 +61,7 @@ int engine_plan(const std::string& engine_bin, const std::vector<std::string>& a
                 std::string& answer);
 /// A string field of the plan's answer; empty without it.
 std::string plan_field(const std::string& plan_answer, const std::string& name);
-/// `dir`/<arch> when the model has its own fixtures there, else `dir`.
+/// `dir`/<model> (the plan's model name) when the model has its own fixtures there, else `dir`.
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer);
 
 std::vector<std::string> split(const std::string& s, char sep);

@@ -309,7 +309,7 @@ void usage(const std::string& engine) {
         "  --no-windows       do not ask the engine for the per-window log (no window statistics)\n"
         "  progress goes to stderr\n"
         "\n"
-        "fixtures (--fixtures DIR, default %s)\n"
+        "fixtures (--fixtures DIR, default %s, or the model's own folder in it)\n"
         "  conv.ids struct.ids prose.ids   one line each: the comma-separated token ids of the chat-templated\n"
         "                                  prompt (thinking off, generation prompt added)\n"
         "  prefill.ids                     three lines: the ids before the body, the body, the ids after the body;\n"

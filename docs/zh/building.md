@@ -27,7 +27,7 @@
 
 引擎自己完成请求文本的分词（`GENT`）。`tokenizer_test` 在合成词表上检查 C++ 分词器；`tokenizer_parity` 在一个语料库上把它产生的 id 与 `tools/tokenizer.py` 比较（需要 python3 和 `regex` 包；`-DBASALT_TOKENIZER_BIG` 给语料库加上 `--big FILE...`）。`tokenizer_bench DIR FILE...` 对一次冷编码和一次热编码计时。
 
-`basalt-bench` 从 `data/bench` 读取预分词的提示词（Qwen3.8-Flash-Next 分词器的 token id：三个 decode 提示词和一个 prefill 填充文本）；请在仓库根目录运行它，或传 `--fixtures DIR`。`basalt-bench --help` 会说明这些文件的制作方法。
+`basalt-bench` 从 `data/bench` 读取预分词的提示词（Qwen3.8-Flash-Next 的分词器与模板下的 token id：三个 decode 提示词和一个 prefill 填充文本），或从其中该模型自己的文件夹读取（`data/bench/Qwen4-35B-A3B`）；请在仓库根目录运行它，或传 `--fixtures DIR`。`basalt-bench --help` 会说明这些文件的制作方法。
 
 `basalt-bench --community` 为[社区实测](community.md)里的公开表格运行固定预设 `community-1`：三个 decode fixture、一次 16384 token 的 prefill 和一次 65536 token 的 prefill，各跑一次，int8 KV cache，其余全部使用引擎自身默认值（包括 drafting）。decode fixture 在同一个新引擎进程里运行，每个 prefill 各用一个进程，没有预热也没有重复，所以每个数字都是冷启动的第一次运行。它会打印常规表格，把它的行加进构建来源那个 checkout 的 `docs/community/benchmarks.json`（`--community-file PATH` 可另选文件），并打印出来。检查该行、提交并开一个 pull request：
 

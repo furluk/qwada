@@ -3,6 +3,7 @@
 #include "help.hpp"
 #include "serve.hpp"
 
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -15,13 +16,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace basalt::program::cli {
 
 namespace {
 
-// The architecture named in the file --model gives; empty without one. An exit code when it cannot be used.
-std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*& adapter) {
+// The adapter of the architecture named in the file --model gives and the model it names; none without one. An exit
+// code when it cannot be used.
+std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*& adapter, std::string& model_name) {
     std::string path;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -41,6 +44,13 @@ std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*&
     adapter = model::find_adapter(name);
     if (adapter == nullptr) {
         basalt::log::error("basalt", "--model: no model adapter for architecture '%s'", name.c_str());
+        return 2;
+    }
+    try {
+        if (!file.register_gguf_view(err)) throw std::runtime_error(err);
+        model_name = adapter->model_name(basalt::GgufFile(path));
+    } catch (const std::exception& e) {
+        basalt::log::error("basalt", "--model: %s", e.what());
         return 2;
     }
     return std::nullopt;
@@ -87,12 +97,13 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
     if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
-    if (const auto code = find_model(argc, argv, adapter)) return *code;
+    std::string model_name;
+    if (const auto code = find_model(argc, argv, adapter, model_name)) return *code;
     out = adapter != nullptr ? adapter->make_options() : std::make_unique<CommonOptions>();
     CommonOptions& o = *out;
     if (adapter != nullptr) {
         o.arch = adapter->arch();
-        o.model_name = adapter->model_name();
+        o.model_name = model_name;
         o.quality_flags = adapter->quality_flags();
         o.quality_window = adapter->quality_window();
     }

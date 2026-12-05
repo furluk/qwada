@@ -250,10 +250,10 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
 }
 
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
-    const std::string arch = plan_field(plan_answer, "arch");
-    if (arch.empty()) return dir;
+    const std::string model = plan_field(plan_answer, "model");
+    if (model.empty()) return dir;
     std::error_code ec;
-    const std::filesystem::path own = std::filesystem::path(dir) / arch;
+    const std::filesystem::path own = std::filesystem::path(dir) / model;
     return std::filesystem::is_directory(own, ec) ? own.string() : dir;
 }
 

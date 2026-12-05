@@ -16,7 +16,7 @@
 
 ## Fixture、标志与加载
 
-- benchmark 的 token id 放在 `data/bench/<arch>`。`--quality` 需要一个 BF16 参考。
+- benchmark 的 token id 放在 `data/bench/<model>`，即 adapter 的 `model_name` 给该 pack 的名字。`--quality` 需要一个 BF16 参考。
 - 标志：`parse_flag` 与 `finish_flags`。模型没有的标志就是正常的未知参数报错。token id 标志默认取 pack 的 token。
 - 通过 `core::LoadProgress` 报告加载进度。RAM 层用 `core/ram_load`。
 - 对话：`save_cells` 与 `restore_cells` 给 RAM 层和磁盘层所需的东西。

@@ -29,7 +29,7 @@ The test that runs the built engine with every flag needs `bin/basalt`. Two toke
 
 The engine tokenizes request text itself (`GENT`). `tokenizer_test` checks the C++ tokenizer on a synthetic vocabulary; `tokenizer_parity` compares its ids with `tools/tokenizer.py` over a corpus (with python3 and the `regex` package; `-DBASALT_TOKENIZER_BIG` adds `--big FILE...` to the corpus). `tokenizer_bench DIR FILE...` times a cold and a warm encode.
 
-`basalt-bench` reads its pre-tokenized prompts from `data/bench` (token ids for the Qwen3.8-Flash-Next tokenizer: the three decode prompts and a prefill filler); run it from the repository root or pass `--fixtures DIR`. `basalt-bench --help` says how the files are made.
+`basalt-bench` reads its pre-tokenized prompts from `data/bench` (token ids for Qwen3.8-Flash-Next's tokenizer and template: the three decode prompts and a prefill filler), or from the model's own folder in it (`data/bench/Qwen4-35B-A3B`); run it from the repository root or pass `--fixtures DIR`. `basalt-bench --help` says how the files are made.
 
 `basalt-bench --community` runs the fixed preset `community-1` for the public table in [community runs](community.md): the three decode fixtures, a 16384-token prefill and a 65536-token prefill, each once, with int8 KV cache and the engine's own defaults otherwise (drafting included). The decode fixtures run in one fresh engine process and each prefill in its own, with no warm-up pass and no repetition, so every number is the cold first run. It prints the usual table, adds its row to `docs/community/benchmarks.json` of the checkout the build came from (`--community-file PATH` picks another file) and prints it. Review the row, commit it and open a pull request:
 

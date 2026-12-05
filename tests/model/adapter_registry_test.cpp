@@ -52,6 +52,7 @@ int main() {
         check(d.n_layers == def.n_layers && d.n_embd == def.n_embd && d.n_expert == def.n_expert && d.n_expert_used == 8 &&
                   d.n_ff_exp == def.n_ff,
               "describe() reads the geometry from the metadata");
+        check(a->model_name(g) == "Qwen3.8-Flash-Next", "Flash-Next's widths name Qwen3.8-Flash-Next");
     }
 
     // Qwen4-35B-A3B's widths, with llama.cpp's draft layer counted in block_count
@@ -69,6 +70,7 @@ int main() {
         const model::ModelDesc d = aa->describe(ga);
         check(d.n_layers == 40 && d.n_embd == 2048 && d.n_expert == 256 && d.n_expert_used == 8 && d.n_ff_exp == 512,
               "describe() leaves the draft layer out of the layer count");
+        check(aa->model_name(ga) == "Qwen4-35B-A3B", "Qwen4-35B-A3B's widths name Qwen4-35B-A3B");
     }
 
     // a mix of the two shapes is none of them
@@ -78,6 +80,7 @@ int main() {
     write(dir / "mixed.gguf", mixed, {});
     check(model::check_architecture(GgufFile((dir / "mixed.gguf").string())).find("none of the built shapes") != std::string::npos,
           "widths of no built shape are refused");
+    if (a) check(a->model_name(GgufFile((dir / "mixed.gguf").string())).empty(), "widths of no built shape name no model");
     std::filesystem::remove_all(dir);
     return failures ? 1 : 0;
 }

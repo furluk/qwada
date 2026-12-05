@@ -128,6 +128,16 @@ inline std::string validate_meta(const GgufFile& g) {
     return geometry_from_meta(g, geometry);
 }
 
+/// The model a pack's shape makes it; empty for widths of no built shape.
+inline std::string model_name_meta(const GgufFile& g) {
+    static constexpr const char* names[] = {"Qwen3.8-Flash-Next", "Qwen4-35B-A3B"};
+    static_assert(sizeof names / sizeof names[0] == kShapeCount, "a name per built shape");
+    core::ModelGeometry geometry;
+    geometry_from_meta(g, geometry);
+    const int i = shape_of(geometry);
+    return i >= 0 ? names[i] : std::string();
+}
+
 inline model::ModelDesc describe_meta(const GgufFile& g) {
     core::ModelGeometry geometry;
     geometry_from_meta(g, geometry);

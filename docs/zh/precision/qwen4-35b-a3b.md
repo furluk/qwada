@@ -27,7 +27,7 @@ prefill 与长上下文检查尚未完成。
 | 路由专家 | gate 与 up 为 IQ4_XS，down 为 Q4_K，逐字节沿用 GGUF 的块 |
 | 共享专家、QSA 投影、GDN out | Q8_0 |
 | GDN qkv 与 gate | Q5_K，由 GGUF 合并的 `attn_qkv_gate` 拆出 |
-| 路由器 | 按存储的 F32 |
+| 路由器、共享专家的 gate | BF16：GGUF 的 F32 值，每个都恰好是一个 BF16 值 |
 | Indexer、PLE key 与 value | 按存储的 BF16 |
 | 超连接矩阵、GDN alpha 与 beta | BF16：checkpoint 的原始值（`--form-source`），在 GGUF 的 Q8_0 与 Q6_K 值与其一致时采用 |
 | Token embedding、输出头 | Q5_K、Q6_K |

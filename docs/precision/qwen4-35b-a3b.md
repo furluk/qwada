@@ -27,7 +27,7 @@ Prefill and long-context checks are open.
 | Routed experts | IQ4_XS gate and up, Q4_K down, the GGUF's blocks byte for byte |
 | Shared expert, QSA projections, GDN out | Q8_0 |
 | GDN qkv and gate | Q5_K, split from the GGUF's merged `attn_qkv_gate` |
-| Router | F32 as stored |
+| Router, shared expert's gate | BF16: the GGUF's F32 values, each exactly a BF16 value |
 | Indexer, PLE key and value | BF16 as stored |
 | Hyper-connection matrices, GDN alpha and beta | BF16: the checkpoint's originals (`--form-source`), taken where the GGUF's Q8_0 and Q6_K values agree with them |
 | Token embedding, output head | Q5_K, Q6_K |

@@ -1,2 +1,3 @@
-# What the serve tests need beyond the server.
+# What the serve and tool tests need beyond the server (tokenizers: the reference tools/test_tokenizer.py checks against).
 -r requirements.txt
+tokenizers==0.23.3

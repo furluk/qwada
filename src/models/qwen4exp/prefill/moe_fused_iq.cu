@@ -11,7 +11,10 @@
 // 1.5 * 2^23), so as_float(D) - 1.5 * 2^23 is the dot.  Per output and 32 values: that add, d_w * d_x, one fma (the
 // formats with a scale per 16 values: two dots, each times its d_w, then d_x).  d_w is llama.cpp's own: IQ2_XXS
 // d (2s + 1) / 8, IQ2_XS / IQ2_S d (2s + 1) / 8 per 16, IQ3_XXS d (2s + 1) / 4, IQ3_S d (2s + 1), IQ4_XS d (s - 32),
-// IQ4_NL, Q2_0 and Q5_0 d (dequantize_row_* in ggml-quants.c, mmq-load-tiles.cuh).
+// IQ4_NL, Q2_0 and Q5_0 d (dequantize_row_* in ggml-quants.c, mmq-load-tiles.cuh).  Q4_K's weights are d_w q - m_w
+// with q its 4-bit code, d_w = d sc and m_w = dmin m per 32 values, so its sum takes one more term, - m_w * S_x with
+// S_x = d_x * sum a: the gate/up kernel that feeds a Q4_K down writes S_x of each 32 features of H in their block's
+// unused bytes.
 //
 // The load stage.  Per 64 values of K (a stage), a thread decodes one 32-value sub-block of one of the work item's
 // weight rows: its block bytes are read from the blob with 16-bit loads (the GGUF blocks are 2-byte aligned: 66 / 74 /
@@ -21,18 +24,20 @@
 // come by ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the
 // epilogues (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 //
-// v2 (IQ3_XXS gate/up, IQ4_NL or Q5_0 down).  The kernels above decode a stage's weights into shared
+// v2 (IQ3_XXS gate/up, IQ4_NL or Q5_0 down at Flash-Next's widths; IQ4_XS gate/up and Q4_K down at Qwen4-35B-A3B's,
+// the only kernels built for that shape).  The kernels above decode a stage's weights into shared
 // memory for 64 routed rows, read each weight from global memory with 16-bit loads that touch one line per row, and
 // pay three float operations per output and 32 values.  v2 instead:
 //   - copies each weight row's raw GGUF bytes with 16-byte cp.async (from the 16-byte aligned chunks around them;
 //     the bytes keep their offset within 16) - coalesced, no decode stage in between;
 //   - decodes the weights straight into the mma A fragments (lane (g, t) needs entries t and 4 + t of rows g and
-//     g + 8 of a 32-value sub-block: two codebook words with their signs, one IQ4_NL word through the table, or one
-//     Q5_0 word of nibbles with the block's high bits);
+//     g + 8 of a 32-value sub-block: two codebook words with their signs, one IQ4_NL or IQ4_XS word through the
+//     table, one Q5_0 word of nibbles with the block's high bits, or two Q4_K words' low or high nibbles);
 //   - gives every warp its own 32 weight rows against all the item's routed rows (up to 128, 16 n8 tiles), so each
 //     weight is decoded once per item and no warp waits for another's decode;
 //   - takes the dot's scale in one fma: d_w is a half times a small integer, so 1.5 * 2^23 * d_w is exact and
-//     fma(as_float(D), d_w, -1.5 * 2^23 * d_w) is round(dot * d_w); then acc = fma(that, d_x, acc);
+//     fma(as_float(D), d_w, -1.5 * 2^23 * d_w) is round(dot * d_w); then acc = fma(that, d_x, acc) (Q4_K: then
+//     acc = fma(-m_w, S_x, acc));
 //   - hands out items through an atomic counter (items differ in size: their routed rows), and prefetches the next
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
@@ -42,6 +47,7 @@
 #include <cuda_runtime.h>
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -64,7 +70,8 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused
+constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused (H for a
+                                        // down with mins: {S0, S1})
 constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.0f;
 // 16 warps, each 64 weight rows x 16 routed rows; WW of them along the weight rows and 16 / WW along the routed rows: a
@@ -75,21 +82,25 @@ constexpr int WLD = 80;                 // bytes per decoded weight row of a sta
 __host__ __device__ constexpr int tile_rows(int ww) { return 256 / ww; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
 constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
-constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
+using models::qwen4exp::kA3bShape;
+using models::qwen4exp::kFlashShape;
+using models::qwen4exp::kShapes;
+// K of gate/up (n_embd) and of down (n_ff): the kernels above are built for Flash-Next's widths
+constexpr int GU_ROWS_K = kShapes[kFlashShape].embd, D_ROWS_K = kShapes[kFlashShape].ff;
 
 // the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_XS = GGML_TYPE_IQ4_XS,
-              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0, T_Q5_0 = GGML_TYPE_Q5_0;
+              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0, T_Q5_0 = GGML_TYPE_Q5_0, T_Q4_K = GGML_TYPE_Q4_K;
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
-              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q5_0) == 22,
-              "the block layouts this file decodes");
+              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q5_0) == 22 &&
+              sizeof(block_q4_K) == 144, "the block layouts this file decodes");
 
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
-         : t == T_IQ4_XS ? 136 : t == T_Q5_0 ? 22 : 18;
+         : t == T_IQ4_XS ? 136 : t == T_Q5_0 ? 22 : t == T_Q4_K ? 144 : 18;
 }
 // 32-value blocks (a down stage of 64 values is two of them); the register words a sub-block's raw bytes take
 __host__ __device__ constexpr bool blocks32(int t) { return t == T_IQ4_NL || t == T_Q5_0; }
@@ -332,6 +343,7 @@ __device__ __forceinline__ uint32_t lds32_2a(const uint8_t* sm, uint32_t off) {
     return __byte_perm(q[0], q[1], (off & 2u) ? 0x5432u : 0x3210u);
 }
 __device__ __forceinline__ uint32_t lds16(const uint8_t* sm, uint32_t off) { return *(const uint16_t*) (sm + off); }
+__device__ __forceinline__ uint32_t lds32(const uint8_t* sm, uint32_t off) { return *(const uint32_t*) (sm + off); }
 // four codebook bytes with sign bits `nib` (bit k: byte k negative); the IQ3_XXS bytes are 4..62, so the
 // per-byte negation (b ^ 0xFF) + 1 never carries into the next byte
 __device__ __forceinline__ uint32_t signed4(uint32_t gw, uint32_t nib) {
@@ -364,6 +376,20 @@ __device__ __forceinline__ void dec_q5_0(const uint8_t* sm, uint32_t bo, uint32_
     lo = (qs & 0x0F0F0F0Fu) | q5_neg(nh >> (4 * t));
     hi = ((qs >> 4) & 0x0F0F0F0Fu) | q5_neg(nh >> (16 + 4 * t));
     dw = half_at(lds16(sm, bo));
+}
+// IQ4_XS sub-block with its 16 code bytes at shared offset `co` (4-byte aligned): lane t's word through the table, as
+// IQ4_NL; d_w = d (ls - 32), ls from the low 4 bits of `sl` (scales_l) and the low 2 of `sh` (scales_h)
+__device__ __forceinline__ void dec_iq4xs(const uint8_t* sm, uint32_t co, uint32_t t, const uint32_t (&kv)[4], float d,
+                                          uint32_t sl, uint32_t sh, uint32_t& lo, uint32_t& hi, float& dw) {
+    table16(lds32(sm, co + 4 * t), kv, lo, hi);
+    dw = d * (float) ((int) ((sl & 15u) | ((sh & 3u) << 4)) - 32);
+}
+// Q4_K sub-block whose 32 code bytes (its nibbles at shift `sh`, the other sub-block's at the other) lie at shared
+// offset `co`: lane t's values 4t.. and 16 + 4t..
+__device__ __forceinline__ void dec_q4k(const uint8_t* sm, uint32_t co, uint32_t sh, uint32_t t, uint32_t& lo,
+                                        uint32_t& hi) {
+    lo = (lds32(sm, co + 4 * t) >> sh) & 0x0F0F0F0Fu;
+    hi = (lds32(sm, co + 16 + 4 * t) >> sh) & 0x0F0F0F0Fu;
 }
 #endif
 
@@ -609,59 +635,71 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 // ---- v2 (see the top of the file).  A work item: 256 weight rows (gate/up: 128 features, the gate and up rows of 8
 // features per m16 tile as above; down: 256 outputs) x up to 128 routed rows of one expert (group()'s 64-row tiles
 // in pairs).  8 warps, warp w: weight rows 32 w.. (two m16 tiles) x all the item's routed rows (16 n8 tiles).  Along
-// K: chunks of 128 values (the activations: codes and d_x per 32, two stages) and units of raw weight bytes (an
-// IQ3_XXS super-block = two chunks, or four IQ4_NL or Q5_0 blocks = one chunk, two buffers), one barrier per chunk.
+// K: chunks of 128 values (the activations: codes and d_x per 32, and S_x for a down with mins; two stages) and units
+// of raw weight bytes (two buffers), one barrier per chunk.  A unit: an IQ3_XXS super-block (two chunks), four IQ4_NL
+// or Q5_0 blocks (one chunk), or one chunk of an IQ4_XS or Q4_K super-block: the 16-byte line that holds the
+// super-block's header (the rows are 16-byte aligned), then the chunk's 64 code bytes.
 constexpr int V2_THREADS = 256;
 constexpr int V2_WR = 256;                                  // weight rows per item
 constexpr int V2_NR = 128;                                  // routed rows per item
 constexpr int V2_CSTR = 144;                                // bytes per routed row of a chunk: 128 codes + 16
-constexpr int V2_ACT = V2_NR * V2_CSTR + 4 * V2_NR * 4;     // a chunk: codes [NR][CSTR], then d_x [4][NR]
 constexpr int V2_PF = 2;                                    // raw units into L2 ahead
 static_assert(V2_THREADS == V2_WR, "a thread per weight row for the L2 prefetches");
-template <bool GU, int DT = T_IQ4_NL> struct V2 {          // DT: the down rows' format
-    static constexpr int K = GU ? GU_ROWS_K : D_ROWS_K;
+// GU: gate/up rows of format WT (IQ3_XXS, IQ4_XS), else down rows of format WT (IQ4_NL, Q5_0, Q4_K); SH: the shape
+// whose widths the kernel is built for
+template <bool GU, int WT, int SH> struct V2 {
+    static constexpr int K = GU ? kShapes[SH].embd : kShapes[SH].ff;
+    static constexpr int ROWS = GU ? 2 * kShapes[SH].ff : kShapes[SH].embd;   // an expert's weight rows
     static constexpr int NC = K / 128;                      // chunks
-    static constexpr int DB = block_bytes(DT);              // bytes per down block
-    static constexpr int RB = GU ? 98 : 4 * DB;             // raw bytes of a row per unit
-    static constexpr int CPR = GU ? 2 : 1;                  // chunks per unit
+    static constexpr int DB = block_bytes(WT);              // bytes per block
+    static constexpr bool HEAD = WT == T_IQ4_XS || WT == T_Q4_K;   // a unit: the header's line, then 64 code bytes
+    static constexpr int HB = WT == T_Q4_K ? 16 : 8;        // HEAD: the header's bytes
+    static constexpr bool MN = WT == T_Q4_K;                // a min per 32 values: the extra term - m_w S_x
+    static constexpr int RB = WT == T_IQ3_XXS ? DB : HEAD ? 64 : 4 * DB;   // a row's raw (HEAD: code) bytes per unit
+    static constexpr int CPR = WT == T_IQ3_XXS ? 2 : 1;     // chunks per unit
     static constexpr int NU = NC / CPR;
-    // bytes per row of a raw buffer: >= 14 + RB (the offset within 16), a multiple of 16, 28 words (rows g = 0..7
-    // of a decode load fall in distinct banks)
-    static constexpr int SLOT = 112;
+    // bytes per row of a raw buffer: a multiple of 16 that holds a unit's lines, 20 or 28 words (rows g = 0..7 of a
+    // decode load fall in distinct banks)
+    static constexpr int SLOT = MN ? 80 : 112;
     static constexpr int NP = SLOT / 16;
-    static constexpr int NFB = (GU ? 1280 : 2560) / V2_WR;  // items per routed-row pair of tiles
+    static constexpr int NFB = ROWS / V2_WR;                // items per routed-row pair of tiles
     static constexpr int ACT_LD = K / 64 * AB;              // bytes per activation row (a token, or a row of H)
-    static constexpr int OFF_RAW = 2 * V2_ACT;
+    static constexpr int NA = MN ? 16 : 12;                 // copies per routed row of a chunk: codes, d_x (, S_x)
+    static constexpr int ACT = V2_NR * V2_CSTR + (NA - 8) * V2_NR * 4;   // a chunk: codes [NR][CSTR], d_x [4][NR], S_x
+    static constexpr int OFF_RAW = 2 * ACT;
     static constexpr int RAWBUF = V2_WR * SLOT;
     static constexpr int OFF_SROW = OFF_RAW + 2 * RAWBUF;
     static constexpr int OFF_GRID = OFF_SROW + V2_NR * 4;
-    static constexpr int OFF_MISC = OFF_GRID + (GU ? 1024 : 0);
+    static constexpr int OFF_MISC = OFF_GRID + (WT == T_IQ3_XXS ? 1024 : 0);
     static constexpr int SMEM = OFF_MISC + 16;
-    static_assert(SLOT >= 14 + RB && SLOT % 16 == 0 && NC % CPR == 0, "v2 layout");
-    static_assert(V2_WR * NP % V2_THREADS == 0 && V2_NR * 12 % V2_THREADS == 0, "v2 copy loops");
-    static_assert(8 * V2_NR * 4 <= V2_ACT, "the H scale exchange fits in a chunk stage");
+    static_assert(GU ? WT == T_IQ3_XXS || WT == T_IQ4_XS : WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q4_K, "v2 formats");
+    static_assert(SLOT % 16 == 0 && SLOT >= (HEAD ? 16 + 64 + ((DB | HB) % 16 != 0 ? 16 : 0) : 14 + RB), "v2 layout");
+    static_assert(V2_WR * NP % V2_THREADS == 0 && V2_NR * NA % V2_THREADS == 0, "v2 copy loops");
+    static_assert(16 * V2_NR * 4 <= ACT, "the H scale and sum exchange fits in a chunk stage");
+    static_assert(K % (128 * CPR) == 0 && (!HEAD || K % 256 == 0) && ROWS % V2_WR == 0, "the shape's tiles");
 };
 
-// GU: IQ3_XXS gate/up against the tokens' activations, SwiGLU, H to int8 per 32 features into `out`.  !GU: down rows
-// of format DT (IQ4_NL or Q5_0) against H, FP32 into `dm`.  `ctr`: the launch's item counter, zero at the start.
-template <bool GU, int DT = T_IQ4_NL>
+// GU: gate/up rows against the tokens' activations, SwiGLU, H to int8 per 32 features into `out` (SUMS: and S_x, for a
+// down with mins).  !GU: down rows against H, FP32 into `dm`.  `ctr`: the launch's item counter, zero at the start.
+template <bool GU, int WT, int SH = kFlashShape, bool SUMS = false>
 __global__ void __launch_bounds__(V2_THREADS, 1)
 v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
           const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm, int* __restrict__ ctr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = V2<GU, DT>;
+    using C = V2<GU, WT, SH>;
+    static_assert(GU || !SUMS, "S_x is written with H");
     extern __shared__ __align__(16) uint8_t smem[];
     int* srow = (int*) (smem + C::OFF_SROW);                   // the activation row of each routed row
     int* misc = (int*) (smem + C::OFF_MISC);                   // [0] an item, [1] the next item
     [[maybe_unused]] const uint32_t* sgrid = (const uint32_t*) (smem + C::OFF_GRID);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
     const uint32_t t = lane & 3;
-    if constexpr (GU) {
+    if constexpr (WT == T_IQ3_XXS) {
         const uint32_t* gs = (const uint32_t*) iq3xxs_grid;
         for (int i = tid; i < 256; i += V2_THREADS) ((uint32_t*) (smem + C::OFF_GRID))[i] = gs[i];
     }
     [[maybe_unused]] uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (!GU && DT == T_IQ4_NL) {
+    if constexpr (WT == T_IQ4_NL || WT == T_IQ4_XS) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
     }
@@ -675,9 +713,15 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         else
             return bl + geo.down_off + (size_t) (V2_WR * f + r) * geo.d_row;
     };
-    auto prefetch_unit = [&](const uint8_t* p, int u) {   // a unit spans at most two lines
-        pf_l2(p + u * C::RB);
-        pf_l2(p + u * C::RB + C::RB - 1);
+    auto prefetch_unit = [&](const uint8_t* p, int u) {   // a unit spans at most two lines (HEAD: its codes, and the
+        if constexpr (C::HEAD) {                          // header with the super-block's first chunk)
+            const uint8_t* q = p + C::DB * (u >> 1) + C::HB + 64 * (u & 1);
+            pf_l2((u & 1) ? q : q - C::HB);
+            pf_l2(q + 63);
+        } else {
+            pf_l2(p + u * C::RB);
+            pf_l2(p + u * C::RB + C::RB - 1);
+        }
     };
 
     if (tid == 0) misc[0] = atomicAdd(ctr, 1);
@@ -713,21 +757,29 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
             for (int k = 0; k < V2_WR * C::NP / V2_THREADS; ++k) {
                 const int idx = tid + k * V2_THREADS, r = idx / C::NP, p = idx - r * C::NP;
-                const uint8_t* a = row_ptr(blob, fb, r) + u * C::RB;
-                const uint32_t mis = (uint32_t) (uintptr_t) a & 15u;
-                if (p < (int) ((mis + C::RB + 15) >> 4)) cp16(smem + dst + r * C::SLOT + 16 * p, a - mis + 16 * p);
+                if constexpr (C::HEAD) {                        // line 0 the header's, then the codes'
+                    const uint8_t* hd = row_ptr(blob, fb, r) + C::DB * (u >> 1);
+                    const uint8_t* a = p == 0 ? hd : hd + C::HB + 64 * (u & 1);
+                    const uint32_t mis = (uint32_t) (uintptr_t) a & 15u;
+                    if (p == 0 || p <= (int) ((mis + 64 + 15) >> 4))
+                        cp16(smem + dst + r * C::SLOT + 16 * p, a - mis + 16 * (p == 0 ? 0 : p - 1));
+                } else {
+                    const uint8_t* a = row_ptr(blob, fb, r) + u * C::RB;
+                    const uint32_t mis = (uint32_t) (uintptr_t) a & 15u;
+                    if (p < (int) ((mis + C::RB + 15) >> 4)) cp16(smem + dst + r * C::SLOT + 16 * p, a - mis + 16 * p);
+                }
             }
         };
         auto load_act = [&](int c) {                            // chunk c of every routed row into stage c & 1
-            const int so = (c & 1) * V2_ACT;
+            const int so = (c & 1) * C::ACT;
 #pragma unroll
-            for (int k = 0; k < V2_NR * 12 / V2_THREADS; ++k) {
-                const int idx = tid + k * V2_THREADS, r = idx / 12, p = idx - r * 12;
+            for (int k = 0; k < V2_NR * C::NA / V2_THREADS; ++k) {
+                const int idx = tid + k * V2_THREADS, r = idx / C::NA, p = idx - r * C::NA;
                 if (r >= nrows) break;
                 const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (size_t) (2 * c) * AB;
                 if (p < 8) cp16(smem + so + r * V2_CSTR + 16 * p, s + (p >> 2) * AB + 16 * (p & 3));
                 else cp4(smem + so + V2_NR * V2_CSTR + 4 * ((p - 8) * V2_NR + r),
-                         s + ((p - 8) >> 1) * AB + 64 + 4 * (p & 1));
+                         s + (((p - 8) >> 1) & 1) * AB + (p < 12 ? 64 : 72) + 4 * (p & 1));
             }
         };
         load_raw(0);
@@ -744,8 +796,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
             for (int n = 0; n < 16; ++n)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
-        uint32_t pr[2][2];                                      // the unit's rows in shared memory
-        [[maybe_unused]] float dd[2][2];                        // IQ3_XXS: the super-block's d / 4
+        uint32_t pr[2][2];                                      // the unit's rows in shared memory (HEAD: their codes)
+        [[maybe_unused]] float dd[2][2];                        // IQ3_XXS: the super-block's d / 4; IQ4_XS, Q4_K: d
+        [[maybe_unused]] float dn[2][2];                        // Q4_K: - dmin
+        [[maybe_unused]] uint32_t hs[2][2][2];                  // IQ4_XS: the chunk's scale bits; Q4_K: scales, mins
 #pragma unroll 1
         for (int c = 0; c < C::NC; ++c) {
             cp_wait<0>();
@@ -777,32 +831,63 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 for (int i = 0; i < 2; ++i)
 #pragma unroll
                     for (int hh = 0; hh < 2; ++hh) {
-                        pr[i][hh] = C::OFF_RAW + (u & 1) * C::RAWBUF + (32 * warp + 16 * i + 8 * hh + g) * C::SLOT +
-                                    ((lo4[i][hh] + u * C::RB) & 15u);
-                        if constexpr (GU) dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * 0.25f;
+                        const uint32_t base = C::OFF_RAW + (u & 1) * C::RAWBUF + (32 * warp + 16 * i + 8 * hh + g) * C::SLOT;
+                        if constexpr (C::HEAD) {
+                            const uint32_t at = lo4[i][hh] + C::DB * (u >> 1);   // the header, from its line's start
+                            const uint32_t ho = base + (at & 15u);
+                            pr[i][hh] = base + 16 + ((at + C::HB + 64 * (u & 1)) & 15u);
+                            const uint32_t w0 = lds32(smem, ho), w1 = lds32(smem, ho + 4);
+                            dd[i][hh] = half_at(w0);
+                            if constexpr (WT == T_IQ4_XS) {     // d, scales_h, scales_l: sub-block 4 (u & 1) + j's
+                                hs[i][hh][0] = w1 >> (16 * (u & 1));
+                                hs[i][hh][1] = w0 >> (16 + 8 * (u & 1));
+                            } else {                            // d, dmin, 6-bit scales and mins (get_scale_min_k4):
+                                const uint32_t w2 = lds32(smem, ho + 8), w3 = lds32(smem, ho + 12);   // a byte each
+                                dn[i][hh] = -half_at(w0 >> 16);
+                                hs[i][hh][0] = (u & 1) ? (w3 & 0x0F0F0F0Fu) | ((w1 >> 2) & 0x30303030u) : w1 & 0x3F3F3F3Fu;
+                                hs[i][hh][1] = (u & 1) ? ((w3 >> 4) & 0x0F0F0F0Fu) | ((w2 >> 2) & 0x30303030u)
+                                                       : w2 & 0x3F3F3F3Fu;
+                            }
+                        } else {
+                            pr[i][hh] = base + ((lo4[i][hh] + u * C::RB) & 15u);
+                            if constexpr (WT == T_IQ3_XXS) dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * 0.25f;
+                        }
                     }
             }
-            const int so = (c & 1) * V2_ACT;
+            const int so = (c & 1) * C::ACT;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {                       // the chunk's 32-value sub-blocks
                 // A fragments: {row g lo, row g + 8 lo, row g hi, row g + 8 hi}; per row d_w and -1.5 * 2^23 * d_w
                 uint32_t a[2][4];
                 float dw[2][2], nm[2][2];
+                [[maybe_unused]] float mw[2][2];                // MN: - m_w
 #pragma unroll
                 for (int i = 0; i < 2; ++i)
 #pragma unroll
                     for (int hh = 0; hh < 2; ++hh) {
                         uint32_t lo, hi;
                         float d;
-                        if constexpr (GU) dec_iq3xxs(smem, pr[i][hh], 4 * (c & 1) + j, t, sgrid, dd[i][hh], lo, hi, d);
-                        else if constexpr (DT == T_Q5_0) dec_q5_0(smem, pr[i][hh] + C::DB * j, t, lo, hi, d);
-                        else dec_iq4nl(smem, pr[i][hh] + C::DB * j, t, kv, lo, hi, d);
+                        if constexpr (WT == T_IQ3_XXS) {
+                            dec_iq3xxs(smem, pr[i][hh], 4 * (c & 1) + j, t, sgrid, dd[i][hh], lo, hi, d);
+                        } else if constexpr (WT == T_IQ4_XS) {
+                            dec_iq4xs(smem, pr[i][hh] + 16 * j, t, kv, dd[i][hh], hs[i][hh][0] >> (4 * j),
+                                      hs[i][hh][1] >> (2 * j), lo, hi, d);
+                        } else if constexpr (WT == T_Q4_K) {
+                            dec_q4k(smem, pr[i][hh] + 32 * (j >> 1), 4 * (j & 1), t, lo, hi);
+                            d = dd[i][hh] * (float) ((hs[i][hh][0] >> (8 * j)) & 255u);
+                            mw[i][hh] = dn[i][hh] * (float) ((hs[i][hh][1] >> (8 * j)) & 255u);
+                        } else if constexpr (WT == T_Q5_0) {
+                            dec_q5_0(smem, pr[i][hh] + C::DB * j, t, lo, hi, d);
+                        } else {
+                            dec_iq4nl(smem, pr[i][hh] + C::DB * j, t, kv, lo, hi, d);
+                        }
                         a[i][hh] = lo;
                         a[i][2 + hh] = hi;
                         dw[i][hh] = d;
                         nm[i][hh] = -MAGICF * d;
                     }
                 const float* sdx = (const float*) (smem + so + V2_NR * V2_CSTR) + j * V2_NR;
+                [[maybe_unused]] const float* ssx = sdx + 4 * V2_NR;   // MN: S_x
 #pragma unroll
                 for (int np = 0; np < 8; ++np) {
                     if (np >= npairs) break;
@@ -811,6 +896,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
                     for (int nn = 0; nn < 2; ++nn) {
                         const float2 dx = *(const float2*) (sdx + 16 * np + 8 * nn + 2 * t);
+                        [[maybe_unused]] float2 sx;
+                        if constexpr (C::MN) sx = *(const float2*) (ssx + 16 * np + 8 * nn + 2 * t);
 #pragma unroll
                         for (int i = 0; i < 2; ++i) {
                             int d[4];
@@ -821,6 +908,12 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                             ac[1] = __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw[i][0], nm[i][0]), dx.y, ac[1]);
                             ac[2] = __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw[i][1], nm[i][1]), dx.x, ac[2]);
                             ac[3] = __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw[i][1], nm[i][1]), dx.y, ac[3]);
+                            if constexpr (C::MN) {
+                                ac[0] = __fmaf_rn(mw[i][0], sx.x, ac[0]);
+                                ac[1] = __fmaf_rn(mw[i][0], sx.y, ac[1]);
+                                ac[2] = __fmaf_rn(mw[i][1], sx.x, ac[2]);
+                                ac[3] = __fmaf_rn(mw[i][1], sx.y, ac[3]);
+                            }
                         }
                     }
                 }
@@ -832,7 +925,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         if constexpr (GU) {
             // SwiGLU of feature 128 fb + 16 warp + 8 i + g; H per routed row and 32 features (warps 2k and 2k + 1):
             // each warp's max over its 16, exchanged through the chunk stage the last chunk did not use
-            float* sam = (float*) (smem + (C::NC & 1) * V2_ACT);   // [warp][routed row]
+            float* sam = (float*) (smem + (C::NC & 1) * C::ACT);   // [warp][routed row]
+            [[maybe_unused]] int* ssum = (int*) (sam + 8 * V2_NR);   // SUMS: [warp][routed row] its codes summed
 #pragma unroll
             for (int n = 0; n < 16; ++n)
 #pragma unroll
@@ -852,22 +946,46 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 }
             __syncthreads();
             const int blk = 4 * fb + (warp >> 1), hh = blk & 1;
+            constexpr int H_LD = kShapes[SH].ff / 64 * AB;   // bytes per row of H
 #pragma unroll
             for (int n = 0; n < 16; ++n)
 #pragma unroll
                 for (int cc = 0; cc < 2; ++cc) {
                     const int r = 8 * n + 2 * (int) t + cc;
                     const float am = fmaxf(acc[0][n][2 + cc], sam[(warp ^ 1) * V2_NR + r]);
-                    if (r < nrows) {
-                        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-                        uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (blk >> 1) * AB;
+                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                    int q[2];
 #pragma unroll
-                        for (int i = 0; i < 2; ++i)
-                            o[32 * hh + 16 * (warp & 1) + 8 * i + g] =
-                                (uint8_t) (int8_t) __float2int_rn(acc[i][n][cc] * inv);
+                    for (int i = 0; i < 2; ++i) q[i] = __float2int_rn(acc[i][n][cc] * inv);
+                    if constexpr (SUMS) {
+                        int qs = q[0] + q[1];
+#pragma unroll
+                        for (int o = 4; o < 32; o <<= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+                        if (g == 0) ssum[warp * V2_NR + r] = qs;
+                    }
+                    if (r < nrows) {
+                        uint8_t* o = out + (size_t) (row0 + r) * H_LD + (blk >> 1) * AB;
+#pragma unroll
+                        for (int i = 0; i < 2; ++i) o[32 * hh + 16 * (warp & 1) + 8 * i + g] = (uint8_t) (int8_t) q[i];
                         if ((warp & 1) == 0 && g == 0) *(float*) (o + 64 + 4 * hh) = am / 127.0f;
                     }
                 }
+            if constexpr (SUMS) {                               // S_x: d_x times the 32 features' codes summed
+                __syncthreads();
+                if ((warp & 1) == 0 && g == 0) {
+#pragma unroll
+                    for (int n = 0; n < 16; ++n)
+#pragma unroll
+                        for (int cc = 0; cc < 2; ++cc) {
+                            const int r = 8 * n + 2 * (int) t + cc;
+                            if (r < nrows) {
+                                const float am = fmaxf(acc[0][n][2 + cc], sam[(warp ^ 1) * V2_NR + r]);
+                                *(float*) (out + (size_t) (row0 + r) * H_LD + (blk >> 1) * AB + 72 + 4 * hh) =
+                                    am / 127.0f * (float) (ssum[warp * V2_NR + r] + ssum[(warp ^ 1) * V2_NR + r]);
+                            }
+                        }
+                }
+            }
         } else {
 #pragma unroll
             for (int i = 0; i < 2; ++i)
@@ -877,8 +995,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     for (int q = 0; q < 4; ++q) {
                         const int r = 8 * n + 2 * (int) t + (q & 1);
                         if (r < nrows)
-                            dm[(size_t) (row0 + r) * 2560 + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) + g] =
-                                acc[i][n][q];
+                            dm[(size_t) (row0 + r) * kShapes[SH].embd + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) +
+                               g] = acc[i][n][q];
                     }
         }
         __syncthreads();                                        // the item is done with every buffer; misc[1]
@@ -899,6 +1017,7 @@ struct DevInfo {
     bool mix_ok = false;   // the FUSED_MIX kernels run here
     int mix_occ = 1;
     int v2 = -1, v2_occ = 1;   // the v2 kernels: -1 not set up yet, 0 unavailable, 1 ready
+    int a3b = -1, a3b_occ = 1;   // Qwen4-35B-A3B's v2 kernels, the same way
 };
 std::mutex g_mu;
 DevInfo g_dev[32];
@@ -919,19 +1038,20 @@ template <int T, bool GU, int WW, int TU = T> bool setup_ww(int& occ) {
 template <int T, bool GU, int TU = T> bool setup_one(int& occ) {
     return setup_ww<T, GU, 4, TU>(occ) && setup_ww<T, GU, 2, TU>(occ);
 }
-template <bool GU, int DT = T_IQ4_NL> bool setup_v2(int& occ) {
-    using C = V2<GU, DT>;
+template <bool GU, int WT, int SH = kFlashShape, bool SUMS = false> bool setup_v2(int& occ) {
+    using C = V2<GU, WT, SH>;
+    const auto kernel = v2_kernel<GU, WT, SH, SUMS>;
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, v2_kernel<GU, DT>) != cudaSuccess || fa.ptxVersion < 80) return false;
-    if (cudaFuncSetAttribute(v2_kernel<GU, DT>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess)
-        return false;
+    if (cudaFuncGetAttributes(&fa, kernel) != cudaSuccess || fa.ptxVersion < 80) return false;
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) return false;
     int o = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, v2_kernel<GU, DT>, V2_THREADS, C::SMEM) != cudaSuccess || o < 1)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, kernel, V2_THREADS, C::SMEM) != cudaSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
     basalt::log::info("basalt", "prompt experts, v2 %s kernel: %d registers, %zu bytes local, %d bytes shared",
-                      GU ? "gate/up" : DT == T_Q5_0 ? "Q5_0 down" : "down", fa.numRegs, (size_t) fa.localSizeBytes,
-                      C::SMEM);
+                      GU ? (WT == T_IQ4_XS ? "IQ4_XS gate/up" : "gate/up")
+                         : WT == T_Q5_0 ? "Q5_0 down" : WT == T_Q4_K ? "Q4_K down" : "down",
+                      fa.numRegs, (size_t) fa.localSizeBytes, C::SMEM);
     return true;
 }
 
@@ -977,7 +1097,7 @@ int v2_occ() {
     if (d.v2 < 0) {
         d.v2 = 0;
         int occ = 1 << 20;
-        if (setup_v2<true>(occ) && setup_v2<false>(occ) && setup_v2<false, T_Q5_0>(occ)) {
+        if (setup_v2<true, T_IQ3_XXS>(occ) && setup_v2<false, T_IQ4_NL>(occ) && setup_v2<false, T_Q5_0>(occ)) {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
@@ -986,6 +1106,26 @@ int v2_occ() {
         cudaGetLastError();
     }
     return d.v2 == 1 ? d.v2_occ : 0;
+}
+// Qwen4-35B-A3B's v2 kernels' (IQ4_XS gate/up writing S_x, Q4_K down) blocks per SM on the current device, else 0
+int a3b_occ() {
+    if (!dev_info().ok) return 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lk(g_mu);
+    DevInfo& d = g_dev[dev & 31];
+    if (d.a3b < 0) {
+        d.a3b = 0;
+        int occ = 1 << 20;
+        if (setup_v2<true, T_IQ4_XS, kA3bShape, true>(occ) && setup_v2<false, T_Q4_K, kA3bShape>(occ)) {
+            d.a3b = 1;
+            d.a3b_occ = occ;
+        } else {
+            basalt::log::warn("basalt", "the fused prompt kernels for this shape do not run on this device; MMQ stays");
+        }
+        cudaGetLastError();
+    }
+    return d.a3b == 1 ? d.a3b_occ : 0;
 }
 // the v2 kernels' item counters, past the grouping tables (group_bytes() leaves 64 bytes for them)
 int* v2_counters(const void* scratch, int64_t n, int n_expert) {
@@ -1017,11 +1157,11 @@ bool mix_covered(int tg, int tu) {
     }
 }
 
-template <bool GU, int DT = T_IQ4_NL>
+template <bool GU, int WT, int SH = kFlashShape, bool SUMS = false>
 void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
                const int32_t* src, void* out, float* dm, int* ctr, cudaStream_t s) {
-    v2_kernel<GU, DT><<<grid, V2_THREADS, V2<GU, DT>::SMEM, s>>>(b, g, tb, (const uint8_t*) act, src, (uint8_t*) out,
-                                                                 dm, ctr);
+    v2_kernel<GU, WT, SH, SUMS><<<grid, V2_THREADS, V2<GU, WT, SH>::SMEM, s>>>(b, g, tb, (const uint8_t*) act, src,
+                                                                               (uint8_t*) out, dm, ctr);
 }
 
 // The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
@@ -1034,6 +1174,9 @@ int pick_ww(int64_t n, int n_expert) {
 }  // namespace
 
 bool native_supported(int gu_type, int d_type, int up_type) {
+    if (models::qwen4exp::shape_index() == kA3bShape)   // its pack's formats, on the v2 kernels built for its widths
+        return requested() && gu_type == T_IQ4_XS && d_type == T_Q4_K && (up_type < 0 || up_type == gu_type) &&
+               a3b_occ() > 0;
     if (up_type >= 0 && up_type != gu_type)
         return requested() && mix_covered(gu_type, up_type) && d_covered(d_type) && dev_info().mix_ok;
     return requested() && gu_covered(gu_type) && d_covered(d_type) && dev_info().ok;
@@ -1059,17 +1202,38 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         g.up_row = g.gu_row;
     }
     const bool mix = g.up_type != g.gu_type;
+    const cudaStream_t s = (cudaStream_t) stream;
+    const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+    // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
+    // ones inside a larger item end at once
+    const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+    if (models::qwen4exp::shape_index() == kA3bShape) {   // IQ4_XS gate/up and Q4_K down on v2, rows 16-byte aligned
+        const int occ = a3b_occ();
+        bool aligned = ((g.gu_row | g.d_row | g.up_off | g.down_off) & 15) == 0;
+        for (int e = b.e0; e < b.e1; ++e) aligned = aligned && ((uintptr_t) b.blob[e - b.e0] & 15) == 0;
+        if (occ < 1 || mix || g.gu_type != T_IQ4_XS || g.d_type != T_Q4_K || !aligned) {
+            basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d%s are not covered at this "
+                               "shape", g.gu_type, g.up_type, g.d_type, aligned ? "" : " (rows not 16-byte aligned)");
+            std::exit(1);
+        }
+        int* ctr = v2_counters(scratch, n, n_expert);
+        ck(cudaMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
+        const int64_t slots = (int64_t) d.sms * occ;
+        launch_v2<true, T_IQ4_XS, kA3bShape, true>(
+            (unsigned) std::min<int64_t>(tiles * V2<true, T_IQ4_XS, kA3bShape>::NFB, slots), b, g, tb, xa, src, ha,
+            nullptr, ctr, s);
+        launch_v2<false, T_Q4_K, kA3bShape>(
+            (unsigned) std::min<int64_t>(tiles * V2<false, T_Q4_K, kA3bShape>::NFB, slots), b, g, tb, ha, src, nullptr,
+            dm, ctr + 1, s);
+        ck(cudaGetLastError(), "experts_native");
+        return;
+    }
     if (!d.ok || !(mix ? d.mix_ok && mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) || !d_covered(g.d_type)) {
         basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d are not covered here", g.gu_type,
                            g.up_type, g.d_type);
         std::exit(1);
     }
-    const cudaStream_t s = (cudaStream_t) stream;
-    const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     const int ww = pick_ww(n, n_expert);
-    // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
-    // ones inside a larger item end at once
-    const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t) d.sms * (mix ? d.mix_occ : d.occ));
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t) d.sms * d.occ);
     // v2: IQ3_XXS gate/up and IQ4_NL or Q5_0 down, each on its own (H is the same either way)
@@ -1085,8 +1249,8 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
             basalt::log::info("basalt", "prompt experts on the v2 native kernels");
     }
     if (v2_gu) {
-        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<true>::NFB, (int64_t) d.sms * occ2);
-        launch_v2<true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s);
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<true, T_IQ3_XXS, kFlashShape>::NFB, (int64_t) d.sms * occ2);
+        launch_v2<true, T_IQ3_XXS>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s);
     } else if (mix) {
         switch (g.gu_type * 100 + g.up_type) {
 #define MIX_GO(TG, TU) case TG * 100 + TU: launch<TG, true, TU>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
@@ -1103,9 +1267,9 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         default: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
     if (v2_d) {
-        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<false>::NFB, (int64_t) d.sms * occ2);
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<false, T_IQ4_NL, kFlashShape>::NFB, (int64_t) d.sms * occ2);
         if (g.d_type == T_Q5_0) launch_v2<false, T_Q5_0>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
-        else launch_v2<false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
+        else launch_v2<false, T_IQ4_NL>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
     } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else if (g.d_type == T_Q5_0) launch<T_Q5_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);

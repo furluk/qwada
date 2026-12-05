@@ -31,7 +31,7 @@ bool built();
 bool available();
 /// available() and Flash-Next's widths: the Q2_0 fused experts.
 bool enabled();
-/// available() and Flash-Next's widths: the native i-quant fused kernels.
+/// available() and a shape the native fused kernels are built for (moe_fused_iq.hpp).
 bool requested();
 
 /// Bytes of `rows` activation rows of `cols` values (a multiple of 64) in the kernels' int8 form: per 64 values 64

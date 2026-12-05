@@ -20,6 +20,14 @@ Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。�
 
 prefill 与长上下文检查尚未完成。
 
+## Prompt 专家
+
+每 chunk 6,144 token 起，路由专家改走融合 int8 kernel（v2）而不是 MMQ：激活与 H 每 32 值 int8，与
+[Flash-Next](qwen38-flash-next.md#各阶段的舍入) 相同。Q4_K 的 min 在每 32 值多出一项：min 乘以该处的 d_x 与 H 码值之和。
+相对 FP64 参考，`prefill_fused_iq_test` 给出与 MMQ 相同的相对 RMS 误差 1.442e-2；融合与 MMQ 的输出相差 3.4e-4。更短的
+chunk 仍走 MMQ。bench fixture 上的贪心输出不变；在 16K 与 40K 的读取上从第五个 token 起改变，两种都连贯。BF16 质量对比
+待完成。
+
 ## UD-IQ4_XS pack
 
 | Tensor | 格式 |

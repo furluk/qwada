@@ -20,6 +20,14 @@ path. Base PPL 7.5257 on the scored rows.
 
 Prefill and long-context checks are open.
 
+## Prompt experts
+
+From 6,144 tokens per chunk the routed experts run on the fused int8 kernels (v2) instead of MMQ: int8 activations and H per
+32 values, as on [Flash-Next](qwen38-flash-next.md#where-each-stage-rounds). Q4_K's mins add one term per 32 values: the min
+times d_x and the sum of H's codes there. Against an FP64 reference, `prefill_fused_iq_test` gives the same relative RMS error
+as MMQ, 1.442e-2; fused and MMQ outputs differ by 3.4e-4. Shorter chunks keep MMQ. Greedy output on the bench fixtures is
+unchanged; on a 16K and a 40K read it changes from the fifth token, coherent both ways. BF16 quality comparison is pending.
+
 ## The UD-IQ4_XS pack
 
 | Tensor | Format |

@@ -16,8 +16,8 @@ n-gram table 10.7 GiB.
 
 ## Memory
 
-On a 24 GB card the expert cache holds every routed expert, so the adaptive tier has nothing to move. The n-gram table is read from
-the file or from RAM (`--ple-io`), as for Flash-Next.
+On a 24 GB card the expert cache holds every routed expert until a long context's KV takes part of it (elastic KV); the adaptive tier
+then moves the most-routed experts back in. The n-gram table is read from the file or from RAM (`--ple-io`), as for Flash-Next.
 
 ## Chat format
 

@@ -247,6 +247,7 @@ private:
     std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
     std::vector<int64_t> part_next{};
     bool all_experts_resident{};
+    bool experts_out() const;   // some expert is not in CUDA0's cache: the adaptive rounds have something to move
     // --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays empty
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};

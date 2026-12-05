@@ -271,7 +271,8 @@ inline void QfnRequest::tier_before(int T, int e0, bool from_sfx) {
         adapt_ok = true;
         do_adapt = !runtime_.drive.d.usage.empty() && ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
                               (runtime_.adapt_fast ? runtime_.xq_stage == 0
-                                          : (runtime_.pending.empty() && !copy_live && !runtime_.src.exchanges_staged()));
+                                          : (runtime_.pending.empty() && !copy_live && !runtime_.src.exchanges_staged())) &&
+                   runtime_.experts_out();
     adapt_early = false;
     adapt_go.store(0, std::memory_order_relaxed);   // 1 go, 2 dropped (the window failed)
     (void) e0;

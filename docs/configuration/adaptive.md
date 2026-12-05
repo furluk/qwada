@@ -2,8 +2,9 @@
 
 [简体中文](../zh/configuration/adaptive.md)
 
-Flash-Next only. The GPUs hold part of the experts. The adaptive tier counts what the conversation routes to and, in rounds beside decode, moves the most
-used experts into VRAM. The defaults are the fastest measured here.
+Flash-Next and Qwen4-35B-A3B. When the GPUs hold part of the experts, the adaptive tier counts what the conversation routes to and, in rounds
+beside decode, moves the most used experts into VRAM. When the expert cache holds them all, it counts from the start and moves experts once a long
+context's KV has taken part of the cache (elastic KV). The defaults are the fastest measured here.
 
 ## How a round works
 

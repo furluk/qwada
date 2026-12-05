@@ -188,7 +188,7 @@ bool QfnRuntime::batch_step() {
     drive.d.experts = 0;
     drive.d.failed = false;
     if (!ov_active) apply_pending(false);
-    if (batch_adapt && !ov_active) {
+    if (batch_adapt && !ov_active && (xq_stage != 0 || experts_out())) {
         // the tier follows what all the slots' rows route: a round every --adapt-every windows.  Its steps
         // are taken once their copies are done; the copies out of the RAM tier (which may read the experts
         // file) are queued from a worker thread beside the windows, so no window waits for one.
@@ -411,7 +411,7 @@ bool QfnRuntime::batch_step() {
                      (ver.ms_wait - bt_wait0) / w, (ver.ms_pool - bt_pool0) / w, bt_commit / w, bt_emit / w,
                      (drive.d.multi_misses - bt_miss0) / (w * L), (drive.d.cache_hits - bt_hits0) / (w * L),
                      (drive.d.pcie_experts - bt_pcie0) / (w * L), 1000.0 * bt_rows / std::max(wall, 1e-9), wall);
-        if (batch_adapt) {
+        if (batch_adapt && ba_win > 0) {
             basalt::log::info("basalt batch adapt", "%lld rounds, %lld swaps queued (%.1f per round), %lld deferred "
                                  "(no free RAM place), %.3f ms/window of host time, peer swaps total %lld",
                          (long long) ba_rounds, (long long) ba_swaps,

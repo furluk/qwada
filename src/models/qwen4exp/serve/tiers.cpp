@@ -550,10 +550,18 @@ bool QfnRuntime::xq_drain() {
     return true;
 }
 
+bool QfnRuntime::experts_out() const {
+    int32_t lo = 0;
+    for (const int32_t r : host_res) lo = std::min(lo, r);
+    return lo < 0;
+}
+
 int QfnRuntime::init_tiers() {
     all_experts_resident = !host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-    if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
+    // the elastic KV can take the cache's tail, so the counts are kept even when every expert fits; the rounds run
+    // only while some expert is out
+    if (o.adapt_every > 0 && o.adapt_swaps > 0 && (!all_experts_resident || kv_floor > 0))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {

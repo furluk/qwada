@@ -38,7 +38,8 @@ constexpr float kDraftCumBase0 = 0.35f;
 
 /// The CPU-served expert bytes per expert slot, in MB, set once when the expert tiers are final.  Each extra verified
 /// token adds distinct experts the CPU must read from RAM, so a pack that leaves more bytes in RAM pays more per extra
-/// token; the rule's threshold rises with it.  Fixed by the pack and its placement, never by timing.
+/// token; the rule's threshold rises with it, from half the base when the GPUs hold every expert.  Fixed by the pack
+/// and its placement, never by timing.
 inline float& draft_cum_cpu_mb() { static float v = 0.0f; return v; }
 
 /// The threshold's multiplier (--draft-threshold-scale): how much each extra verified token costs against the rest of
@@ -48,9 +49,11 @@ constexpr float kDraftThresholdScale = 1.75f;
 inline float& draft_cum_user_scale() { static float v = kDraftThresholdScale; return v; }
 
 inline float draft_cum_scale() {
-    constexpr float kLoMb = 1.1f, kHiMb = 3.5f, kMax = 1.5f;
-    const float t = (draft_cum_cpu_mb() - kLoMb) / (kHiMb - kLoMb);
-    return draft_cum_user_scale() * (1.0f + (kMax - 1.0f) * (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t));
+    constexpr float kLoMb = 1.1f, kHiMb = 3.5f, kMin = 0.5f, kMax = 1.5f;
+    const float mb = draft_cum_cpu_mb();
+    if (mb < kLoMb) return draft_cum_user_scale() * (kMin + (1.0f - kMin) * (mb < 0.0f ? 0.0f : mb) / kLoMb);
+    const float t = (mb - kLoMb) / (kHiMb - kLoMb);
+    return draft_cum_user_scale() * (1.0f + (kMax - 1.0f) * (t > 1.0f ? 1.0f : t));
 }
 inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale(); }
 

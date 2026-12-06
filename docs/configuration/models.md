@@ -23,7 +23,14 @@ and starts the next.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `parallel`, `slot-full-context`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, the reasoning settings and the sampling defaults.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
-- The command line wins for every model.
+- Command-line settings override every model's settings. `--model NAME` selects which configured model to load at startup.
+
+```sh
+bin/qwada serve --config qwada_config.json --model Flash-Next-Q8
+```
+
+Use the same name you would send in a request. By default the server preloads the first entry. With `--lazy`, the server
+waits for a request before loading weights. Every configured model remains available for requests.
 
 ## Checks at start
 

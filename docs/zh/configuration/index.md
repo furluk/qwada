@@ -12,7 +12,7 @@
 ## 设置如何给出
 
 ```sh
-bin/qwada serve --config qwada_config.json [options]
+bin/qwada serve --config qwada_config.json [--model NAME] [options]
 bin/qwada serve MODEL.basalt [--python PY] [options]
 ```
 
@@ -32,7 +32,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
   `model` 路径相对于配置文件。
 - 标注"仅 Flash-Next"的行写在其他模型的条目或命令行上会让启动停止；写在顶层 `engine` 里时对该模型略过，并给出一条启动行
   （见[启动时的检查](models.md#启动时的检查)）。
-- 优先级：命令行、配置文件、默认值；`--model` 和 `--alias` 不与 `--config` 同用（条目自己命名模型）。块写错或名字未知会让启动停止。
+- 命令行设置优先于配置文件和默认值。使用 `--config` 时，`--model NAME` [选择启动时加载的模型](models.md)，`--alias` 应写在模型条目中。块写错或名字未知会让启动停止。
   `api-key` 不能写进文件。
 - 默认值是不需要了解机器的最快设置。会改变输出或内存的键（8,192 上下文、fp16 KV）留给你自己设置。
 

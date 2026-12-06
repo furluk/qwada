@@ -24,7 +24,14 @@
 - 条目接受引擎标志以及这些服务器选项：`gpu`、`vision`、`parallel`、`slot-full-context`、`idle-sleep`、
   `idle-unload`、`min-free-vram-mib`、`fit-max-tokens`、`grammar`、推理相关设置和采样默认值。
 - `version` 是 `2`。旧形状的文件（没有 `models`）会被拒绝。
-- 命令行对每个模型都优先。
+- 命令行设置会覆盖每个模型的设置。`--model NAME` 选择启动时加载的模型。
+
+```sh
+bin/qwada serve --config qwada_config.json --model Flash-Next-Q8
+```
+
+使用与请求中相同的模型名称。默认情况下，服务器预加载第一个条目。使用 `--lazy` 时，服务器会等到收到请求后再加载权重。
+所有配置中的模型仍可通过请求使用。
 
 ## 启动时的检查
 

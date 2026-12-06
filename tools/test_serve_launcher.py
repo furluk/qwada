@@ -43,6 +43,16 @@ class ServeLauncher(unittest.TestCase):
     def test_first_bare_argument_is_the_model(self):
         self.assertEqual(self.served("m.basalt", "--parallel", "4"), ["--model", str(self.dir / "m.basalt"), "--parallel", "4"])
 
+    def test_explicit_model_without_config_is_a_path(self):
+        self.assertEqual(self.served("--model", "m.basalt"), ["--model", str(self.dir / "m.basalt")])
+        self.assertEqual(self.served("--model=m.basalt"), [f"--model={self.dir / 'm.basalt'}"])
+
+    def test_model_with_config_is_a_name(self):
+        self.assertEqual(self.served("--config", "c.json", "--model", "Second"),
+                         ["--config", str(self.dir / "c.json"), "--model", "Second"])
+        self.assertEqual(self.served("--model=Second", "--config=c.json"),
+                         ["--model=Second", "--config", str(self.dir / "c.json")])
+
     def test_later_bare_word_is_not_a_model(self):
         self.assertEqual(self.served("--max-context", "4096", "--parallel", "4", "--config", "c.json"),
                          ["--max-context", "4096", "--parallel", "4", "--config", str(self.dir / "c.json")])

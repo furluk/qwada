@@ -11,13 +11,13 @@
 
 namespace qwada::program::cli {
 
-/// `qwada serve --config FILE` or `qwada serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
-/// over this binary.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands for `--model MODEL.basalt`.
+/// Runs the Python server over this binary. A leading MODEL.basalt stands for `--model MODEL.basalt`.
 /// Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     std::string python;
     std::vector<std::string> extra;
-    bool have_model = false;
+    std::vector<std::size_t> model_options;
+    bool have_config = false;
     // the working directory changes below: the paths the server reads must not depend on it
     auto absolute = [](const std::string& path) {
         std::string real;
@@ -34,14 +34,27 @@ int serve_subcommand(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--python") python = value();
-        else if (a == "--model") { extra.insert(extra.end(), {a, absolute(value())}); have_model = true; }
-        else if (a == "--config") extra.insert(extra.end(), {a, absolute(value())});
+        else if (a == "--model" || a.starts_with("--model=")) {
+            model_options.push_back(extra.size());
+            extra.push_back(a);
+            if (a == "--model") extra.push_back(value());
+        }
+        else if (a == "--config" || a.starts_with("--config=")) {
+            have_config = true;
+            extra.insert(extra.end(), {"--config", absolute(a == "--config" ? value() : a.substr(9))});
+        }
         // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
-        else if (i == 2 && !have_model && !a.empty() && a[0] != '-') { extra.insert(extra.end(), {"--model", absolute(a)}); have_model = true; }
+        else if (i == 2 && !a.empty() && a[0] != '-') extra.insert(extra.end(), {"--model", absolute(a)});
         else extra.push_back(a);
     }
+    if (!have_config) {
+        for (const auto at : model_options) {
+            if (extra[at] == "--model") extra[at + 1] = absolute(extra[at + 1]);
+            else extra[at] = "--model=" + absolute(extra[at].substr(8));
+        }
+    }
     if (extra.empty()) {
-        qwada::log::error("qwada", "usage: qwada serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        qwada::log::error("qwada", "usage: qwada serve --config FILE [--model NAME] | MODEL.basalt [--python PY] [server args...]");
         return 2;
     }
     const std::string exe = qwada::platform::module_path();

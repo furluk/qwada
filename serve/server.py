@@ -2,7 +2,7 @@
 
     qwada serve --model FILE.basalt [--alias NAME] [--host H] [--port P] [--gpu 0,1] [--api-key KEY] ...
     python -m serve.server --model FILE.basalt --engine-bin bin/qwada ...
-    python -m serve.server --config config.json          (each entry of its "models" is one model)
+    qwada serve --config config.json [--model NAME]
     python -m serve.server --mock-engine --port 8080
 
 The engine boundary is `Engine.generate(prompt_ids, max_new, sampling, cancel)` -> token ids. ProcessEngine keeps
@@ -281,7 +281,8 @@ def check_models(services: list[Service]) -> None:
 
 def main() -> int:
     ap = build_parser()
-    engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
+    cli = ap.parse_known_args(sys.argv[1:])[0]
+    engine_bin = cli.engine_bin
     try:
         settings = model_settings(ap, sys.argv[1:], (lambda path, group: flag_refused(engine_bin, path, group))
                                   if engine_bin else None)
@@ -318,6 +319,9 @@ def main() -> int:
     check_models(services)
     router = Router(services)
     svc = router.front
+    startup = router.service_for(cli.model) if cli.config and cli.model is not None else svc
+    if startup is None:
+        fail(f"--model {cli.model!r}: unknown model in --config (available: {', '.join(s.model for s in services)})")
     svc.image_sources = image_sources
     if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
@@ -391,11 +395,11 @@ def main() -> int:
             print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
     if not a.mock_engine and not a.lazy:
         if multi:
-            router.preload(svc)                         # the first entry; a failed load leaves the others servable
+            router.preload(startup)                     # a failed load leaves the others servable
         else:
-            svc.start_load()                            # the page and the API are up; requests wait for the load
+            startup.start_load()                        # the page and the API are up; requests wait for the load
     if a.open:
-        open_when_ready(svc, f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/",
+        open_when_ready(startup, f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/",
                         now=bool(a.mock_engine or a.lazy))
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
     def on_sigterm(signum, frame):

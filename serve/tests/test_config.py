@@ -188,14 +188,17 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(bfile, ["--kv", "int8", "--pool-workers", "8", "--route-prior", "1"])
         self.assertEqual(b.skipped, ["--spec"])
 
-    def test_model_and_alias_do_not_go_with_a_config(self):
+    def test_startup_model_keeps_each_configured_pack_and_alias(self):
+        p = conf({"models": [{"model": "a.basalt", "alias": "First"}, {"model": "b.basalt", "alias": "Second"}]})
+        for selector in (["--model", "Second"], ["--model=Second"]):
+            settings = model_settings(build_parser(), [*selector, "--config", p])
+            self.assertEqual([(Path(a.model).name, a.alias) for a, *_ in settings],
+                             [("a.basalt", "First"), ("b.basalt", "Second")])
+
+    def test_alias_does_not_go_with_a_config(self):
         p = conf({"models": [{"model": "a.basalt"}]})
-        for extra, text in ((["--model", "b.basalt"], "^--model is not supported when using a config file$"),
-                            (["--alias", "x"], "^--alias is not supported when using a config file$"),
-                            (["--model", "b.basalt", "--alias", "x"],
-                             "^--model and --alias are not supported when using a config file$")):
-            with self.assertRaisesRegex(ValueError, text):
-                model_settings(build_parser(), ["--config", p, *extra])
+        with self.assertRaisesRegex(ValueError, "^--alias is not supported when using a config file$"):
+            model_settings(build_parser(), ["--config", p, "--alias", "x"])
 
     def test_the_command_line_applies_to_every_model(self):
         p = conf({"models": [{"model": "a.basalt", "parallel": 2, "max-context": 8192}, {"model": "b.basalt"}]})

@@ -224,10 +224,8 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
     a_cli = ap.parse_known_args(cli)[0]
     if not a_cli.config:
         return [parse_settings(ap, cli)]
-    given = [f for f, v in (("--model", a_cli.model), ("--alias", a_cli.alias)) if v]
-    if given:
-        verb = "is" if len(given) == 1 else "are"
-        raise ValueError(f"{' and '.join(given)} {verb} not supported when using a config file")
+    if a_cli.alias is not None:
+        raise ValueError("--alias is not supported when using a config file")
     cfg = load_config_file(a_cli.config, ap)
     out = []
     for entry in cfg.models:
@@ -238,6 +236,8 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
             else:
                 kept += group
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
+        if a_cli.model is not None:
+            settings[0].model = entry.path              # the CLI value selects a startup model, it does not name a pack
         settings[0].skipped = skipped
         out.append(settings)
     return out
@@ -499,7 +499,7 @@ def build_parser() -> argparse.ArgumentParser:
                                  allow_abbrev=False)
     ap.add_argument("--mock-engine", action="store_true",
                     help="run a scripted engine instead of the model, for clients and tests (no --model needed)")
-    ap.add_argument("--model", help="the .basalt model file: the engine, tokenizer, sampling and vision come from it")
+    ap.add_argument("--model", help="the .basalt model file, or with --config, the name of the model to load at startup")
     ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `qwada serve`
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--parallel", type=parallel_count, metavar="N",

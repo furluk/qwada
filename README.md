@@ -128,6 +128,8 @@ Windows x64 Release development runs on one RTX 4090 at a **450 W** power limit,
 128 GB of DDR4 RAM. The RTX 4090 was dedicated to inference with ECC disabled. A separate small GPU drove
 the monitors, leaving the RTX 4090's full usable VRAM available for inference.
 
+These runs served one request at a time. Model accuracy and performance with concurrent requests remain untested.
+
 **Hugging Face sources for the local benchmark packs**
 
 - `Qwen3.8-FN-UD-IQ4_XS.basalt` was built from Unsloth's four UD-IQ4_XS GGUF shards. [Qwen3.8-Flash-Next UD-IQ4_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ4_XS)

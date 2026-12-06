@@ -1499,8 +1499,8 @@ __device__ __forceinline__ bool tp_interval(float s, float2 kn, float P, float Q
     return true;
 }
 
-// The key norms (upper bounds): per pooled block the high and low norms over both splits (tp_split_max), in double
-// with every operation rounded up; a non-finite norm becomes +inf (its blocks are never bounded).  One warp per
+// The key norms (upper bounds): per pooled block the high and low norms over both splits (tp_split_max), every
+// square, sum and root rounded up; a non-finite norm becomes +inf (its blocks are never bounded).  One warp per
 // block, eight blocks per CTA `cta`.
 __device__ __forceinline__ void tp_keys_stage(int64_t cta, const float* __restrict__ pooled, int64_t n_blocks,
                                               float2* __restrict__ kn) {
@@ -1509,21 +1509,21 @@ __device__ __forceinline__ void tp_keys_stage(int64_t cta, const float* __restri
     const int lane = threadIdx.x & 31;
     const float4 v = reinterpret_cast<const float4*>(pooled + b * IDX_DIM)[lane];
     const float x[4] = {v.x, v.y, v.z, v.w};
-    double sh = 0.0, sl = 0.0;
+    float sh = 0.0f, sl = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         float h, l;
         tp_split_max(x[j], h, l);
-        sh = __dadd_ru(sh, __dmul_ru((double) h, (double) h));
-        sl = __dadd_ru(sl, __dmul_ru((double) l, (double) l));
+        sh = __fmaf_ru(h, h, sh);
+        sl = __fmaf_ru(l, l, sl);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-        sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+        sh = __fadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
+        sl = __fadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
     }
     if (lane == 0) {
-        float kh = __double2float_ru(__dsqrt_ru(sh)), kl = __double2float_ru(__dsqrt_ru(sl));
+        float kh = __fsqrt_ru(sh), kl = __fsqrt_ru(sl);
         if (!(kh <= FLT_MAX)) kh = tp_inf();
         if (!(kl <= FLT_MAX)) kl = tp_inf();
         kn[b] = make_float2(kh, kl);

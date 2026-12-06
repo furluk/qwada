@@ -57,3 +57,8 @@ Development ABBA at **450 W** as above:
 | 255,454 | 13,794 | 13,831 |
 | 511,593 | 12,614 | 12,855 |
 | 1,001,442 | 10,750 | 11,336 |
+
+The key norms are taken in FP32 instead of double, every square, sum and root still rounded up, so each stays an upper bound.
+`qsa_two_pass_parity --bench`: the norms over 256K tokens of context take 18 µs instead of 225 µs, over 1M 139 µs instead of 911 µs.
+They are taken once per layer and prompt chunk, so a long read's 32K-token chunks hide the difference (the reads above moved by under 0.5% in a development ABBA at **450 W**); a short prompt after a long context takes them over the whole context for a few calls.
+The bounds grow by a few parts per million: `--exp qsa_two_pass_check=1` on 64K and 250K prompts scored 30 more of 226 million blocks again, with no difference in any query's ids, and the greedy tokens after both were identical.

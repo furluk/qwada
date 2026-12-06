@@ -29,9 +29,9 @@
 //     eps_b = kl * P + kh * Q + kAbs,
 //     P = ((1 + kG3 + kRem) a + 3 c) s,   Q = ((1 + kG3 + kRem) c + (kG1 + kG3) a) s,   kRem = 2^-10,  s = kSlack
 //   kAbs (2^-100) covers flushed subnormals (TF32 inputs, products, accumulators, the remainders of subnormal low
-//   parts); kSlack the second-order terms.  All norms are upper bounds (double, rounded up), eps is rounded up and the
-//   interval [S1 - eps, S1 + eps] is rounded outwards (CUDA __f*_rd / __f*_ru), so the interval is an enclosure of S3
-//   under the stated MMA model.
+//   parts); kSlack the second-order terms.  All norms are upper bounds (the keys' in FP32, the queries' in double,
+//   every operation rounded up), eps is rounded up and the interval [S1 - eps, S1 + eps] is rounded outwards (CUDA
+//   __f*_rd / __f*_ru), so the interval is an enclosure of S3 under the stated MMA model.
 //
 // THE CUT-OFF RULE (per query): T = the width-th largest S3 cell key, the threshold qsa_block_topk computes.  With
 // T1 = the width-th largest S1 and E = the largest eps over the candidate blocks, T lies in [T1 - E, T1 + E]: the

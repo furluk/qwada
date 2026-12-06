@@ -2,8 +2,8 @@
 """Packs a built tree into the release archive: qwada-<tag>-<platform>.tar.gz (linux-*) or .zip (windows-*).
 
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
-executables, the server and the Python files it imports, the expert profiles and bench fixtures, the requirements,
-the licences and the docs. No CUDA libraries and no Python environment are packed.
+executables, server, model tools, configs, expert profiles, bench fixtures, requirements, licences and docs.
+Install the runtimes and download model weights separately.
 
     python tools/package_release.py --tag v0.7.0 --platform linux-x64 [--root DIR] [--out DIR]
 
@@ -19,11 +19,14 @@ import zipfile
 from pathlib import Path
 
 EXECUTABLES = ("qwada", "qwada-bench", "qwada-probe", "qwada-vision")
-TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
-FILES = ("requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md")
-TREES = ("serve", "data/profiles", "data/bench", "docs")
-SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
-SKIP_SUFFIXES = (".pyc",)
+FILES = (
+    "requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "README.zh-CN.md",
+    "CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md", "qwada_config.json", "example_tuned_qwada_config.json",
+    "tools/tokenizer.py", "tools/model_file.py", "tools/gguf_reader.py", "tools/ggufq.py",
+    "tools/check_benchmarks.py", "include/qwada/core/model_format.hpp", "src/program/serve/README.md",
+)
+TREES = ("serve", "tools/convert", "tools/migrations", "data/profiles", "data/bench", "data/draft-vocab", "docs", "assets")
+SKIP_DIRS = {"__pycache__", "tests"}
 
 
 def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
@@ -34,7 +37,7 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")
         out.append((root / rel, rel, True))
-    for rel in FILES + TOOLS:
+    for rel in FILES:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")
         out.append((root / rel, rel, False))
@@ -44,7 +47,7 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
             sys.exit(f"package_release: {base} is missing")
         for p in sorted(base.rglob("*")):
             rel_parts = p.relative_to(root).parts
-            if not p.is_file() or p.suffix in SKIP_SUFFIXES:
+            if not p.is_file() or p.suffix == ".pyc" or p.match("test_*.py"):
                 continue
             # the skip list applies below the tree's own directory, not to the tree itself
             if any(part in SKIP_DIRS for part in p.relative_to(base).parts[:-1]):

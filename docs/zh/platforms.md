@@ -22,22 +22,18 @@ CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GP
 
 ## 发布归档
 
-`tools/package_release.py` 把已构建的目录树打包成 `qwada-vX.Y.Z-linux-x64.tar.gz` 或 `qwada-vX.Y.Z-windows-x64.zip`：
-`bin/`（`qwada`、`qwada-bench`、`qwada-probe`、`qwada-vision`）、`serve/`、`tools/`（服务器导入的部分）、`data/`、`docs/`、
-`requirements.txt` 和许可证。归档里不含 CUDA 库，也不含 Python 环境。需要：
+[发布页面](https://github.com/furluk/qwada/releases)提供 `qwada-vX.Y.Z-linux-x64.tar.gz` 和 `qwada-vX.Y.Z-windows-x64.zip`。
+每份归档包含可执行文件、服务器、Python 模型转换和迁移工具、配置文件、专家配置数据、基准测试样本，以及双语文档及其资源。
+请另外安装运行时并下载模型权重。
 
 - 与构建归档时使用的 CUDA 版本兼容的 NVIDIA 驱动。发布工作流使用 CUDA 13.0.x。NVIDIA 为 CUDA 13.0.2 列出的对应 Linux 驱动版本为
   580.95.05。在 Windows 上需单独安装适用的 NVIDIA 驱动。[CUDA 13.0.2 驱动说明](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-toolkit-release-notes/index.html#cuda-driver)
-- 库路径上的 CUDA 13 运行时库（cudart、cuBLAS）（Windows 上在 `PATH` 中）。
-- Python 3.10+，并在归档顶层目录的 `.venv` 中装好依赖；`bin/qwada serve` 在它存在时会使用它：
+- 库路径中的 CUDA 13 运行时库（cudart、cuBLAS），Windows 上使用 `PATH`。
+- Windows 还需要 x64 Microsoft Visual C++ Redistributable。[Microsoft 下载](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+- Python 3.10 或更新版本。快速开始会安装 Python 依赖，其中包括用于下载模型的 Hugging Face 命令行工具。
 
-```sh
-cd qwada-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-```
-
-Windows 上：`py -3 -m venv .venv`，然后 `.venv\Scripts\pip install -r requirements.txt`。之后从模型下载那一步起照 README 的
-快速开始做：`bin/qwada serve --config qwada_config.json`。请在顶层目录运行 `qwada-bench`（它读取 `data/bench`）。
+解压归档并进入顶层目录，然后按快速开始中的[安装 Python 依赖](../../README.zh-CN.md#安装-python-依赖)及后续步骤操作。
+请在该目录运行 `qwada-bench`，以便它找到 `data/bench`。
 
 ## 平台代码
 

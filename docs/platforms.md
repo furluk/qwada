@@ -23,23 +23,19 @@ The local Windows build uses CUDA 13.3 and the MSVC 19.51 toolset from Build Too
 
 ## Release archives
 
-`tools/package_release.py` packs a built tree into `qwada-vX.Y.Z-linux-x64.tar.gz` or `qwada-vX.Y.Z-windows-x64.zip`: `bin/` (`qwada`, `qwada-bench`,
-`qwada-probe`, `qwada-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
-They hold no CUDA libraries and no Python environment. Needs:
+The [release page](https://github.com/furluk/qwada/releases) offers `qwada-vX.Y.Z-linux-x64.tar.gz` and `qwada-vX.Y.Z-windows-x64.zip`.
+Each archive contains the executables, server, Python model conversion and migration tools, configurations, profiles, benchmark fixtures,
+and bilingual documentation with its assets. Install the runtimes and download model weights separately.
 
 - An NVIDIA driver compatible with the CUDA version used to build the archive. The release workflow uses CUDA 13.0.x. NVIDIA lists
   580.95.05 as the corresponding Linux driver for CUDA 13.0.2. Windows users install the appropriate NVIDIA driver separately.
   [CUDA 13.0.2 driver notes](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-toolkit-release-notes/index.html#cuda-driver)
 - The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
-- Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/qwada serve` uses when it is there:
+- On Windows, the x64 Microsoft Visual C++ Redistributable. [Microsoft download](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+- Python 3.10 or newer. The Quick Start installs the Python dependencies, including the Hugging Face CLI for model downloads.
 
-```sh
-cd qwada-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-```
-
-On Windows: `py -3 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
-model download on: `bin/qwada serve --config qwada_config.json`. Run `qwada-bench` from the top directory (it reads `data/bench`).
+Extract the archive, open its top directory, and follow the Quick Start from [Install Python dependencies](../README.md#install-python-dependencies).
+Run `qwada-bench` from that directory so it can find `data/bench`.
 
 ## Platform code
 

@@ -8,8 +8,8 @@ It adds support for **Qwen4-35B-A3B** and optimizes inference on Ada Lovelace GP
 which in turn forks [Strata](https://github.com/Niko1221/Strata). It also supports **Qwen3.8-Flash-Next**.
 
 Development and optimization focus on the maintainer's PC with an **NVIDIA GeForce RTX 4090**,
-an **AMD Ryzen 9 3950X**, and **128 GB of DDR4 RAM**. The maintainer has limited access to other
-hardware and limited time to test it. Build reports, correctness checks, benchmarks, and patches
+an **AMD Ryzen 9 3950X**, and **128 GB of DDR4 RAM**. The maintainer has no access to other
+hardware for testing and has limited time. Build reports, correctness checks, benchmarks, and patches
 from other systems are welcome. See the [contribution guide](CONTRIBUTING.md#other-ways-to-help).
 
 > **Status: early development.** The Ada port builds and passes its Linux test

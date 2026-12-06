@@ -7,7 +7,7 @@ QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [
 而 QwAda 源自 [Strata](https://github.com/Niko1221/Strata)。QwAda 也支持 **Qwen3.8-Flash-Next**。
 
 开发和优化主要基于维护者的电脑，配置为 **NVIDIA GeForce RTX 4090**、**AMD Ryzen 9 3950X** 和 **128 GB DDR4 内存**。
-维护者能接触到的其他硬件有限，用于测试的时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
+维护者没有其他硬件可供测试，测试时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
 详见[贡献指南](CONTRIBUTING.zh-CN.md#其他贡献方式)。
 
 > **状态：早期开发阶段。** Ada 移植可以构建，并在一块 RTX 4090 上通过其 Linux 测试套件，但数值质量和整体性能仍是未关闭的关口——见 [Ada 平台的执行与验证](docs/zh/precision/ada.md)。下面的性能数字是在一块卡上的开发性测试，不是维护者的官方基准数字。可能出现故障；标志、默认值和 pack 布局仍可能变化。保留 Linux 和 Windows 平台支持是一项移植要求。

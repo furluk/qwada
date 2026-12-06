@@ -189,7 +189,7 @@ void log_two_pass_counts(cudaStream_t cs) {
     unsigned long long c[tp::kStatCount] = {};
     if (!basalt::kernels::qsa_two_pass_stats(c, true, cs) || c[tp::kStCalls] == 0) return;
     const unsigned long long sparse = c[tp::kStQueries], kept = sparse - c[tp::kStFull];
-    basalt::log::info("basalt prefill", "two-pass QSA select: %llu calls, %llu queries (%llu blocks) in single-pass TF32, "
+    basalt::log::info("basalt prefill", "two-pass QSA select: %llu calls, %llu queries (%llu blocks) in single-pass FP16, "
                       "%llu blocks again in 3xTF32 (%.1f a query, max %llu), %llu queries flagged (%llu 16-query tiles "
                       "in full), %llu selecting every cell; candidates %.0f a query (max %llu); top-k from the short "
                       "list for %llu queries (longest %llu)",

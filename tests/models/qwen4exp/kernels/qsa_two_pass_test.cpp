@@ -1,11 +1,12 @@
 // tests/models/qwen4exp/kernels/qsa_two_pass_test.cpp - the two-pass QSA scorer without a GPU (qsa_two_pass.hpp).
 //
-// 1. TF32: the host copy of cvt.rna.tf32.f32 rounds to nearest, ties away from zero.
-// 2. The bound: for random and adversarial indexer queries and keys, the single-pass score S1 and the 3xTF32 score S3
-//    are computed from the same TF32 operands as the kernels, with each MMA modelled two ways - exact then rounded to
-//    nearest (the most accurate hardware), and aligned to the largest addend with every addend and the result
-//    truncated to 24 bits (no guard bits, the least accurate model) - and |S1 - S3| must stay within eps.  The exact
-//    cross term |qh.kl + ql.kh| must stay within its Cauchy-Schwarz part.
+// 1. The splits: the host copy of cvt.rna.tf32.f32 rounds to nearest, ties away from zero; the single-pass FP16
+//    operand rounds to nearest even, gives 0 below 2^-14 and inf past 65504.
+// 2. The bound: for random and adversarial indexer queries and keys, the single-pass score S1 (FP16 operands) and the
+//    3xTF32 score S3 are computed from the same operands as the kernels, with each MMA modelled two ways - exact then
+//    rounded to nearest (the most accurate hardware), and aligned to the largest addend with every addend and the
+//    result truncated to 24 bits (no guard bits, the least accurate model) - and |S1 - S3| must stay within eps.  The
+//    exact difference of the two chains' sums must stay within its Cauchy-Schwarz part.
 // 3. The cut-off rule: rows of 3xTF32 scores, single-pass scores anywhere inside [S3 - eps, S3 + eps] (pushed across
 //    the threshold where possible), ties at the threshold, every tail weight, short and long rows (the sampled
 //    candidate threshold), the identity: a host copy of the band kernel picks the blocks to score again, and the
@@ -70,8 +71,8 @@ double fsum(const std::vector<double>& xs) {
     return s;
 }
 
-// ---- 1. TF32
-void test_tf32() {
+// ---- 1. the splits
+void test_splits() {
     auto bits = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
     CHECK(tp::tf32_rna_host(1.0f) == 1.0f, "1.0");
     CHECK(tp::tf32_rna_host(1.0f + 0x1p-11f) == 1.0f + 0x1p-10f, "a tie rounds away from zero");
@@ -85,18 +86,43 @@ void test_tf32() {
         const float h = tp::tf32_rna_host(x);
         CHECK(std::fabs((double) x - (double) h) <= std::ldexp(std::fabs((double) x), -11), "TF32 error %g", (double) x);
     }
+    const float inf = std::numeric_limits<float>::infinity();
+    CHECK(tp::h16_host(1.0f) == 1.0f, "FP16 1.0");
+    CHECK(tp::h16_host(1.0f + 0x1p-11f) == 1.0f, "an FP16 tie rounds to even (down)");
+    CHECK(tp::h16_host(1.0f + 3 * 0x1p-11f) == 1.0f + 0x1p-9f, "an FP16 tie rounds to even (up)");
+    CHECK(tp::h16_host(-(1.0f + 3 * 0x1p-11f)) == -(1.0f + 0x1p-9f), "a negative FP16 tie");
+    CHECK(tp::h16_host(0x1p-14f) == 0x1p-14f, "FP16's smallest normal");
+    CHECK(tp::h16_host(std::nextafter(0x1p-14f, 0.0f)) == 0.0f, "below FP16's normal range: 0");
+    CHECK(tp::h16_host(-0x1p-20f) == 0.0f, "a negative value below the normal range: 0");
+    CHECK(tp::h16_host(65504.0f) == 65504.0f, "FP16's largest value");
+    CHECK(tp::h16_host(65519.0f) == 65504.0f, "below the overflow tie");
+    CHECK(tp::h16_host(65520.0f) == inf, "the overflow tie: inf");
+    CHECK(tp::h16_host(-1e6f) == -inf, "past the range: -inf");
+    for (int i = 0; i < 100000; ++i) {
+        const float x = nd(rng) * std::ldexp(1.0f, (int) (rng() % 30) - 14);
+        const float h = tp::h16_host(x);
+        if (std::fabs(x) < 0x1p-14f) CHECK(h == 0.0f, "FP16 flush %g", (double) x);
+        else if (std::fabs(x) < 65504.0f)
+            CHECK(std::fabs((double) x - (double) h) <= std::ldexp(std::fabs((double) x), -11), "FP16 error %g", (double) x);
+    }
 }
 
 // ---- 2. the bound
-struct Op { float h, l; };   // tf32(x), tf32(x - tf32(x)): the kernels' split
+struct Op { float h, l, h16, l16, nh, nl; };   // the TF32 split, the FP16 split, the larger magnitudes (the norms)
 Op split(float x) {
-    const float h = tp::tf32_rna_host(x);
-    return {h, tp::tf32_rna_host(x - h)};
+    Op o;
+    o.h = tp::tf32_rna_host(x);
+    o.l = tp::tf32_rna_host(x - o.h);
+    o.h16 = tp::h16_host(x);
+    o.l16 = x - o.h16;
+    o.nh = std::max(std::fabs(o.h), std::fabs(o.h16));
+    o.nl = std::max(std::fabs(o.l), std::fabs(o.l16));
+    return o;
 }
 
-// one MMA: the accumulator c plus 8 exact products
-float mma_rn(float c, const double* p) {
-    std::vector<double> t(p, p + 8);
+// one MMA: the accumulator c plus n exact products
+float mma_rn(float c, const double* p, int n) {
+    std::vector<double> t(p, p + n);
     t.push_back(c);
     return (float) fsum(t);
 }
@@ -104,10 +130,9 @@ float trunc_to(double v, int e) {   // toward zero to a multiple of 2^e
     const double q = std::ldexp(1.0, e);
     return (float) (std::trunc(v / q) * q);
 }
-float mma_trunc(float c, const double* p) {
-    double t[9];
-    for (int i = 0; i < 8; ++i) t[i] = p[i];
-    t[8] = c;
+float mma_trunc(float c, const double* p, int n) {
+    std::vector<double> t(p, p + n);
+    t.push_back(c);
     int emax = std::numeric_limits<int>::min();
     for (double v : t)
         if (v != 0.0) { int e; std::frexp(v, &e); emax = std::max(emax, e); }
@@ -126,12 +151,15 @@ float mma_trunc(float c, const double* p) {
 
 struct Pair { std::vector<float> q, k; };   // q: 4 heads x 128, k: 128
 
-// The scores the kernels compute, per model: S1 (qh*kh, 16 MMAs per head) and S3 (ql*kh, qh*kl, qh*kh per step).
-void scores(const Pair& x, bool trunc, float& s1, float& s3, double cross[4], double hn[4][2], double kn[2]) {
+// The scores the kernels compute, per model: S1 (h16(q)*h16(k), 8 m16n8k16 MMAs per head) and S3 (ql*kh, qh*kl,
+// qh*kh per m16n8k8 step); per head the exact difference of the two chains' sums (diff) and its Cauchy-Schwarz part
+// (diff_bound); the high and low norms (hn per head, kn) over both splits.
+void scores(const Pair& x, bool trunc, float& s1, float& s3, double diff[4], double diff_bound[4], double hn[4][2],
+            double kn[2]) {
     std::vector<Op> k(128);
     for (int i = 0; i < 128; ++i) k[i] = split(x.k[i]);
     double kh2 = 0, kl2 = 0;
-    for (int i = 0; i < 128; ++i) { kh2 += (double) k[i].h * k[i].h; kl2 += (double) k[i].l * k[i].l; }
+    for (int i = 0; i < 128; ++i) { kh2 += (double) k[i].nh * k[i].nh; kl2 += (double) k[i].nl * k[i].nl; }
     kn[0] = std::sqrt(kh2);
     kn[1] = std::sqrt(kl2);
     s1 = s3 = 0.0f;
@@ -139,13 +167,24 @@ void scores(const Pair& x, bool trunc, float& s1, float& s3, double cross[4], do
         std::vector<Op> q(128);
         for (int i = 0; i < 128; ++i) q[i] = split(x.q[h * 128 + i]);
         double qh2 = 0, ql2 = 0;
-        for (int i = 0; i < 128; ++i) { qh2 += (double) q[i].h * q[i].h; ql2 += (double) q[i].l * q[i].l; }
+        for (int i = 0; i < 128; ++i) { qh2 += (double) q[i].nh * q[i].nh; ql2 += (double) q[i].nl * q[i].nl; }
         hn[h][0] = std::sqrt(qh2);
         hn[h][1] = std::sqrt(ql2);
         std::vector<double> d;
-        for (int i = 0; i < 128; ++i) { d.push_back((double) q[i].h * k[i].l); d.push_back((double) q[i].l * k[i].h); }
-        cross[h] = fsum(d);
+        for (int i = 0; i < 128; ++i) {
+            d.push_back((double) q[i].h16 * k[i].h16);
+            d.push_back(-(double) q[i].h * k[i].h);
+            d.push_back(-(double) q[i].h * k[i].l);
+            d.push_back(-(double) q[i].l * k[i].h);
+        }
+        diff[h] = fsum(d);
+        diff_bound[h] = (1 + tp::kRem) * (hn[h][0] * kn[1] + hn[h][1] * kn[0]) + 3 * hn[h][1] * kn[1];
         float c1 = 0.0f, c3 = 0.0f;
+        for (int st = 0; st < 8; ++st) {
+            double p16[16];
+            for (int j = 0; j < 16; ++j) p16[j] = (double) q[16 * st + j].h16 * k[16 * st + j].h16;
+            c1 = trunc ? mma_trunc(c1, p16, 16) : mma_rn(c1, p16, 16);
+        }
         for (int st = 0; st < 16; ++st) {
             double p_hh[8], p_lh[8], p_hl[8];
             for (int j = 0; j < 8; ++j) {
@@ -154,10 +193,9 @@ void scores(const Pair& x, bool trunc, float& s1, float& s3, double cross[4], do
                 p_lh[j] = (double) q[i].l * k[i].h;
                 p_hl[j] = (double) q[i].h * k[i].l;
             }
-            c1 = trunc ? mma_trunc(c1, p_hh) : mma_rn(c1, p_hh);
-            c3 = trunc ? mma_trunc(c3, p_lh) : mma_rn(c3, p_lh);   // the kernel's order: al*bh, ah*bl, ah*bh
-            c3 = trunc ? mma_trunc(c3, p_hl) : mma_rn(c3, p_hl);
-            c3 = trunc ? mma_trunc(c3, p_hh) : mma_rn(c3, p_hh);
+            c3 = trunc ? mma_trunc(c3, p_lh, 8) : mma_rn(c3, p_lh, 8);   // the kernel's order: al*bh, ah*bl, ah*bh
+            c3 = trunc ? mma_trunc(c3, p_hl, 8) : mma_rn(c3, p_hl, 8);
+            c3 = trunc ? mma_trunc(c3, p_hh, 8) : mma_rn(c3, p_hh, 8);
         }
         s1 += c1 > 0.0f ? c1 : 0.0f;
         s3 += c3 > 0.0f ? c3 : 0.0f;
@@ -179,17 +217,18 @@ float eps_of(const double hn[4][2], const double kn[2]) {
 void test_bound() {
     std::mt19937 rng(20261024);
     std::normal_distribution<float> nd;
-    std::uniform_int_distribution<int> small(-3, 3), expo(-12, 12), coin(0, 9);
-    // the worst rounding: mantissas just below a TF32 tie, so |x - tf32(x)| is nearly 2^-11 |x|
-    auto worst = [&](float sign) {
-        uint32_t b = 0x3f800000u | ((rng() & 0x3ffu) << 13) | 0x0fffu;   // ...0 1111 1111 1111 in the dropped bits
+    std::uniform_int_distribution<int> small(-3, 3), expo(-12, 12), coin(0, 9), tiny(-18, -10);
+    // the worst rounding: mantissas just below a TF32 tie, so |x - tf32(x)| is nearly 2^-11 |x|; or exactly at one,
+    // where FP16 (ties to even) and TF32 (ties away) round apart
+    auto worst = [&](float sign, uint32_t dropped) {
+        uint32_t b = 0x3f800000u | ((rng() & 0x3ffu) << 13) | dropped;
         float f;
         std::memcpy(&f, &b, 4);
         return sign * std::ldexp(f, expo(rng) / 4);
     };
     const char* names[] = {"normal", "wide magnitudes and zeros", "small integers", "aligned worst rounding (q = k)",
-                           "worst rounding, signs of k"};
-    for (int mode = 0; mode < 5; ++mode) {
+                           "worst rounding, signs of k", "around FP16's smallest normal", "aligned ties (q = k)"};
+    for (int mode = 0; mode < 7; ++mode) {
         double worst_ratio[2] = {0, 0}, worst_cross = 0;
         const int N = mode >= 3 ? 1500 : 3000;
         for (int n = 0; n < N; ++n) {
@@ -201,7 +240,8 @@ void test_bound() {
                 if (mode == 0) v = nd(rng);
                 else if (mode == 1) v = coin(rng) == 0 ? 0.0f : std::ldexp(nd(rng), expo(rng));
                 else if (mode == 2) v = (float) small(rng);
-                else v = worst(nd(rng) > 0 ? 1.0f : -1.0f);
+                else if (mode == 5) v = std::ldexp(nd(rng), tiny(rng));
+                else v = worst(nd(rng) > 0 ? 1.0f : -1.0f, mode == 6 ? 0x1000u : 0x0fffu);
                 x.k[i] = v;
             }
             for (int h = 0; h < 4; ++h)
@@ -210,14 +250,15 @@ void test_bound() {
                     if (mode == 0) v = nd(rng);
                     else if (mode == 1) v = coin(rng) == 0 ? 0.0f : std::ldexp(nd(rng), expo(rng));
                     else if (mode == 2) v = (float) small(rng);
-                    else if (mode == 3) v = x.k[i];   // every head aligned with k, lo parts too: Cauchy-Schwarz is tight
-                    else v = worst(x.k[i] > 0 ? 1.0f : -1.0f);   // independent worst roundings, positive dot products
+                    else if (mode == 3 || mode == 6) v = x.k[i];   // aligned with k, lo parts too: Cauchy-Schwarz is tight
+                    else if (mode == 5) v = std::ldexp(nd(rng), tiny(rng));
+                    else v = worst(x.k[i] > 0 ? 1.0f : -1.0f, 0x0fffu);   // independent worst roundings, positive dots
                     x.q[h * 128 + i] = v;
                 }
             for (int model = 0; model < 2; ++model) {
                 float s1, s3;
-                double cross[4], hn[4][2], kn[2];
-                scores(x, model == 1, s1, s3, cross, hn, kn);
+                double diff[4], diff_bound[4], hn[4][2], kn[2];
+                scores(x, model == 1, s1, s3, diff, diff_bound, hn, kn);
                 const float e = eps_of(hn, kn);
                 const double d = std::fabs((double) s1 - (double) s3);
                 CHECK(d <= (double) e, "%s, %s model: |S1 - S3| = %.9g > eps %.9g", names[mode],
@@ -225,15 +266,15 @@ void test_bound() {
                 worst_ratio[model] = std::max(worst_ratio[model], d / (double) e);
                 if (model == 0)
                     for (int h = 0; h < 4; ++h) {
-                        const double cb = hn[h][0] * kn[1] + hn[h][1] * kn[0];
-                        CHECK(std::fabs(cross[h]) <= cb * (1 + 1e-12) + 1e-300, "%s: cross term %.9g > %.9g", names[mode],
-                              std::fabs(cross[h]), cb);
-                        if (cb > 0) worst_cross = std::max(worst_cross, std::fabs(cross[h]) / cb);
+                        const double cb = diff_bound[h];
+                        CHECK(std::fabs(diff[h]) <= cb * (1 + 1e-12) + 1e-300, "%s: split difference %.9g > %.9g",
+                              names[mode], std::fabs(diff[h]), cb);
+                        if (cb > 0) worst_cross = std::max(worst_cross, std::fabs(diff[h]) / cb);
                     }
             }
         }
         std::printf("bound, %-36s: largest |S1 - S3| / eps %.4f (rounding MMA), %.4f (truncating MMA); "
-                    "cross term / its bound %.4f\n", names[mode], worst_ratio[0], worst_ratio[1], worst_cross);
+                    "split difference / its bound %.4f\n", names[mode], worst_ratio[0], worst_ratio[1], worst_cross);
     }
 }
 
@@ -464,13 +505,13 @@ void test_rule() {
 }  // namespace
 
 int main() {
-    test_tf32();
+    test_splits();
     test_bound();
     test_rule();
     if (g_fail) {
         std::fprintf(stderr, "FAILED: %d checks\n", g_fail);
         return 1;
     }
-    std::puts("PASS: qsa_two_pass_test (TF32 split, the bound under two MMA models, the cut-off rule)");
+    std::puts("PASS: qsa_two_pass_test (TF32 and FP16 splits, the bound under two MMA models, the cut-off rule)");
     return 0;
 }

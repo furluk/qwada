@@ -2,8 +2,9 @@
 // the 3xTF32 prompt scorer they replace and against a CPU reference in double (GPU, synthetic, no model).
 //
 // For prompt chunks of up to 256 queries at depths from 2K to 256K and several kinds of keys (normal, indexer-like,
-// wide magnitudes, small integers with exact ties, near-duplicate and duplicate keys, one key past every bound halfway
-// through the chunk, so the queries that reach it are flagged beside settled ones), qsa_block_topk over the
+// wide magnitudes past FP16's range, so scored again in full, and within it down to its flush, small integers with
+// exact ties, near-duplicate and duplicate keys, one key past every bound halfway through the chunk, so the queries
+// that reach it are flagged beside settled ones), qsa_block_topk over the
 // two-pass row must return exactly the ids it returns over qsa_block_scores_tc's row, every scored-again block must
 // hold its 3xTF32 score bit for bit, and every kept single-pass score must lie inside its bound (qsa_two_pass_check's
 // counters).  A query's ids must not depend on the call it is in (the same queries in one call and split in two),
@@ -41,9 +42,9 @@ void ck(cudaError_t e) {
     }
 }
 
-enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kUnbounded, kKinds };
+enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kUnbounded, kRange, kKinds };
 const char* kKindName[kKinds] = {"normal", "indexer-like", "wide magnitudes", "small integers", "near-duplicate keys",
-                                 "duplicate keys", "one unbounded key"};
+                                 "duplicate keys", "one unbounded key", "wide, FP16 range"};
 
 struct Case { int64_t ctx, queries; Kind kind; };
 
@@ -64,7 +65,7 @@ Chunk make_chunk(const Case& c, int64_t stride) {
     ch.nq = c.queries;
     std::mt19937 rng(77001 + (unsigned) c.ctx + 13 * (unsigned) c.queries + 1009 * (unsigned) c.kind);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::uniform_int_distribution<int> small(-3, 3), expo(-16, 16), coin(0, 9);
+    std::uniform_int_distribution<int> small(-3, 3), expo(-16, 16), coin(0, 9), expo16(-20, 12);
     ch.pooled.resize((size_t) (ch.max_blocks * D));
     ch.dead.resize((size_t) D);
     ch.q.resize((size_t) (ch.nq * H * D));
@@ -92,6 +93,7 @@ Chunk make_chunk(const Case& c, int64_t stride) {
         } else {
             for (int i = 0; i < D; ++i) {
                 if (c.kind == kWide) kb[i] = coin(rng) == 0 ? 0.f : std::ldexp(nd(rng), expo(rng));
+                else if (c.kind == kRange) kb[i] = coin(rng) == 0 ? 0.f : std::ldexp(nd(rng), expo16(rng));
                 else if (c.kind == kSmall) kb[i] = (float) small(rng);
                 else kb[i] = nd(rng);
             }
@@ -115,6 +117,7 @@ Chunk make_chunk(const Case& c, int64_t stride) {
             } else {
                 for (int j = 0; j < D; ++j) {
                     if (c.kind == kWide) qh[j] = coin(rng) == 0 ? 0.f : std::ldexp(nd(rng), expo(rng));
+                    else if (c.kind == kRange) qh[j] = coin(rng) == 0 ? 0.f : std::ldexp(nd(rng), expo16(rng));
                     else if (c.kind == kSmall) qh[j] = (float) small(rng);
                     else qh[j] = nd(rng);
                 }
@@ -392,6 +395,7 @@ int main(int argc, char** argv) {
         {20481, 256, kSmall},    {32768, 256, kIndexer}, {40000, 256, kWide},     {50000, 200, kNear},
         {70000, 256, kDup},      {131072, 256, kIndexer}, {131075, 129, kNormal}, {262144, 256, kIndexer},
         {262144, 256, kNormal},  {200003, 256, kSmall},  {65536, 256, kIndexer}, {60000, 256, kUnbounded},
+        {40000, 256, kRange},
     };
     int fails = 0, n = 0;
     Err w3, w1;

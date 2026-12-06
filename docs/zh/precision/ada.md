@@ -29,7 +29,7 @@ Ampere 尚未经过验证。sm_86 构建可以编译；Ampere 硬件上仍未完
 | NVFP4 prompt 专家 | 所有 prompt 尺寸都走整数 MMQ，而非原生 FP4 tensor 指令 | 长 prompt 下激活改用 MMQ 的 q8_1 舍入，而不是 E2M1/UE4M3 舍入。这使数值相对上游的原生 FP4 路径发生变化。权重字节保持同一格式。 |
 | 融合 prompt 专家，Q5_0 down | 融合 int8 prompt kernel（逐 stage 解码与 v2 两种）读取 Q5_0 down block：高位按 decode 的做法写入权重字节。各层都被覆盖的 pack 只保留这些 kernel 的 MoE 缓冲，其 16,384 token 起的 chunk 与 MMQ pack 一样经 384 槽环流式传输。 | 从每 chunk 6,144 token 起，Q5_0 down 层不再走 MMQ：激活与 H 每 32 值 int8，求和顺序不同。相对 FP64 参考，`prefill_fused_iq_test` 给出与 MMQ 相同的相对 RMS 误差：IQ3_XXS / Q5_0 为 1.43e-2，IQ4_XS / Q5_0 为 1.45e-2。融合与 MMQ 的输出相差 1.5e-4。BF16 质量对比待完成（[详情](#q5_0-down-的融合-prompt-专家)）。 |
 | Prompt 注意力层 | 块选择每次启动评分的查询数，取 scores 缓冲在该 chunk 自身块数下能容纳的最大值；每个查询少于 4,096 个块的批次走参考 top-k。一个 kernel 完成查询头的拆分、归一化与旋转。未旋转的 int8 KV 下，注意力 kernel 自行施加输出门控，并写出输出投影读取的 FP16 行。其各 warp 把 tile 收集到各自的一个 stage 而不是两个，因此两个 block 可共享一个多处理器。 | kernel、输入与归约顺序不变。查询路径与门控输出与各个独立 kernel 逐位相同（`prefill_qsa_q_test`、`qsa_prompt_attn_parity`），选择结果相同（`qsa_topk_parity`）。单 stage kernel 的输出哈希与双缓冲版本相同。四个长 prompt 的贪心续写完全一致（[详情](#prompt-注意力层)）。 |
-| 32K token 上下文起的 prompt 块选择 | 最后一个查询有 8,192 个及以上块的选择调用，先用单遍 TF32 为每个块评分一次，再只对误差界触及该查询 top-k 截断的块用 3xTF32 重新评分（`qsa_two_pass.hpp`）。`--exp qsa_select_3x=1` 让每次调用都用 3xTF32 评分。 | 按构造，选出的 cell 与 3xTF32 评分器的相同；保留的单遍分数不会用于选择之外。`qsa_two_pass_test` 与 `qsa_two_pass_parity` 通过，`--exp qsa_two_pass_check=1` 在真实 prompt 上未发现差异，贪心续写完全一致（[详情](#两遍块评分)）。 |
+| 32K token 上下文起的 prompt 块选择 | 最后一个查询有 8,192 个及以上块的选择调用，先用单遍 FP16（FP32 累加）为每个块评分一次，再只对误差界触及该查询 top-k 截断的块用 3xTF32 重新评分（`qsa_two_pass.hpp`）。`--exp qsa_select_3x=1` 让每次调用都用 3xTF32 评分。 | 按构造，选出的 cell 与 3xTF32 评分器的相同；保留的单遍分数不会用于选择之外。`qsa_two_pass_test` 与 `qsa_two_pass_parity` 通过，`--exp qsa_two_pass_check=1` 在真实 prompt 上未发现差异，贪心续写完全一致（[详情](#两遍块评分)）。 |
 | 解码块选择 | 没有线程块簇时，解码窗口的 top-k 在按容量确定大小的协作网格上运行：每个查询使用能容纳其块的最少 CTA，它们在 verifier 的暂存区中按查询屏障汇总每一轮基数扫描的直方图。单个 CTA 能容纳的查询无需屏障。 | 选择规则及其整数计数不变，因此选出的 cell 完全相同（`qsa_topk_parity`）。上下文为 4K 到 1M token 时，贪心续写完全一致。 |
 | 稠密 tensor-core 投影与 QSA 中段 | 本地异步 copy 搬运与受支持的整数 MMA 指令 | 必须对照参考实现比较缩放因子的施加与归约顺序，并测试 token 宽度不变性。 |
 | 融合的超连接读取 | 用协作式异步 copy 取代 tensor-map 传输；hc8 存储与未融合实现保留 | copy/布局等价与算术不变只是设计意图，而非实测的逐位一致。选择这一读取而非未融合读取可能改变数值。 |
@@ -221,6 +221,17 @@ Windows Release 开发 ABBA 运行使用上述配置，预留 -550 MiB，**450 W
 | 255,454 | 12,847 | 13,345 |
 | 511,593 | 10,998 | 11,874 |
 | 1,001,442 | 8,107 | 9,737 |
+
+第一遍用 FP16 操作数（m16n8k16，FP32 累加）相乘，而不是 TF32：误差界中的每个范数同时覆盖 FP16 与 TF32 两种拆分，超出 FP16 范围的值使其所在块没有误差界，因此该查询整体重新评分（`qsa_two_pass.hpp`）。
+`--exp qsa_two_pass_check=1` 在 64K 与 250K 的 prompt 上比较了 250 万个查询，没有差异，每个保留的分数都在其误差界内（最多为界的 0.17），两者之后的贪心 token 与改动前的版本完全一致。
+`qsa_two_pass_parity --bench`：在 256K token 上下文时，第一遍由 276 µs 降到 137 µs，一次 256 个查询的调用由 460 µs 降到 321 µs。
+开发 ABBA，**450 W**，设置同上：
+
+| Prompt token | TF32 第一遍读取，tok/s | FP16 第一遍读取，tok/s |
+|---:|---:|---:|
+| 255,454 | 13,402 | 13,806 |
+| 511,593 | 11,874 | 12,592 |
+| 1,001,442 | 9,700 | 10,743 |
 
 ### 0.3.1 路径
 

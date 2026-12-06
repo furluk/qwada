@@ -5,26 +5,33 @@
 // qsa_block_scores_tc scores every block in 3xTF32: per indexer head h and pooled key k, with qh = tf32(q),
 // ql = tf32(q - qh), kh = tf32(k), kl = tf32(k - kh) (cvt.rna), the chain of 16 m16n8k8 steps adds ql*kh, qh*kl,
 // qh*kh into one FP32 accumulator (48 MMAs), and the score is relu(head 0) + ... + relu(head 3).
-// The two-pass scorer computes S1 (qh*kh only, 16 MMAs per head) for every block, bounds |S1 - S3| per block, and
-// computes S3 again, bit for bit as qsa_block_scores_tc does, only for the blocks whose bound reaches the top-k
-// cut-off.  Every other block keeps S1, which lies strictly on the same side of the cut-off as its S3, so
-// qsa_block_topk returns the 3xTF32 row's cells in the same order (the threshold key, the count above it and the
-// tied cells are the same).
+// The two-pass scorer computes S1, the same relu sum over the FP16 operands h(q) and h(k) (8 m16n8k16 MMAs per head,
+// FP32 accumulation), for every block; bounds |S1 - S3| per block, and computes S3 again, bit for bit as
+// qsa_block_scores_tc does, only for the blocks whose bound reaches the top-k cut-off.  Every other block keeps S1,
+// which lies strictly on the same side of the cut-off as its S3, so qsa_block_topk returns the 3xTF32 row's cells in
+// the same order (the threshold key, the count above it and the tied cells are the same).
 //
-// THE BOUND (per query q, block b; conservative on purpose):
-//   S1_h - S3_h = -(qh.kl + ql.kh) + (accumulation error of S1) - (accumulation error of S3)
-//   |qh.kl + ql.kh| <= |qh| |kl| + |ql| |kh|                      (Cauchy-Schwarz, exact TF32 operands)
-//   accumulation: each MMA's FP32 result is taken to be within kUlps * 2^-23 of the absolute sum of its 9 addends
-//     (the accumulator and 8 exact TF32 products).  A truncating alignment with no guard bits gives at most 9 such
-//     ulps (8 truncated addends plus the final rounding), so 16 is a margin, not a fit.  Over a chain of n MMAs the
-//     error is at most n * kUlps * 2^-23 * A, A = the chain's absolute sum of products:
-//       A(S1) <= |qh| |kh|,   A(S3) <= |qh| |kh| + |qh| |kl| + |ql| |kh|
+// THE BOUND (per query q, block b; conservative on purpose).  The FP16 split: h(x) = x rounded to FP16 (nearest, ties
+// to even; |x| < 2^-14 gives 0, so no subnormal reaches an MMA; past FP16's range, inf, so no bound) and
+// l16(x) = x - h(x), exact.  The TF32 split: x = xh + xl + r(x) with |r(x)| <= 2^-10 |xl| (the remainder of rounding
+// x - xh).  Per head, with S1* and S3* the chains' exact sums and every dot product bounded by Cauchy-Schwarz:
+//   q.k - S1* = h(q).l16(k) + l16(q).h(k) + l16(q).l16(k)
+//   q.k - S3* = ql.kl + qh.r(k) + ql.r(k) + r(q).k
+//   accumulation: each MMA's FP32 result is taken to be within ulps * 2^-23 of the absolute sum of its addends (the
+//     accumulator and its exact products: 8 for TF32, 16 for FP16).  A truncating alignment with no guard bits gives
+//     at most 9 (TF32) or 17 (FP16) such ulps, so kUlps (16) and kUlps1 (32) are margins, not fits.  Over a chain of
+//     n MMAs the error is at most n * ulps * 2^-23 * A, A = the chain's absolute sum of products:
+//       A(S1) <= |h(q)| |h(k)|,   A(S3) <= |qh| |kh| + |qh| |kl| + |ql| |kh|
 //   relu is 1-Lipschitz; the head sums ((r0 + r1) + r2) + r3 add at most 3 * 2^-24 relative each (folded into kG3).
-//   Summed over the four heads, with a = sum_h |qh_h|, c = sum_h |ql_h| (per query) and kh = |kh_b|, kl = |kl_b|:
-//     eps_b = kl * P + kh * Q + kAbs,   P = (1 + kG3) a s,   Q = ((1 + kG3) c + (kG1 + kG3) a) s,   s = kSlack
-//   kAbs (2^-100) covers flushed subnormals (inputs, products, accumulators); kSlack the second-order terms.
-//   All norms are upper bounds (double, rounded up), eps is rounded up and the interval [S1 - eps, S1 + eps] is
-//   rounded outwards (CUDA __f*_rd / __f*_ru), so the interval is an enclosure of S3 under the stated MMA model.
+//   Every norm bounds both splits: per element the larger magnitude of h(x) and xh (the high norm), of l16(x) and xl
+//   (the low norm).  Summed over the four heads, with a and c the query's high and low head norms summed and kh, kl
+//   the block's:
+//     eps_b = kl * P + kh * Q + kAbs,
+//     P = ((1 + kG3 + kRem) a + 3 c) s,   Q = ((1 + kG3 + kRem) c + (kG1 + kG3) a) s,   kRem = 2^-10,  s = kSlack
+//   kAbs (2^-100) covers flushed subnormals (TF32 inputs, products, accumulators, the remainders of subnormal low
+//   parts); kSlack the second-order terms.  All norms are upper bounds (double, rounded up), eps is rounded up and the
+//   interval [S1 - eps, S1 + eps] is rounded outwards (CUDA __f*_rd / __f*_ru), so the interval is an enclosure of S3
+//   under the stated MMA model.
 //
 // THE CUT-OFF RULE (per query): T = the width-th largest S3 cell key, the threshold qsa_block_topk computes.  With
 // T1 = the width-th largest S1 and E = the largest eps over the candidate blocks, T lies in [T1 - E, T1 + E]: the
@@ -48,10 +55,13 @@
 
 namespace basalt::kernels::two_pass {
 
-constexpr int kSteps = 16;                    ///< K = 128 in m16n8k8 steps, one chain per head
-constexpr double kUlps = 16.0;                ///< accumulation allowance per MMA, FP32 ulps of its absolute sum
-constexpr double kG1 = kSteps * kUlps * 0x1p-23;               ///< the single-pass chain: 16 MMAs
+constexpr int kSteps = 16;                    ///< the 3xTF32 chain: K = 128 in m16n8k8 steps, per head
+constexpr int kSteps1 = 8;                    ///< the single-pass chain: K = 128 in m16n8k16 steps, per head
+constexpr double kUlps = 16.0;                ///< accumulation allowance per TF32 MMA, FP32 ulps of its absolute sum
+constexpr double kUlps1 = 32.0;               ///< the same per FP16 MMA
+constexpr double kG1 = kSteps1 * kUlps1 * 0x1p-23;             ///< the single-pass chain: 8 MMAs
 constexpr double kG3 = 3 * kSteps * kUlps * 0x1p-23 + 0x1p-21;  ///< the 3xTF32 chain: 48 MMAs, plus the head sums
+constexpr double kRem = 0x1p-10;              ///< the TF32 remainder against the low part
 constexpr double kSlack = 1.0 + 0x1p-10;
 constexpr float kAbs = 0x1p-100f;
 constexpr float kMaxEps = 1e30f;              ///< larger bounds (or non-finite norms) mean: score this query again
@@ -70,8 +80,8 @@ constexpr int64_t kMinBlocks = 8192;
 
 /// The per-query coefficients of eps_b = kl_b * P + kh_b * Q (+ kAbs), from the head norm sums a and c.
 BASALT_TP_HD inline void coefficients(double a, double c, double& P, double& Q) {
-    P = (1.0 + kG3) * a * kSlack;
-    Q = ((1.0 + kG3) * c + (kG1 + kG3) * a) * kSlack;
+    P = ((1.0 + kG3 + kRem) * a + 3.0 * c) * kSlack;
+    Q = ((1.0 + kG3 + kRem) * c + (kG1 + kG3) * a) * kSlack;
 }
 
 /// qsa_select.cu's order_key: the float's order as an unsigned key (NaN lowest, -0 as +0).
@@ -96,6 +106,20 @@ inline float tf32_rna_host(float x) {
     std::memcpy(&b, &x, 4);
     if ((b & 0x7f800000u) == 0x7f800000u) return x;   // Inf and NaN unchanged
     b = (b + 0x1000u) & 0xffffe000u;                   // magnitude rounding; a carry moves into the exponent
+    float r;
+    std::memcpy(&r, &b, 4);
+    return r;
+}
+
+/// The single-pass scorer's FP16 operand, as a float: nearest, ties to even; |x| < 2^-14 gives 0, past FP16's
+/// largest value inf (Inf and NaN unchanged).
+inline float h16_host(float x) {
+    uint32_t b;
+    std::memcpy(&b, &x, 4);
+    if ((b & 0x7f800000u) == 0x7f800000u) return x;
+    if ((b & 0x7fffffffu) < 0x38800000u) return 0.0f;                  // below 2^-14
+    b = (b + 0x0fffu + ((b >> 13) & 1u)) & 0xffffe000u;                 // 10 mantissa bits, ties to even
+    if ((b & 0x7fffffffu) > 0x477fe000u) b = (b & 0x80000000u) | 0x7f800000u;   // past 65504
     float r;
     std::memcpy(&r, &b, 4);
     return r;

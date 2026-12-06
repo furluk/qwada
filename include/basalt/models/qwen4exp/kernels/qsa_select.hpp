@@ -62,7 +62,7 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
                         const QsaShapes& s, int32_t* ids, void* stream);
 
 /// Two-pass scores for the prompt path (the bound and the rule: qsa_two_pass.hpp): a scores row that qsa_block_topk
-/// turns into the ids of qsa_block_scores_tc's row.  Every block is scored once in single-pass TF32, the blocks whose
+/// turns into the ids of qsa_block_scores_tc's row.  Every block is scored once in single-pass FP16, the blocks whose
 /// error bound reaches the query's top-k cut-off are scored again with qsa_block_scores_tc's 3xTF32 arithmetic (bit
 /// for bit), and a query whose bound cannot be settled has its 16-query tile scored again in full.  The kept blocks
 /// hold their single-pass score, so the row is for qsa_block_topk only.  `scratch` (qsa_two_pass_scratch_bytes(nq_cap,

@@ -44,3 +44,16 @@ Development ABBA at **450 W** as above:
 | 255,454 | 13,402 | 13,806 |
 | 511,593 | 11,874 | 12,592 |
 | 1,001,442 | 9,700 | 10,743 |
+
+From 192K tokens of context, pass 1 lists the candidates itself.
+A sample of the blocks (every 32nd, at most 5,120) is scored first and gives each query its threshold F; pass 1 then keeps the blocks whose bound reaches F, and the selection reads that list instead of the whole row.
+The sample scores are the row's, so F, the candidates and the cells are unchanged (`qsa_two_pass.hpp`); below 192K the test costs pass 1 more than the list saves.
+`--exp qsa_two_pass_check=1` on 64K and 250K prompts compared 2.5 million queries with no difference and counted the same candidates and blocks scored again as the build before; the greedy tokens after both were identical.
+`qsa_two_pass_parity --bench`, a 256-query call: 295 µs instead of 323 µs at 256K tokens of context, 528 µs instead of 644 µs at 512K and 935 µs instead of 1,178 µs at 1M.
+Development ABBA at **450 W** as above:
+
+| Prompt tokens | Read with the row scan, tok/s | Read with listed candidates, tok/s |
+|---:|---:|---:|
+| 255,454 | 13,794 | 13,831 |
+| 511,593 | 12,614 | 12,855 |
+| 1,001,442 | 10,750 | 11,336 |

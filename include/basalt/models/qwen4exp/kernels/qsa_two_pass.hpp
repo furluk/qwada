@@ -42,6 +42,12 @@
 // THE SHORT LIST (per settled query): the candidates whose S1 + eps reaches max(T1 - E, F), the window's lower end.
 // Every other block has S3 and its row score below that end, so below T: the threshold over the list (weighted as in
 // the row) is the row's, and the cells over it are the row's, so qsa_two_pass_topk reads the list, not the row.
+//
+// THE CANDIDATES (calls from kListBlocks blocks, with room in the scratch): the sample (pass 1 over every stride-th
+// block, into its own rows) gives each query its P, Q and F before pass 1, which then lists the blocks whose S1 + eps
+// reaches F and flags a block with no bound, so the band kernel reads the list instead of the row.  Otherwise the
+// band kernel takes the sample from the row and reads the whole row.  The sample scores are the row's, so F and the
+// candidates are the same either way.
 #pragma once
 
 #include <cstdint>
@@ -77,6 +83,16 @@ constexpr int kListCap = 2048;
 /// The calls (a batch of up to 256 queries) that take the two-pass path: the batch's last query has at least this
 /// many blocks (32,768 cells).
 constexpr int64_t kMinBlocks = 8192;
+/// The two-pass calls whose pass 1 lists the candidates (with room in the scratch): the last query has at least this
+/// many blocks.  Below it the test in pass 1 costs more than the list saves the band kernel.
+constexpr int64_t kListBlocks = 3 << 14;
+
+/// The sample's stride for a call whose queries have at most `nb` blocks: every stride-th block, at most kCandCap.
+BASALT_TP_HD inline int64_t sample_stride(int64_t nb) {
+    int64_t stride = kSampleStride;
+    while ((nb + stride - 1) / stride > kCandCap) stride *= 2;
+    return stride;
+}
 
 /// The per-query coefficients of eps_b = kl_b * P + kh_b * Q (+ kAbs), from the head norm sums a and c.
 BASALT_TP_HD inline void coefficients(double a, double c, double& P, double& Q) {
@@ -127,10 +143,13 @@ inline float h16_host(float x) {
 
 /// Scratch the two-pass scorer takes from the caller (bytes, 256-aligned parts): the key norms of every block
 /// (one layer, one chunk) and, per call of at most nq_cap queries, the coefficients, modes, residue counts, re-score
-/// lists and the 16-query tile flags; then, when `avail` bytes hold them, the short lists and their lengths.
+/// lists and the 16-query tile flags; then, when `avail` bytes hold them, the short lists and their lengths, and
+/// after them, when `avail` holds those too, each query's P, Q, F, its candidates (count, no-bound flag, blocks) and
+/// its sample.
 struct Layout {
-    uint64_t kn = 0, qc = 0, mode = 0, cnt = 0, ids = 0, tiles = 0, lst_n = 0, lst = 0, total = 0;
-    bool listed = false;
+    uint64_t kn = 0, qc = 0, mode = 0, cnt = 0, ids = 0, tiles = 0, lst_n = 0, lst = 0, pqf = 0, cn = 0, cand = 0,
+             samp = 0, total = 0;
+    bool listed = false, fused = false;
 };
 inline Layout layout(int64_t nq_cap, int64_t max_blocks, uint64_t avail = ~uint64_t(0)) {
     auto up = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
@@ -149,6 +168,16 @@ inline Layout layout(int64_t nq_cap, int64_t max_blocks, uint64_t avail = ~uint6
         l.lst = o + lst_n;
         l.total = o + lst_n + lst;
         l.listed = true;
+        const uint64_t pqf = up((uint64_t) nq_cap * 16u), cn = up((uint64_t) nq_cap * 8u),
+                       cand = up((uint64_t) nq_cap * (uint64_t) kCandCap * 4u);
+        if (l.total + pqf + cn + 2 * cand <= avail) {
+            l.pqf = l.total;
+            l.cn = l.pqf + pqf;
+            l.cand = l.cn + cn;
+            l.samp = l.cand + cand;
+            l.total = l.samp + cand;
+            l.fused = true;
+        }
     }
     return l;
 }

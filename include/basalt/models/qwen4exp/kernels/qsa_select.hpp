@@ -18,6 +18,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -66,7 +67,8 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 /// error bound reaches the query's top-k cut-off are scored again with qsa_block_scores_tc's 3xTF32 arithmetic (bit
 /// for bit), and a query whose bound cannot be settled has its 16-query tile scored again in full.  The kept blocks
 /// hold their single-pass score, so the row is for qsa_block_topk only.  `scratch` (qsa_two_pass_scratch_bytes(nq_cap,
-/// max_blocks), 16-byte aligned) holds the key norms qsa_two_pass_keys wrote for this layer and chunk.  False (nothing
+/// max_blocks), 16-byte aligned) holds the key norms qsa_two_pass_keys wrote for this layer and chunk.  Pass 1 lists
+/// the candidates when the last query has at least `list_blocks` blocks and the scratch has room.  False (nothing
 /// launched): a card where qsa_block_scores_tc does not run, another geometry, nq > nq_cap, too little scratch.
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
 /// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
@@ -74,7 +76,8 @@ bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, in
                        uint64_t scratch_bytes, void* stream);
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               int64_t list_blocks = two_pass::kListBlocks);
 /// qsa_block_topk's ids for the row of a qsa_block_scores_two_pass call that returned true (the same queries, scratch
 /// and sizes): a settled query's top-k reads its short list (qsa_two_pass.hpp), the others' the row.  With scratch too
 /// small for the lists, qsa_block_topk.

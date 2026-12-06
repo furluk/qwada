@@ -8,14 +8,15 @@
 // two-pass row must return exactly the ids it returns over qsa_block_scores_tc's row, every scored-again block must
 // hold its 3xTF32 score bit for bit, and every kept single-pass score must lie inside its bound (qsa_two_pass_check's
 // counters).  A query's ids must not depend on the call it is in (the same queries in one call and split in two),
-// nor on whether its top-k reads the short list or the row (qsa_two_pass_topk with and without room for the lists).
+// nor on whether its top-k reads the short list or the row (qsa_two_pass_topk with and without room for the lists),
+// nor on whether pass 1 lists the candidates (at any depth) or the band kernel reads the row (no room for the list).
 // Against the CPU reference (relu per head of q . k in double, summed) the test prints the largest absolute and
 // relative error of both rows.
 //
 //   qsa_two_pass_parity --selftest   parity (exit 0 = identical everywhere); skipped (exit 0) where the 3xTF32 scorer
 //                                    does not run
-//   qsa_two_pass_parity --bench      per-call times and TFLOP/s of both scorers at 32K / 128K / 256K, and of the top-k
-//                                    over the two-pass row from the short lists and from the rows
+//   qsa_two_pass_parity --bench      per-call times and TFLOP/s of both scorers at 32K to 1M, and of the top-k over
+//                                    the two-pass row from the short lists and from the rows
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
@@ -171,14 +172,14 @@ int64_t nbid_of(const Chunk& ch, int64_t i) { return ch.steps[(size_t) (i * k::k
 // Queries [q0, q0 + nq) in one two-pass call and its qsa_two_pass_topk, ids into `ids` (rows q0 .. of the cap-wide
 // buffer).  sbytes: the scratch the calls are told of (less than the lists need: every top-k reads the row).
 bool two_pass_call(const Chunk& ch, const Dev& d, int64_t q0, int64_t nq, int64_t nq_cap, int64_t cap, float* scores,
-                   int32_t* ids, uint64_t sbytes = 0) {
+                   int32_t* ids, uint64_t sbytes = 0, int64_t list_blocks = tp::kListBlocks) {
     const auto s = k::qsa_real_shapes();
     const int64_t D = s.idx_dim, H = s.idx_n_head;
     const int64_t active = nbid_of(ch, q0 + nq - 1) + 1;
     const int32_t* steps = d.steps + q0 * k::kStepCount;
     if (sbytes == 0) sbytes = d.sbytes;
     if (!k::qsa_block_scores_two_pass(d.pooled, d.dead, d.q + q0 * H * D, steps, nq, nq_cap, ch.max_blocks, s,
-                                      scores + q0 * ch.max_blocks, d.scratch, sbytes, nullptr, active))
+                                      scores + q0 * ch.max_blocks, d.scratch, sbytes, nullptr, active, list_blocks))
         return false;
     k::qsa_two_pass_topk(scores + q0 * ch.max_blocks, steps, nq, nq_cap, ch.max_blocks, cap, s, ids + q0 * cap,
                          d.scratch, sbytes, nullptr, active);
@@ -267,6 +268,27 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
         }
         ck(cudaMemcpy(split.data(), d.two_ids, d.n_id * 4, cudaMemcpyDeviceToHost));
     }
+    // pass 1 lists the candidates at any depth
+    std::vector<int32_t> listed((size_t) d.n_id);
+    ck(cudaMemset(d.two_ids, 0xee, d.n_id * 4));
+    if (!two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, 0, 0)) {
+        std::printf("FAIL ctx %lld: the listing call did not run\n", (long long) c.ctx);
+        release(d);
+        return false;
+    }
+    ck(cudaMemcpy(listed.data(), d.two_ids, d.n_id * 4, cudaMemcpyDeviceToHost));
+    // room for the short lists but not the candidates: the band kernel reads the whole row
+    std::vector<int32_t> scan((size_t) d.n_id);
+    ck(cudaMemset(d.two_ids, 0xee, d.n_id * 4));
+    {
+        const tp::Layout full = tp::layout(nq_cap, ch.max_blocks), part = tp::layout(nq_cap, ch.max_blocks, full.pqf);
+        if (!part.listed || part.fused || !two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, full.pqf)) {
+            std::printf("FAIL ctx %lld: the call without candidates did not run\n", (long long) c.ctx);
+            release(d);
+            return false;
+        }
+    }
+    ck(cudaMemcpy(scan.data(), d.two_ids, d.n_id * 4, cudaMemcpyDeviceToHost));
     // no room for the short lists: every top-k reads the row
     ck(cudaMemset(d.two_ids, 0xee, d.n_id * 4));
     if (!two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, tp::layout(nq_cap, ch.max_blocks, 0).total) ||
@@ -280,7 +302,7 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
         unsigned long long zero[tp::kStatCount];
         k::qsa_two_pass_stats(zero, true, nullptr);   // the split and row calls' counts are not reported
     }
-    int64_t bad_q = 0, bad_split = 0, bad_rows = 0, compared = 0;
+    int64_t bad_q = 0, bad_split = 0, bad_rows = 0, bad_scan = 0, bad_listed = 0, compared = 0;
     for (int64_t i = 0; i < nq; ++i) {
         const int64_t n_kv = ch.steps[(size_t) (i * k::kStepCount + k::kStepNKv)];
         const int64_t w = std::min<int64_t>(n_kv, ch.steps[(size_t) (i * k::kStepCount + k::kStepWidth)]);
@@ -288,11 +310,14 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
         if (!std::equal(a.begin() + i * cap, a.begin() + i * cap + w, b.begin() + i * cap)) ++bad_q;
         if (nq > 1 && !std::equal(b.begin() + i * cap, b.begin() + i * cap + w, split.begin() + i * cap)) ++bad_split;
         if (!std::equal(b.begin() + i * cap, b.begin() + i * cap + w, rows.begin() + i * cap)) ++bad_rows;
+        if (!std::equal(b.begin() + i * cap, b.begin() + i * cap + w, scan.begin() + i * cap)) ++bad_scan;
+        if (!std::equal(b.begin() + i * cap, b.begin() + i * cap + w, listed.begin() + i * cap)) ++bad_listed;
     }
     same_split = bad_split == 0;
     e3 = row_error(ch, r3);
     e1 = row_error(ch, r1);
-    const bool ok = bad_q == 0 && same_split && bad_rows == 0 && st[tp::kChkIdQueries] == 0 &&
+    const bool ok = bad_q == 0 && same_split && bad_rows == 0 && bad_scan == 0 && bad_listed == 0 &&
+                    st[tp::kChkIdQueries] == 0 &&
                     st[tp::kChkRescoredDiff] == 0 &&
                     st[tp::kChkKeptOut] == 0 && st[tp::kChkQueries] == (unsigned long long) nq;
     float ratio;
@@ -300,12 +325,13 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
     std::memcpy(&ratio, &rb, 4);
     const unsigned long long kept = st[tp::kStQueries] - st[tp::kStFull];
     std::printf("%s ctx %7lld stride %5lld queries %3lld %-20s: ids of %lld queries differ (%lld compared), %lld after "
-                "a split, %lld from the rows; listed %llu (longest %llu); scored again %llu (%.1f a query), %llu of "
+                "a split, %lld from the rows, %lld from a row scan, %lld listing; listed %llu (longest %llu); scored "
+                "again %llu (%.1f a query), %llu of "
                 "%llu not bitwise; flagged %llu (%llu tiles in full); kept %llu, outside the bound %llu, max "
                 "|S1-S3|/eps %.4f\n",
                 ok ? "ok  " : "FAIL", (long long) c.ctx, (long long) ch.max_blocks, (long long) nq, kKindName[c.kind],
                 (long long) bad_q, (long long) compared, (long long) bad_split, (long long) bad_rows,
-                st[tp::kStListed], st[tp::kStListMax], st[tp::kStBand],
+                (long long) bad_scan, (long long) bad_listed, st[tp::kStListed], st[tp::kStListMax], st[tp::kStBand],
                 kept ? (double) st[tp::kStBand] / (double) kept : 0.0, st[tp::kChkRescoredDiff], st[tp::kChkRescored],
                 st[tp::kStFull], st[tp::kStFullTiles], st[tp::kChkKept], st[tp::kChkKeptOut], (double) ratio);
     release(d);
@@ -387,7 +413,9 @@ int main(int argc, char** argv) {
         }
     }
     if (do_bench) {
-        for (const int64_t ctx : {(int64_t) 32768, (int64_t) 131072, (int64_t) 262144}) bench_one(ctx);
+        for (const int64_t ctx :
+             {(int64_t) 32768, (int64_t) 131072, (int64_t) 262144, (int64_t) 524288, (int64_t) 1048576})
+            bench_one(ctx);
         return 0;
     }
     const Case cases[] = {

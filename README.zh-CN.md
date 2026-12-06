@@ -21,7 +21,7 @@ QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推�
 
 ![一只鹈鹕骑自行车的 SVG 动画](assets/pelican-bicycle.svg)
 
-> 这只鹈鹕使用 [Open WebUI](https://github.com/open-webui/open-webui) 创作，只用了一条提示词（“Please create an animated SVG of a pelican riding a bicycle.”），通过 QwAda 调用 Qwen4-35B-A3B，推理强度设为 xhigh。
+> 这只鹈鹕使用 [Open WebUI](https://github.com/open-webui/open-webui) 创作，只用了一条提示词（“Please create an animated SVG of a pelican riding a bicycle.”），通过 QwAda 调用 Qwen4-35B-A3B，推理强度设为 `xhigh`。
 > 在维护者的 Windows 11 工作站上，RTX 4090 的功耗限制为 **450 W**，观察到的解码速度为 **292 至 403 token/s**。
 
 ## 环境要求

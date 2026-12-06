@@ -2,10 +2,9 @@
 
 [简体中文](../zh/precision/ada.md)
 
-QwAda's Ada implementation is in early development. The Linux sm_89 Release build
-passes with CUDA 13.0.88, GCC 14.3.1, and warnings as errors. Runtime validation
-is incomplete; compilation does not establish numerical correctness. Upstream
-measurements in [qwen38-flash-next.md](qwen38-flash-next.md) and the pages beside it are not QwAda results.
+QwAda's Ada implementation is in early development. Adamant recorded a successful Linux `sm_89` Release build with
+CUDA 13.0.88, GCC 14.3.1, and warnings treated as errors. QwAda's end-to-end tests cover the maintainer's Windows 11 and RTX 4090 setup.
+The remaining platform coverage is described in the [platform guide](../platforms.md). The measurements in [the Flash Next precision guide](qwen38-flash-next.md) and related pages come from upstream.
 
 ## Ampere (sm_86)
 
@@ -15,7 +14,7 @@ configure error. `gpu "auto"` selects every visible Ada or Ampere card; an expli
 another capability stops the start. No kernel uses FP8 or FP4 tensor instructions (NVFP4 runs
 as integer MMQ), so no weight pack or KV format is excluded on 8.6 by design.
 
-Ampere is not yet validated. The sm_86 build compiles; still open on Ampere hardware:
+Ampere remains a build target. Runtime validation for this fork on Ampere hardware still includes the following.
 
 - Kernel parity tests against the current and CPU reference kernels.
 - Decode-path PPL/KLD against the BF16 reference (`qwada-bench --quality`).

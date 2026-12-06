@@ -2,17 +2,23 @@
 
 [English](../platforms.md)
 
-QwAda 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelace（sm_89）与 Ampere（sm_86）。Linux 是 engine 测试与跑
-基准的平台。CI 两个平台都构建，并各跑 CPU 测试。GPU 测试与质量门槛在带卡的机器上运行。sm_86 构建可以编译；Ampere 上的一致性、质量与性能仍待测量。
+QwAda 面向 x86-64 的 Linux 和 Windows，支持构建 NVIDIA Ada Lovelace（`sm_89`）和 Ampere（`sm_86`）目标。
+维护者在 Windows 11 x64 和 RTX 4090 上进行了端到端推理测试和基准测试，并在同一台机器的 WSL2 中运行了部分 Linux CPU 测试。
+CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GPU 架构的版本并运行 CPU 测试。原生 Linux 推理、其他 Windows 版本
+和其他 GPU 尚不在维护者目前的验证范围内。[Ada 平台的执行与验证](precision/ada.md)
 
 ## 系统要求
 
 | | Linux | Windows |
 | --- | --- | --- |
-| 操作系统 | x86-64，AVX2（有 AVX-512 时也会使用） | Windows 10 1903+ x64 |
-| 编译器、构建 | GCC 13+、CMake 3.24+ | MSVC 19.44（VS 2022）、CMake 3.24+、Ninja |
-| CUDA、Python | 13、3.10+ | 13、3.10+ |
+| 操作系统 | Linux x86-64（构建目标） | Windows 11 x64（已在维护者的机器上测试） |
+| CPU | AVX2、FMA 和 F16C | AVX2、FMA 和 F16C |
+| 编译器、构建 | GCC 13+、CMake 3.24+，快速开始使用 Ninja | 与 CUDA 兼容的 MSVC、CMake 3.24+，快速开始使用 Ninja |
+| CUDA、Python | CUDA 13.0+，服务器与工具需要 Python 3.10+ | CUDA 13.0+，服务器与工具需要 Python 3.10+ |
 | GPU | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） |
+
+本机 Windows 构建使用 CUDA 13.3 和 Visual Studio 2026 生成工具中的 MSVC 19.51 工具集。NVIDIA 将 Windows 10 22H2 列为 CUDA 13.3
+支持的系统。维护者是在 Windows 11 上测试 QwAda 的。[NVIDIA CUDA 13.3 Windows 安装指南](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-microsoft-windows/index.html#system-requirements)
 
 ## 发布归档
 
@@ -20,8 +26,8 @@ QwAda 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelace�
 `bin/`（`qwada`、`qwada-bench`、`qwada-probe`、`qwada-vision`）、`serve/`、`tools/`（服务器导入的部分）、`data/`、`docs/`、
 `requirements.txt` 和许可证。归档里不含 CUDA 库，也不含 Python 环境。需要：
 
-- R580 分支或更新的 NVIDIA 驱动。归档用 CUDA 13.0.2 构建，其 Linux 最低版本是 580.95.05；NVIDIA 自 13.0 起不再给出
-  Windows 最低版本，所以在 Windows 上请用较新的驱动。
+- 与构建归档时使用的 CUDA 版本兼容的 NVIDIA 驱动。发布工作流使用 CUDA 13.0.x。NVIDIA 为 CUDA 13.0.2 列出的对应 Linux 驱动版本为
+  580.95.05。在 Windows 上需单独安装适用的 NVIDIA 驱动。[CUDA 13.0.2 驱动说明](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-toolkit-release-notes/index.html#cuda-driver)
 - 库路径上的 CUDA 13 运行时库（cudart、cuBLAS）（Windows 上在 `PATH` 中）。
 - Python 3.10+，并在归档顶层目录的 `.venv` 中装好依赖；`bin/qwada serve` 在它存在时会使用它：
 
@@ -70,11 +76,10 @@ ctest --test-dir build -L cpu -j 8 --output-on-failure
 若测试创建 fixture 失败，把 `TEMP` 与 `TMP` 指向构建目录树内。CUDA 13.2+ 的头文件需要 `/Zc:preprocessor`；CMakeLists
 会给 nvcc 的主机编译器传这个 flag。
 
-## 两个构建下的数值
+## 早期跨平台测试结果
 
-CPU 专家 kernel 在 Windows 上由 MSVC 编译，在 Linux 上由 GCC 编译。同一个 commit 下，`expert_parity` 与
-`pool_test` 在两个平台上都是 0 失败，pool 输出与串行运行逐位一致。
+据 Adamant 记录，在同一修订版本中，`expert_parity` 和 `pool_test` 在使用 MSVC 的 Windows 与使用 GCC 的 Linux 上均通过。
+线程池的输出与串行运行的输出逐位一致。
 
-贪心 token 在两个构建之间会有差异：固定专家层、关闭自适应换入换出时，`struct` 在 300 多个 token 上一致，
-`conv` 在第 23 个 token、`prose` 在第 44 个 token 分叉。同一个构建对自身运行时是一致的，因此差异来自主机
-编译器的 CPU 代码（占专家行的 78%）。Windows 构建的质量尚未运行（[精度](precision/quality.md)）。
+在上述早期构建中，固定专家层并关闭自适应换入换出时，两个平台的 `struct` 贪心输出有 300 多个 token 一致，`conv` 在第 23 个 token 出现差异，
+`prose` 在第 44 个 token 出现差异。同一个构建重复运行时，输出一致。[数值质量](precision/quality.md)

@@ -2,19 +2,24 @@
 
 [简体中文](zh/platforms.md)
 
-QwAda runs natively on Linux x64 and Windows x64, on NVIDIA Ada Lovelace (sm_89) and Ampere (sm_86). Linux is where
-the engine is tested and benchmarked. CI builds both and runs the CPU tests on each. The GPU
-tests and the quality gate run on a machine with a card. The sm_86 build compiles; parity, quality
-and performance on Ampere are still to be measured.
+QwAda targets Linux and Windows on x86-64, with NVIDIA Ada Lovelace (`sm_89`) and Ampere (`sm_86`) build targets.
+The maintainer's end-to-end inference tests and benchmarks use Windows 11 x64 and an RTX 4090. Selected Linux CPU tests
+have run in WSL2 on the same machine. The CI workflow is configured to build both architectures and run CPU tests on Ubuntu 24.04
+and Windows Server 2022. Native Linux inference, other Windows versions, and other GPUs are outside the maintainer's current
+validation coverage. [Ada execution and validation](precision/ada.md)
 
 ## Requirements
 
 | | Linux | Windows |
 | --- | --- | --- |
-| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 |
-| Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja |
-| CUDA, Python | 13, 3.10+ | 13, 3.10+ |
+| OS | Linux x86-64 (build target) | Windows 11 x64 (tested on the maintainer's machine) |
+| CPU | AVX2, FMA, and F16C | AVX2, FMA, and F16C |
+| Compiler, build | GCC 13+, CMake 3.24+, Ninja for Quick Start | CUDA-compatible MSVC, CMake 3.24+, Ninja for Quick Start |
+| CUDA, Python | CUDA 13.0+, Python 3.10+ for server and tools | CUDA 13.0+, Python 3.10+ for server and tools |
 | GPU | NVIDIA Ada Lovelace (sm_89) or Ampere (sm_86); optional second GPU as a peer expert tier (`gpu 0,1`) | NVIDIA Ada Lovelace (sm_89) or Ampere (sm_86); optional second GPU as a peer expert tier (`gpu 0,1`) |
+
+The local Windows build uses CUDA 13.3 and the MSVC 19.51 toolset from Build Tools for Visual Studio 2026. NVIDIA lists Windows
+10 22H2 for CUDA 13.3. The maintainer has tested QwAda on Windows 11. [NVIDIA CUDA 13.3 Windows guide](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-microsoft-windows/index.html#system-requirements)
 
 ## Release archives
 
@@ -22,8 +27,9 @@ and performance on Ampere are still to be measured.
 `qwada-probe`, `qwada-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
-- An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA
-  publishes no Windows minimum since 13.0, so use a current driver there.
+- An NVIDIA driver compatible with the CUDA version used to build the archive. The release workflow uses CUDA 13.0.x. NVIDIA lists
+  580.95.05 as the corresponding Linux driver for CUDA 13.0.2. Windows users install the appropriate NVIDIA driver separately.
+  [CUDA 13.0.2 driver notes](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-toolkit-release-notes/index.html#cuda-driver)
 - The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
 - Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/qwada serve` uses when it is there:
 
@@ -71,11 +77,10 @@ ctest --test-dir build -L cpu -j 8 --output-on-failure
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.
 
-## Numerics across the two builds
+## Earlier cross-platform results
 
-The CPU expert kernel is compiled by MSVC on Windows and GCC on Linux. On one commit, `expert_parity` and `pool_test` give 0 failures
-on both, and the pool output matches the serial run bit for bit.
+Adamant recorded that `expert_parity` and `pool_test` passed on the same revision with MSVC on Windows and GCC on Linux.
+The pool output matched the serial run bit for bit.
 
-Greedy tokens differ across the builds: with tiers pinned and adaptive swaps off, `struct` matches over 300 tokens, `conv` diverges at
-token 23 and `prose` at token 44. One build matches itself run to run, so the difference is the host compiler's CPU code (78% of expert
-rows). Quality of the Windows build has not been run ([quality](precision/quality.md)).
+In those earlier builds, with tiers pinned and adaptive swaps off, greedy `struct` output matched over 300 tokens, while `conv` diverged
+at token 23 and `prose` at token 44. Each build reproduced its own output across runs. [Numerical quality](precision/quality.md)

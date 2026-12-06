@@ -10,30 +10,30 @@ an **AMD Ryzen 9 3950X**, and **128 GB of DDR4 RAM**. The maintainer has no acce
 hardware for testing and has limited time. Build reports, correctness checks, benchmarks, and patches
 from other systems are welcome. See the [contribution guide](CONTRIBUTING.md#other-ways-to-help).
 
-> **Status: early development.** The Ada port builds and passes its Linux test
-> suite on an RTX 4090, but numerical quality and headline performance are still
-> open gates — see [Ada execution and validation](docs/precision/ada.md). The
-> performance numbers below are development runs on one card, not the
-> maintainer's headline numbers. Expect breakage; flags, defaults and the pack
-> layout can still change. Linux and Windows platform support is retained as a
-> port requirement.
+> **Early development.** End-to-end inference and the development benchmarks below were run on the maintainer's Windows 11 x64
+> workstation with an RTX 4090. Linux remains a build target, and selected CPU tests have run in WSL2 on that same machine.
+> Native Linux inference, other Windows versions, and other GPUs are outside the maintainer's current validation coverage.
+> Numerical quality and headline performance validation are still open. [Ada execution and validation](docs/precision/ada.md)
 
 Experts that do not fit in VRAM live in system RAM, and optionally on a second GPU used as a peer expert tier.
 A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compatible API.
 
 ## Requirements
 
-- Linux x86-64 with AVX2 (AVX-512 is used when present), or Windows 10 1903+ x64 ([platforms](docs/platforms.md)).
-- An NVIDIA Ada Lovelace (compute capability 8.9) or Ampere (8.6) GPU with CUDA 13. Ampere is not
-  yet validated: the sm_86 build compiles, but parity, quality and performance on Ampere are still
-  to be measured.
-- CMake 3.24 or newer, GCC 13 or newer (Linux), Python 3.10 or newer, and enough system RAM for the experts that do not fit in VRAM.
+- An x86-64 CPU with AVX2, FMA, and F16C. The engine uses AVX-512 kernels where the required extensions are available.
+- An NVIDIA Ada Lovelace (compute capability 8.9) or Ampere (8.6) GPU and an NVIDIA driver compatible with the CUDA version used to build QwAda. Ampere is a build target awaiting runtime validation on this fork.
+- CUDA Toolkit 13.0 or newer and CMake 3.24 or newer for source builds. Use a CUDA-compatible MSVC toolset on Windows or GCC 13 or newer on Linux. The Quick Start uses Ninja.
+- Python 3.10 or newer for the server and Python tools, and enough system RAM for the experts that do not fit in VRAM.
+
+[Platform and toolchain details](docs/platforms.md)
 
 ## Quick start
 
+On Windows, run the build commands from an x64 Developer Command Prompt for Visual Studio.
+
 ```sh
 git clone <repository-url> qwada && cd qwada
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
 pip install -r requirements.txt huggingface_hub
 ```

@@ -2,9 +2,9 @@
 
 [English](../../precision/ada.md)
 
-QwAda 的 Ada 实现尚处于开发早期。Linux sm_89 Release 构建已在 CUDA 13.0.88、GCC 14.3.1
-和警告视为错误的条件下编译通过。运行时验证尚不完备；能编译并不能确立数值正确性。
-[qwen38-flash-next.md](qwen38-flash-next.md) 及与其并列的页面中的上游测量结果不是 QwAda 的结果。
+QwAda 的 Ada 实现尚处于开发早期。据 Adamant 记录，Linux `sm_89` Release 构建曾使用 CUDA 13.0.88 和 GCC 14.3.1 成功编译，
+并在编译时将警告视为错误。QwAda 的端到端测试覆盖维护者的 Windows 11 和 RTX 4090 配置。其他平台的测试范围见[平台指南](../platforms.md)。
+[Flash Next 精度指南](qwen38-flash-next.md)及相关页面中的测量数据来自上游。
 
 ## Ampere（sm_86）
 
@@ -13,7 +13,7 @@ QwAda 的 Ada 实现尚处于开发早期。Linux sm_89 Release 构建已在 CUD
 Ampere 卡；显式指定的其他能力的卡会终止启动。任何 kernel 都不使用 FP8 或 FP4 tensor 指令
 （NVFP4 走整数 MMQ），因此按设计没有任何 weight pack 或 KV 格式在 8.6 上被排除。
 
-Ampere 尚未经过验证。sm_86 构建可以编译；Ampere 硬件上仍未完成的有：
+Ampere 仍是构建目标。此分支在 Ampere 硬件上的运行验证仍有以下工作待完成。
 
 - 对照当前与 CPU 参考 kernel 的一致性测试。
 - 针对 BF16 参考的 decode 路径 PPL/KLD（`qwada-bench --quality`）。

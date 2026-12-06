@@ -9,22 +9,29 @@ QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推�
 维护者没有其他硬件可供测试，测试时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
 详见[贡献指南](CONTRIBUTING.zh-CN.md#其他贡献方式)。
 
-> **状态：早期开发阶段。** Ada 移植可以构建，并在一块 RTX 4090 上通过其 Linux 测试套件，但数值质量和整体性能仍是未关闭的关口——见 [Ada 平台的执行与验证](docs/zh/precision/ada.md)。下面的性能数字是在一块卡上的开发性测试，不是维护者的官方基准数字。可能出现故障；标志、默认值和 pack 布局仍可能变化。保留 Linux 和 Windows 平台支持是一项移植要求。
+> **早期开发阶段。** 端到端推理测试和下文的开发基准测试均在维护者的 Windows 11 x64 工作站上运行，使用 RTX 4090。
+> Linux 仍是构建目标，部分 CPU 测试已在同一台机器的 WSL2 中运行。原生 Linux 推理、其他 Windows 版本和其他 GPU 尚不在维护者目前的验证范围内。
+> 数值质量验证和正式性能评估仍待完成。[Ada 平台的执行与验证](docs/zh/precision/ada.md)
 
 放不进 VRAM 的专家驻留在系统 RAM 中，并且可以可选地使用第二块 GPU 作为对等专家层。
 一台工作站就能运行大型 MoE 模型，对外提供 OpenAI 和 Anthropic 兼容的 API。
 
 ## 环境要求
 
-- 支持 AVX2 的 Linux x86-64（存在 AVX-512 时会使用它），或 Windows 10 1903+ x64（[平台](docs/zh/platforms.md)）。
-- 一块带 CUDA 13 的 NVIDIA Ada Lovelace（compute capability 8.9）或 Ampere（8.6）GPU。Ampere 尚未经过验证：sm_86 构建可以编译，但 Ampere 上的一致性、质量与性能仍待测量。
-- CMake 3.24 或更新版本、GCC 13 或更新版本（Linux）、Python 3.10 或更新版本，以及足够的系统 RAM，用来存放放不进 VRAM 的专家。
+- 支持 AVX2、FMA 和 F16C 的 x86-64 CPU。具备所需的 AVX-512 扩展时，引擎会使用相应的内核。
+- NVIDIA Ada Lovelace（计算能力 8.9）或 Ampere（8.6）GPU，以及与构建 QwAda 时所用 CUDA 版本兼容的 NVIDIA 驱动。Ampere 是构建目标，在此分支上仍待运行验证。
+- 从源码构建需要 CUDA Toolkit 13.0 或更新版本，以及 CMake 3.24 或更新版本。Windows 使用与 CUDA 兼容的 MSVC 工具集，Linux 使用 GCC 13 或更新版本。快速开始使用 Ninja。
+- 服务器和 Python 工具需要 Python 3.10 或更新版本。系统内存须足以容纳放不进显存的专家权重。
+
+[平台与工具链详情](docs/zh/platforms.md)
 
 ## 快速开始
 
+在 Windows 上，请从 Visual Studio 的 x64 开发人员命令提示符运行构建命令。
+
 ```sh
 git clone <repository-url> qwada && cd qwada
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
 pip install -r requirements.txt huggingface_hub
 ```

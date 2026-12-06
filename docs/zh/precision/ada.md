@@ -211,6 +211,17 @@ Windows Release 开发 ABBA 运行使用上述配置，预留 -550 MiB，**450 W
 所有会话以及改动前的版本中，每个 prompt 之后的贪心 token 都完全一致。
 更短的上下文保留 3xTF32 评分器，decode 不使用这条路径。
 
+已确定的查询的 top-k 只读取其短列表，而不是整行：即误差界触及截断窗口下端的候选块（`qsa_two_pass.hpp`），在真实 prompt 上为 500 到 700 个块。
+按构造，阈值与选出的 cell 与整行的相同；`--exp qsa_two_pass_check=1` 在 64K 与 250K 的 prompt 上比较了 250 万个查询，没有差异，两者之后的贪心 token 与改动前的版本完全一致。
+`qsa_two_pass_parity --bench`：在 256K token 上下文时，一次 256 个查询的调用的 top-k 由 157 µs 降到 26 µs。
+开发 ABBA，**450 W**，`--max-context 1048576`，每个版本和长度各读取两次：
+
+| Prompt token | 整行 top-k 读取，tok/s | 短列表读取，tok/s |
+|---:|---:|---:|
+| 255,454 | 12,847 | 13,345 |
+| 511,593 | 10,998 | 11,874 |
+| 1,001,442 | 8,107 | 9,737 |
+
 ### 0.3.1 路径
 
 - **混合 gate/up 层**（`experts.layout` v7：UD-IQ1_S 第 18 层是 IQ2_S gate 配 IQ2_XXS up）。每一半都由同一行代码按其

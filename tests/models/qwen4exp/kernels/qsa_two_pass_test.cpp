@@ -9,7 +9,8 @@
 // 3. The cut-off rule: rows of 3xTF32 scores, single-pass scores anywhere inside [S3 - eps, S3 + eps] (pushed across
 //    the threshold where possible), ties at the threshold, every tail weight, short and long rows (the sampled
 //    candidate threshold), the identity: a host copy of the band kernel picks the blocks to score again, and the
-//    top-k of the resulting row (block_topk_kernel's rule) must be the top-k of the 3xTF32 row, id for id.
+//    top-k of the resulting row (block_topk_kernel's rule) must be the top-k of the 3xTF32 row, id for id; so must
+//    the top-k over the query's short list alone (the list kernel's rule).
 // Exits non-zero on the first failure.  No GPU, no model.
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 
@@ -277,7 +278,28 @@ std::vector<int32_t> topk(const std::vector<float>& sc, int64_t n_kv, int64_t n_
     return out;
 }
 
-struct Band { int mode = 0; std::vector<int64_t> again; int64_t cand = 0; };
+struct Band { int mode = 0; std::vector<int64_t> again, list; int64_t cand = 0; };
+
+// the list kernel's ids: block_topk_kernel's rule over the listed blocks only, ascending
+std::vector<int32_t> topk_list(const std::vector<float>& sc, std::vector<int64_t> list, int64_t n_kv, int64_t n_bid,
+                               int64_t width) {
+    std::sort(list.begin(), list.end());
+    auto weight = [&](int64_t b) { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    std::vector<std::pair<uint32_t, int>> kw;
+    for (int64_t b : list) kw.push_back({key(sc[b]), weight(b)});
+    const uint32_t thr = kth(kw, width);
+    int64_t above = 0;
+    for (int64_t b : list)
+        if (key(sc[b]) > thr) above += weight(b);
+    int64_t eq_left = width - above;
+    std::vector<int32_t> out;
+    for (int64_t b : list) {
+        const uint32_t k = key(sc[b]);
+        if (k > thr) for (int c = 0; c < weight(b); ++c) out.push_back((int32_t) (b * R + c));
+        else if (k == thr) for (int c = 0; c < weight(b) && eq_left > 0; ++c, --eq_left) out.push_back((int32_t) (b * R + c));
+    }
+    return out;
+}
 
 // the band kernel on the host (tp_band_kernel, qsa_select.cu): the same steps and constants
 Band band(const std::vector<float>& s1, const std::vector<float>& eps, int64_t n_kv, int64_t n_bid, int64_t width) {
@@ -326,10 +348,14 @@ Band band(const std::vector<float>& s1, const std::vector<float>& eps, int64_t n
     const float lo_b = std::max(down((double) T1 - (double) E), F), hi_b = up((double) T1 + (double) E);
     int res[8] = {};
     for (int64_t b : cand) {
-        if (b >= n_bid) continue;
         float lo, hi, e;
-        interval(b, lo, hi, e);
-        if (hi >= lo_b && lo <= hi_b) { r.again.push_back(b); ++res[b & 7]; }
+        if (b >= n_bid) {
+            lo = hi = s1[b];
+        } else {
+            interval(b, lo, hi, e);
+            if (hi >= lo_b && lo <= hi_b) { r.again.push_back(b); ++res[b & 7]; }
+        }
+        if (hi >= lo_b) r.list.push_back(b);
     }
     for (int x : res) if (x > tp::kResCap) { r.mode = 2; return r; }
     r.mode = 1;
@@ -343,7 +369,7 @@ void test_rule() {
     const int64_t sizes[] = {300, 512, 600, 1500, 4000, 5119, 5120, 5121, 9000, 20000, 65000};
     const char* kinds[] = {"continuous", "small integers (ties)", "a plateau at the threshold", "eps wide against the spread",
                            "heavy tail", "every score equal"};
-    int64_t rows = 0, full = 0, again = 0, cand = 0;
+    int64_t rows = 0, full = 0, again = 0, cand = 0, listed = 0;
     for (int kind = 0; kind < 6; ++kind) {
         const int64_t rows0 = rows, full0 = full, again0 = again;
         for (int64_t n_bid : sizes) {
@@ -391,6 +417,12 @@ void test_rule() {
                     const std::vector<int32_t> got = topk(row, n_kv, n_bid, width);
                     CHECK(got == ref, "kind %d, %lld blocks, tail %d, rep %d: ids differ (mode %d, %zu scored again)", kind,
                           (long long) n_bid, tail, rep, bd.mode, bd.again.size());
+                    if (bd.mode == 1 && (int64_t) bd.list.size() <= tp::kListCap) {
+                        CHECK(topk_list(row, bd.list, n_kv, n_bid, width) == ref,
+                              "kind %d, %lld blocks, tail %d, rep %d: the short list's ids differ (%zu listed)", kind,
+                              (long long) n_bid, tail, rep, bd.list.size());
+                        ++listed;
+                    }
                     ++rows;
                     full += bd.mode == 2;
                     again += (int64_t) bd.again.size();
@@ -403,8 +435,9 @@ void test_rule() {
                     rows > rows0 ? (double) (again - again0) / (double) (rows - rows0) : 0.0);
     }
     std::printf("rule: %lld rows, ids identical in every one; %lld scored again in full (the list or the bound could not "
-                "settle them), %.1f blocks scored again and %.0f candidates per row\n", (long long) rows, (long long) full,
-                rows ? (double) again / rows : 0.0, rows ? (double) cand / rows : 0.0);
+                "settle them), %.1f blocks scored again and %.0f candidates per row; %lld from the short list\n",
+                (long long) rows, (long long) full, rows ? (double) again / rows : 0.0, rows ? (double) cand / rows : 0.0,
+                (long long) listed);
     // the guard bites: keep the single-pass score of one block whose interval reaches the threshold, and the ids move
     {
         const int64_t n_bid = 1000, n_kv = n_bid * R, width = 2048 + R - 1;
@@ -423,6 +456,7 @@ void test_rule() {
         std::vector<float> row = s1;
         for (int64_t b : bd.again) row[b] = s3[b];
         CHECK(topk(row, n_kv, n_bid, width) == ref, "the guarded row must select the 3xTF32 row's ids");
+        CHECK(topk_list(row, bd.list, n_kv, n_bid, width) == ref, "the guarded short list must select them too");
         CHECK(topk(s1, n_kv, n_bid, width) != ref, "without the re-score the ids must differ (the test bites)");
     }
 }

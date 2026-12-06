@@ -31,6 +31,10 @@
 // width cells with S1 >= T1 have S3 >= T1 - E, and every block with S3 > T1 + E has S1 > T1.  A block with
 // S1 - eps > T1 + E is above T for certain, one with S1 + eps < T1 - E below it; every other block (including every
 // block whose S3 equals T, so the ties) is scored again with the 3xTF32 arithmetic.
+//
+// THE SHORT LIST (per settled query): the candidates whose S1 + eps reaches max(T1 - E, F), the window's lower end.
+// Every other block has S3 and its row score below that end, so below T: the threshold over the list (weighted as in
+// the row) is the row's, and the cells over it are the row's, so qsa_two_pass_topk reads the list, not the row.
 #pragma once
 
 #include <cstdint>
@@ -57,6 +61,9 @@ constexpr int kCandCap = 5120;
 /// Blocks re-scored per query and per column residue (b % 8): eight lists of this many; more is a full re-score.
 constexpr int kResCap = 128;
 constexpr int kSampleStride = 32;             ///< the candidate threshold comes from every 32nd block
+/// Blocks on a query's short list (a power of two: the list is sorted in shared memory); more, and its top-k reads
+/// the row.
+constexpr int kListCap = 2048;
 /// The calls (a batch of up to 256 queries) that take the two-pass path: the batch's last query has at least this
 /// many blocks (32,768 cells).
 constexpr int64_t kMinBlocks = 8192;
@@ -96,11 +103,12 @@ inline float tf32_rna_host(float x) {
 
 /// Scratch the two-pass scorer takes from the caller (bytes, 256-aligned parts): the key norms of every block
 /// (one layer, one chunk) and, per call of at most nq_cap queries, the coefficients, modes, residue counts, re-score
-/// lists and the 16-query tile flags.
+/// lists and the 16-query tile flags; then, when `avail` bytes hold them, the short lists and their lengths.
 struct Layout {
-    uint64_t kn = 0, qc = 0, mode = 0, cnt = 0, ids = 0, tiles = 0, total = 0;
+    uint64_t kn = 0, qc = 0, mode = 0, cnt = 0, ids = 0, tiles = 0, lst_n = 0, lst = 0, total = 0;
+    bool listed = false;
 };
-inline Layout layout(int64_t nq_cap, int64_t max_blocks) {
+inline Layout layout(int64_t nq_cap, int64_t max_blocks, uint64_t avail = ~uint64_t(0)) {
     auto up = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
     Layout l;
     uint64_t o = 0;
@@ -111,6 +119,13 @@ inline Layout layout(int64_t nq_cap, int64_t max_blocks) {
     l.ids = o;   o += up((uint64_t) nq_cap * 8u * (uint64_t) kResCap * 4u);
     l.tiles = o; o += up((uint64_t) ((nq_cap + 15) / 16) * 4u);
     l.total = o;
+    const uint64_t lst_n = up((uint64_t) nq_cap * 4u), lst = up((uint64_t) nq_cap * (uint64_t) kListCap * 4u);
+    if (o + lst_n + lst <= avail) {
+        l.lst_n = o;
+        l.lst = o + lst_n;
+        l.total = o + lst_n + lst;
+        l.listed = true;
+    }
     return l;
 }
 
@@ -127,6 +142,8 @@ enum Stat : int {
     kStCand,            ///< candidate blocks (the band kernel's shared list)
     kStCandMax,
     kStBlocks,          ///< blocks scored once (single-pass) in two-pass calls
+    kStListed,          ///< settled queries whose top-k read their short list
+    kStListMax,         ///< the longest short list
     kChkQueries,        ///< check: queries compared (ids)
     kChkIdQueries,      ///< check: queries whose ids differ from the 3xTF32 scorer's
     kChkIdEntries,      ///< check: id entries that differ

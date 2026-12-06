@@ -58,13 +58,17 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
     }
 }
 
+// listed (nullable): a query with listed[qi] >= 0 has its ids from qsa_two_pass_topk's list kernel and is skipped here
+// (also in the register and wide kernels).
 __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restrict__ scores,
                                                             const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                            int64_t cap, int32_t* __restrict__ ids) {
+                                                            int64_t cap, int32_t* __restrict__ ids,
+                                                            const int* __restrict__ listed) {
     __shared__ int hist[256];
     __shared__ int s_a[TOPK_T], s_b[TOPK_T];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
+    if (listed != nullptr && listed[qi] >= 0) return;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     int32_t* out = ids + qi * cap;
@@ -301,7 +305,6 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
 constexpr int TK_T = 1024;
 constexpr int TK_PER = 33;
-constexpr int TK_PER_MAX = TK_PER;
 
 template <int NW = TK_T / 32>   // the CTA's warps
 __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
@@ -369,11 +372,13 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
 template <int PER>
 __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                              int64_t cap, int32_t* __restrict__ ids) {
+                                                              int64_t cap, int32_t* __restrict__ ids,
+                                                              const int* __restrict__ listed) {
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
+    if (listed != nullptr && listed[qi] >= 0) return;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     int32_t* out = ids + qi * cap;
@@ -461,11 +466,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 constexpr int WIDE_U = 8;
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
+                                                               int64_t cap, int32_t* __restrict__ ids,
+                                                               const int* __restrict__ listed) {
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
+    if (listed != nullptr && listed[qi] >= 0) return;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     int32_t* out = ids + qi * cap;
@@ -1314,7 +1321,7 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         std::exit(1);
     }
-    block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids, nullptr);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -1397,37 +1404,40 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 
 size_t qsa_topk_coop_scratch_bytes() { return sizeof(CoopQuery) * CO_MAXQ; }
 
-void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, void* coop_scratch) {
-    // keys in registers when every query's blocks fit (contexts up to ~135K cells), else the same threads reading
-    // them from memory; the same ids
-    if (nq <= 0) return;
-    // a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids
-    if (nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
-    // without clusters, a cooperative grid of CTAs per query; the same ids
-    if (topk_coop_launch(scores, steps, nq, max_blocks, cap, s, ids, coop_scratch, stream)) return;
+namespace {
+// One CTA per query: keys in registers when every query's blocks fit (contexts up to ~135K cells), else the same
+// threads reading them from memory; the same ids.  listed: as block_topk_kernel's.
+void topk_rows(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+               const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, const int* listed) {
     const int64_t reach = max_blocks;
     const int64_t fit = (int64_t) TK_T * TK_PER;
     // a prompt batch whose queries hold fewer blocks than these is faster on the reference kernel than on the register
     // kernel (rows that fit it) or the wide one
     constexpr int64_t kRegMinBlocks = 4096, kWideMinBlocks = 4608;
-    if (active_blocks > 0 && active_blocks < (reach > fit ? kWideMinBlocks : kRegMinBlocks)) {
-        qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
-        return;
-    }
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         std::exit(1);
     }
-    if (reach > fit)   // past the register kernel's reach
-        block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (active_blocks > 0 && active_blocks < (reach > fit ? kWideMinBlocks : kRegMinBlocks))
+        block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
+    else if (reach > fit)   // past the register kernel's reach
+        block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
     else
-    if (reach <= (int64_t) TK_T * TK_PER)
-        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    else
-        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+}  // namespace
+
+void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, void* coop_scratch) {
+    if (nq <= 0) return;
+    // a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids
+    if (nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
+    // without clusters, a cooperative grid of CTAs per query; the same ids
+    if (topk_coop_launch(scores, steps, nq, max_blocks, cap, s, ids, coop_scratch, stream)) return;
+    topk_rows(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, nullptr);
 }
 
 
@@ -1646,17 +1656,20 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
 // matters below is a candidate) and E = the largest candidate eps; 4. T1 over the candidates; 5. T lies in
 // [max(T1 - E, F), T1 + E]: a candidate whose interval reaches it (and is not the exact tail block) is listed for a
 // re-score, by its column residue b % 8.  A query that cannot be settled (no bound for some candidate, a list or a
-// residue list full, too few cells above F) is flagged: its 16-query tile is scored again in full.
+// residue list full, too few cells above F) is flagged: its 16-query tile is scored again in full.  With `lst` set, a
+// settled query also writes its short list (qsa_two_pass.hpp: every candidate whose S1 + eps reaches the window's
+// lower end, in any order) and lst_n[qi] its length; -1: no list (identity, flagged, or the list full).
 __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restrict__ scores,
                                               const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
                                               int64_t max_blocks, const float2* __restrict__ kn,
                                               float2* __restrict__ qc, int* __restrict__ mode, int* __restrict__ cnt,
-                                              int* __restrict__ ids, int* __restrict__ tiles) {
+                                              int* __restrict__ ids, int* __restrict__ tiles, int* __restrict__ lst_n,
+                                              int32_t* __restrict__ lst) {
     extern __shared__ __align__(16) uint32_t tp_sm[];
     uint32_t* c_key = tp_sm;                                           // [kCandCap] S1 keys (first: the sample)
     int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] their blocks
     __shared__ int hist[256];
-    __shared__ int s_misc[2], s_n, s_bad, s_wf[TPB_T / 32], s_cnt[8];
+    __shared__ int s_misc[2], s_n, s_bad, s_wf[TPB_T / 32], s_cnt[8], s_lst;
     __shared__ float s_e[TPB_T / 32], s_P, s_Q, s_E;
     __shared__ double s_hn[TPB_T / 32][2];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -1664,7 +1677,11 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     if (qi == 0 && t == 0) atomicAdd(&g_tp_stats[tp::kStCalls], 1ull);
     if (n_kv <= width) {                              // every cell is selected: qsa_block_topk reads no score
-        if (t == 0) { mode[qi] = 0; atomicAdd(&g_tp_stats[tp::kStIdentity], 1ull); }
+        if (t == 0) {
+            mode[qi] = 0;
+            if (lst_n) lst_n[qi] = -1;
+            atomicAdd(&g_tp_stats[tp::kStIdentity], 1ull);
+        }
         return;
     }
     {   // 1. a = sum_h |tf32(q_h)|, c = sum_h |tf32(q_h - tf32(q_h))|, rounded up; warps 4h .. 4h + 3 hold head h
@@ -1678,7 +1695,7 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
             sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
         }
         if (lane == 0) { s_hn[warp][0] = sh; s_hn[warp][1] = sl; }
-        if (t == 0) { s_n = 0; s_bad = 0; }
+        if (t == 0) { s_n = 0; s_bad = 0; s_lst = 0; }
         if (t < 8) s_cnt[t] = 0;
         __syncthreads();
         if (t == 0) {
@@ -1771,13 +1788,20 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
         const float lo_b = fmaxf(__fsub_rd(T1, E), F), hi_b = __fadd_ru(T1, E);
         for (int i = t; i < n; i += TPB_T) {
             const int64_t b = c_blk[i];
-            if (b >= n_bid) continue;                 // the tail block holds its 3xTF32 score already
             float lo, hi, e;
-            tp_interval(tp_key_float(c_key[i]), kn[b], P, Q, lo, hi, e);   // bounded in 3: the same result
-            if (hi >= lo_b && lo <= hi_b) {
-                const int r = (int) (b & 7);
-                const int p = atomicAdd(&s_cnt[r], 1);
-                if (p < tp::kResCap) ids[(qi * 8 + r) * tp::kResCap + p] = (int32_t) b;
+            if (b >= n_bid) {                         // the tail block holds its 3xTF32 score already
+                hi = tp_key_float(c_key[i]);
+            } else {
+                tp_interval(tp_key_float(c_key[i]), kn[b], P, Q, lo, hi, e);   // bounded in 3: the same result
+                if (hi >= lo_b && lo <= hi_b) {
+                    const int r = (int) (b & 7);
+                    const int p = atomicAdd(&s_cnt[r], 1);
+                    if (p < tp::kResCap) ids[(qi * 8 + r) * tp::kResCap + p] = (int32_t) b;
+                }
+            }
+            if (lst != nullptr && hi >= lo_b) {
+                const int p = atomicAdd(&s_lst, 1);
+                if (p < tp::kListCap) lst[qi * tp::kListCap + p] = (int32_t) b;
             }
         }
         __syncthreads();
@@ -1786,6 +1810,14 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
         int tot = 0, mx = 0;
         for (int r = 0; r < 8; ++r) { tot += s_cnt[r]; mx = max(mx, s_cnt[r]); }
         if (mx > tp::kResCap) full = true;
+        if (lst_n != nullptr) {
+            const bool on = !full && s_lst <= tp::kListCap;
+            lst_n[qi] = on ? s_lst : -1;
+            if (on) {
+                atomicAdd(&g_tp_stats[tp::kStListed], 1ull);
+                atomicMax(&g_tp_stats[tp::kStListMax], (unsigned long long) s_lst);
+            }
+        }
         atomicAdd(&g_tp_stats[tp::kStQueries], 1ull);
         atomicAdd(&g_tp_stats[tp::kStBlocks], (unsigned long long) n_bid);
         if (full) {
@@ -1808,8 +1840,9 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
                                                         const int32_t* __restrict__ steps, int64_t max_blocks,
                                                         const float2* __restrict__ kn, float2* __restrict__ qc,
                                                         int* __restrict__ mode, int* __restrict__ cnt,
-                                                        int* __restrict__ ids, int* __restrict__ tiles) {
-    tp_band_stage(blockIdx.x, scores, q_idx, steps, max_blocks, kn, qc, mode, cnt, ids, tiles);
+                                                        int* __restrict__ ids, int* __restrict__ tiles,
+                                                        int* __restrict__ lst_n, int32_t* __restrict__ lst) {
+    tp_band_stage(blockIdx.x, scores, q_idx, steps, max_blocks, kn, qc, mode, cnt, ids, tiles, lst_n, lst);
 }
 
 // The listed blocks of query `qi` scored again exactly as block_scores_tc_kernel scores them: the query in its row of
@@ -2090,6 +2123,74 @@ bool tp_device_ok() {
     }
     return true;
 }
+
+// The top-k of a settled query from its short list (qsa_two_pass.hpp): the listed blocks ascending (a bitonic sort in
+// shared memory), their row scores, tp_select's threshold (block_topk_kernel's rule over the same weights), then the
+// cells as block_topk_reg_kernel emits them: every cell of a block above the threshold and the tied cells lowest
+// first up to the width, ascending.  A query without a list (lst_n < 0) is the row kernels'.
+__global__ void __launch_bounds__(TPB_T) tp_topk_list_kernel(const float* __restrict__ scores,
+                                                             const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                             int64_t cap, const int* __restrict__ lst_n,
+                                                             const int32_t* __restrict__ lst, int32_t* __restrict__ ids) {
+    __shared__ uint32_t s_key[tp::kListCap];
+    __shared__ int32_t s_blk[tp::kListCap];
+    __shared__ int hist[256];
+    __shared__ int s_misc[2], s_warp[33];
+    const int64_t qi = blockIdx.x;
+    const int n = lst_n[qi];
+    if (n < 0) return;
+    const int t = threadIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const int w_tail = (int) (n_kv - n_bid * R);
+    int np = 1;
+    while (np < n) np <<= 1;
+    const int32_t* src = lst + qi * tp::kListCap;
+    for (int i = t; i < np; i += TPB_T) s_blk[i] = i < n ? src[i] : 0x7fffffff;
+    __syncthreads();
+    for (int k = 2; k <= np; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = t; i < np; i += TPB_T) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const int32_t a = s_blk[i], b = s_blk[l];
+                    if ((a > b) == ((i & k) == 0)) { s_blk[i] = b; s_blk[l] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    const float* sc = scores + qi * max_blocks;
+    for (int i = t; i < n; i += TPB_T) s_key[i] = order_key(sc[s_blk[i]]);
+    __syncthreads();
+    const uint32_t thr = tp_select(s_key, s_blk, n, (int) width, false, n_bid, w_tail, hist, s_misc);
+    const int64_t eq_budget = width - s_misc[1];      // s_misc[1]: the cells above thr
+    const int per = (n + TPB_T - 1) / TPB_T;
+    const int i0 = min(t * per, n), i1 = min(i0 + per, n);
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : w_tail; };
+    int gt = 0, eq = 0;
+    for (int i = i0; i < i1; ++i) {
+        const int w = weight(s_blk[i]);
+        if (s_key[i] > thr) gt += w;
+        else if (s_key[i] == thr) eq += w;
+    }
+    int tot;
+    const int eq_before = block_excl_scan<TPB_T / 32>(eq, s_warp, tot);
+    int64_t my_eq = eq_budget - eq_before;
+    if (my_eq < 0) my_eq = 0;
+    if (my_eq > eq) my_eq = eq;
+    int64_t wpos = block_excl_scan<TPB_T / 32>(gt + (int) my_eq, s_warp, tot);
+    int64_t eq_left = my_eq;
+    int32_t* out = ids + qi * cap;
+    for (int i = i0; i < i1; ++i) {
+        const int64_t b = s_blk[i];
+        const int w = weight(b);
+        if (s_key[i] > thr) {
+            for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
+        } else if (s_key[i] == thr) {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
+        }
+    }
+}
 }  // namespace
 
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
@@ -2097,7 +2198,7 @@ uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return
 bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream) {
     if (!tp_device_ok() || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
-    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
+    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, scratch_bytes);
     if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) return false;
     if (n_blocks <= 0) return true;
     float2* kn = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + L.kn);
@@ -2114,7 +2215,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > nq_cap || nq_cap > 4096 ||
         !tp_device_ok())
         return false;
-    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
+    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, scratch_bytes);
     if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) return false;
     uint8_t* base = static_cast<uint8_t*>(scratch);
     const float2* kn = reinterpret_cast<const float2*>(base + L.kn);
@@ -2123,6 +2224,8 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
     int* cnt = reinterpret_cast<int*>(base + L.cnt);
     int* ids = reinterpret_cast<int*>(base + L.ids);
     int* tiles = reinterpret_cast<int*>(base + L.tiles);
+    int* lst_n = L.listed ? reinterpret_cast<int*>(base + L.lst_n) : nullptr;
+    int32_t* lst = L.listed ? reinterpret_cast<int32_t*>(base + L.lst) : nullptr;
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const unsigned qtiles = (unsigned) ((nq + TC_QT - 1) / TC_QT);
@@ -2131,7 +2234,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
                                                                                          max_blocks, reach, scores, tiles);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     tp_band_kernel<<<(unsigned) nq, TPB_T, (size_t) tp::kCandCap * 8, st>>>(scores, q_idx, steps, max_blocks, kn, qc,
-                                                                           mode, cnt, ids, tiles);
+                                                                           mode, cnt, ids, tiles, lst_n, lst);
     tp_rescore_kernel<<<(unsigned) nq, 128, 0, st>>>(pooled, q_idx, max_blocks, mode, cnt, ids, tiles, scores);
     const int64_t ranges = (reach + (int64_t) TC_NB * TC_ITER - 1) / ((int64_t) TC_NB * TC_ITER);
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
@@ -2144,6 +2247,25 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
         std::exit(1);
     }
     return true;
+}
+
+void qsa_two_pass_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks,
+                       int64_t cap, const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes,
+                       void* stream, int64_t active_blocks) {
+    if (nq <= 0) return;
+    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, scratch_bytes);
+    if (!L.listed || scratch == nullptr || nq > nq_cap) {
+        qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks);
+        return;
+    }
+    const uint8_t* base = static_cast<const uint8_t*>(scratch);
+    const int* lst_n = reinterpret_cast<const int*>(base + L.lst_n);
+    const int32_t* lst = reinterpret_cast<const int32_t*>(base + L.lst);
+    topk_rows(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, lst_n);
+    tp_topk_list_kernel<<<(unsigned) nq, TPB_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, lst_n, lst,
+                                                                           ids);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_two_pass_topk: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 bool qsa_two_pass_check(const float* scores, const int32_t* ids, const float* ref_scores, const int32_t* ref_ids,

@@ -213,6 +213,17 @@ Each session read two fresh real-text prompts per length, each followed by 16 gr
 The greedy tokens after every prompt were identical in all sessions and in the build before the change.
 Shorter contexts keep the 3xTF32 scorer, and decode does not use this path.
 
+A settled query's top-k reads only its short list instead of its whole row: the candidates whose bound reaches the lower end of the cut-off window (`qsa_two_pass.hpp`), 500 to 700 blocks on real prompts.
+The threshold and the cells are the row's by construction; `--exp qsa_two_pass_check=1` on 64K and 250K prompts compared 2.5 million queries with no difference, and the greedy tokens after both were identical to the build before.
+`qsa_two_pass_parity --bench`: the top-k of a 256-query call takes 26 µs instead of 157 µs at 256K tokens of context.
+Development ABBA at **450 W** with `--max-context 1048576`, two reads per build and length:
+
+| Prompt tokens | Read with the row top-k, tok/s | Read with the short lists, tok/s |
+|---:|---:|---:|
+| 255,454 | 12,847 | 13,345 |
+| 511,593 | 10,998 | 11,874 |
+| 1,001,442 | 8,107 | 9,737 |
+
 ### 0.3.1 paths
 
 - **Mixed gate/up layers** (`experts.layout` v7: UD-IQ1_S layer 18 is IQ2_S gate with IQ2_XXS up). Each half is decoded in its

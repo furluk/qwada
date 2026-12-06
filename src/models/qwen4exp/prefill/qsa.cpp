@@ -90,8 +90,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                            basalt::kernels::kStepNBid)] + 1;
     const int64_t per = std::max<int64_t>(m.sel_batch, std::min<int64_t>(T, m.sel_batch * m.max_blocks / pitch));
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
-    // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which only the attention
-    // below writes; the key norms are this layer's and chunk's (the appends above are complete).
+    // qsa_two_pass_topk returns the cells qsa_block_topk returns from the 3xTF32 row.  Its scratch is m.attn, which
+    // only the attention below writes; the key norms are this layer's and chunk's (the appends above are complete).
     // --exp qsa_select_3x=1 scores every call in 3xTF32; --exp qsa_two_pass_check=1 compares each two-pass call with
     // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
     namespace tp = basalt::kernels::two_pass;
@@ -118,8 +118,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                          active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                               pitch, s, m.sel_scores, m.cs, active);
-        basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s, m.sel_ids + t0 * m.cap, m.cs,
-                                        active);
+        if (tp_call)
+            basalt::kernels::qsa_two_pass_topk(m.sel_scores, steps0, nb, tp_cap, pitch, m.cap, s,
+                                               m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active);
+        else
+            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s, m.sel_ids + t0 * m.cap, m.cs,
+                                            active);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned:
             // a two-pass call holds at most as many queries as fit the scores buffer at kMinBlocks a row
@@ -187,11 +191,12 @@ void log_two_pass_counts(cudaStream_t cs) {
     const unsigned long long sparse = c[tp::kStQueries], kept = sparse - c[tp::kStFull];
     basalt::log::info("basalt prefill", "two-pass QSA select: %llu calls, %llu queries (%llu blocks) in single-pass TF32, "
                       "%llu blocks again in 3xTF32 (%.1f a query, max %llu), %llu queries flagged (%llu 16-query tiles "
-                      "in full), %llu selecting every cell; candidates %.0f a query (max %llu)",
+                      "in full), %llu selecting every cell; candidates %.0f a query (max %llu); top-k from the short "
+                      "list for %llu queries (longest %llu)",
                       c[tp::kStCalls], sparse, c[tp::kStBlocks], c[tp::kStBand],
                       kept ? (double) c[tp::kStBand] / (double) kept : 0.0, c[tp::kStBandMax], c[tp::kStFull],
                       c[tp::kStFullTiles], c[tp::kStIdentity], kept ? (double) c[tp::kStCand] / (double) kept : 0.0,
-                      c[tp::kStCandMax]);
+                      c[tp::kStCandMax], c[tp::kStListed], c[tp::kStListMax]);
     if (c[tp::kChkQueries] == 0) return;
     const uint32_t rb = (uint32_t) c[tp::kChkRatioMax];
     float ratio = 0.0f;

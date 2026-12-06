@@ -75,6 +75,12 @@ bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, in
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
+/// qsa_block_topk's ids for the row of a qsa_block_scores_two_pass call that returned true (the same queries, scratch
+/// and sizes): a settled query's top-k reads its short list (qsa_two_pass.hpp), the others' the row.  With scratch too
+/// small for the lists, qsa_block_topk.
+void qsa_two_pass_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks,
+                       int64_t cap, const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes,
+                       void* stream, int64_t active_blocks);
 /// A check right after a two-pass call and its qsa_block_topk, against the 3xTF32 row and ids of the same queries
 /// (ref_scores from qsa_block_scores_tc, ref_ids from qsa_block_topk on them): counts the queries whose ids differ,
 /// the scored-again blocks whose score is not the 3xTF32 one bit for bit, and the kept blocks whose single-pass score

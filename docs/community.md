@@ -2,7 +2,9 @@
 
 [简体中文](zh/community.md)
 
-Community submissions live in `docs/community/benchmarks.json`. The file includes historical Basalt runs inherited with the fork, including Blackwell results. Use the recorded engine revision, model, preset, hardware, and power limit when interpreting a row. The Windows 11 development runs are in the [README](../README.md#measured-on-ada).
+The `runs` list contains community submissions, including historical Basalt and Blackwell results inherited with the fork. Use the recorded engine revision, model, preset, hardware, and power limit when interpreting a row. [Benchmark data](community/benchmarks.json)
+
+The `development_runs` list records the maintainer's warmed long-context measurements. It gives the prompt and context lengths in tokens and records direct engine timings alongside the prefill and per-fixture decode rates from `qwada-bench`. [Development benchmark method](../README.md#measured-on-ada)
 
 ## Add your run
 

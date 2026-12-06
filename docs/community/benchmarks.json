@@ -1,5 +1,92 @@
 {
   "preset": "qwada-bench --community",
+  "development_runs": [
+    {
+      "submitter": "furluk",
+      "date": "2026-12-06",
+      "commit": "6b778ac8f8",
+      "gpus": [
+        {
+          "name": "RTX 4090",
+          "vram_gib": 24,
+          "power_w": 450
+        }
+      ],
+      "ram_gib": 128,
+      "cpu": "AMD Ryzen 9 3950X, 16 cores",
+      "os": "Windows",
+      "quant": "UD-IQ4_XS",
+      "kv": "int8",
+      "repetitions": 3,
+      "notes": "Warmed Windows x64 Release runs with expert-cache adaptation. See README.md#measured-on-ada for the configuration and method.",
+      "results": [
+        {
+          "model": "Qwen3.8-Flash-Next",
+          "context_tokens": 262144,
+          "prompt_tokens": 261888,
+          "direct": {
+            "prefill_seconds": 34.26,
+            "prefill_tps": 7646,
+            "decode_tps": 158.3
+          },
+          "qwada_bench": {
+            "prefill_tps": 7512,
+            "conv_decode_tps": 109.0,
+            "struct_decode_tps": 203.6,
+            "prose_decode_tps": 114.0
+          }
+        },
+        {
+          "model": "Qwen4-35B-A3B",
+          "context_tokens": 262144,
+          "prompt_tokens": 261888,
+          "direct": {
+            "prefill_seconds": 18.53,
+            "prefill_tps": 14131,
+            "decode_tps": 279.4
+          },
+          "qwada_bench": {
+            "prefill_tps": 14073,
+            "conv_decode_tps": 323.8,
+            "struct_decode_tps": 472.0,
+            "prose_decode_tps": 292.5
+          }
+        },
+        {
+          "model": "Qwen4-35B-A3B",
+          "context_tokens": 524288,
+          "prompt_tokens": 524032,
+          "direct": {
+            "prefill_seconds": 39.62,
+            "prefill_tps": 13230,
+            "decode_tps": 238.2
+          },
+          "qwada_bench": {
+            "prefill_tps": 13148,
+            "conv_decode_tps": 295.1,
+            "struct_decode_tps": 429.6,
+            "prose_decode_tps": 259.0
+          }
+        },
+        {
+          "model": "Qwen4-35B-A3B",
+          "context_tokens": 1048576,
+          "prompt_tokens": 1048320,
+          "direct": {
+            "prefill_seconds": 89.06,
+            "prefill_tps": 11782,
+            "decode_tps": 150.3
+          },
+          "qwada_bench": {
+            "prefill_tps": 11750,
+            "conv_decode_tps": 292.9,
+            "struct_decode_tps": 432.4,
+            "prose_decode_tps": 259.4
+          }
+        }
+      ]
+    }
+  ],
   "runs": [
     {
       "submitter": "lindworm-hermes2026",

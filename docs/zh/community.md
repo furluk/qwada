@@ -2,8 +2,9 @@
 
 [English](../community.md)
 
-社区提交的基准测试保存在 `docs/community/benchmarks.json`。其中包括从 Basalt 继承的历史结果，也有 Blackwell 测试。
-解读每条记录时，请结合其中的引擎修订版本、模型、预设、硬件和功耗限制。Windows 11 上的开发测试见 [README](../../README.zh-CN.md#ada-上的实测)。
+`runs` 列表包含社区提交的记录，其中也有从 Basalt 继承的历史结果，包括 Blackwell 测试。解读每条记录时，请结合其中的引擎修订版本、模型、预设、硬件和功耗限制。[基准测试数据](../community/benchmarks.json)
+
+`development_runs` 列表记录维护者在预热后测得的长上下文结果。它以 token 为单位记录提示词长度和上下文长度，并提供引擎直接计时，以及 `qwada-bench` 测得的预填充和各测试样本的解码速率。[开发基准测试方法](../../README.zh-CN.md#ada-上的实测)
 
 ## 添加你的运行
 

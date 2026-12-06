@@ -10,6 +10,12 @@ import sys
 REQUIRED = {"submitter", "date", "commit", "preset", "model", "gpus", "ram_gib", "os",
             "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps"}
 OPTIONAL = {"notes", "cpu", "ram_gbps"}
+DEVELOPMENT_REQUIRED = REQUIRED - {"preset", "model", "prefill_16k_tps", "prefill_64k_tps", "decode_tps"} | {
+    "repetitions", "results",
+}
+DIRECT_ORDER = ("prefill_seconds", "prefill_tps", "decode_tps")
+BENCH_ORDER = ("prefill_tps", "conv_decode_tps", "struct_decode_tps", "prose_decode_tps")
+RESULT_ORDER = ("model", "context_tokens", "prompt_tokens", "direct", "qwada_bench")
 GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
@@ -48,15 +54,15 @@ def check_gpu(g, k, err):
         err(f"gpus[{k}].h2d_gbps must be a number > 0")
 
 
-def check_row(r, err):
+def check_row(r, err, required=REQUIRED):
     if not isinstance(r, dict):
         err("row must be an object")
         return
-    for key in sorted(REQUIRED - set(r)):
+    for key in sorted(required - set(r)):
         err(f"missing required key '{key}'")
     if "link" in r:
         err("'link' is no longer a field; remove it")
-    for key in sorted(set(r) - REQUIRED - OPTIONAL - {"link"}):
+    for key in sorted(set(r) - required - OPTIONAL - {"link"}):
         err(f"unknown key '{key}'")
     if "submitter" in r:
         if not is_text(r["submitter"]):
@@ -110,10 +116,39 @@ def check_row(r, err):
         err("notes must be a string of at most 200 characters")
 
 
+def check_development_run(run, err):
+    check_row(run, err, DEVELOPMENT_REQUIRED)
+    if not isinstance(run, dict):
+        return
+    repetitions = run.get("repetitions")
+    if type(repetitions) is not int or repetitions < 1:
+        err("repetitions must be a positive integer")
+    results = run.get("results")
+    if not isinstance(results, list) or not results:
+        err("results must be a non-empty list")
+        return
+    for i, result in enumerate(results):
+        label = f"results[{i}]"
+        if not isinstance(result, dict) or result.keys() != set(RESULT_ORDER):
+            err(f"{label} must have these fields: {', '.join(RESULT_ORDER)}")
+            continue
+        if result["model"] not in MODELS:
+            err(f"{label}.model must be one of " + ", ".join(MODELS))
+        context, prompt = result["context_tokens"], result["prompt_tokens"]
+        if type(context) is not int or type(prompt) is not int or not 0 < prompt <= context:
+            err(f"{label} must have positive integer token counts with prompt_tokens <= context_tokens")
+        for method, keys in (("direct", DIRECT_ORDER), ("qwada_bench", BENCH_ORDER)):
+            metrics = result[method]
+            if not isinstance(metrics, dict) or metrics.keys() != set(keys) or not all(map(is_pos, metrics.values())):
+                err(f"{label}.{method} must have positive numbers for: {', '.join(keys)}")
+
+
 ROW_ORDER = ("submitter", "date", "commit", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
              "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", "notes")
+DEVELOPMENT_ORDER = ("submitter", "date", "commit", "gpus", "ram_gib", "cpu", "ram_gbps", "os", "quant", "kv",
+                     "repetitions", "notes", "results")
 GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps")
-TOP_ORDER = ("preset", "runs")
+TOP_ORDER = ("preset", "development_runs", "runs")
 FIX_HINT = "python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json"
 
 
@@ -124,17 +159,30 @@ def ordered(d, order):
     return {**{k: d[k] for k in order if k in d}, **{k: v for k, v in d.items() if k not in order}}
 
 
+def canonical_row(row, order):
+    row = ordered(row, order)
+    if isinstance(row, dict) and isinstance(row.get("gpus"), list):
+        row["gpus"] = [ordered(gpu, GPU_ORDER) for gpu in row["gpus"]]
+    if isinstance(row, dict) and isinstance(row.get("results"), list):
+        results = []
+        for result in row["results"]:
+            result = ordered(result, RESULT_ORDER)
+            if isinstance(result, dict):
+                for method, keys in (("direct", DIRECT_ORDER), ("qwada_bench", BENCH_ORDER)):
+                    if method in result:
+                        result[method] = ordered(result[method], keys)
+            results.append(result)
+        row["results"] = results
+    return row
+
+
 def canonical(data):
     """The one accepted file form: fixed key order, 2-space indent, no trailing newline."""
     data = ordered(data, TOP_ORDER)
-    if isinstance(data.get("runs"), list) if isinstance(data, dict) else False:
-        rows = []
-        for r in data["runs"]:
-            r = ordered(r, ROW_ORDER)
-            if isinstance(r, dict) and isinstance(r.get("gpus"), list):
-                r["gpus"] = [ordered(g, GPU_ORDER) for g in r["gpus"]]
-            rows.append(r)
-        data["runs"] = rows
+    if isinstance(data, dict):
+        for key, order in (("runs", ROW_ORDER), ("development_runs", DEVELOPMENT_ORDER)):
+            if isinstance(data.get(key), list):
+                data[key] = [canonical_row(row, order) for row in data[key]]
     return json.dumps(data, indent=2, ensure_ascii=False)
 
 
@@ -147,8 +195,14 @@ def validate(data):
             problems.append("top-level 'preset' must be a non-empty string")
         if not isinstance(data.get("runs"), list):
             problems.append("top-level 'runs' must be a list")
-        for key in sorted(set(data) - {"preset", "runs"}):
+        for key in sorted(set(data) - set(TOP_ORDER)):
             problems.append(f"unknown top-level key '{key}'")
+        development = data.get("development_runs", [])
+        if not isinstance(development, list):
+            problems.append("top-level 'development_runs' must be a list")
+        else:
+            for i, row in enumerate(development):
+                check_development_run(row, lambda m: problems.append(f"development_runs[{i}]: {m}"))
         for i, r in enumerate(data["runs"] if isinstance(data.get("runs"), list) else []):
             who = r.get("submitter") if isinstance(r, dict) else None
             label = f"runs[{i}]" + (f" ({who})" if isinstance(who, str) and who else "")

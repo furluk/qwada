@@ -37,8 +37,7 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 git clone <repository-url> qwada && cd qwada
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
-pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
+pip install -r requirements.txt huggingface_hub
 ```
 
 The build targets sm_89 by default and also builds for sm_86; `-DCMAKE_CUDA_ARCHITECTURES`
@@ -46,16 +45,35 @@ accepts `86`, `89` or `86;89`, and anything else is refused. The toolchain and t
 used for the results below are in [Ada execution and validation](docs/precision/ada.md), which
 also lists what is still open on Ampere.
 
-The commands use the `qwada` prefix. Existing `.basalt` model packs work directly.
+**Flash-Next benchmark pack.** Download the ready-to-run UD-IQ4_XS `.basalt` file.
 
-Put your settings in `qwada_config.json`: the `models` list names the packs, and each entry's own `gpu` and `kv` win over the
-top-level `engine` block ([models and the router](docs/configuration/models.md)):
+```sh
+hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ4_XS.basalt --local-dir models
+```
+
+**Qwen4 benchmark pack.** Download the UD-IQ4_XS shards and BF16 vision projector, fetch the checkpoint tensors and
+MTP drafter, then build the `.basalt` pack. See [model file](docs/model-file.md#qwen4-35b-a3b-pack).
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" "mmproj-BF16.gguf" --local-dir models/qwen4-gguf
+python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out models/qwen4-form
+python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out models/qwen4-mtp
+python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+    --mmproj models/qwen4-gguf/mmproj-BF16.gguf --form-source models/qwen4-form --mtp-source models/qwen4-mtp \
+    --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
+```
+
+Save the following as `qwada_config.json`. Keep the entries for the packs you obtained. Both entries use GPU `0`, and
+the server loads one model at a time. See [models and the router](docs/configuration/models.md).
 
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt", "gpu": "0,1", "kv": "int8" }],
-  "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true },
+  "models": [
+    { "alias": "Qwen3.8-Flash-Next", "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt", "gpu": "0", "kv": "int8", "max-context": 262144 },
+    { "alias": "Qwen4-35B-A3B", "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt", "gpu": "0", "kv": "int8", "max-context": 1048576 }
+  ],
+  "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true, "ple-io": "ram" },
   "server": { "port": 8080 }
 }
 ```

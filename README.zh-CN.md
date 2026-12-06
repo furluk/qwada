@@ -27,21 +27,40 @@ QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [
 git clone <repository-url> qwada && cd qwada
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
-pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
+pip install -r requirements.txt huggingface_hub
 ```
 
 构建默认面向 sm_89，也支持 sm_86；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
 
-命令使用 `qwada` 前缀。现有 `.basalt` 模型包可以直接使用。
+**Flash-Next 测试模型包。** 下载可直接使用的 UD-IQ4_XS `.basalt` 文件。
 
-把你的设置写进 `qwada_config.json`：`models` 列表列出多个 pack，每一项自己的 `gpu` 和 `kv` 优先于顶层的 `engine` 块（[模型与路由](docs/zh/configuration/models.md)）：
+```sh
+hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ4_XS.basalt --local-dir models
+```
+
+**Qwen4 测试模型包。** 下载 UD-IQ4_XS 分片和 BF16 视觉投影器，获取检查点张量及 MTP 草稿模型，再构建 `.basalt` 模型包。
+详见[模型文件](docs/zh/model-file.md#qwen4-35b-a3b-pack)。
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" "mmproj-BF16.gguf" --local-dir models/qwen4-gguf
+python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out models/qwen4-form
+python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out models/qwen4-mtp
+python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+    --mmproj models/qwen4-gguf/mmproj-BF16.gguf --form-source models/qwen4-form --mtp-source models/qwen4-mtp \
+    --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
+```
+
+将以下示例保存为 `qwada_config.json`，保留已经获取的模型包对应的条目。两个条目都使用 GPU `0`，服务器每次加载一个模型。
+详见[模型与路由](docs/zh/configuration/models.md)。
 
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt", "gpu": "0,1", "kv": "int8" }],
-  "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true },
+  "models": [
+    { "alias": "Qwen3.8-Flash-Next", "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt", "gpu": "0", "kv": "int8", "max-context": 262144 },
+    { "alias": "Qwen4-35B-A3B", "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt", "gpu": "0", "kv": "int8", "max-context": 1048576 }
+  ],
+  "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true, "ple-io": "ram" },
   "server": { "port": 8080 }
 }
 ```

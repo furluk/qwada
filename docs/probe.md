@@ -3,9 +3,8 @@
 [简体中文](zh/probe.md)
 
 `bin/qwada-probe` starts the engine as a child process (`--serve`, like `qwada-bench`), asks it for the machine's
-rates, measures cold decode speed on the three standard fixtures and prints a short report with suggested values. It is
-manual: it prints and saves nothing (a `--expert-profile-save` file is compared, never written). It is a separate
-program, not a subcommand of `qwada`.
+rates, measures cold decode speed on the three standard fixtures and prints a short report with suggested values.
+It compares an existing `--expert-profile-save` file without rewriting it. Use `--logs DIR` to keep the engine log.
 
 ```
 qwada-probe --model PACK.basalt -- ENGINE FLAGS...

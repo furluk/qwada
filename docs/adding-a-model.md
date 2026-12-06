@@ -1,7 +1,10 @@
 # Adding a model
 
-A model lives in `src/models/<arch>/` and `include/qwada/models/<arch>/`. Shared code never names it
-(`tools/check_model_layering.sh` checks this).
+[简体中文](zh/adding-a-model.md)
+
+Architecture-specific code lives in `src/models/<arch>/` and `include/qwada/models/<arch>/`. Multiple models can share an
+architecture, as the two Qwen models do with `qwen4exp`. Shared engine code uses the adapter interface. `tools/check_model_layering.sh`
+checks the boundary.
 
 ## What a model writes
 

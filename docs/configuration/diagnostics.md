@@ -46,14 +46,14 @@ Binary: **CLI** = `bin/qwada` one-shot (`--tokens IDS`), **serve** = `--serve` e
 
 ## Experts and n-gram table
 
-The per-layer n-gram (PLE) table stays on disk and its rows are read as needed. It is read from the model file unless
+In `direct` mode, the per-layer n-gram (PLE) table stays on disk and the engine reads rows as needed. It reads from the model file unless
 `--ple-gguf` names another GGUF that carries it, and either file may hold the table alone or among other tensors. Rows
-are whichever of `IQ4_NL`, `Q5_0`, `Q8_0` or `BF16` the file has: 90 B, 110 B, 170 B or 320 B each.
+use the file's stored format (`IQ4_NL`, `Q5_0`, `Q8_0`, or `BF16`). The byte count depends on both the format and the model's row width.
 
 | Flag | Binary | Value, default | What it does |
 | --- | --- | --- | --- |
 | `--ple-gguf` | engine | path, the model file | Read the table from this GGUF instead of the model file. |
-| `--ple-io` | engine | `direct`, `ram`; `direct` | `direct`: unbuffered reads, the table never enters RAM or the file cache. `ram`: the whole table read into RAM at start by parallel unbuffered reads, then locked. |
+| `--ple-io` | engine | `direct`, `ram`; `direct` | `direct` reads rows on demand and uses the bounded row cache. Linux uses unbuffered reads and Windows uses the file cache for this path. `ram` preloads the table into RAM at startup. |
 | `--ple-row-cache` | engine | rows, 1048576 | A bounded cache of fetched rows, one row's bytes each; `0` turns it off. |
 | `--ple-inflight` | engine | integer, 256 | Outstanding reads. |
 | `--ple-delay-us` | engine | microseconds, 0 | Fault injection: each row read completes no earlier than this. |
@@ -72,8 +72,8 @@ The request keys go on a `GEN` line of the engine's stdin protocol, before the t
 
 | Bench flag | Default | What it does |
 |---|---|---|
-| `-t conv,struct,prose` | | Decode fixtures, run in that order. |
-| `-p DEPTHS` | `-p 16384` with no `-t` or `-p` | Prefill depths, e.g. `32k`. |
+| `-t conv,struct,prose` | all three if neither `-t` nor `-p` is given | Decode fixtures, run in that order. |
+| `-p DEPTHS` | `16384` if neither `-t` nor `-p` is given | Prefill depths, e.g. `32k`. Supplying only `-p` runs prefill alone. Supplying only `-t` runs decode alone. |
 | `-r N` | 1 | Repetitions; above 1 the table shows mean and deviation. |
 | `--seed N` | | Seed every decode request. |
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |

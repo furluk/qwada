@@ -33,7 +33,7 @@ and is refused as cut short otherwise; the shards of a split model are still che
 ## Packs
 
 - `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.
-- `engram`: the Engram table alone (IQ4_NL rows of 144 bytes), 2 MiB aligned.
+- `engram`: the n-gram table, aligned to 2 MiB. Row width and storage format come from the pack's metadata.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `qwada-vision --model FILE.basalt` read it in place.
 
 ## Qwen4-35B-A3B pack
@@ -48,7 +48,7 @@ the model's draft vocabulary ([qwen4-mtp.txt](../data/draft-vocab/qwen4-mtp.txt)
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out qwen4-form
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out qwen4-mtp
 python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mmproj mmproj-BF16.gguf \
-    --form-source qwen4-form --mtp-source qwen4-mtp --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
+    --form-source qwen4-form --mtp-source qwen4-mtp --out Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
 ```
 
 `mmproj-BF16.gguf` is the vision projector from the same GGUF download. The pack carries the Apache License 2.0.

@@ -1,14 +1,16 @@
 # Qwen3.8-Flash-Next
 
+[简体中文](../zh/models/qwen38-flash-next.md)
+
 Runs with the same command as any model: `qwada serve PACK`. What it supports: [models](index.md). Rounding and quality:
 [precision](../precision/qwen38-flash-next.md).
 
 ## Pack
 
-Packs on [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt), all named `Qwen3.8-FN-` plus:
+The QwAda benchmarks use `Qwen3.8-FN-UD-IQ4_XS.basalt`. The [upstream pack repository](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) also provides packs with these `Qwen3.8-FN-` suffixes.
 
-- `NVFP4-DQ6_K` (default) and `NVFP4-DQ8`: NVIDIA's NVFP4 experts. `D` is the dense projections' format: Q6_K, or Q8_0 for DQ8.
-  DQ8 is slower than DQ6_K and has a lower KLD ([precision](../precision/qwen38-flash-next.md#6-bit-dense-projections)).
+- `NVFP4-DQ6_K` and `NVFP4-DQ8` use NVIDIA's NVFP4 experts with Q6_K and Q8_0 dense projections, respectively.
+  Upstream measured lower KLD and slower decode for DQ8. [Precision measurements](../precision/qwen38-flash-next.md#6-bit-dense-projections)
 - `UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XS`, `UD-IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL` and `Q8_0`: Unsloth's GGUF types.
 - Unsloth's `UD-IQ1_S` GGUF converts as shipped (70.4 GB). One of its layers has IQ2_S gate and IQ2_XXS up rows; every layer runs
   the same fast kernels as the other UD packs.

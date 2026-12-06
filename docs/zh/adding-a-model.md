@@ -2,8 +2,8 @@
 
 [English](../adding-a-model.md)
 
-一个模型位于 `src/models/<arch>/` 和 `include/qwada/models/<arch>/`。共享代码绝不提它的名字
-（`tools/check_model_layering.sh` 会检查这一点）。
+特定架构的代码位于 `src/models/<arch>/` 和 `include/qwada/models/<arch>/`。多个模型可以共享一个架构，例如两个 Qwen 模型共用 `qwen4exp`。
+共享引擎代码通过适配器接口工作。`tools/check_model_layering.sh` 会检查这一边界。
 
 ## 模型要写什么
 

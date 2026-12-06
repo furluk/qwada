@@ -6,8 +6,11 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/qwada 
 
 ## Start-up
 
-The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it. `/health` and `/metrics`
-show the load. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails. The engine finds its install root from the executable's own location, so `data/` must sit beside `bin/` (or pass `--expert-profile`).
+The API and page come up before the weights load. With `--config`, the server preloads the first entry by default, `--model NAME` selects
+the entry to preload, and `--lazy` waits for a request. The header, `/health`, and `/metrics` show load progress. Requests wait for the
+requested model and get a 503 if that load fails. A failed eager load stops a single-model server. With several models configured,
+the server stays up so clients can request another model. The engine finds its install root from the executable, so `data/` belongs
+beside `bin/`. Use `--expert-profile` to set a different expert profile. [Supported startup commands](configuration/models.md)
 
 ## Concurrent requests: `--parallel N`
 

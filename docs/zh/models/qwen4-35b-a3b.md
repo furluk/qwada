@@ -10,13 +10,13 @@
 
 ## Pack
 
-没有发布的 pack。一个 pack 由 Unsloth 的 UD-IQ4_XS GGUF、它的视觉 projector、checkpoint 的 BF16 原始值及其 drafter 构建：
-[模型文件](../model-file.md#qwen4-35b-a3b-pack)。pack 为 31.5 GiB，其中路由专家 16.3 GiB，n-gram 表 10.7 GiB。
+快速开始中的基准测试模型包在本地构建，使用 Unsloth 的 UD-IQ4_XS GGUF 和视觉投影器，以及检查点的 BF16 原始张量和草稿模型。
+模型包约为 31.5 GiB，其中路由专家占 16.3 GiB，n-gram 表占 10.7 GiB。[构建模型包](../model-file.md#qwen4-35b-a3b-pack)
 
 ## 内存
 
-在 24 GB 的卡上，专家缓存能容纳全部路由专家，直到长上下文的 KV 占用其中一部分（弹性 KV）；此后自适应层把被路由最多的
-专家搬回。n-gram 表从文件或内存读取（`--ple-io`），与 Flash-Next 相同。
+KV 缓存增长时，弹性 KV 可借用专家槽位，自适应缓存会优先保留路由次数最多的专家。
+GPU 可容纳的专家数量取决于模型包、上下文和可用显存。n-gram 表可从磁盘读取，也可用 `--ple-io ram` 预加载到内存。
 
 ## Chat 格式
 

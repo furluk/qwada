@@ -1,12 +1,14 @@
 # Models
 
-A model is one `.basalt` file. The server reads the architecture from the file and picks the chat format, tool syntax and thinking
-switch. Several entries can share one address ([router](../configuration/models.md)). What each model supports:
+[简体中文](../zh/models/index.md)
+
+A model is one `.basalt` file. Both models use the same engine adapter. The server uses the pack's chat template
+to select its chat dialect. Several entries can share one address. [Models and the router](../configuration/models.md)
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
 | --- | --- | --- |
 | Architecture id | `qwen4exp` | `qwen4exp` |
-| Packs | default `Qwen3.8-FN-NVFP4-DQ6_K`, [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | built from Unsloth's GGUF ([model file](../model-file.md#qwen4-35b-a3b-pack)) |
+| Packs used for the QwAda benchmarks | `Qwen3.8-FN-UD-IQ4_XS.basalt` from the [Basalt pack repository](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt`, built from Unsloth's GGUF and Qwen checkpoint tensors ([model file](../model-file.md#qwen4-35b-a3b-pack)) |
 | Layers, experts | 48 (36 GDN, 12 QSA); 512 per layer, top-10 | 40 (30 GDN, 10 QSA); 256 per layer, top-8 |
 | Context | default 8,192; `--max-context` sets it | default 8,192; `--max-context` sets it |
 | Drafting | MTP drafter in the pack, on; `--spec` default 8 | MTP drafter in the pack, on; `--spec` default 8 |
@@ -22,6 +24,8 @@ switch. Several entries can share one address ([router](../configuration/models.
 | `qwada-bench --quality` | yes | yes |
 | Guide | [guide](qwen38-flash-next.md) | [guide](qwen4-35b-a3b.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/qwen4-35b-a3b.md) |
+
+The table describes engine capabilities. The maintainer's inference tests used one RTX 4090 on Windows 11. Multi-GPU and native Linux test coverage is described separately. [Platform guide](../platforms.md)
 
 The adapter registry in `src/models/builtin.cpp` is the list of architectures the engine can run; a model's own code lives in
 `src/models/<model>` ([adding a model](../adding-a-model.md)).

@@ -2,12 +2,13 @@
 
 [English](../community.md)
 
-由用户提交的 benchmark 运行，全部用同一预设采集以便各行可比，存放在 `docs/community/benchmarks.json`。该文件里现有的行是 Basalt 的 Blackwell 运行，随 fork 一并继承；QwAda 还没有自己的公开发布页面。
+社区提交的基准测试保存在 `docs/community/benchmarks.json`。其中包括从 Basalt 继承的历史结果，也有 Blackwell 测试。
+解读每条记录时，请结合其中的引擎修订版本、模型、预设、硬件和功耗限制。Windows 11 上的开发测试见 [README](../../README.zh-CN.md#ada-上的实测)。
 
 ## 添加你的运行
 
-1. 停掉所有正在运行的 QwAda 服务器（GPU 必须空闲），然后运行 `qwada-bench --community --model PACK`。它会启动自己的引擎（三次，每次测量一个），在每次启动期间通过 stderr 显示加载进度，把它的行加进 `docs/community/benchmarks.json` 并打印出来。它使用每一块可见的 Ada GPU：第二块卡成为对等卡，`CUDA_VISIBLE_DEVICES=0` 则得到单卡行。
-2. `--submitter NAME` 是必填项：你想显示的名字（不含空格的一个名字，最多 40 个字符；不做核实）。`notes`（最多 200 个字符）是可选的，需手动添加。
+1. 释放 GPU 资源后，运行 `qwada-bench --community --model PACK --submitter NAME`。它为解码测试启动一个引擎，并为每种预填充长度各启动一个引擎，通过 stderr 显示加载进度，然后打印并保存结果。它会使用进程可见的受支持 Ada 和 Ampere 显卡。要测试单卡，请用 `CUDA_VISIBLE_DEVICES` 只让进程看到目标显卡。
+2. 将 `NAME` 替换为你希望记录中显示的名字（不含空格，最多 40 个字符）。可以手动在 `notes` 中添加最多 200 个字符的说明。
 3. 检查 `docs/community/benchmarks.json` 中的这一行，提交它并开一个 pull request。如果 bench 无法写入文件，它会打印这一行并说明粘贴到哪里。
 
 这一行记录 `model`（`Qwen3.8-Flash-Next` 或 `Qwen4-35B-A3B`，即模型的 adapter 为该 pack 报告的名字，而不是文件名）和 `kv`，即这次运行使用的 KV 缓存格式：预设传入 `--kv int8`。

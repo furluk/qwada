@@ -2,7 +2,7 @@
 
 [English](../../changelog/index.md)
 
-发布记录按时间从新到旧排列。QwAda 继承了 Basalt 的发布历史和 Adamant 的 Ada 移植。次版本新增模型或包含其他重大变化。补丁版本包含修复和较小的功能，也可能重命名或移除命令行选项。配置文件的变更见每个版本的升级说明。每个版本都有附注标签 `vX.Y.Z` 和对应的 GitHub Release。可以参照[构建指南](../building.md)和[发布归档说明](../platforms.md#发布归档)从源码构建，或打包已构建的目录树。
+这些 Basalt 历史发行说明经 Adamant 沿用至今。升级说明和测量结果对应下表所列版本。当前 QwAda 源码的使用方法见[快速开始](../../../README.zh-CN.md#快速开始)和[配置参考](../configuration/index.md)。构建和打包细节见[构建指南](../building.md)及[发布归档说明](../platforms.md#发布归档)。
 
 | 版本 | 日期 | 概要 |
 | --- | --- | --- |

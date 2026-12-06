@@ -10,14 +10,14 @@ The architecture is Flash-Next's (`qwen4exp`) at 2048 wide, with 40 layers and 2
 
 ## Pack
 
-No pack is published. One is built from Unsloth's UD-IQ4_XS GGUF, its vision projector, the checkpoint's BF16 originals and its
-drafter: [model file](../model-file.md#qwen4-35b-a3b-pack). The pack is 31.5 GiB, of which the routed experts are 16.3 GiB and the
-n-gram table 10.7 GiB.
+The Quick Start builds the benchmark pack locally from Unsloth's UD-IQ4_XS GGUF and vision projector, plus the checkpoint's BF16
+originals and drafter. The pack is about 31.5 GiB, including 16.3 GiB of routed experts and a 10.7 GiB n-gram table. [Build the model pack](../model-file.md#qwen4-35b-a3b-pack)
 
 ## Memory
 
-On a 24 GB card the expert cache holds every routed expert until a long context's KV takes part of it (elastic KV); the adaptive tier
-then moves the most-routed experts back in. The n-gram table is read from the file or from RAM (`--ple-io`), as for Flash-Next.
+As the KV cache grows, elastic KV can borrow expert slots and the adaptive cache prioritizes the most-routed experts.
+The number of experts that fit on the GPU depends on the pack, context and available VRAM.
+The n-gram table can be read from disk or preloaded into RAM with `--ple-io ram`.
 
 ## Chat format
 

@@ -62,7 +62,7 @@ through the platform file calls.
   of the card. A negative `vram-reserve-mib` goes past the budget ([running](running.md)).
 - Another program that allocates on a full card makes Windows move engine memory to system RAM until the engine restarts.
   `exclusive-cuda` keeps CUDA programs started later off the engine's GPUs, except in WSL2 or containers ([running](running.md#other-programs-on-the-gpu---exclusive-cuda)).
-- Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
+- Windows results for this checkout are development measurements. The release-wide quality gate remains open. Report Windows problems with the `windows` label. [Qwen4 bring-up quality results](precision/qwen4-35b-a3b.md#quality)
 
 ## Building on Windows
 

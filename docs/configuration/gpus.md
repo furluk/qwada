@@ -2,8 +2,8 @@
 
 [简体中文](../zh/configuration/gpus.md)
 
-One setting picks the cards: `gpu`. It means the same in the server (`"gpu"` in the config's `server` section, or
-`--gpu`), in `qwada` itself, in `qwada-bench` and in `qwada-probe`.
+Use `gpu` in a model entry or in the config's shared `engine` section. The command-line `--gpu` uses the same values in the server,
+`qwada`, `qwada-bench`, and `qwada-probe`.
 
 | Value | Cards used | Main card |
 | --- | --- | --- |
@@ -15,9 +15,8 @@ Cards are numbered as `nvidia-smi` numbers them. When `CUDA_VISIBLE_DEVICES` is 
 (`CUDA_VISIBLE_DEVICES=1,0` makes `gpu 0` the card `nvidia-smi` calls 1), and its numbers are read as `nvidia-smi`'s
 too. A number past the visible cards, a card listed twice or a card that is neither Ada (sm_89) nor Ampere (sm_86) stops the start with an error.
 
-The main card holds the dense weights, the KV cache, the drafter and its own expert cache. The engine decides what the
-other cards do and prints one line at start, for example `gpus: RTX 5090 (nvidia-smi 0) main, RTX 5060 Ti (nvidia-smi 1)
-expert tier`:
+With expert tiers, the main card holds the dense weights, KV cache, drafter, and its own expert cache. Startup logs name each card
+and its role.
 
 - **Expert tier.** Each card after the main one holds experts the main card does not, computes their rows in every
   decode window and follows the conversation like the main card's cache does. The experts are dealt out hottest first,
@@ -31,8 +30,8 @@ expert tier`:
   each; see [the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)).
 - **Idle.** The engine runs up to three expert tiers: a fifth card and later ones stay idle.
 
-Three or more cards are community-tested: the path is checked here on two cards, with two expert tiers sharing the
-second one. Reports from machines with three or four cards are welcome (see [community](../community.md)).
+The maintainer's current QwAda inference tests use one RTX 4090. Multi-GPU paths and the estimates below come from the upstream
+implementation. Reports from Ada or Ampere users with several cards are welcome. [Community runs](../community.md)
 
 ## What several cards do together
 
@@ -59,9 +58,8 @@ there is no choice: nothing is priced and no other card is used or even visible 
   about 5.4 us per 10 KiB) cost about as much; the expert tier already shares the experts.
 
 Only cards that match (memory bandwidth and VRAM within 10%) may pick a mechanism other than the expert tier, and only
-when it prices at least 5% below it. Unlike cards always use the expert tier. The prices are estimates fitted to
-measured windows (an RTX 5090 with an RTX 5060 Ti: tier 7.9 ms, plain layer split 13.4-13.7 ms measured at the cuts
-tried; two RTX 5080s: 147 tok/s reported against 141 priced), good for the choice and not for forecasting a rate.
+when it prices at least 5% below it. Unlike cards always use the expert tier. The engine uses these estimates to choose a layout.
+Benchmark the chosen layout on your hardware to measure throughput.
 
 ## Long prompts across the cards
 
@@ -91,8 +89,8 @@ last chunk's later layers itself.
 
 ## Two 16 GB cards
 
-`gpu "0,1"` with two cards of 16 GB (two RTX 5080s, say) runs the expert tier: each card holds experts in what its VRAM has
-left, and the second card also reads its experts' share of each prompt. The engine sizes the second card's tier to leave
+For a two-card setup with 16 GB per card, `gpu "0,1"` gives the engine both cards. When the engine chooses expert tiers, each card
+holds experts in its remaining VRAM, and the second card can compute its experts' share of a prompt. The engine sizes the second card's tier to leave
 room for the buffers of that share (about 200 MiB, the size is computed, not a setting) and `peer-reserve-mib` more
 (default 600 MiB; at least 128) for everything else the card needs after its experts are in. If the start prints
 `prefill peer: the peer's buffers do not fit`, raise `peer-reserve-mib` (the card shows a display or another program using

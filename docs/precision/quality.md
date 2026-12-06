@@ -47,16 +47,20 @@ a fixed `--expert-cache N`, and a fixed peer tier.
 Forced-window identity (the same window width must give the same rows):
 
 ```sh
-python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/qwada --base flashnext-bf16-base.kld \
-    --chunks 20 --t {1|3|7} --out DIR --expert-cache N --kv int8 --resident-experts --peer-exclusive --prefill auto
-python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR7/rows.tsv
+for width in 1 3 7; do
+    python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/qwada --base flashnext-bf16-base.kld \
+        --chunks 20 --t "$width" --out "gate-t$width" --spec 8 --expert-cache N \
+        --kv int8 --resident-experts --prefill auto --gpu 0
+done
+python3 tools/ppl_gate.py --diff gate-t1/rows.tsv gate-t7/rows.tsv
 ```
 
 MTP on and off, token by token: one engine session per configuration over `--serve`:
 
 ```sh
-bin/qwada --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N --prefill auto --kv int8 \
-    --vram-reserve-mib 700 --resident-experts --peer-exclusive --gpu 0,1 --max-context 8192 \
+spec=0  # repeat with spec=7
+bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill auto --kv int8 \
+    --vram-reserve-mib 700 --resident-experts --gpu 0 --max-context 8192 \
     --adapt-swaps 0 --peer-adapt-swaps 0 --exp concur9_logit_hash=1
 ```
 

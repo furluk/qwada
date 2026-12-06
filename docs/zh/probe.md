@@ -2,7 +2,8 @@
 
 [English](../probe.md)
 
-`bin/qwada-probe` 把引擎作为子进程启动（`--serve`，与 `qwada-bench` 相同），向它索取本机的速率，在三个标准 fixture 上测量冷启动 decode 速度，并打印一份带建议值的简短报告。它是手动的：不保存任何东西（`--expert-profile-save` 文件只被比较，从不写入）。它是一个独立的程序，不是 `qwada` 的子命令。
+`bin/qwada-probe` 把引擎作为子进程启动（`--serve`，与 `qwada-bench` 相同），读取本机速率，在三个标准测试样本上测量冷启动解码速度，并打印带建议值的简短报告。
+它会比较现有的 `--expert-profile-save` 文件，保留文件原样。使用 `--logs DIR` 可保留引擎日志。
 
 ```
 qwada-probe --model PACK.basalt -- ENGINE FLAGS...

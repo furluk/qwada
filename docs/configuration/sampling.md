@@ -7,9 +7,9 @@ default, then the engine's. `/props` reports what is in effect. An out-of-range 
 
 | Field | Type, values | What it does |
 | --- | --- | --- |
-| `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
+| `temperature` | number >= 0 | `0` selects the highest-scoring token. Relaxed drafting is disabled for greedy requests. Routing options and numerical settings can still change the output. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
-| `top_k` | integer >= 0 | Keep the K likeliest tokens. `0` or `-1` is off. |
+| `top_k` | integer >= -1 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |
 | `repetition_penalty` | > 0 | Multiplicative penalty on tokens in the window. `1` is off. |
 | `presence_penalty`, `frequency_penalty` | number | Flat, and count-based, penalties. `0` is off. |

@@ -5,7 +5,7 @@
 Where Qwen4-35B-A3B rounds. Method and reference: [quality](quality.md). Guide: [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md).
 
 It runs Flash-Next's kernels at its own widths: each stage rounds as on [Flash-Next](qwen38-flash-next.md#where-each-stage-rounds),
-and this page names what differs. Measured on QwAda (RTX 4090 at 450 W). Geometry: 2048 hidden, 4 hyper-connection streams,
+and this page names what differs. The measurements below come from Qwen4's bring-up in Adamant on an RTX 4090 at 450 W. Geometry: 2048 hidden, 4 hyper-connection streams,
 40 layers (30 GDN, 10 QSA), 256 experts, top-8.
 
 ## Quality
@@ -16,7 +16,7 @@ path. Base PPL 7.5257 on the scored rows.
 | The same UD-IQ4_XS weights | PPL | Mean KLD | Same top-1 |
 |---|---|---|---|
 | llama.cpp (`llama-perplexity --kl-divergence`) | 7.5792 | 0.0666 | 89.84% |
-| QwAda pack | 7.5865 | 0.0637 | 89.91% |
+| Adamant pack | 7.5865 | 0.0637 | 89.91% |
 
 Prefill and long-context checks are open.
 

@@ -2,7 +2,7 @@
 
 [简体中文](../zh/changelog/index.md)
 
-Releases appear newest first. QwAda inherits Basalt's release history and Adamant's Ada port. A minor release adds a model or another large change. A patch release brings fixes and smaller features and may rename or remove flags. Check each release's Upgrading section for changes to config files. Each release has an annotated `vX.Y.Z` tag and a GitHub Release. Build from source or package a built tree using the [build guide](../building.md) and [release archive instructions](../platforms.md#release-archives).
+These historical Basalt release notes are carried forward through Adamant. Their upgrade instructions and measurements refer to the releases listed below. For the current QwAda checkout, use the [Quick start](../../README.md#quick-start) and [configuration reference](../configuration/index.md). Build and packaging details are in the [build guide](../building.md) and [release archive instructions](../platforms.md#release-archives).
 
 | Release | Date | Summary |
 | --- | --- | --- |

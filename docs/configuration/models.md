@@ -1,5 +1,7 @@
 # Models and the router
 
+[简体中文](../zh/configuration/models.md)
+
 Several models share one server. A request's `model` field picks one, and one is loaded at a time. A swap ends one engine process
 and starts the next.
 
@@ -20,8 +22,8 @@ and starts the next.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
   `image-remote-only`, `lazy`, `open`, `debug`, `request-lines`.
-- An entry takes engine flags and these server options: `gpu`, `vision`, `parallel`, `slot-full-context`, `idle-sleep`,
-  `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, the reasoning settings and the sampling defaults.
+- A model entry can set engine flags and model-specific server options, including `gpu`, `vision`, `vision-max-tokens`,
+  `parallel`, `max-tokens`, and the reasoning and sampling settings. [Configuration reference](index.md)
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - Command-line settings override every model's settings. `--model NAME` selects which configured model to load at startup.
 

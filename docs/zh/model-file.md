@@ -23,7 +23,7 @@ llama.cpp 转换器生成的 GGUF 可能含有合并的权重（`attn_qkv_gate`�
 ## Packs
 
 - `dense`：F32 与 BF16 tensor。`gguf`：量化的非专家 tensor。`experts`：每层的路由专家。
-- `engram`：仅 Engram 表（144 字节的 IQ4_NL 行），按 2 MiB 对齐。
+- `engram`：n-gram 表，按 2 MiB 对齐。行宽与存储格式取自模型包的元数据。
 - `vision/mmproj`：只在用 `--mmproj` 构建时才有；引擎与 `qwada-vision --model FILE.basalt` 都就地读取它。
 
 ## Qwen4-35B-A3B pack
@@ -34,7 +34,7 @@ GGUF 以量化形式存放超连接矩阵与 GDN 的 alpha、beta 行；引擎�
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out qwen4-form
 python3 tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out qwen4-mtp
 python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mmproj mmproj-BF16.gguf \
-    --form-source qwen4-form --mtp-source qwen4-mtp --out Qwen4-35B-A3B-UD-IQ4_XS.basalt
+    --form-source qwen4-form --mtp-source qwen4-mtp --out Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
 ```
 
 `mmproj-BF16.gguf` 是同一 GGUF 下载中的视觉 projector。该 pack 带有 Apache License 2.0。

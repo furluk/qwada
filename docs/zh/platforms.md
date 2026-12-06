@@ -61,7 +61,7 @@ Windows 上：`py -3 -m venv .venv`，然后 `.venv\Scripts\pip install -r requi
   `vram-reserve-mib` 会超出这个预算（[运行](running.md)）。
 - 另一个程序在已满的卡上分配内存，会让 Windows 把引擎内存移到系统 RAM，直到引擎重启。`exclusive-cuda` 让之后启动的 CUDA
   程序不使用引擎的 GPU，WSL2 或容器中的除外（[运行](running.md#gpu-上的其他程序--exclusive-cuda)）。
-- Windows 上没有测量过质量，也没有面向它的官方基准数字。请把 Windows 问题报为打了 `windows` 标签的 issue。
+- 当前版本的 Windows 结果属于开发测试，发布前的全面质量验证仍待完成。报告 Windows 问题时请加上 `windows` 标签。[Qwen4 初次适配的质量测量结果](precision/qwen4-35b-a3b.md#质量)
 
 ## 在 Windows 上构建
 

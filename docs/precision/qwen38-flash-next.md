@@ -5,8 +5,8 @@
 Where Flash-Next rounds and what each rounding costs. Method and reference: [quality](quality.md). Guide:
 [Flash-Next](../models/qwen38-flash-next.md).
 
-Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as the peer expert tier, 128 GB of system RAM. Each number names its
-build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 QSA), 512 experts, top-10.
+The historical Basalt measurements use an RTX 5090 at 400 W, an RTX 5060 Ti at 180 W as the peer expert tier, and 128 GB of system RAM.
+Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 QSA), 512 experts, top-10. [QwAda's RTX 4090 benchmarks](../../README.md#measured-on-ada)
 
 ## Summary
 

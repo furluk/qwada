@@ -47,16 +47,20 @@ int8 KV、专家常驻、层级固定。
 强制窗口一致性（同样的窗口宽度必须给出同样的行）：
 
 ```sh
-python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/qwada --base flashnext-bf16-base.kld \
-    --chunks 20 --t {1|3|7} --out DIR --expert-cache N --kv int8 --resident-experts --peer-exclusive --prefill auto
-python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR7/rows.tsv
+for width in 1 3 7; do
+    python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/qwada --base flashnext-bf16-base.kld \
+        --chunks 20 --t "$width" --out "gate-t$width" --spec 8 --expert-cache N \
+        --kv int8 --resident-experts --prefill auto --gpu 0
+done
+python3 tools/ppl_gate.py --diff gate-t1/rows.tsv gate-t7/rows.tsv
 ```
 
 MTP 开与关，逐 token：每种配置一个 engine 会话，通过 `--serve`：
 
 ```sh
-bin/qwada --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N --prefill auto --kv int8 \
-    --vram-reserve-mib 700 --resident-experts --peer-exclusive --gpu 0,1 --max-context 8192 \
+spec=0  # repeat with spec=7
+bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill auto --kv int8 \
+    --vram-reserve-mib 700 --resident-experts --gpu 0 --max-context 8192 \
     --adapt-swaps 0 --peer-adapt-swaps 0 --exp concur9_logit_hash=1
 ```
 

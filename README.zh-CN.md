@@ -2,9 +2,8 @@
 
 [English](README.md)
 
-QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推理引擎。它新增了对 **Qwen4-35B-A3B** 的支持，并针对 Ada Lovelace GPU 优化了推理。
-QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [Basalt](https://github.com/jesdga95/basalt)，
-而 QwAda 源自 [Strata](https://github.com/Niko1221/Strata)。QwAda 也支持 **Qwen3.8-Flash-Next**。
+QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推理引擎。
+它支持 **Qwen4-35B-A3B** 和 **Qwen3.8-Flash-Next**，并针对 Ada Lovelace GPU 优化了推理。
 
 开发和优化主要基于维护者的电脑，配置为 **NVIDIA GeForce RTX 4090**、**AMD Ryzen 9 3950X** 和 **128 GB DDR4 内存**。
 维护者没有其他硬件可供测试，测试时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
@@ -123,7 +122,7 @@ bin/qwada serve --config qwada_config.json
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
 |---|---|---|
-| Packs | 默认 `Qwen3.8-FN-NVFP4-DQ6_K`，[Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | 由 Unsloth 的 GGUF 构建（[模型文件](docs/zh/model-file.md#qwen4-35b-a3b-pack)） |
+| 测试模型包 | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` |
 | Context | 默认 8,192；`--max-context` 可设置 | 相同 |
 | Drafting | pack 内置的 MTP drafter，开启；`--spec` 默认 8 | 相同 |
 | Images | 支持 | 支持 |
@@ -132,7 +131,7 @@ bin/qwada serve --config qwada_config.json
 
 所有模型对比：[模型](docs/zh/models/index.md)。
 
-在 Ada 上，NVFP4 模型包经由整数 MMQ 路径运行，数值结果与 Blackwell 上的原生 FP4 张量指令不同。IQ3_S、Q4_K 和 Q5_K 格式使用相同的内核。可以在本地从 GGUF 构建包含 MTP 草稿模型的模型包。（[模型文件](docs/zh/model-file.md)、[Ada 上的精度](docs/zh/precision/ada.md)）
+在 Ada 上，可选的 Flash-Next NVFP4 模型包经由整数 MMQ 路径运行，数值结果与 Blackwell 上的原生 FP4 张量指令不同。IQ3_S、Q4_K 和 Q5_K 格式使用相同的内核。可以在本地从 GGUF 构建包含 MTP 草稿模型的模型包。（[模型文件](docs/zh/model-file.md)、[Ada 上的精度](docs/zh/precision/ada.md)）
 
 ## 文档
 
@@ -147,10 +146,9 @@ bin/qwada serve --config qwada_config.json
 
 ## 致谢
 
-- [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)：模型本身。pack 依据 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) 发布，而非 QwAda 的 MIT 许可证。
-- [unsloth](https://huggingface.co/unsloth)：pack 构建所基于的 UD 和 Q8_0 GGUF。
-- IST Austria DAS Lab：GSQ-RCO 量化；请引用 [GSQ](https://arxiv.org/abs/2604.18556) 和 [RCO](https://arxiv.org/abs/2605.00649)。
-- [NVIDIA](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)：NVFP4 专家。
+- QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [Basalt](https://github.com/jesdga95/basalt)，Basalt 源自 [Strata](https://github.com/Niko1221/Strata)。
+- 两个模型均由 Qwen 团队发布。[Qwen3.8-Flash-Next（Qwen Community License 1.0）](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B（Apache 2.0）](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
+- Unsloth 发布了测试模型包所用的 UD-IQ4_XS GGUF。[Unsloth 的 Hugging Face 页面](https://huggingface.co/unsloth)
 - [ggml 和 llama.cpp](https://github.com/ggml-org/llama.cpp)：被提取到 `src/` 中的量化格式与 kernel（MIT，见 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)）。
 
 ## 许可证

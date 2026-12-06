@@ -3,9 +3,7 @@
 [简体中文](README.zh-CN.md)
 
 QwAda is a local inference engine for running Qwen mixture-of-experts models on one workstation.
-It adds support for **Qwen4-35B-A3B** and optimizes inference on Ada Lovelace GPUs. QwAda forks
-[Adamant](https://github.com/nixcat-dev/adamant), which forks [Basalt](https://github.com/jesdga95/basalt),
-which in turn forks [Strata](https://github.com/Niko1221/Strata). It also supports **Qwen3.8-Flash-Next**.
+It runs **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** and optimizes inference on Ada Lovelace GPUs.
 
 Development and optimization focus on the maintainer's PC with an **NVIDIA GeForce RTX 4090**,
 an **AMD Ryzen 9 3950X**, and **128 GB of DDR4 RAM**. The maintainer has no access to other
@@ -138,7 +136,7 @@ context limit.
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
 |---|---|---|
-| Packs | default `Qwen3.8-FN-NVFP4-DQ6_K`, [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | built from Unsloth's GGUF ([model file](docs/model-file.md#qwen4-35b-a3b-pack)) |
+| Benchmark pack | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` |
 | Context | default 8,192; `--max-context` sets it | the same |
 | Drafting | MTP drafter in the pack, on; `--spec` default 8 | the same |
 | Images | yes | yes |
@@ -147,7 +145,7 @@ context limit.
 
 All models compared: [models](docs/models/index.md).
 
-On Ada the NVFP4 packs run through the integer MMQ path, which gives different
+On Ada the optional Flash-Next NVFP4 packs run through the integer MMQ path, which gives different
 numerics from Blackwell's native FP4 tensor instructions. The IQ3_S, Q4_K and
 Q5_K formats use the same kernels. A pack can be built locally from a GGUF, drafter included
 ([model file](docs/model-file.md), [precision on Ada](docs/precision/ada.md)).
@@ -165,10 +163,9 @@ Q5_K formats use the same kernels. A pack can be built locally from a GGUF, draf
 
 ## Credits
 
-- [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next): the model. The packs are under the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE), not Basalt's MIT license.
-- [unsloth](https://huggingface.co/unsloth): the UD and Q8_0 GGUFs the packs are built from.
-- IST Austria DAS Lab: the GSQ-RCO quants; please cite [GSQ](https://arxiv.org/abs/2604.18556) and [RCO](https://arxiv.org/abs/2605.00649).
-- [NVIDIA](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4): the NVFP4 experts.
+- QwAda forks [Adamant](https://github.com/nixcat-dev/adamant), which forks [Basalt](https://github.com/jesdga95/basalt), which in turn forks [Strata](https://github.com/Niko1221/Strata).
+- The Qwen team released both models. [Qwen3.8-Flash-Next (Qwen Community License 1.0)](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B (Apache 2.0)](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
+- Unsloth published the UD-IQ4_XS GGUFs used for the benchmark packs. [Unsloth on Hugging Face](https://huggingface.co/unsloth)
 - [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp): quantization formats and kernels extracted into `src/` (MIT, see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
 
 ## License

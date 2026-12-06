@@ -20,6 +20,7 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <stdexcept>
 #include "basalt/log.hpp"
@@ -492,7 +493,28 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
-    for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * impl_->hd);
+    // a prompt chunk's rows in slices on several threads: each row is decoded on its own, so the slicing changes
+    // nothing in the output
+    const Impl& t = *impl_;
+    auto slice = [&t, rows, out](size_t a, size_t b) {
+        uint64_t got = 0;
+        for (size_t i = a; i < b; ++i) {
+            float* o = out + i * (size_t) t.hd;
+            if (t.data == nullptr || rows[i] >= t.n_rows) {
+                std::memset(o, 0, (size_t) t.hd * sizeof(float));
+                continue;
+            }
+            t.decode(t.data + (size_t) rows[i] * t.rb, o);
+            ++got;
+        }
+        t.bytes_read += got * t.rb;
+    };
+    constexpr size_t kRowsPerThread = 1u << 15, kThreads = 8;
+    const size_t parts = std::min(kThreads, std::max<size_t>(1, n / kRowsPerThread));
+    std::vector<std::thread> helpers;
+    for (size_t p = 1; p < parts; ++p) helpers.emplace_back(slice, n * p / parts, n * (p + 1) / parts);
+    slice(0, n / parts);
+    for (std::thread& h : helpers) h.join();
     return true;
 }
 

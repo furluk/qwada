@@ -425,6 +425,16 @@ int warm_rows_check(const std::string& dir) {
     CHECK(mm.gather_rows(last, 1, want.data(), err) && ram.gather_rows(last, 1, in_ram.data(), err), "last row: %s",
           err.c_str());
     CHECK(!std::memcmp(want.data(), in_ram.data(), k::NG_N_EMBD * sizeof(float)), "the last row in RAM differs");
+    {   // a prompt chunk's gather, sliced over threads, equals the rows read one by one (rows past the table zero)
+        constexpr size_t TB = 6144;
+        std::vector<uint32_t> big(TB * k::PLE_N_HEADS);
+        for (auto& r : big) r = rng() % (N + N / 64);
+        std::vector<float> sliced(TB * k::NG_N_EMBD), one(TB * k::NG_N_EMBD);
+        CHECK(ram.gather_rows(big.data(), TB, sliced.data(), err), "chunk gather: %s", err.c_str());
+        for (size_t i = 0; i < big.size(); ++i) mm.read_row(big[i], one.data() + i * k::PLE_HEAD_DIM);
+        CHECK(!std::memcmp(sliced.data(), one.data(), one.size() * sizeof(float)),
+              "a chunk's sliced gather differs from the rows read one by one");
+    }
     mm.close();
     direct.close();
     ram.close();

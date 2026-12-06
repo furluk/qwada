@@ -2,22 +2,21 @@
 @font-face { font-family: "Geist Mono"; font-weight: 100 900; font-display: swap; src: url(../fonts/geist-mono-latin-wght.woff2) format("woff2"); }
 
 :root {
-  --qwada-950: #0E1114; --qwada-900: #151A1F; --qwada-700: #2A333C; --qwada-500: #56616C; --qwada-300: #9AA4AD;
-  --ember: #F2662B; --ember-hot: #FFB547; --ember-deep: #B8401A;
+  --qwada-950: #0A1220; --qwada-900: #101D2C; --qwada-700: #26384D; --qwada-500: #58718B; --qwada-300: #A9B9CB;
 
   --font-sans: "Geist", "Helvetica Neue", Arial, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   --bg: var(--qwada-950);
   --panel: var(--qwada-900);
-  --surface: #1A2128;
+  --surface: #142437;
   --raised: var(--qwada-700);
-  --line: #28313A;
-  --line-soft: #222A32;
-  --fg: #E9ECEE;
+  --line: #25364A;
+  --line-soft: #1C2B3E;
+  --fg: #EAF2F8;
   --fg-2: var(--qwada-300);
-  --fg-3: #77828C;
-  --accent: #FF7A3D;
+  --fg-3: #899DB2;
+  --accent: #78EACD;
   --warn: #E9C341;
   --err: #D93A5B;
   color-scheme: dark;
@@ -73,7 +72,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .lab { display: flex; justify-content: flex-end; align-items: baseline; gap: 8px; width: 100%; }
 .sp:has(.pbar:not([hidden])) .lab { justify-content: space-between; }
 #pct { font-variant-numeric: tabular-nums; }
-.pbar { width: 100%; height: 3px; border-radius: 2px; background: #333E48; overflow: hidden; }
+.pbar { width: 100%; height: 3px; border-radius: 2px; background: var(--raised); overflow: hidden; }
 .pbar > i { display: block; width: 0; height: 100%; border-radius: 2px; background: var(--accent); transition: width .8s linear; }
 .where { font: 400 13px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
 

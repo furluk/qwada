@@ -52,23 +52,23 @@ function lines(a, y, W = 100) {
   return out.map(c => c.length === 1 ? [c[0], c[0].replace(/^[\d.]+/, x => String(+x + .01))] : c);
 }
 const poly = (pts, attrs) => `<polyline points="${pts.join(" ")}" fill="none" vector-effect="non-scaling-stroke" stroke-linejoin="round" ${attrs}/>`;
-const area = (pts, fill) => `<polygon points="${pts[0].split(",")[0]},100 ${pts.join(" ")} ${pts[pts.length - 1].split(",")[0]},100" fill="${fill}"/>`;
+const area = (pts, fill, opacity = 1) => `<polygon points="${pts[0].split(",")[0]},100 ${pts.join(" ")} ${pts[pts.length - 1].split(",")[0]},100" fill="${fill}" fill-opacity="${opacity}"/>`;
 const baseLine = `<line x1="0" y1="100" x2="100" y2="100" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
 let gid = 0;
 // a sidebar chart: filled line between lo and hi; `limit` draws a dashed line at the top
 function sbChart(a, lo, hi, accent, limit) {
-  const id = `sbg${++gid}`, tint = accent ? "255,122,61" : "154,164,173";
+  const id = `sbg${++gid}`, tint = accent ? "var(--accent)" : "var(--fg-2)";
   const segs = lines(a, v => clamp(100 - (v - lo) / (hi - lo) * 100, 1, 99));
   return `<div class="sb-ch"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1">`
-    + `<stop offset="0" stop-color="rgba(${tint},.13)"/><stop offset="1" stop-color="rgba(${tint},.02)"/></linearGradient></defs>${baseLine}`
+    + `<stop offset="0" stop-color="${tint}" stop-opacity=".13"/><stop offset="1" stop-color="${tint}" stop-opacity=".02"/></linearGradient></defs>${baseLine}`
     + (limit ? `<line x1="0" y1="1" x2="100" y2="1" stroke="var(--qwada-500)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>` : "")
-    + segs.map(p => area(p, `url(#${id})`) + poly(p, `stroke="${accent ? "var(--accent)" : "var(--fg-2)"}" stroke-width="1.5"`)).join("")
+    + segs.map(p => area(p, `url(#${id})`) + poly(p, `stroke="${tint}" stroke-width="1.5"`)).join("")
     + `</svg></div>`;
 }
 function spark(a, max) {
   const segs = lines(a.map(v => v == null ? null : v), v => 100 - Math.min(v, max) / max * 96 - 2);
   return `<div class="spark"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}`
-    + segs.map(p => area(p, "rgba(154,164,173,.08)") + poly(p, `stroke="var(--fg-2)" stroke-width="1.4"`)).join("") + `</svg></div>`;
+    + segs.map(p => area(p, "var(--fg-2)", .08) + poly(p, `stroke="var(--fg-2)" stroke-width="1.4"`)).join("") + `</svg></div>`;
 }
 const gy = t => t ? 100 - t * 92 - 4 : 4;             // gridline height for a fraction of the axis
 const grid = fr => fr.map(t => `<line x1="0" x2="100" y1="${gy(t)}" y2="${gy(t)}" stroke="var(--line-soft)" vector-effect="non-scaling-stroke"/>`).join("");
@@ -157,7 +157,7 @@ function drawSide(hw, st, hist, eng, r) {
 }
 
 /* ---- Speed ---- */
-const SC = ["#FF7A3D", "#FFB547", "#F3D3B5", "#D9582A", "#FFD08A", "#C98A6B", "#FF9A66", "#B8401A"], SD = ["", "7 3", "1.5 3", "8 3 1.5 3"];
+const SC = ["var(--accent)", "#81B8FF", "#D0ACFF", "#F3C6AA", "#65C6EF", "#ABB0FA", "#F2A8D2", "#B6D88B"], SD = ["", "7 3", "1.5 3", "8 3 1.5 3"];
 const off = new Set();       // decode lines switched off: "t" (total) and slot numbers
 let offFor = 0;              // the slot count `off` was set up for
 function drawHero(live, hist, reqs, best, slots, total) {
@@ -292,9 +292,9 @@ function ctxHistory(reqs) {
   let g = "";
   h.forEach((r, i) => {
     let y = H; const x = i * step + (step - bw) / 2;
-    [["p", "rgba(154, 164, 173, .5)"], ["g", "var(--accent)"]].forEach(([k, col]) => {
+    [["p", "var(--fg-2)", .5], ["g", "var(--accent)", 1]].forEach(([k, col, opacity]) => {
       const hh = r[k] / top * H; y -= hh;
-      g += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${hh.toFixed(1)}" fill="${col}"/>`;
+      g += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${hh.toFixed(1)}" fill="${col}" fill-opacity="${opacity}"/>`;
     });
   });
   return `<div class="cx-hist"><div class="hh"><b>Tokens per request</b><span>${h.length === 1 ? "Last request" : `Last ${h.length} requests`}</span></div><div class="cx-chart">`

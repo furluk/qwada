@@ -6,6 +6,7 @@ on:
     paths:
       - "docs/community/**"
       - "site/**"
+      - "serve/web/mark.svg"
       - "tools/check_benchmarks.py"
       - ".github/workflows/pages.yml"
   push:
@@ -13,6 +14,7 @@ on:
     paths:
       - "docs/community/**"
       - "site/**"
+      - "serve/web/mark.svg"
       - "tools/check_benchmarks.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:

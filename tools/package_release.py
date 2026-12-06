@@ -5,7 +5,7 @@ Run from a tree that has been built (the executables are in bin/). The archive h
 executables, the server and the Python files it imports, the expert profiles and bench fixtures, the requirements,
 the licences and the docs. No CUDA libraries and no Python environment are packed.
 
-    python tools/package_release.py --tag v0.3.1 --platform linux-x64 [--root DIR] [--out DIR]
+    python tools/package_release.py --tag v0.7.0 --platform linux-x64 [--root DIR] [--out DIR]
 
 Prints the archive's path.
 """
@@ -61,7 +61,7 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=Path("dist"))
     a = ap.parse_args()
     if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
-        sys.exit(f"package_release: tag {a.tag!r} is not of the form v0.3.1")
+        sys.exit(f"package_release: expected a tag such as v0.7.0, got {a.tag!r}")
     cmake_text = (a.root / "CMakeLists.txt").read_text(encoding="utf-8")
     version = re.search(r"project\(qwada VERSION (\S+)", cmake_text)
     if not version or a.tag[1:].split("-")[0] != version.group(1):

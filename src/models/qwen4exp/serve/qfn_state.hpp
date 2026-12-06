@@ -373,6 +373,7 @@ private:
     bool ov_active{};
     std::function<bool ()> ov_post{};   // what the overlapped read's thread does right after its last chunk
     bool ov_post_done{};
+    bool pp_defer{};   // the read's stride checkpoints finish their host copy on a helper thread (as its turn checkpoint)
     int n_pipe{};
     bool piped{};
     int GS{};

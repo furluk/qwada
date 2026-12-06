@@ -121,6 +121,7 @@ Flow QfnRequest::read_to(int64_t to) {
         return true;
     };
     runtime_.pp_part_ckpt = (to == turn_at || to == root_at) ? to : -1;
+    runtime_.pp_defer = !in_slot && !runtime_.batch_on();
     bool split_ran = true;
     bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
@@ -131,6 +132,7 @@ Flow QfnRequest::read_to(int64_t to) {
         sp_ok = read_part(at, to, runtime_.err);
     }
     runtime_.pp_part_ckpt = -1;
+    runtime_.pp_defer = false;
     if (sp_ok && win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
         if (yielded_at < 0 && (batch_fatal || !(runtime_.stop_req.load() || runtime_.stdin_lost.load() || runtime_.ram_stop.load()))) {

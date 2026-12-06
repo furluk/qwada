@@ -607,7 +607,7 @@ int QfnRuntime::init_conversations() {
                 for (const ConvCheckpoint& k : parts) complete = complete && !k.state_a.empty();
                 saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
             } else {
-                saved = checkpoint_at(done);
+                saved = checkpoint_at(done, nullptr, pp_defer);
             }
             if (!saved) { e = "saving a conversation checkpoint failed" + ckpt_why; return false; }
             pp_next_check = done + o.prompt_cache_every;

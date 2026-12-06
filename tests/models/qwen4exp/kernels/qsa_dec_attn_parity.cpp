@@ -1,12 +1,12 @@
 // tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp - qsa_dec_attn against qsa_decode_attn_batch (+ native_qsa_gate_apply), bitwise,
 // on random INT8 and FP16 pools through a permuted page table with masked pages; then a microbench of both.
 //   qsa_dec_attn_parity [iters]
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/models/qwen4exp/kernels/native_qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,7 +19,7 @@
 #include <random>
 #include <vector>
 
-namespace k = basalt::kernels;
+namespace k = qwada::kernels;
 
 namespace {
 int g_fail = 0;
@@ -49,7 +49,7 @@ struct Pools {
 
 int run_shape(int iters) {
     k::QsaShapes s = k::qsa_real_shapes();
-    s.n_head = basalt::models::qwen4exp::active_shape().heads;
+    s.n_head = qwada::models::qwen4exp::active_shape().heads;
     std::printf("-- %lld query heads\n", (long long) s.n_head);
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
@@ -401,8 +401,8 @@ int run_shape(int iters) {
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    for (int i = 0; i < basalt::models::qwen4exp::kShapeCount; ++i) {
-        basalt::models::qwen4exp::active_shape_index_ref() = i;
+    for (int i = 0; i < qwada::models::qwen4exp::kShapeCount; ++i) {
+        qwada::models::qwen4exp::active_shape_index_ref() = i;
         run_shape(iters);
     }
     std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");

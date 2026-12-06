@@ -1,10 +1,10 @@
 #include "run.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
@@ -30,4 +30,4 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     return true;
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

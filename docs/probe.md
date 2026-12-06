@@ -1,22 +1,22 @@
-# basalt-probe
+# qwada-probe
 
 [简体中文](zh/probe.md)
 
-`bin/basalt-probe` starts the engine as a child process (`--serve`, like `basalt-bench`), asks it for the machine's
+`bin/qwada-probe` starts the engine as a child process (`--serve`, like `qwada-bench`), asks it for the machine's
 rates, measures cold decode speed on the three standard fixtures and prints a short report with suggested values. It is
 manual: it prints and saves nothing (a `--expert-profile-save` file is compared, never written). It is a separate
-program, not a subcommand of `basalt`.
+program, not a subcommand of `qwada`.
 
 ```
-basalt-probe --model PACK.basalt -- ENGINE FLAGS...
+qwada-probe --model PACK.basalt -- ENGINE FLAGS...
 ```
 
 | Option | Meaning |
 |---|---|
 | `--model FILE` | the model file |
-| `--engine BIN`, `--fixtures DIR`, `--logs DIR` | as for `basalt-bench` |
+| `--engine BIN`, `--fixtures DIR`, `--logs DIR` | as for `qwada-bench` |
 | `--gpu A,B` or `auto` | the cards, as for the server; default GPU 0 |
-| `-- ARGS` | engine flags, as for `basalt-bench`; the report prints the flags it used. `--expert-profile-save FILE` is compared, never written |
+| `-- ARGS` | engine flags, as for `qwada-bench`; the report prints the flags it used. `--expert-profile-save FILE` is compared, never written |
 
 ## What it does
 

@@ -1,69 +1,69 @@
 // src/models/qwen4exp/serve/qfn_state.hpp - Flash-Next's serving state, ordered by resource lifetime.
 #pragma once
 
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "qfn_runtime.hpp"
-#include "basalt/model/adapter.hpp"
+#include "qwada/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
-#include "basalt/models/qwen4exp/options.hpp"
-#include "basalt/program/pcie_balance.hpp"
-#include "basalt/program/community_row.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
-#include "basalt/core/logit_bias.hpp"
-#include "basalt/program/grammar/guard.hpp"
-#include "basalt/core/device.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/draft_cum.hpp"
-#include "basalt/core/expert_cache.hpp"
-#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/core/conversation_memory.hpp"
-#include "basalt/core/conversation_store.hpp"
-#include "basalt/core/expert_source.hpp"
-#include "basalt/core/pinned.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/process.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/models/qwen4exp/decode/layer.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/decode/session.hpp"
-#include "basalt/core/staged_copy.hpp"
-#include "basalt/core/vmm.hpp"
-#include "basalt/core/weights.hpp"
-#include "basalt/core/model_file.hpp"
-#include "basalt/kernels/cpu/expert.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/kernels/cpu/cpu_quota.hpp"
-#include "basalt/program/image_loan.hpp"
-#include "basalt/program/multi_gpu_plan.hpp"
-#include "basalt/program/tokenizer.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/mrope.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/prefill/gemm.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/native_dense.hpp"
-#include "basalt/program/conv_cache.hpp"
-#include "basalt/program/ppl_gate.hpp"
-#include "basalt/program/probe_rates.hpp"
-namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerPath> make_probe_peer_path(); }
-#include "basalt/spec/draft_policy.hpp"
-#include "basalt/spec/suffix_drafter.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/vision/encoder_cuda.hpp"
-#include "basalt/vision/mmproj.hpp"
-#include "basalt/vision/preprocess.hpp"
+#include "qwada/models/qwen4exp/options.hpp"
+#include "qwada/program/pcie_balance.hpp"
+#include "qwada/program/community_row.hpp"
+#include "qwada/models/qwen4exp/kernels/cvec.hpp"
+#include "qwada/core/logit_bias.hpp"
+#include "qwada/program/grammar/guard.hpp"
+#include "qwada/core/device.hpp"
+#include "qwada/core/diag.hpp"
+#include "qwada/core/draft_cum.hpp"
+#include "qwada/core/expert_cache.hpp"
+#include "qwada/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "qwada/core/conversation_memory.hpp"
+#include "qwada/core/conversation_store.hpp"
+#include "qwada/core/expert_source.hpp"
+#include "qwada/core/pinned.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/memory.hpp"
+#include "qwada/platform/process.hpp"
+#include "qwada/platform/system.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/models/qwen4exp/decode/layer.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/models/qwen4exp/decode/session.hpp"
+#include "qwada/core/staged_copy.hpp"
+#include "qwada/core/vmm.hpp"
+#include "qwada/core/weights.hpp"
+#include "qwada/core/model_file.hpp"
+#include "qwada/kernels/cpu/expert.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/kernels/cpu/pool.hpp"
+#include "qwada/kernels/cpu/cpu_quota.hpp"
+#include "qwada/program/image_loan.hpp"
+#include "qwada/program/multi_gpu_plan.hpp"
+#include "qwada/program/tokenizer.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
+#include "qwada/kernels/sampler.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/mrope.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/prefill/gemm.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/native_dense.hpp"
+#include "qwada/program/conv_cache.hpp"
+#include "qwada/program/ppl_gate.hpp"
+#include "qwada/program/probe_rates.hpp"
+namespace qwada::models::qwen4exp { std::shared_ptr<qwada::program::ProbePeerPath> make_probe_peer_path(); }
+#include "qwada/spec/draft_policy.hpp"
+#include "qwada/spec/suffix_drafter.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/vision/encoder_cuda.hpp"
+#include "qwada/vision/mmproj.hpp"
+#include "qwada/vision/preprocess.hpp"
 #include <cerrno>
 #include <cstddef>   // std::ptrdiff_t
 
@@ -99,10 +99,10 @@ namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerP
 #include <set>
 #include <tuple>
 #include <vector>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-namespace basalt::models::qwen4exp::serve {
-namespace serve_loans = basalt::models::qwen4exp::serve;
+namespace qwada::models::qwen4exp::serve {
+namespace serve_loans = qwada::models::qwen4exp::serve;
 using engine_local::Drive;
 using engine_local::GpuStage;
 using engine_local::JobRunner;
@@ -126,7 +126,7 @@ using engine_local::peer_hot_share_order;
 //     back rejected drafts.
 // A checkpoint is only valid while the positional cells below it still hold its tokens, so the serve loop keeps
 // just the checkpoints that are prefixes of the tokens the session holds now.
-using ConvStateSizes = basalt::core::ConversationStateSizes;
+using ConvStateSizes = qwada::core::ConversationStateSizes;
 
 // A round that found at least kSatRatio times --adapt-swaps misses to swap (the pipeline is saturated) lets the next
 // round swap kSatBoost times --adapt-swaps into the main card; the free RAM places are sized for it.  Fewer misses than
@@ -138,12 +138,12 @@ inline constexpr float kPairTheta = 0.50f;
 inline constexpr float kPairChainScale = 0.25f;
 inline constexpr double kPairFull = 0.70;   ///< the share of windows accepted whole from which the chain runs on
 
-ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss);
-bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
-bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
-uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
+ConvStateSizes conv_state_sizes(const qwada::core::ModelGeometry& g, const qwada::core::SessionState& ss);
+bool checkpoint_save(ConvCheckpoint& c, const qwada::core::SessionState& ss, const qwada::core::ModelGeometry& g);
+bool checkpoint_restore(const ConvCheckpoint& c, qwada::core::SessionState& ss, const qwada::core::ModelGeometry& g);
+uint64_t conversation_identity(const Options& o, const qwada::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            const std::vector<int32_t>& host_res, int64_t n_expert, const qwada::core::PeerExperts& peer);
 
 
 class QfnRequest;
@@ -178,7 +178,7 @@ private:
     using Context::n_vocab;
     using Context::grammar_vocab;
     friend class Request;
-    basalt::prefill::Prefill sp{};
+    qwada::prefill::Prefill sp{};
     void* borrow{};
     uint64_t borrow_bytes{};
     int32_t lend_first{};
@@ -190,9 +190,9 @@ private:
     // are indices into whichever cache owns the layer, so a loan that marked rows by slot number alone would hand
     // CUDA0 a slot belonging to another stage's cache.
     struct PfPart {
-        basalt::core::ExpertCache* cache = nullptr;
-        const basalt::core::SessionState* ses = nullptr;
-        basalt::prefill::Prefill* sp = nullptr;
+        qwada::core::ExpertCache* cache = nullptr;
+        const qwada::core::SessionState* ses = nullptr;
+        qwada::prefill::Prefill* sp = nullptr;
         int dev = -1;                  // -1: leave the device alone (CUDA0)
         int64_t lb = 0, le = 0;        // the layers whose rows this cache holds - the only rows it may lend
         int32_t first = -1;            // the first slot it may lend, for the chunk that was chosen
@@ -218,28 +218,28 @@ private:
     // tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for the widest window; a
     // request without penalties gets a null buffer and takes the byte-for-byte neutral path (no upload, no buffer
     // handed to the sampler).
-    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) basalt::kernels::kVerifyMaxT;
+    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) qwada::kernels::kVerifyMaxT;
     int32_t* d_hist{};
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
-    basalt::core::Verifier ver{};
-    basalt::core::VerifyHits vh{};
+    qwada::core::Verifier ver{};
+    qwada::core::VerifyHits vh{};
     // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
     // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
-    basalt::core::Verifier ver_same{};
+    qwada::core::Verifier ver_same{};
     SplitDrive split_drive{};
     SplitDrive split_drive_b{};
-    basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
+    qwada::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     void* pair_snap{};
     int n_stages{};
     bool pipe_on{};
-    basalt::core::PoolMultiFn win_pool_fn{};
+    qwada::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     // A turn-boundary checkpoint's GDN bytes reach the host after the first token (see the deferral class); this
     // is declared after `checks` so it is destroyed, and its copy finished, before the checkpoints are.
-    basalt::core::ConversationCheckpointDeferral ckd{};
-    std::vector<basalt::core::SessionState> rviews{};
-    basalt::core::SessionState* rsp{};
+    qwada::core::ConversationCheckpointDeferral ckd{};
+    std::vector<qwada::core::SessionState> rviews{};
+    qwada::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
     // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
     // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
@@ -251,7 +251,7 @@ private:
     // --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays empty
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};
-    std::vector<basalt::program::PcieBalance> pcie_bal_layer{};   // the PCIe share of each layer, fitted on its own
+    std::vector<qwada::program::PcieBalance> pcie_bal_layer{};   // the PCIe share of each layer, fitted on its own
     std::vector<double> pcie_bal_ms{};                            // the pool's time per layer, cumulative
     std::vector<int64_t> pcie_bal_jobs{};                         // the CPU entries per layer, cumulative
     std::vector<int> pcie_num_layer{};                            // the share the window's plan reads, per layer
@@ -309,8 +309,8 @@ private:
     std::vector<int32_t> peer_at_start{};
     std::vector<int32_t> prof_rank_start{};
     int64_t rounds{};
-    std::optional<basalt::spec::SuffixDrafter> sfx;
-    std::optional<basalt::spec::DraftPolicy> policy;
+    std::optional<qwada::spec::SuffixDrafter> sfx;
+    std::optional<qwada::spec::DraftPolicy> policy;
     bool mrope_identity{};
     std::vector<float> img_rows{};
     std::vector<const float*> row_ptr{};
@@ -318,11 +318,11 @@ private:
     // RAM homes for the experts the elastic KV displaced with no RAM copy: (layer, expert) waiting for a fill, the
     // fill (filled on homes_thr, adopted at a quiet point)
     std::vector<std::pair<int32_t, int32_t>> homes_want{};
-    basalt::core::FileExpertSource::HomesFill homes_job{};
-    basalt::core::JobRunner homes_thr{};
+    qwada::core::FileExpertSource::HomesFill homes_job{};
+    qwada::core::JobRunner homes_thr{};
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
-    static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifyMaxT + 64;   // a decoding session's next window
+    static constexpr int64_t kKvWindowCells = 2* qwada::kernels::kVerifyMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
     bool kv_short{};
@@ -336,7 +336,7 @@ private:
     /// the solo conversation's draft K/V waits in slot 0's store while a request in another slot holds the main one
     bool solo_draft_in0{};
     int S_all{};
-    std::optional<basalt::spec::DraftPolicy> bpolicy;
+    std::optional<qwada::spec::DraftPolicy> bpolicy;
     double bt_draft{};
     double bt_draft_last{};
     int64_t bt_slotwin{};
@@ -380,8 +380,8 @@ private:
     struct PGroup {
         bool inflight = false;
         int stage = 0;                  ///< the stage it runs on or waits for
-        int32_t tok[basalt::kernels::kVerifyMaxT] = {};
-        int64_t pos[basalt::kernels::kVerifyMaxT] = {};
+        int32_t tok[qwada::kernels::kVerifyMaxT] = {};
+        int64_t pos[qwada::kernels::kVerifyMaxT] = {};
         int64_t since = 0;              ///< tick it started waiting (fairness)
     };
     std::vector<PGroup> pg{};
@@ -393,9 +393,9 @@ private:
     uint64_t part_bytes(const PfPart& p, int32_t first);
     int init_prompt_paths();
     bool split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at);
-    basalt::core::Verifier& stage_ver(int st);
+    qwada::core::Verifier& stage_ver(int st);
     int pcie_num_of(double f);
-    basalt::core::Verifier& stage_verb(int st);
+    qwada::core::Verifier& stage_verb(int st);
     void ckd_finish() override;
     bool capture_admit(uint64_t need, uint64_t floor) override;
     bool park_current(size_t held, int64_t kept) override;
@@ -413,7 +413,7 @@ private:
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);
-    void make_view(basalt::core::SessionState& v, int b);
+    void make_view(qwada::core::SessionState& v, int b);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, const char* why, std::string& e);
@@ -428,12 +428,12 @@ private:
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
     bool peer_due_apply(std::string& e);
-    bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
-    bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e);
+    bool kv_fit(qwada::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
+    bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e);
     uint64_t row_hash(int t);
-    bool kv_give_back(int64_t ss_keep, const basalt::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);
-    std::vector<std::pair<double, int>> idle_list(const basalt::core::SessionState* s, bool any);
-    int64_t park_idle(const basalt::core::SessionState* s, int64_t need, bool any, std::string& e);
+    bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);
+    std::vector<std::pair<double, int>> idle_list(const qwada::core::SessionState* s, bool any);
+    int64_t park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e);
     bool park_one(int b, std::string& e);
     bool park_idle_engine(std::string& e) override;
     void enc_command(const std::string& cmd) override;
@@ -443,7 +443,7 @@ private:
     void solo_draft_back(bool keep) override;
     bool slot_digest(int b, int64_t upto, uint64_t* part);
     bool batch_step();
-    basalt::core::Verifier& stage_verifier(int k);
+    qwada::core::Verifier& stage_verifier(int k);
     bool pipe_inflight();
     bool group_active(int gi);
     bool pump(bool may_start);
@@ -460,4 +460,4 @@ private:
     int init_batch();
 };
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

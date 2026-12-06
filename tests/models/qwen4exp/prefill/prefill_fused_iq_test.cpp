@@ -19,11 +19,11 @@
 // Qwen4-35B-A3B's pair (IQ4_XS / Q4_K at its widths: 2048, 512, 256 experts, top 8; blobs 16-byte aligned), whose
 // only fused kernels are v2's, in both parts.  --no-ref, --no-timing, --only=NAME, --chunks=A,B.  Exit 77 without a
 // CUDA device with int8 tensor cores.
-#include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
+#include "qwada/prefill/moe_mmq.hpp"
 
-#include "basalt/ggml/ggml.h"
+#include "qwada/ggml/ggml.h"
 
 #include <cuda_runtime.h>
 
@@ -41,8 +41,8 @@
 #include <vector>
 
 namespace {
-namespace mmq = basalt::prefill::mmq;
-namespace fused = basalt::prefill::fused;
+namespace mmq = qwada::prefill::mmq;
+namespace fused = qwada::prefill::fused;
 
 // the shape under test (main sets each in turn): n_embd, n_ff, top-k, the timing part's experts, the reference part's
 // blob alignment
@@ -664,7 +664,7 @@ int main(int argc, char** argv) {
             }
         }
         {   // Qwen4-35B-A3B: its UD-IQ4_XS pack's layers (40 of 40 IQ4_XS / Q4_K)
-            namespace Q4 = basalt::models::qwen4exp;
+            namespace Q4 = qwada::models::qwen4exp;
             Q4::active_shape_index_ref() = Q4::kA3bShape;
             N = Q4::kA3b.embd; FF = Q4::kA3b.ff; K = Q4::kA3b.top_k; NE = Q4::kA3b.n_expert; ALIGN = 16;
             const Pair p{GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "A3B IQ4_XS / Q4_K"};

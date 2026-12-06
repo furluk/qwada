@@ -1,7 +1,7 @@
 // src/core/ram_load.cpp - the shared RAM expert loader: unbuffered reads on a thread pool, then the pin.
-#include "basalt/core/ram_load.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
+#include "qwada/core/ram_load.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,7 +12,7 @@
 #include <mutex>
 #include <thread>
 
-namespace basalt::core {
+namespace qwada::core {
 
 void add_ram_blob(std::vector<RamRun>& runs, uint8_t* dst, uint64_t file_pos, uint64_t blob_bytes, int64_t expert,
                   uint64_t progress) {
@@ -303,4 +303,4 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     return pins;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

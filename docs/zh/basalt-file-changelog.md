@@ -8,7 +8,7 @@
 ## 版本 2
 
 当前版本。引擎拒绝版本 1 文件，并指明
-[tools/migrations/basalt_v1_to_v2.py](../../tools/migrations/README.md)，它能把版本 1 文件直接写成版本 2 文件，无需下载、无需重新量化。
+[tools/migrations/qwada_v1_to_v2.py](../../tools/migrations/README.md)，它能把版本 1 文件直接写成版本 2 文件，无需下载、无需重新量化。
 
 - **包含：** `meta`、`tokenizer/*`、`dense`、`dense.index`、`experts`、`experts.layout`、`gguf`、`mtp/*`、`hc8`、
   `vision/*`。

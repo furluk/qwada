@@ -2,11 +2,11 @@
 // ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows, and one row of both
 // against a plain CPU reference; then both forms captured as graphs and timed at T = 1..4.  Once per built shape.
 //   ple_win_parity [iters]
-#include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
-#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#include "basalt/models/qwen4exp/kernels/ple.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/native_gr_postops.hpp"
+#include "qwada/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
+#include "qwada/models/qwen4exp/kernels/ple.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,7 +19,7 @@
 #include <random>
 #include <vector>
 
-namespace k = basalt::kernels;
+namespace k = qwada::kernels;
 
 namespace {
 void ck(cudaError_t e, const char* w) {
@@ -324,8 +324,8 @@ int run_shape(int iters) {
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     int fail = 0;
-    for (int i = 0; i < basalt::models::qwen4exp::kShapeCount; ++i) {
-        basalt::models::qwen4exp::active_shape_index_ref() = i;
+    for (int i = 0; i < qwada::models::qwen4exp::kShapeCount; ++i) {
+        qwada::models::qwen4exp::active_shape_index_ref() = i;
         fail += run_shape(iters);
     }
     std::printf("%s\n", fail ? "PLE WINDOW PARITY FAILED" : "PLE WINDOW PARITY OK (bitwise, and near the CPU reference)");

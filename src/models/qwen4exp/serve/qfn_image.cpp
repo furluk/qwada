@@ -1,8 +1,8 @@
 // src/models/qwen4exp/serve/qfn_image.cpp - a request's image positions and the quality gate's chunk.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 bool QfnRequest::parse_begin() { return !runtime_.mtp_on || runtime_.mtp.use_main(runtime_.err); }
 float QfnRequest::default_relax() const { return runtime_.o.relaxed_drafting; }
@@ -33,7 +33,7 @@ Flow QfnRequest::prepare_image() {
                 if (got == 0) break;
                 if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
                     (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) runtime_.g.n_embd) {
-                    ve = "bad embeddings file (expected basalt-vision records of width " +
+                    ve = "bad embeddings file (expected qwada-vision records of width " +
                          std::to_string((long long) runtime_.g.n_embd) + ")";
                     break;
                 }
@@ -81,7 +81,7 @@ Flow QfnRequest::prepare_image() {
             bool ok = cudaMemcpy(runtime_.d_mrope, runtime_.mrope_host.data(), runtime_.mrope_host.size() * sizeof(int32_t),
                                  cudaMemcpyHostToDevice) == cudaSuccess;
             for (auto& st : runtime_.stages) {
-                const basalt::core::OnDevice on(st->dev);
+                const qwada::core::OnDevice on(st->dev);
                 cudaDeviceSynchronize();
                 ok = ok && cudaMemcpy(st->mrope, runtime_.mrope_host.data(), runtime_.mrope_host.size() * sizeof(int32_t),
                                       cudaMemcpyHostToDevice) == cudaSuccess;
@@ -104,4 +104,4 @@ Flow QfnRequest::prepare_image() {
     return Flow::proceed;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

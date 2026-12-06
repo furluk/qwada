@@ -1,22 +1,22 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
-#include "basalt/log.hpp"
+#include "qwada/core/load_progress.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/core/diag.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/kernels/cpu/pool.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -24,13 +24,13 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 bool Verifier::dm_init(std::string& err) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const ModelGeometry& g = *g_;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     const char* why = nullptr;
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
@@ -41,9 +41,9 @@ bool Verifier::dm_init(std::string& err) {
         if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
-        basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
-        if (route_tail_skip_ > 0) basalt::log::info("basalt verify", "route-tail-skip is off: it needs the device-planned MoE tail");
-        if (route_prior_ > 0.0f) basalt::log::info("basalt verify", "route-prior is off: it needs the device-planned MoE tail");
+        qwada::log::warn("qwada verify", "the device-planned MoE tail is off: %s", why);
+        if (route_tail_skip_ > 0) qwada::log::info("qwada verify", "route-tail-skip is off: it needs the device-planned MoE tail");
+        if (route_prior_ > 0.0f) qwada::log::info("qwada verify", "route-prior is off: it needs the device-planned MoE tail");
         route_tail_skip_ = 0;
         route_prior_ = 0.0f;
         return true;
@@ -103,7 +103,7 @@ bool Verifier::dm_init(std::string& err) {
     // with the pool's L3 shares every cache reads the rows it computes, so any pack; else one blob size throughout
     const bool l3 = warm_pool_ != nullptr && warm_pool_->domains() > 1;
     const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 &&
-                          (l3 || std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
+                          (l3 || std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const qwada::kernels::cpu::NativeFmt& f) {
                                return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
                            }));
     std::vector<int8_t> rq_h;
@@ -126,7 +126,7 @@ bool Verifier::dm_init(std::string& err) {
         }
         d->pblocks = dec_moe_peer_blocks(d->pq2);
         ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
-             basalt::kernels::dec_moe_table_load(d->ps) &&
+             qwada::kernels::dec_moe_table_load(d->ps) &&
              cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
              cudaMemset(d->ptab, 0, (size_t) LE * 8) == cudaSuccess &&
              cudaMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
@@ -135,11 +135,11 @@ bool Verifier::dm_init(std::string& err) {
              cudaMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
              cudaMalloc((void**) &d->parr, 64) == cudaSuccess;
         d->tag = true;
-        for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
+        for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = qwada::kernels::dec_moe_tag_word();
         if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
         d->shadow1.assign((size_t) LE, INT32_MIN);
         if (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs))
-            basalt::log::warn("basalt verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
+            qwada::log::warn("qwada verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
         // further peers: a window, ring and doorbell each; cards that hold several peers split their blocks
         std::vector<int> devs = {d->pdev};
         for (PeerExperts* xpe : xpeers_)
@@ -149,7 +149,7 @@ bool Verifier::dm_init(std::string& err) {
         for (PeerExperts* xpe : xpeers_) {
             if (xpe == nullptr || !xpe->valid()) continue;
             if ((int) d->xp.size() == kDmMaxX) {
-                basalt::log::warn("basalt verify", "the device plan serves %d further peers; the others' experts run on the CPU",
+                qwada::log::warn("qwada verify", "the device plan serves %d further peers; the others' experts run on the CPU",
                                   kDmMaxX);
                 break;
             }
@@ -168,7 +168,7 @@ bool Verifier::dm_init(std::string& err) {
                 const OnDevice onx(x.dev);
                 x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
-                     basalt::kernels::dec_moe_table_load(x.ps) &&
+                     qwada::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
                      cudaMemset(x.ptab, 0, (size_t) LE * 8) == cudaSuccess &&
                      cudaMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
@@ -248,12 +248,12 @@ bool Verifier::dm_init(std::string& err) {
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
         served += ")";
     }
-    basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
+    qwada::log::info("qwada verify", "the MoE tail planned on the device%s", served.c_str());
     if (d->warm != nullptr && warm_pool_->domains() > 1)
-        basalt::log::info("basalt verify", "the CPU pool warms its %d likeliest next-layer experts between doorbells, "
+        qwada::log::info("qwada verify", "the CPU pool warms its %d likeliest next-layer experts between doorbells, "
                           "each L3 cache its own rows", d->warm->max_blobs);
     else if (d->warm != nullptr)
-        basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
+        qwada::log::info("qwada verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
     return true;
 }
 
@@ -325,4 +325,4 @@ std::vector<std::string> Verifier::route_report() const {
     return out;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

@@ -1,17 +1,17 @@
 // src/models/qwen4exp/kernels/ngram.cpp - the PLE n-gram hash and the IQ4_NL table read.
 //
-// See include/basalt/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/ram_load.hpp"
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/artifact/dequant.hpp"
-#include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/f16_bits.hpp"
-#include "basalt/ngram/ple_reader.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/mapped_file.hpp"
-#include "basalt/platform/memory.hpp"
+// See include/qwada/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
+#include "qwada/core/load_progress.hpp"
+#include "qwada/core/ram_load.hpp"
+#include "qwada/artifact/gguf_reader.hpp"
+#include "qwada/artifact/dequant.hpp"
+#include "qwada/kernels/bf16_bits.hpp"
+#include "qwada/kernels/f16_bits.hpp"
+#include "qwada/ngram/ple_reader.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/mapped_file.hpp"
+#include "qwada/platform/memory.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -23,10 +23,10 @@
 #include <thread>
 #include <vector>
 #include <stdexcept>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 
 PleConsts ple_artifact_consts() {
     // the GGUF metadata, verbatim.  Written once here rather than derived, because `head_offsets` is
@@ -144,12 +144,12 @@ struct PleTable::Impl {
     // Direct mode: the mapping above is released after the header parse and every row comes
     // from an SSD read into `raw` (see PleReader).
     PleIo mode = PleIo::Mmap;
-    basalt::ngram::PleReader reader;
+    qwada::ngram::PleReader reader;
     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
     // prefetch_tickets, prefetch_keys). It is held only to read or change those fields, never across a reader
     // wait or an SSD read. The ring and the slot belong to the decode path; the prompt path uses `gather_rows`.
     std::mutex ring_mu;
-    basalt::ngram::PleReader::Ticket ticket;
+    qwada::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
     // `--ple-io ram`: the table read into this block; `data` points into it.
@@ -159,7 +159,7 @@ struct PleTable::Impl {
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     static constexpr size_t kMaxPrefetch = 16;
     size_t n_prefetch = 0;
-    basalt::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
+    qwada::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
@@ -167,10 +167,10 @@ struct PleTable::Impl {
     void decode(const uint8_t* row, float* out160) const {
         switch (fmt) {
         case PleFormat::Q5_0:
-            for (int b = 0; b < hd / 32; ++b) basalt::dequantize_q5_0(row + (size_t) b * 22, out160 + b * 32);
+            for (int b = 0; b < hd / 32; ++b) qwada::dequantize_q5_0(row + (size_t) b * 22, out160 + b * 32);
             break;
         case PleFormat::Q8_0:
-            for (int b = 0; b < hd / 32; ++b) basalt::dequantize_q8_0(row + (size_t) b * 34, out160 + b * 32);
+            for (int b = 0; b < hd / 32; ++b) qwada::dequantize_q8_0(row + (size_t) b * 34, out160 + b * 32);
             break;
         case PleFormat::BF16: bf16_dequant_row(row, out160, hd); break;
         default: iq4nl_dequant_row(row, out160, hd); break;
@@ -188,25 +188,25 @@ bool read_table(const std::string& path, uint64_t pos, uint64_t need, uint8_t*& 
     constexpr uint64_t kRun = 256ull << 20;
     const uint64_t a0 = pos / kPage * kPage;
     const uint64_t span = pos + need - a0;
-    uint8_t* mem = basalt::core::alloc_ram(span);
+    uint8_t* mem = qwada::core::alloc_ram(span);
     if (mem == nullptr) {
         why = "no memory for the table";
         return false;
     }
-    const int fd = basalt::platform::open_fd_utf8(path);
+    const int fd = qwada::platform::open_fd_utf8(path);
     if (fd < 0) {
-        basalt::platform::free_aligned(mem);
+        qwada::platform::free_aligned(mem);
         why = "cannot open " + path;
         return false;
     }
-    basalt::core::LoadProgress prog("ngram", span);
-    basalt::core::RamLoad load;
+    qwada::core::LoadProgress prog("ngram", span);
+    qwada::core::RamLoad load;
     load.fd = fd;
     load.threads = 6;
     load.progress = &prog;
     // block-aligned runs straight into RAM; the table's last partial block goes through the staging
     const auto add_run = [&](uint64_t off, uint64_t bytes) {
-        basalt::core::RamRun r;
+        qwada::core::RamRun r;
         r.dst = mem + off;
         r.file_pos = a0 + off;
         r.bytes = bytes;
@@ -216,16 +216,16 @@ bool read_table(const std::string& path, uint64_t pos, uint64_t need, uint8_t*& 
     const uint64_t body = span / kPage * kPage;
     for (uint64_t off = 0; off < body; off += kRun) add_run(off, std::min(kRun, body - off));
     if (body < span) add_run(body, span - body);
-    basalt::core::RamLoadStats st;
-    const bool ok = basalt::core::read_ram_runs(load, st, why);
-    basalt::platform::close_fd(fd);
+    qwada::core::RamLoadStats st;
+    const bool ok = qwada::core::read_ram_runs(load, st, why);
+    qwada::platform::close_fd(fd);
     if (!ok) {
-        basalt::platform::free_aligned(mem);
+        qwada::platform::free_aligned(mem);
         return false;
     }
-    const basalt::platform::LockResult lr = basalt::platform::lock_resident(mem, span);
+    const qwada::platform::LockResult lr = qwada::platform::lock_resident(mem, span);
     locked = lr.ok && lr.locked_bytes >= span;
-    if (!locked) basalt::log::warn("basalt", "PLE table lock incomplete (%s): its pages stay pageable", lr.note.c_str());
+    if (!locked) qwada::log::warn("qwada", "PLE table lock incomplete (%s): its pages stay pageable", lr.note.c_str());
     prog.finish();
     ram = mem;
     ram_bytes = span;
@@ -331,7 +331,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             impl_->mode = io.mode;
             return true;
         }
-        basalt::log::warn("basalt", "PLE table read failed (%s): mapping and locking it instead", why.c_str());
+        qwada::log::warn("qwada", "PLE table read failed (%s): mapping and locking it instead", why.c_str());
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
         const uint64_t page = 4096;
@@ -340,13 +340,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         // The pages are asked for ahead and locked; where the OS refuses, touching them gets them resident, which is
         // what the decode path needs.
         // The bytes placed go out as the engine's load lines, under their own target (outside the model total).
-        basalt::core::LoadProgress prog("ngram", a1 - a0);
+        qwada::core::LoadProgress prog("ngram", a1 - a0);
         uint64_t reported = 0;
-        const basalt::platform::LockResult lr = basalt::platform::lock_view(
+        const qwada::platform::LockResult lr = qwada::platform::lock_view(
             (void*) a0, a1 - a0, [&](uint64_t done) { prog.add(done - reported); reported = done; });
         impl_->locked = lr.ok && lr.locked_bytes >= a1 - a0;
         if (!impl_->locked) {
-            basalt::log::warn("basalt", "PLE table lock incomplete (%s): touching its pages instead",
+            qwada::log::warn("qwada", "PLE table lock incomplete (%s): touching its pages instead",
                          lr.note.c_str());
             volatile uint8_t sink = 0;
             for (uintptr_t p = a0 + (uintptr_t) reported; p < a1; p += page) {
@@ -362,7 +362,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 }
 
 void PleTable::wait_prefetches() {
-    basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
+    qwada::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
     size_t n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
@@ -397,8 +397,8 @@ void PleTable::close() {
     impl_->reader.close();
     impl_->pending = false;
     if (impl_->ram != nullptr) {
-        if (impl_->locked) basalt::platform::unlock_resident(impl_->ram, impl_->ram_bytes);
-        basalt::platform::free_aligned(impl_->ram);
+        if (impl_->locked) qwada::platform::unlock_resident(impl_->ram, impl_->ram_bytes);
+        qwada::platform::free_aligned(impl_->ram);
         impl_->ram = nullptr;
         impl_->ram_bytes = 0;
     }
@@ -464,7 +464,7 @@ bool PleTable::issue(const uint32_t* rows16) {
 }
 
 bool PleTable::collect(float* out2560, std::string& err) {
-    basalt::ngram::PleReader::Ticket t;
+    qwada::ngram::PleReader::Ticket t;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
         if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
@@ -536,7 +536,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     }
     // Fast path: the requested tokens are exactly the in-flight prefetches, so collect those instead of issuing
     // a second request. The tickets are claimed under the lock and collected outside it.
-    basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
+    qwada::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
     size_t n_claimed = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
@@ -571,7 +571,7 @@ void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
 
 std::string PleTable::io_report() const {
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
-    const basalt::ngram::ReaderStats s = impl_->reader.snapshot();
+    const qwada::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];
     int n = std::snprintf(buf, sizeof buf,
                   "ple io: %llu rows, %.1f%% row-cache hits, %llu SSD reads (%.1f MB), read p50 %.0f us p99 %.0f us, "
@@ -592,7 +592,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         PleTable* self = const_cast<PleTable*>(this);
         std::string err;
         if (!self->issue(rows16) || !self->collect(out2560, err)) {
-            basalt::log::error("basalt", "PleTable::gather: %s", err.empty() ? "a token is already in flight" : err.c_str());
+            qwada::log::error("qwada", "PleTable::gather: %s", err.empty() ? "a token is already in flight" : err.c_str());
             std::memset(out2560, 0, (size_t) PLE_N_HEADS * impl_->hd * sizeof(float));
         }
         return;
@@ -613,4 +613,4 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->hd);
 }
 
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

@@ -1,27 +1,27 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
-#include "basalt/core/shipped_profiles.hpp"
-#include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/platform/file.hpp"
+#include "qwada/core/shipped_profiles.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/platform/file.hpp"
 #include "context.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/meta.hpp"
 
-namespace basalt::models::qwen4exp {
+namespace qwada::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
-    using namespace basalt::models::qwen4exp::generate;
+    using namespace qwada::models::qwen4exp::generate;
     Context context;
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;
-    basalt::core::ModelSources srcs;
-    basalt::core::ModelFile model_file;
+    qwada::core::ModelSources srcs;
+    qwada::core::ModelFile model_file;
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
             return fatal_start_error("--model: " + merr);
         }
-        basalt::core::model_sources(model_file, srcs);
+        qwada::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
         if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.experts.empty() || srcs.experts_layout.empty() ||
@@ -33,19 +33,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // A release keeps data/ beside bin/, a source build reads the tree it came from
         uint64_t prof_bytes = 0;
         if (!o.expert_profile.empty()) {
-            if (!basalt::platform::file_size(o.expert_profile, prof_bytes) || prof_bytes == 0) {
+            if (!qwada::platform::file_size(o.expert_profile, prof_bytes) || prof_bytes == 0) {
                 return fatal_start_error("--expert-profile " + o.expert_profile + ": no such file, or it is empty");
             }
         } else {
             const std::string key = cli::profile_key(model_file.meta());
-            const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", cli::shipped_profiles(key));
+            const std::string miss = qwada::core::missing_shipped_profile(qwada::platform::install_root() + "/data/profiles", cli::shipped_profiles(key));
             if (!miss.empty()) return fatal_start_error(miss);
-            const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
-            if (!key.empty() && basalt::platform::file_size(prof, prof_bytes) && prof_bytes > 0) o.expert_profile = prof;
+            const std::string prof = qwada::platform::install_root() + "/data/profiles/" + key + ".prof";
+            if (!key.empty() && qwada::platform::file_size(prof, prof_bytes) && prof_bytes > 0) o.expert_profile = prof;
             else {
-                basalt::log::info("basalt generate", "no expert profile for %s", key.empty() ? "this model" : key.c_str());
+                qwada::log::info("qwada generate", "no expert profile for %s", key.empty() ? "this model" : key.c_str());
                 if (o.resident_cpu_experts) {
-                    basalt::log::error("basalt generate", "expert profile not found: %s; ship data/profiles with the engine "
+                    qwada::log::error("qwada generate", "expert profile not found: %s; ship data/profiles with the engine "
                                        "(or pass --mmap-experts without --resident-experts)",
                                        key.empty() ? "the model names no architecture or layer and expert counts" : prof.c_str());
                     return 2;
@@ -53,18 +53,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
         }
         // the 8-bit hyper-connection copies
-        std::map<std::string, basalt::core::Hc8Copy> table;
-        if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
+        std::map<std::string, qwada::core::Hc8Copy> table;
+        if (!qwada::core::hc8_read(srcs.hc8, table, merr)) {
             return fatal_start_error(o.model + ": " + merr);
         }
-        basalt::core::hc8_set_table(std::move(table));
+        qwada::core::hc8_set_table(std::move(table));
     }
-    const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
-    const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
+    const qwada::core::PackFiles pack_files = qwada::core::PackFiles::from(srcs);
+    const qwada::core::ExpertFiles expert_files = qwada::core::ExpertFiles::from(srcs);
     // ---- two or more cards: what they do together is priced and the cheapest mechanism the engine has runs (one card:
     // nothing to choose, and no other card is touched)
     if (chosen_cards.size() >= 2) {
-        basalt::program::MgModel mm;
+        qwada::program::MgModel mm;
         mm.layers = 48;
         mm.blob_bytes = 2760000;
         mm.exchange_mib_per_token = 2560.0 * 4.0 / 10240.0;
@@ -72,9 +72,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         mm.blob_bytes = srcs.experts.bytes > 0 ? srcs.experts.bytes / (uint64_t) mm.pairs : mm.blob_bytes;
         mm.main_overhead = srcs.dense.bytes + (7ull << 29);
         mm.peer_overhead = 5ull << 28;
-        const basalt::program::MgPlan mp = basalt::program::plan_multi_gpu(chosen_cards, mm);
-        basalt::log::info("basalt", "%s", mp.line.c_str());
-        if (mp.pick == basalt::program::Mechanism::LayerSplit && o.peer_device >= 1) {
+        const qwada::program::MgPlan mp = qwada::program::plan_multi_gpu(chosen_cards, mm);
+        qwada::log::info("qwada", "%s", mp.line.c_str());
+        if (mp.pick == qwada::program::Mechanism::LayerSplit && o.peer_device >= 1) {
             o.layer_split = "auto";
             o.peer_devices.clear();
             o.peer_device = -1;
@@ -82,32 +82,32 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     // the peer card takes expert rows of a long prompt chunk only when it is as fast as the main one: a slower card costs the
     // chunk more than the experts it saves the main card's link, so it keeps to the short chunks it helps
-    const bool peer_streamed_share = chosen_cards.size() >= 2 && basalt::program::cards_alike(chosen_cards[0], chosen_cards[1]);
+    const bool peer_streamed_share = chosen_cards.size() >= 2 && qwada::program::cards_alike(chosen_cards[0], chosen_cards[1]);
     // the prompt-time layer split over the expert tier cards (PromptStage), and the most stages it may use, the main
     // card's included: every card on two cards or on three or more alike ones, none on three or more unlike cards
     // until measured on such a set.  With --batch a read splits only while no slot decodes.
     bool split_want = o.serve && o.peer_device >= 1;
     bool split_alike = true;
     for (size_t i = 1; i < chosen_cards.size(); ++i)
-        split_alike = split_alike && basalt::program::cards_alike(chosen_cards[0], chosen_cards[i]);
+        split_alike = split_alike && qwada::program::cards_alike(chosen_cards[0], chosen_cards[i]);
     const int split_cap = o.peer_devices.size() <= 1 ? 2 : split_alike ? (int) o.peer_devices.size() + 1 : 1;
-    basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
-    basalt::core::set_peer_portable(o.peer_device >= 1 || !o.layer_split.empty());   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    qwada::core::PeerExperts::set_min_scratch((size_t) qwada::kernels::moe_hit_grouped_scratch_bytes(qwada::kernels::cpu::MAXT * 10, qwada::kernels::cpu::H, qwada::kernels::cpu::FF));
+    qwada::core::set_peer_portable(o.peer_device >= 1 || !o.layer_split.empty());   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     // Chunks below this take the routed-only path with the peer card computing its experts' rows; from it on
     // every expert streams through the ring.  The routed-only path costs ~0.3 ms per token, streaming ~0.12 ms
     // plus the time to move the experts the primary lacks over its link; with --peer-exclusive that includes the
     // peer-only experts, staged through the host, so streaming loses until later.
     auto set_stream_all_min = [&]() {
         if (o.serve && o.peer_device >= 1 && !o.no_peer_prefill && peer_streamed_share)
-            basalt::prefill::Prefill::set_stream_all_min(o.peer_exclusive ? 4096 : 2560);
+            qwada::prefill::Prefill::set_stream_all_min(o.peer_exclusive ? 4096 : 2560);
     };
     set_stream_all_min();
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
-        basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
+        qwada::log::error("qwada", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
-        basalt::log::warn("basalt serve", "conversation caching is disabled by %s",
+        qwada::log::warn("qwada serve", "conversation caching is disabled by %s",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
@@ -143,12 +143,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (ok && !split_auto && split_devs.empty() && split_at.size() == 1) split_devs.push_back(0);   // one GPU
         split_same = ok && split_devs.size() == 1 && split_devs[0] == 0 && !split_auto;
         if (split_same && o.conversation_cache_mib > 0 && o.conversation_cache_slots > 0 && o.prompt_cache > 0) {
-            basalt::log::error("basalt serve", "conversation parking does not support a layer split on one GPU "
+            qwada::log::error("qwada serve", "conversation parking does not support a layer split on one GPU "
                                  "(--split-device 0); disable parking with --conversation-cache-mib 0");
             return 2;
         }
         if (ok && split_auto && split_devs.empty()) {
-            basalt::log::info("basalt generate", "--layer-split auto: one GPU visible, so no split");
+            qwada::log::info("qwada generate", "--layer-split auto: one GPU visible, so no split");
             o.layer_split.clear();
             split_auto = false;
         } else if (ok) {
@@ -160,7 +160,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
         }
         if (!ok) {
-            basalt::log::error("basalt generate", "--layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
+            qwada::log::error("qwada generate", "--layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
                                  "distinct GPU per K in --split-device (1..%d; or 0 with one K: the same GPU). K is the "
                                  "FIRST LAYER of each later GPU, not a count of layers per card: \"24,36,42\" for 4 "
                                  "GPUs, not \"24,12,6,6\" (got \"%s\")", n_dev - 1, o.layer_split.c_str());
@@ -174,10 +174,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
-    if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
+    if (o.serve) qwada::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
-            basalt::log::error("basalt generate", "a layer split across GPUs needs a model with an expert profile");
+            qwada::log::error("qwada generate", "a layer split across GPUs needs a model with an expert profile");
             return 2;
         }
         // A stage's prompt path borrows from that stage's own expert cache: the loan is the tail of the stage's own
@@ -185,32 +185,32 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // costs a stage nothing permanent.
         std::string devs;
         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
-        basalt::log::info("basalt generate", "layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)",
+        qwada::log::info("qwada generate", "layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
     if (const auto code = cli::prepare_input_options(o)) return *code;
-    basalt::core::qsa_set_kv_int8(o.kv == "int8");
-    basalt::core::qsa_set_kv_q4(o.kv == "q4_0");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    qwada::core::qsa_set_kv_int8(o.kv == "int8");
+    qwada::core::qsa_set_kv_q4(o.kv == "q4_0");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    qwada::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
-    basalt::core::qsa_set_kv_resident(o.kv_resident);
+    qwada::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);
-    basalt::core::layer_set_shared_early(true);
+    qwada::core::layer_set_shared_early(true);
     {
         // the source tensors hold the PLE table
         const std::string ple_src = o.ple_gguf.empty() ? o.model : o.ple_gguf;
         try {
-            const basalt::GgufModel model(o.ple_gguf.empty() ? o.native_shards : std::vector<std::string>{ple_src});
+            const qwada::GgufModel model(o.ple_gguf.empty() ? o.native_shards : std::vector<std::string>{ple_src});
             if (model.find("per_layer_token_embd.weight") == nullptr) {
-                basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", ple_src.c_str());
+                qwada::log::error("qwada generate", "%s has no per_layer_token_embd.weight", ple_src.c_str());
                 return 2;
             }
         } catch (const std::exception& e) {
-            basalt::log::error("basalt generate", "%s: %s", ple_src.c_str(), e.what());
+            qwada::log::error("qwada generate", "%s: %s", ple_src.c_str(), e.what());
             return 2;
         }
     }
-    basalt::kernels::RopeScaling rope_cfg;
+    qwada::kernels::RopeScaling rope_cfg;
     if (const auto code = cli::validate_generation_options(o, multi_gpu, vram_floor_mib(o.vram_reserve_mib), rope_cfg)) return *code;
 
     // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI), so on a CPU without those features it
@@ -218,10 +218,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // whole point of this check.
     // ... and nothing runs on a CPU without AVX2: every CPU expert kernel is AVX2 at least (the AVX-512 ones are
     // chosen above it), and so is ggml-cpu, which the native pack's layout load initializes next.  Refused here, by name, rather than an illegal instruction in the first expert.
-    if (!basalt::kernels::cpu::cpu_avx2_ok()) {
-        basalt::log::error("basalt generate", "this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
+    if (!qwada::kernels::cpu::cpu_avx2_ok()) {
+        qwada::log::error("qwada generate", "this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
                              "CPU expert kernels need",
-                     basalt::kernels::cpu::cpu_name().c_str());
+                     qwada::kernels::cpu::cpu_name().c_str());
         return 2;
     }
 
@@ -229,9 +229,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // Where the experts live.  The model keeps every quantized tensor in its GGUF form, so its experts run in verify
     // windows only (--spec) and its dense projections, head and embedding come from the source tensors.
     {
-        basalt::core::ModelGeometry g0;
+        qwada::core::ModelGeometry g0;
         try {
-            const basalt::GgufFile pack_meta(o.native_shards.front());
+            const qwada::GgufFile pack_meta(o.native_shards.front());
             const std::string refused = geometry_from_meta(pack_meta, g0);
             if (!refused.empty()) return fatal_start_error(o.model + ": " + refused);
         } catch (const std::exception& e) {
@@ -239,8 +239,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         select_shape(g0);
         std::vector<uint8_t> text;
-        bool layout_ok = basalt::core::read_range(srcs.experts_layout, text, err) &&
-                         basalt::kernels::cpu::expert_layout_load_text(std::string(text.begin(), text.end()), g0.n_layers,
+        bool layout_ok = qwada::core::read_range(srcs.experts_layout, text, err) &&
+                         qwada::kernels::cpu::expert_layout_load_text(std::string(text.begin(), text.end()), g0.n_layers,
                                                                        g0.n_expert, err, g0.n_embd, g0.n_ff);
         if (!layout_ok) {
             return fatal_start_error(err);
@@ -248,29 +248,29 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
-        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const auto& lay = qwada::kernels::cpu::expert_layout();
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            if (!basalt::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) {
+            if (!qwada::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) {
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s%s%s/%s (ggml types %d/%d/%d), which "
                                                "this engine has no GPU kernels for: format not supported for decode",
-                              (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
+                              (long long) l, qwada::ggml_type_name((uint32_t) f.gu_type),
                               f.up_type != f.gu_type ? "+" : "",
-                              f.up_type != f.gu_type ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
-                              basalt::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
+                              f.up_type != f.gu_type ? qwada::ggml_type_name((uint32_t) f.up_type) : "",
+                              qwada::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
                 return fatal_start_error(msg);
             }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
             // dot): a pair or shape outside them is refused rather than routed to a general path.
             if ((f.gu_type == 14 || f.d_type == 14) &&
-                (!basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) ||
-                 !basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) || !basalt::prefill::mmq::fits(f.d_type, f.n_embd))) {
+                (!qwada::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) ||
+                 !qwada::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) || !qwada::prefill::mmq::fits(f.d_type, f.n_embd))) {
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: Q6_K experts have fast kernels only "
                                                "for the covered pairs and shapes",
-                              (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
-                              basalt::ggml_type_name((uint32_t) f.d_type));
+                              (long long) l, qwada::ggml_type_name((uint32_t) f.gu_type),
+                              qwada::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
         }
@@ -283,14 +283,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 ++e;
             // a layer whose up rows have their own type shows both: gate+up/down
             const bool mixed = f.up_type != f.gu_type;
-            basalt::log::info("basalt generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
-                         basalt::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
-                         mixed ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
-                         basalt::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
-                         basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)
+            qwada::log::info("qwada generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
+                         qwada::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
+                         mixed ? qwada::ggml_type_name((uint32_t) f.up_type) : "",
+                         qwada::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
+                         qwada::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)
                              ? "device-planned tail + grouped kernels" : "grouped kernels",
-                         basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
-                                 basalt::prefill::mmq::fits(f.d_type, f.n_embd)
+                         qwada::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && qwada::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
+                                 qwada::prefill::mmq::fits(f.d_type, f.n_embd)
                              ? "MMQ" : "dequant GEMM");
             l = e + 1;
         }
@@ -307,17 +307,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.pcie_probe_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            basalt::log::info("basalt generate", "PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
+            qwada::log::info("qwada generate", "PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
                                  "(default %.2f)", bw, bursts.c_str(), o.pcie_frac, base);
         } else {
             o.pcie_frac = base;
-            basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
+            qwada::log::warn("qwada generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
     }
-    if (!basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
+    if (!qwada::kernels::cpu::cpu_avx512_ok())
+        qwada::log::warn("qwada generate", "this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+                     !qwada::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
 
     context.o = &o;
     context.ppl_base = &ppl_base;
@@ -342,7 +342,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.rope_cfg = &rope_cfg;
     context.err = &err;
     context.main_link_gbps = &main_link_gbps;
-    return basalt::models::qwen4exp::generate::model(context);
+    return qwada::models::qwen4exp::generate::model(context);
 }
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace qwada::models::qwen4exp

@@ -3,11 +3,11 @@
 // the work (the elastic KV): a fill from the file, its adoption, an expert that found a place meanwhile, the
 // refusals; with a pinned copy, filled homes are registered and the GPU reads them through their device alias.  A
 // synthetic expert file and a small GPU expert cache; needs a CUDA device (exits 77 without one).
-#include "basalt/core/expert_cache.hpp"
-#include "basalt/core/expert_source.hpp"
-#include "basalt/ggml/ggml.h"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
+#include "qwada/core/expert_cache.hpp"
+#include "qwada/core/expert_source.hpp"
+#include "qwada/ggml/ggml.h"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/kernels/cpu/native_expert.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +23,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace basalt::core;
+using namespace qwada::core;
 
 namespace {
 
@@ -35,7 +35,7 @@ struct TempDirectory {
     fs::path path;
     TempDirectory() {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = fs::temp_directory_path() / ("basalt-homes-test-" + std::to_string(stamp));
+        path = fs::temp_directory_path() / ("qwada-homes-test-" + std::to_string(stamp));
         fs::create_directories(path);
     }
     ~TempDirectory() {
@@ -47,9 +47,9 @@ struct TempDirectory {
 int run() {
     constexpr int64_t layers = 2, experts = 128, held = 50;   // the GPU cache holds experts [0, held) of each layer
     TempDirectory dir;
-    basalt::kernels::cpu::NativeFmt fmt;
+    qwada::kernels::cpu::NativeFmt fmt;
     std::string err;
-    require(basalt::kernels::cpu::native_fmt(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 2560, 640, fmt, err), err);
+    require(qwada::kernels::cpu::native_fmt(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 2560, 640, fmt, err), err);
     const uint64_t blob = (uint64_t) fmt.bytes, layer_bytes = blob * experts;
     std::ostringstream text;
     for (int64_t l = 0; l < layers; ++l)
@@ -64,7 +64,7 @@ int run() {
         }
         require((bool) out, "could not write the synthetic experts");
     }
-    require(basalt::kernels::cpu::expert_layout_load_text(text.str(), layers, experts, err, 2560, 640), err);
+    require(qwada::kernels::cpu::expert_layout_load_text(text.str(), layers, experts, err, 2560, 640), err);
 
     FileExpertSource src;
     require(src.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err), err);

@@ -2,7 +2,7 @@
 
 [简体中文](../zh/models/qwen4-35b-a3b.md)
 
-Runs with the same command as any model: `basalt serve PACK`. What it supports: [models](index.md). Rounding:
+Runs with the same command as any model: `qwada serve PACK`. What it supports: [models](index.md). Rounding:
 [precision](../precision/qwen4-35b-a3b.md).
 
 The architecture is Flash-Next's (`qwen4exp`) at 2048 wide, with 40 layers and 256 experts per layer, top-8. The

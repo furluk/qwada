@@ -1,4 +1,4 @@
-// src/models/qwen4exp/prefill/moe_fused_iq.cu - see include/basalt/models/qwen4exp/prefill/moe_fused_iq.hpp (the native prompt experts on
+// src/models/qwen4exp/prefill/moe_fused_iq.cu - see include/qwada/models/qwen4exp/prefill/moe_fused_iq.hpp (the native prompt experts on
 // the fused int8 kernels of moe_fused.cu).
 //
 // The arithmetic.  An activation block of 32 values is x = d_x * a, a = round(x / d_x) in -127..127, stored in natural
@@ -41,31 +41,31 @@
 //   - hands out items through an atomic counter (items differ in size: their routed rows), and prefetches the next
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
-#include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "basalt/ggml/ggml.h"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/ggml/ggml.h"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "basalt/ggml/ggml_common.h"
+#include "qwada/ggml/ggml_common.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-namespace basalt::prefill::fused {
+namespace qwada::prefill::fused {
 namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill fused experts (native): %s: %s", what, cudaGetErrorString(e));
+        qwada::log::error("qwada", "prefill fused experts (native): %s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -1048,7 +1048,7 @@ template <bool GU, int WT, int SH = kFlashShape, bool SUMS = false> bool setup_v
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, kernel, V2_THREADS, C::SMEM) != cudaSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
-    basalt::log::info("basalt", "prompt experts, v2 %s kernel: %d registers, %zu bytes local, %d bytes shared",
+    qwada::log::info("qwada", "prompt experts, v2 %s kernel: %d registers, %zu bytes local, %d bytes shared",
                       GU ? (WT == T_IQ4_XS ? "IQ4_XS gate/up" : "gate/up")
                          : WT == T_Q5_0 ? "Q5_0 down" : WT == T_Q4_K ? "Q4_K down" : "down",
                       fa.numRegs, (size_t) fa.localSizeBytes, C::SMEM);
@@ -1101,7 +1101,7 @@ int v2_occ() {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
-            basalt::log::warn("basalt", "the v2 fused prompt kernels do not run on this device; the native kernels stay");
+            qwada::log::warn("qwada", "the v2 fused prompt kernels do not run on this device; the native kernels stay");
         }
         cudaGetLastError();
     }
@@ -1121,7 +1121,7 @@ int a3b_occ() {
             d.a3b = 1;
             d.a3b_occ = occ;
         } else {
-            basalt::log::warn("basalt", "the fused prompt kernels for this shape do not run on this device; MMQ stays");
+            qwada::log::warn("qwada", "the fused prompt kernels for this shape do not run on this device; MMQ stays");
         }
         cudaGetLastError();
     }
@@ -1212,7 +1212,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         bool aligned = ((g.gu_row | g.d_row | g.up_off | g.down_off) & 15) == 0;
         for (int e = b.e0; e < b.e1; ++e) aligned = aligned && ((uintptr_t) b.blob[e - b.e0] & 15) == 0;
         if (occ < 1 || mix || g.gu_type != T_IQ4_XS || g.d_type != T_Q4_K || !aligned) {
-            basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d%s are not covered at this "
+            qwada::log::error("qwada", "prefill fused experts (native): types %d / %d / %d%s are not covered at this "
                                "shape", g.gu_type, g.up_type, g.d_type, aligned ? "" : " (rows not 16-byte aligned)");
             std::exit(1);
         }
@@ -1229,7 +1229,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         return;
     }
     if (!d.ok || !(mix ? d.mix_ok && mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) || !d_covered(g.d_type)) {
-        basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d are not covered here", g.gu_type,
+        qwada::log::error("qwada", "prefill fused experts (native): types %d / %d / %d are not covered here", g.gu_type,
                            g.up_type, g.d_type);
         std::exit(1);
     }
@@ -1246,7 +1246,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         ck(cudaMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
-            basalt::log::info("basalt", "prompt experts on the v2 native kernels");
+            qwada::log::info("qwada", "prompt experts on the v2 native kernels");
     }
     if (v2_gu) {
         const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<true, T_IQ3_XXS, kFlashShape>::NFB, (int64_t) d.sms * occ2);
@@ -1276,4 +1276,4 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     ck(cudaGetLastError(), "experts_native");
 }
 
-}  // namespace basalt::prefill::fused
+}  // namespace qwada::prefill::fused

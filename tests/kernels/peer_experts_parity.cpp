@@ -3,10 +3,10 @@
 //
 //     build/peer_experts_parity            the checks (passes with a note on one card)
 //     build/peer_experts_parity --bench    the checks, then a microbench line per format and share size
-#include "basalt/ggml/ggml.h"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/core/peer_experts.hpp"
+#include "qwada/ggml/ggml.h"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/core/peer_experts.hpp"
 
 #include <cuda_runtime.h>
 
@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace kg = basalt::kernels;
+namespace kg = qwada::kernels;
 
 namespace {
 
@@ -126,7 +126,7 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
     ck(cudaMemcpy(main_rows.data(), dout, main_rows.size() * sizeof(float), cudaMemcpyDeviceToHost), "rows");
 
     // the second card: shares of every size, landing in rows other than their order
-    basalt::core::PeerExperts peer;
+    qwada::core::PeerExperts peer;
     std::string err;
     if (!peer.open_plain(1, 1, NB, H, FF, h_rows, err)) {
         std::printf("FAIL: open: %s\n", err.c_str());

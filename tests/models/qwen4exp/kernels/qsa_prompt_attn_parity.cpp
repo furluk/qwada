@@ -14,12 +14,12 @@
 // with a hash of each output (to compare the kernel's bits across builds);
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q4.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -32,7 +32,7 @@
 #include <random>
 #include <vector>
 
-namespace k = basalt::kernels;
+namespace k = qwada::kernels;
 
 namespace {
 void ck(cudaError_t e, const char* w) {
@@ -65,7 +65,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         }
     }
     k::QsaShapes s = k::qsa_real_shapes();
-    s.n_head = basalt::models::qwen4exp::active_shape().heads;
+    s.n_head = qwada::models::qwen4exp::active_shape().heads;
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);
@@ -276,7 +276,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         };
         auto separate_run = [&]() {
             new_run();
-            basalt::prefill::gate_attn(d_new, d_qfull, d_ref, nq, nullptr);
+            qwada::prefill::gate_attn(d_new, d_qfull, d_ref, nq, nullptr);
         };
         ck(cudaMemset(d_g, 0xff, nq * NH * HD * 2), "memset");
         gated_run();
@@ -336,9 +336,9 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
-    for (int i = 0; i < basalt::models::qwen4exp::kShapeCount; ++i) {
-        basalt::models::qwen4exp::active_shape_index_ref() = i;
-        std::printf("-- %d query heads\n", basalt::models::qwen4exp::active_shape().heads);
+    for (int i = 0; i < qwada::models::qwen4exp::kShapeCount; ++i) {
+        qwada::models::qwen4exp::active_shape_index_ref() = i;
+        std::printf("-- %d query heads\n", qwada::models::qwen4exp::active_shape().heads);
         fails += run(1, ctx, nq, reps);
         fails += run(0, ctx, nq, reps);   // FP16 KV
         fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)

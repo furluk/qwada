@@ -4,8 +4,8 @@
 
 一个模型就是一个文件。它装着引擎、服务器与 vision sidecar 要加载的一切：权重、tokenizer 与聊天模板、MTP drafter、8-bit 超连接副本、vision projector，以及带默认采样设置的 GGUF 元数据。它不带任何属于引擎策略的东西：没有 flag（那些来自 `--config` 或命令行），也没有专家 profile（那是引擎自己的）。
 
-- **布局：** 一个 64 KiB 的头部（magic `BASALTMF`、版本 2、至多 511 个带偏移、大小与 SHA-256 的命名 section），其后是按 2 MiB 对齐的各 section。权威描述：[model_format.hpp](../../include/basalt/core/model_format.hpp)。
-- **版本：** 引擎只读版本 2。版本 1 的文件可用 [tools/migrations/basalt_v1_to_v2.py](../../tools/migrations/README.md) 转换，无需重新下载。改了什么：[文件格式变更日志](basalt-file-changelog.md)。
+- **布局：** 一个 64 KiB 的头部（magic `BASALTMF`、版本 2、至多 511 个带偏移、大小与 SHA-256 的命名 section），其后是按 2 MiB 对齐的各 section。权威描述：[model_format.hpp](../../include/qwada/core/model_format.hpp)。
+- **版本：** 引擎只读版本 2。版本 1 的文件可用 [tools/migrations/qwada_v1_to_v2.py](../../tools/migrations/README.md) 转换，无需重新下载。改了什么：[文件格式变更日志](basalt-file-changelog.md)。
 
 ## 从 GGUF 构建 pack
 
@@ -24,7 +24,7 @@ llama.cpp 转换器生成的 GGUF 可能含有合并的权重（`attn_qkv_gate`�
 
 - `dense`：F32 与 BF16 tensor。`gguf`：量化的非专家 tensor。`experts`：每层的路由专家。
 - `engram`：仅 Engram 表（144 字节的 IQ4_NL 行），按 2 MiB 对齐。
-- `vision/mmproj`：只在用 `--mmproj` 构建时才有；引擎与 `basalt-vision --model FILE.basalt` 都就地读取它。
+- `vision/mmproj`：只在用 `--mmproj` 构建时才有；引擎与 `qwada-vision --model FILE.basalt` 都就地读取它。
 
 ## Qwen4-35B-A3B pack
 

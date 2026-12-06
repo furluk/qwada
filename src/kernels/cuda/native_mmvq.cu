@@ -23,13 +23,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/kernels/bf16_bits.hpp"
+#include "qwada/kernels/dp4a.hpp"
+#include "qwada/kernels/packed_byte.hpp"
+#include "qwada/kernels/q8_1_finite.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -42,7 +42,7 @@
 #include <type_traits>
 #include <string>
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 namespace {
 
 constexpr int QK = 256;
@@ -2092,4 +2092,4 @@ bool native_mmvq_pair(int ggml_type, const void* weights_a, const void* weights_
 }
 
 
-} // namespace basalt::kernels
+} // namespace qwada::kernels

@@ -1,7 +1,7 @@
-// src/platform/process.cpp - see include/basalt/platform/process.hpp.
-#include "basalt/platform/process.hpp"
+// src/platform/process.cpp - see include/qwada/platform/process.hpp.
+#include "qwada/platform/process.hpp"
 
-#include "basalt/platform/file.hpp"
+#include "qwada/platform/file.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -11,7 +11,7 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "qwada/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY, _O_WRONLY, _O_RDONLY
 #include <io.h>      // _open_osfhandle, _read, _write, _close
 #else
@@ -23,7 +23,7 @@
 #include <unistd.h>
 #endif
 
-namespace basalt::platform {
+namespace qwada::platform {
 
 std::string quote_arg(const std::string& s) {
     // An argument list is one string here, so an argument that holds a space or a quote has to be quoted and its
@@ -336,4 +336,4 @@ int exec_replacing(const std::vector<std::string>& argv) {
 #endif
 }
 
-}  // namespace basalt::platform
+}  // namespace qwada::platform

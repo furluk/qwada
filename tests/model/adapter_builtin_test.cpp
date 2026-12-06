@@ -1,13 +1,13 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: the real adapter, once, and its load contract.
 // Linking the models needs the CUDA runtime, so this runs where that is installed; no GPU work.
-#include "basalt/model/adapter.hpp"
-#include "basalt/models/builtin.hpp"
+#include "qwada/model/adapter.hpp"
+#include "qwada/models/builtin.hpp"
 
 #include <cstdio>
 #include <memory>
 
 int main() {
-    using namespace basalt;
+    using namespace qwada;
     int failures = 0;
     const auto check = [&](bool ok, const char* what) {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);

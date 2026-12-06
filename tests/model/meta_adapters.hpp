@@ -2,13 +2,13 @@
 // else, so a CPU test links no model and no runtime.
 #pragma once
 
-#include "basalt/model/adapter.hpp"
+#include "qwada/model/adapter.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 #include <memory>
 #include <string>
 
-namespace basalt::test {
+namespace qwada::test {
 
 class MetaAdapter final : public model::ModelAdapter {
 public:
@@ -43,4 +43,4 @@ inline void register_meta_adapters() {
                                                               models::qwen4exp::describe_meta, models::qwen4exp::model_name_meta));
 }
 
-}  // namespace basalt::test
+}  // namespace qwada::test

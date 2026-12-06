@@ -2,10 +2,10 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/model/flags.hpp"
-#include "basalt/program/options.hpp"
+#include "qwada/log.hpp"
+#include "qwada/model/adapter.hpp"
+#include "qwada/model/flags.hpp"
+#include "qwada/program/options.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -13,26 +13,26 @@
 #include <limits>
 #include <sstream>
 
-namespace basalt::program::cli {
+namespace qwada::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
-            if (i + 1 >= argc) { basalt::log::error("basalt", "%s needs a value", what); std::exit(2); }
+            if (i + 1 >= argc) { qwada::log::error("qwada", "%s needs a value", what); std::exit(2); }
             return argv[++i];
         };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--model") o.model = next("--model");
         else if (a == "--tokens") {
-            if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
+            if (have_tokens) { qwada::log::error("qwada", "supply one token input only"); return 2; }
             std::string e;
-            if (!parse_i64_list(next("--tokens"), o.tokens, e)) { basalt::log::error("basalt", "%s", e.c_str()); return 2; }
+            if (!parse_i64_list(next("--tokens"), o.tokens, e)) { qwada::log::error("qwada", "%s", e.c_str()); return 2; }
             have_tokens = true;
         }
         else if (a == "--tokens-file") {
-            if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
+            if (have_tokens) { qwada::log::error("qwada", "supply one token input only"); return 2; }
             if (const auto code = load_tokens_file(next("--tokens-file"), o.tokens)) return *code;
             have_tokens = true;
         }
@@ -55,11 +55,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--pool-affinity") {
             const std::string v = next("--pool-affinity");
             o.pool_affinity_given = true;
-            if (v == "auto") o.pool_affinity = basalt::kernels::cpu::PoolAffinity::Auto;
-            else if (v == "p-cores" || v == "pcores") o.pool_affinity = basalt::kernels::cpu::PoolAffinity::PCores;
-            else if (v == "all") o.pool_affinity = basalt::kernels::cpu::PoolAffinity::All;
+            if (v == "auto") o.pool_affinity = qwada::kernels::cpu::PoolAffinity::Auto;
+            else if (v == "p-cores" || v == "pcores") o.pool_affinity = qwada::kernels::cpu::PoolAffinity::PCores;
+            else if (v == "all") o.pool_affinity = qwada::kernels::cpu::PoolAffinity::All;
             else {
-                basalt::log::error("basalt generate", "unknown --pool-affinity value '%s' (expected auto, p-cores, or all)", v.c_str());
+                qwada::log::error("qwada generate", "unknown --pool-affinity value '%s' (expected auto, p-cores, or all)", v.c_str());
                 return 2;
             }
         }
@@ -79,7 +79,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             const std::string v = next("--vram-reserve-mib");
             const auto result = std::from_chars(v.data(), v.data() + v.size(), o.vram_reserve_mib);
             if (result.ec != std::errc{} || result.ptr != v.data() + v.size()) {
-                basalt::log::error("basalt", "--vram-reserve-mib needs an integer");
+                qwada::log::error("qwada", "--vram-reserve-mib needs an integer");
                 return 2;
             }
             o.vram_reserve_given = true;
@@ -88,7 +88,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--grammar") {
             const std::string v = next("--grammar");
-            if (v != "on" && v != "off") { basalt::log::error("basalt", "--grammar: on or off"); return 2; }
+            if (v != "on" && v != "off") { qwada::log::error("qwada", "--grammar: on or off"); return 2; }
             o.grammar = v == "on";
         }
         else if (a == "--stop-eos") o.stop_eos = true;
@@ -101,7 +101,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             const auto result = std::from_chars(v.data(), v.data() + v.size(), n);
             if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || n < 8 ||
                 n > std::numeric_limits<int>::max() / 4) {
-                basalt::log::error("basalt", "--vision-max-tokens needs an integer from 8 to %d",
+                qwada::log::error("qwada", "--vision-max-tokens needs an integer from 8 to %d",
                                    std::numeric_limits<int>::max() / 4);
                 return 2;
             }
@@ -118,7 +118,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens"
                                   ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
-                basalt::log::error("basalt", "%s needs a nonnegative integer within range", a.c_str());
+                qwada::log::error("qwada", "%s needs a nonnegative integer within range", a.c_str());
                 return 2;
             }
             if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
@@ -133,14 +133,14 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--eos-ids") {
             std::string e;
-            if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { basalt::log::error("basalt", "--eos-ids: %s", e.c_str()); return 2; }
+            if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { qwada::log::error("qwada", "--eos-ids: %s", e.c_str()); return 2; }
             o.stop_eos = true;
         }
         else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--resident-budget-gib") {
             const double gib = std::atof(next("--resident-budget-gib"));
-            if (!(gib > 0.0)) { basalt::log::error("basalt generate", "--resident-budget-gib needs N > 0"); return 2; }
+            if (!(gib > 0.0)) { qwada::log::error("qwada generate", "--resident-budget-gib needs N > 0"); return 2; }
             o.resident_budget = (uint64_t) (gib * 1073741824.0);
             o.resident_budget_given = true;
         }
@@ -150,7 +150,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             int code = 0;
             model::FlagArgs args(argc, argv, i);
             if (adapter == nullptr || !adapter->parse_flag(a, args, o, code)) {
-                basalt::log::error("basalt", "unknown argument: %s", a.c_str());
+                qwada::log::error("qwada", "unknown argument: %s", a.c_str());
                 usage();
                 return 2;
             }
@@ -159,14 +159,14 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
     }
     if (o.vision_max_tokens != 0 && !o.vision_in_engine) {
-        basalt::log::error("basalt", "--vision-max-tokens needs --vision");
+        qwada::log::error("qwada", "--vision-max-tokens needs --vision");
         return 2;
     }
-    basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
+    qwada::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
-        basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
+        qwada::log::warn("qwada", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     if (adapter != nullptr) return adapter->finish_flags(o);
     return std::nullopt;
 }
 
-}  // namespace basalt::program::cli
+}  // namespace qwada::program::cli

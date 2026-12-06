@@ -1,8 +1,8 @@
 // Real-artifact BF16 PLE rows: the table's row decode against an independent widening, and the reader's own
 // per-row and 16-row paths against the same oracle.  bf16 is the top half of an f32, so this is exact: the
 // expected maximum error is zero, not a tolerance.
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "qwada/artifact/gguf_reader.hpp"
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,8 +15,8 @@
 
 namespace {
 
-using basalt::kernels::PLE_HEAD_DIM;
-using basalt::kernels::PLE_N_HEADS;
+using qwada::kernels::PLE_HEAD_DIM;
+using qwada::kernels::PLE_N_HEADS;
 
 // The oracle, written out here rather than borrowed from the engine: assemble the two bytes little-endian, put
 // them in the top half of a float, and read it back.  Nothing about the table is assumed.
@@ -41,17 +41,17 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: ple_bf16_parity <gguf-containing-ple>\n");
         return 2;
     }
-    basalt::GgufFile gguf(argv[1]);
+    qwada::GgufFile gguf(argv[1]);
     const auto* tensor = gguf.find("per_layer_token_embd.weight");
     if (!tensor || std::strcmp(tensor->type_name(), "BF16") != 0 || tensor->shape.size() != 2 ||
         tensor->shape[0] != (uint64_t) PLE_HEAD_DIM) {
         std::fprintf(stderr, "expected a BF16 PLE [%d, N]\n", PLE_HEAD_DIM);
         return 2;
     }
-    const size_t row_bytes = basalt::kernels::PLE_ROW_BYTES_BF16;
-    basalt::kernels::PleIoOptions options;
-    options.mode = basalt::kernels::PleIo::Mmap;
-    basalt::kernels::PleTable table;
+    const size_t row_bytes = qwada::kernels::PLE_ROW_BYTES_BF16;
+    qwada::kernels::PleIoOptions options;
+    options.mode = qwada::kernels::PleIo::Mmap;
+    qwada::kernels::PleTable table;
     std::string err;
     if (!table.open(argv[1], err, options)) {
         std::fprintf(stderr, "%s\n", err.c_str());

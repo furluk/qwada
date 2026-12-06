@@ -1,6 +1,6 @@
 #include "common.hpp"
 
-namespace basalt::core {
+namespace qwada::core {
 
 using namespace mtp_detail;
 

@@ -1,18 +1,18 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 int64_t QfnRuntime::part_slots(const PfPart& p, int64_t c) {
-    return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
+    return serve_loans::cache_slots_for(*p.cache, qwada::prefill::Prefill::bytes_needed(g, *p.ses, c));
 }
 
 uint64_t QfnRuntime::part_bytes(const PfPart& p, int32_t first) {
-    basalt::core::ExpertCache& xc = *p.cache;
+    qwada::core::ExpertCache& xc = *p.cache;
     return xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
                              : (uint64_t) (xc.slots() - first) *
-                                   (uint64_t) basalt::kernels::cpu::expert_layout().max_blob;
+                                   (uint64_t) qwada::kernels::cpu::expert_layout().max_blob;
 }
 
 // A layer split's prompt paths, one per stage, each handing its chunk's rows to the next.  A stage's cache is sized
@@ -22,7 +22,7 @@ int QfnRuntime::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fai
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
-        const basalt::core::OnDevice on(st.dev);
+        const qwada::core::OnDevice on(st.dev);
         void* sb = nullptr;              // this stage's own loan, out of its own cache
         uint64_t sbb = 0;
         // `first < 0`: no loan was taken (nothing was lendable), so this stage allocates its own buffers
@@ -47,13 +47,13 @@ int QfnRuntime::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fai
 // weights, the session (for the whole context here; for its prompt's cells and layers at each read), then the
 // prompt buffers.  The layout is made over live slots and writes nothing until a read lends them.
 bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
-    const basalt::core::ExpertCache& pc = st.tier->cache();
+    const qwada::core::ExpertCache& pc = st.tier->cache();
     uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
     auto down = [](uint8_t* p) { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
     w_at = down(base + pc.bytes() - st.image_bytes);
-    s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1));
-    basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
-    b_at = down(s_at - basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk));
+    s_at = down(w_at - qwada::core::prompt_session_bytes(g, cells, l0, l1));
+    qwada::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
+    b_at = down(s_at - qwada::prefill::Prefill::bytes_needed(g, st.ss, chunk));
     // the loan leaves the tier a tenth of its slots, as the main card's
     return b_at >= base + pc.bytes() / 10;
 }
@@ -66,10 +66,10 @@ bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
-    const basalt::core::OnDevice on(p.dev);
+    const qwada::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = runtime_.srcp->blob(i / runtime_.g.n_expert, i % runtime_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
+        const int64_t nb = (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
         if (assign) runtime_.host_res[(size_t) i] = slot;
@@ -78,7 +78,7 @@ bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
 }
 
 bool QfnRequest::refill_wait(PfPart& p, std::string& e) {
-    const basalt::core::OnDevice on(p.dev);
+    const qwada::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
     p.lent.clear();
     p.lent_chunk = 0;
@@ -170,7 +170,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         return false;
     }
     bool any = false;
-    const int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
+    const int ring_now = (int) qwada::prefill::Prefill::ring_slots_for(want);
     for (PfPart& p : runtime_.pf_parts) {
         if (p.first < 0) continue;
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - runtime_.part_slots(p, want)));
@@ -193,7 +193,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // resident again would hand the next window a prompt buffer in place of an expert
             if (!refill_one(p, e)) return false;
         }
-        const basalt::core::OnDevice on(p.dev);
+        const qwada::core::OnDevice on(p.dev);
         if (beside && &p == &runtime_.pf_parts[0] && p.lent.empty()) {
             if (runtime_.ba_job) { runtime_.ba_thr.join(); runtime_.ba_job = false; }   // no adaptive copy lands in a slot it moves
             if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
@@ -209,7 +209,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 const size_t i = (size_t) (l * runtime_.g.n_expert + ex);
                 if (runtime_.host_res[i] >= first) {
                     p.lent.emplace_back((int32_t) i, runtime_.host_res[i]);
-                    runtime_.host_res[i] = basalt::core::kNotResident;
+                    runtime_.host_res[i] = qwada::core::kNotResident;
                     any = true;
                 }
             }
@@ -243,7 +243,7 @@ bool QfnRequest::park_read(int64_t q, int ys, std::string& ye, int64_t chunk) {
         return false;
     }
     if (in_slot) {   // the read ran in this slot's own state: its PLE token window goes with it
-        basalt::core::SessionState& t = *runtime_.bslot_ss[0][(size_t) ys];
+        qwada::core::SessionState& t = *runtime_.bslot_ss[0][(size_t) ys];
         t.ple_prev[0] = (*rview).ple_prev[0];
         t.ple_prev[1] = (*rview).ple_prev[1];
         t.ple_token = (*rview).ple_token;
@@ -258,7 +258,7 @@ bool QfnRequest::park_read(int64_t q, int ys, std::string& ye, int64_t chunk) {
     sl.cvec = runtime_.cvec_cached;
     for (const ConvCheckpoint& c : runtime_.checks)   // the root / periodic checkpoints of this read
         if ((int64_t) c.ids.size() <= q &&
-            basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), ids32.data()))
+            qwada::core::conversation_ids_equal(c.ids.data(), c.ids.size(), ids32.data()))
             sl.checks.push_back(c);
     yielded_at = q;
     yielded_slot = ys;
@@ -268,7 +268,7 @@ bool QfnRequest::park_read(int64_t q, int ys, std::string& ye, int64_t chunk) {
 int QfnRuntime::init_prompt() {
     if ((!no_spec && (o.spec < 2 || o.mtp.empty())) || o.prefill_chunk <= 0 ||
         (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
-        basalt::log::error("basalt serve", "needs --spec T (0 for none; T >= 2 also needs the model's draft layer) "
+        qwada::log::error("qwada serve", "needs --spec T (0 for none; T >= 2 also needs the model's draft layer) "
                              "and --prefill CHUNK (and a fillable "
                              "--expert-cache; the graphed hit path additionally needs an expert profile)");
         return 2;
@@ -327,7 +327,7 @@ int QfnRuntime::init_prompt() {
                 }
                 const std::string pct =
                     o.prefill_auto ? ", and lend at most " + std::to_string(auto_lend_pct) + "%" : "";
-                basalt::log::warn("basalt serve", "prompt chunk %lld tokens, not %lld: CUDA%d (%s) "
+                qwada::log::warn("qwada serve", "prompt chunk %lld tokens, not %lld: CUDA%d (%s) "
                                      "has %lld expert-cache slots, and a %lld-token chunk borrows %lld of them "
                                      "(it must keep 128%s) - prompts read slower than on CUDA0 alone",
                              (long long) chunk, (long long) alone, dev, prop.name,
@@ -339,11 +339,11 @@ int QfnRuntime::init_prompt() {
             if (o.prefill_auto)
                 // the resolved ring: a chunk under stream_all_min() gets the staging slots and those for copies
                 // ahead of its routing.  This is what `init` lays out, and what the INFO line reports to the Monitor tab.
-                basalt::log::info("basalt serve", "prompt chunk auto: %lld tokens, a %lld-slot ring",
+                qwada::log::info("qwada serve", "prompt chunk auto: %lld tokens, a %lld-slot ring",
                              (long long) chunk,
-                             (long long) basalt::prefill::Prefill::ring_slots_for(chunk));
+                             (long long) qwada::prefill::Prefill::ring_slots_for(chunk));
             else if (chunk != o.prefill_chunk)
-                basalt::log::info("basalt serve", "prompt chunk %lld -> %lld tokens so its buffers fit in "
+                qwada::log::info("qwada serve", "prompt chunk %lld -> %lld tokens so its buffers fit in "
                                      "every expert cache", (long long) o.prefill_chunk, (long long) chunk);
             o.prefill_chunk = chunk;
             for (PfPart& p : pf_parts) {
@@ -357,12 +357,12 @@ int QfnRuntime::init_prompt() {
             // splits only - one GPU keeps its loan.
             if (pf_parts.size() > 1) {
                 for (PfPart& p : pf_parts) {
-                    const basalt::core::OnDevice on(p.dev);
+                    const qwada::core::OnDevice on(p.dev);
                     size_t fb = 0, tb = 0;
                     if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-                    const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
+                    const uint64_t need = qwada::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
                     if ((uint64_t) fb >= need + (3ull << 29)) {
-                        basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
+                        qwada::log::info("qwada serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                              "%.2f GiB free): no loan", p.dev < 0 ? 0 : p.dev,
                                      (double) need / 1073741824.0, (double) fb / 1073741824.0);
                         p.first = -1;
@@ -380,10 +380,10 @@ int QfnRuntime::init_prompt() {
             // here and so do we, rather than refusing to start - but say what every stage has, because a split
             // stage that has to allocate these on top of a cache that already filled its VRAM will not fit,
             // and `init` would otherwise report only that the buffers do not fit.
-            basalt::log::info("basalt serve", "no stage can lend the prompt path its %lld-token buffers, so "
+            qwada::log::info("qwada serve", "no stage can lend the prompt path its %lld-token buffers, so "
                                  "each stage allocates its own:", (long long) o.prefill_chunk);
             for (const PfPart& p : pf_parts)
-                basalt::log::info("basalt serve", "  CUDA%d has %lld slots, and a %lld-token chunk needs "
+                qwada::log::info("qwada serve", "  CUDA%d has %lld slots, and a %lld-token chunk needs "
                                      "the last %lld of them", p.dev < 0 ? 0 : p.dev,
                              (long long) p.cache->slots(), (long long) o.prefill_chunk,
                              (long long) part_slots(p, o.prefill_chunk));
@@ -395,15 +395,15 @@ int QfnRuntime::init_prompt() {
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
     if (any_loan) {
         if (borrow != nullptr)
-            basalt::log::info("basalt serve", "the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)",
+            qwada::log::info("qwada serve", "the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)",
                          (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
         for (size_t i = 1; i < pf_parts.size(); ++i)   // one loan per stage, from that stage's own cache
-            if (pf_parts[i].first >= 0) basalt::log::info("basalt serve", "  CUDA%d prompt path borrows %lld of its %lld slots (%.2f GiB)",
+            if (pf_parts[i].first >= 0) qwada::log::info("qwada serve", "  CUDA%d prompt path borrows %lld of its %lld slots (%.2f GiB)",
                          pf_parts[i].dev, (long long) (pf_parts[i].cache->slots() - pf_parts[i].first),
                          (long long) pf_parts[i].cache->slots(),
                          (double) part_bytes(pf_parts[i], pf_parts[i].first) / 1073741824.0);
     } else {
-        basalt::log::info("basalt serve", "the prompt path allocates its own buffers (too few cache slots to borrow)");
+        qwada::log::info("qwada serve", "the prompt path allocates its own buffers (too few cache slots to borrow)");
     }
 
     {
@@ -416,10 +416,10 @@ int QfnRuntime::init_prompt() {
                 const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
                 if (loan) continue;
                 const int dev = i == 0 ? -1 : stages[i - 1]->dev;
-                const basalt::core::OnDevice on(dev);
+                const qwada::core::OnDevice on(dev);
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
-                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c);
+                const int64_t need = (int64_t) qwada::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c);
                 if (need + kHeadroom > (int64_t) fb) {
                     dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
                     return false;
@@ -437,7 +437,7 @@ int QfnRuntime::init_prompt() {
                 if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
             }
             if (c > 0) {
-                basalt::log::warn("basalt serve", "a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
+                qwada::log::warn("qwada serve", "a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
                                      "%lld MiB free: %lld-token chunks", (long long) o.prefill_chunk,
                              (long long) (need >> 20), dev, (long long) (fb >> 20), (long long) c);
                 o.prefill_chunk = c;
@@ -451,11 +451,11 @@ int QfnRuntime::init_prompt() {
         for (const int64_t c : kStepChunks)
             if (c < o.prefill_chunk) { next = c; break; }
         if (r == 2 && next > 0) {
-            basalt::log::warn("basalt serve", "%s: trying a %lld-token chunk", err.c_str(), (long long) next);
+            qwada::log::warn("qwada serve", "%s: trying a %lld-token chunk", err.c_str(), (long long) next);
             // start the prompt paths over (a failed init may hold buffers), and consume the failed allocation's
             // error: it is sticky, and the next launch check would report "out of memory" for a kernel
             for (auto& stp : stages) {
-                const basalt::core::OnDevice on(stp->dev);
+                const qwada::core::OnDevice on(stp->dev);
                 stp->sp.reset();
                 (void) cudaGetLastError();
             }
@@ -475,9 +475,9 @@ int QfnRuntime::init_prompt() {
             err.clear();
             continue;
         }
-        basalt::log::error("basalt serve", "%s", err.c_str());
+        qwada::log::error("qwada serve", "%s", err.c_str());
         if (err.find("fit") != std::string::npos)   // say what frees VRAM
-            basalt::log::error("basalt serve", "the GPU has too little free VRAM for the prompt path: move images "
+            qwada::log::error("qwada serve", "the GPU has too little free VRAM for the prompt path: move images "
                                  "to the CPU (--vision cpu) or off, close other programs using the GPU, use a shorter "
                                  "context, or read prompts in smaller chunks (--prefill 512)");
         return 1;
@@ -485,7 +485,7 @@ int QfnRuntime::init_prompt() {
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
     if (peer.valid() && !o.no_peer_prefill) {
         if (!sp.set_peer(&peer, peer_streamed_share, err)) {
-            basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
+            qwada::log::warn("qwada serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
         }
         split_peer_rows = sp.peer_routed_rows_max();
@@ -510,7 +510,7 @@ int QfnRuntime::init_prompt() {
             if (all) { fit = c; break; }
         }
         if (fit > 0 && fit < split_chunk_max) {
-            basalt::log::info("basalt serve", "prompt split: chunks of at most %lld tokens fit the tier cards' slots",
+            qwada::log::info("qwada serve", "prompt split: chunks of at most %lld tokens fit the tier cards' slots",
                               (long long) fit);
             split_chunk_max = fit;
         }
@@ -518,7 +518,7 @@ int QfnRuntime::init_prompt() {
     }
     for (size_t j = 0; split_ready && j < pstages.size(); ++j) {
         PromptStage& st = *pstages[j];
-        const basalt::core::OnDevice on(st.dev);
+        const qwada::core::OnDevice on(st.dev);
         size_t fb0 = 0, tb0 = 0;
         cudaMemGetInfo(&fb0, &tb0);
         uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
@@ -529,7 +529,7 @@ int QfnRuntime::init_prompt() {
         ok = ok && cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) == cudaSuccess &&
              st.state_in.init(0, st.dev, 8u << 20, err) && st.state_back.init(st.dev, 0, 8u << 20, err);
         if (ok) {
-            st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
+            st.res.assign((size_t) (g.n_layers * g.n_expert), qwada::core::kNotResident);
             st.sp.set_stage(st.lo, -1, nullptr);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
                             (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at));
@@ -548,12 +548,12 @@ int QfnRuntime::init_prompt() {
         }
         if (ok) {
             st.sp.set_ring_remote(host_res.data(), &xcache, 0);
-            basalt::log::info("basalt serve", "prompt split: CUDA%d can take layers %lld-%lld of a long prompt (chunks up "
+            qwada::log::info("qwada serve", "prompt split: CUDA%d can take layers %lld-%lld of a long prompt (chunks up "
                                  "to %lld tokens, links %.1f/%.1f GB/s); %zu MiB free on it (%zu before)", st.dev,
                               (long long) st.lo, (long long) st.hi - 1, (long long) split_chunk_max,
                               main_link_gbps, st.link_gbps, fb >> 20, fb0 >> 20);
         } else {
-            basalt::log::warn("basalt serve", "prompt split: off (CUDA%d: %s)", st.dev,
+            qwada::log::warn("qwada serve", "prompt split: off (CUDA%d: %s)", st.dev,
                               err.empty() ? "too few tier slots" : err.c_str());
             err.clear();
             (void) cudaGetLastError();
@@ -563,15 +563,15 @@ int QfnRuntime::init_prompt() {
     // the main card hands its chunks on through two pinned buffers of the stage's chunk
     if (split_ready) split_hand_rows = split_chunk_max;
     if (split_ready && !sp.reserve_hand_off(split_chunk_max, err)) {
-        basalt::log::warn("basalt serve", "prompt split: off (%s)", err.c_str());
+        qwada::log::warn("qwada serve", "prompt split: off (%s)", err.c_str());
         err.clear();
         split_ready = false;
     }
     split_hist_tokens = 0;
     if (split_ready && pstages.size() >= 2)
-        basalt::log::info("basalt serve", "prompt split: up to %d stages over CUDA0 and %zu tier cards", split_stages,
+        qwada::log::info("qwada serve", "prompt split: up to %d stages over CUDA0 and %zu tier cards", split_stages,
                           pstages.size());
     return 0;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

@@ -3,8 +3,8 @@
 // a plain CPU rule (softmax over all experts, the top k with ties to the lower index, renormalized with the 2^-14 clamp),
 // ids exact and weights to 1e-6; the combine (the shape's pick count unrolled, any other count in a loop) against a
 // double-precision sum.  Then both timed at a prompt chunk.  Exit 77 without a CUDA device.
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -16,8 +16,8 @@
 #include <random>
 #include <vector>
 
-namespace P = basalt::prefill;
-namespace Q = basalt::models::qwen4exp;
+namespace P = qwada::prefill;
+namespace Q = qwada::models::qwen4exp;
 
 namespace {
 

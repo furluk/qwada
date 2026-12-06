@@ -2,7 +2,7 @@
 
 [English](../platforms.md)
 
-Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelace（sm_89）与 Ampere（sm_86）。Linux 是 engine 测试与跑
+QwAda 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelace（sm_89）与 Ampere（sm_86）。Linux 是 engine 测试与跑
 基准的平台。CI 两个平台都构建，并各跑 CPU 测试。GPU 测试与质量门槛在带卡的机器上运行。sm_86 构建可以编译；Ampere 上的一致性、质量与性能仍待测量。
 
 ## 系统要求
@@ -16,26 +16,26 @@ Adamant 原生运行于 Linux x64 与 Windows x64，硬件为 NVIDIA Ada Lovelac
 
 ## 发布归档
 
-`tools/package_release.py` 把已构建的目录树打包成 `basalt-vX.Y.Z-linux-x64.tar.gz` 或 `basalt-vX.Y.Z-windows-x64.zip`：
-`bin/`（`basalt`、`basalt-bench`、`basalt-probe`、`basalt-vision`）、`serve/`、`tools/`（服务器导入的部分）、`data/`、`docs/`、
+`tools/package_release.py` 把已构建的目录树打包成 `qwada-vX.Y.Z-linux-x64.tar.gz` 或 `qwada-vX.Y.Z-windows-x64.zip`：
+`bin/`（`qwada`、`qwada-bench`、`qwada-probe`、`qwada-vision`）、`serve/`、`tools/`（服务器导入的部分）、`data/`、`docs/`、
 `requirements.txt` 和许可证。归档里不含 CUDA 库，也不含 Python 环境。需要：
 
 - R580 分支或更新的 NVIDIA 驱动。归档用 CUDA 13.0.2 构建，其 Linux 最低版本是 580.95.05；NVIDIA 自 13.0 起不再给出
   Windows 最低版本，所以在 Windows 上请用较新的驱动。
 - 库路径上的 CUDA 13 运行时库（cudart、cuBLAS）（Windows 上在 `PATH` 中）。
-- Python 3.10+，并在归档顶层目录的 `.venv` 中装好依赖；`bin/basalt serve` 在它存在时会使用它：
+- Python 3.10+，并在归档顶层目录的 `.venv` 中装好依赖；`bin/qwada serve` 在它存在时会使用它：
 
 ```sh
-cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
+cd qwada-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 Windows 上：`py -3 -m venv .venv`，然后 `.venv\Scripts\pip install -r requirements.txt`。之后从模型下载那一步起照 README 的
-快速开始做：`bin/basalt serve --config basalt_config.json`。请在顶层目录运行 `basalt-bench`（它读取 `data/bench`）。
+快速开始做：`bin/qwada serve --config qwada_config.json`。请在顶层目录运行 `qwada-bench`（它读取 `data/bench`）。
 
 ## 平台代码
 
-与操作系统相关的代码只存在于 `src/platform/`、`include/basalt/platform/` 以及 CMake 的 `if(WIN32)` 块中。其他任何
+与操作系统相关的代码只存在于 `src/platform/`、`include/qwada/platform/` 以及 CMake 的 `if(WIN32)` 块中。其他任何
 地方都不得出现 `_WIN32`、`_MSC_VER`、`__linux__`、`<windows.h>`、`<sys/mman.h>`、`<unistd.h>` 或裸 OS 调用
 （mmap、madvise、pread、pthread/affinity、fork/exec/pipe、dlopen、读 /proc 或 /sys）。`tools/check_platform_boundary.sh`
 会强制执行这一点。每个接缝都有 Linux 与 Windows 两份实现，Linux 实现就是你本来会写的那段代码，并在 `tests/platform/`
@@ -46,7 +46,7 @@ Windows 上：`py -3 -m venv .venv`，然后 `.venv\Scripts\pip install -r requi
 - WDDM 下 pinned memory 受驱动上限约束：整个 arena 无法注册时，pinned 切片被限制在 `RAM/2 - 8 GiB`。
 - 大页需要"锁定内存页"特权（Administrators）。没有该特权时 engine 使用 4 KiB 页，并在启动时说明。
 - 没有共享 arena 文件，也没有 cgroup 配额。`--ple-io direct` 经由文件缓存读取。
-- `basalt serve` 把 Python 服务器作为子进程运行。
+- `qwada serve` 把 Python 服务器作为子进程运行。
 - 连接了显示器的 GPU 可能触发驱动的超时恢复（TDR）。请调高
   `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` 下的 `TdrDelay`。
 - 同时驱动桌面的卡，其空闲 VRAM 会在不同次启动间浮动，贪心输出可能因运行而异。要可复现的输出，请固定

@@ -1,11 +1,11 @@
 // src/core/vmm.cpp - the driver's virtual memory functions through the runtime's entry points (no link against the
 // driver library).  Read the header first.
-#include "basalt/core/vmm.hpp"
+#include "qwada/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda.h>
 
-namespace basalt::core::vmm {
+namespace qwada::core::vmm {
 namespace {
 struct Fns {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
@@ -128,4 +128,4 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return a && b;
 }
 
-}  // namespace basalt::core::vmm
+}  // namespace qwada::core::vmm

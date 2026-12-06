@@ -1,10 +1,10 @@
-// src/models/qwen4exp/kernels/qsa_dec_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp.
-#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q8_1_fm.cuh"
+// src/models/qwen4exp/kernels/qsa_dec_attn.cu - see include/qwada/models/qwen4exp/kernels/qsa_dec_attn.hpp.
+#include "qwada/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q8.hpp"
+#include "qwada/kernels/packed_byte.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/kernels/q8_1_fm.cuh"
 #include "smem_opt_in.cuh"
 
 #include <cuda_fp16.h>
@@ -14,14 +14,14 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
 // `ushort` comes from the POSIX sys/types.h where there is one; redeclaring the same type is harmless.
 using ushort = unsigned short;
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 using models::qwen4exp::kA3b;
 using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kFlash;
@@ -55,4 +55,4 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
     return q4_flash::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq);
 }
 
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

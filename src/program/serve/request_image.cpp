@@ -1,7 +1,7 @@
 // src/program/serve/request_image.cpp - what every model checks once the prompt's images are placed.
 #include "request.hpp"
 
-namespace basalt::program::serve {
+namespace qwada::program::serve {
 
 Flow Request::begin_quality_gate(const std::string& base, const std::string& out, int most_rows) {
     ppl = nullptr;
@@ -53,4 +53,4 @@ Flow Request::prepare_prompt() {
     return Flow::proceed;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace qwada::program::serve

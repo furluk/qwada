@@ -1,13 +1,13 @@
 // Adapter registry: architecture name -> ModelAdapter.
-#include "basalt/model/adapter.hpp"
+#include "qwada/model/adapter.hpp"
 
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/program/options.hpp"
+#include "qwada/artifact/gguf_reader.hpp"
+#include "qwada/program/options.hpp"
 
 #include <algorithm>
 #include <map>
 
-namespace basalt::model {
+namespace qwada::model {
 
 std::unique_ptr<program::CommonOptions> ModelAdapter::make_options() const {
     return std::make_unique<program::CommonOptions>();
@@ -66,4 +66,4 @@ std::string check_architecture(const GgufFile& meta) {
     return a ? a->validate(meta) : err;
 }
 
-}  // namespace basalt::model
+}  // namespace qwada::model

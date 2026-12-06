@@ -1,7 +1,7 @@
-// tests/platform/gpu_test.cpp - the GPU-sharing seams in basalt/platform/gpu.hpp. CPU only: the text of the driver
+// tests/platform/gpu_test.cpp - the GPU-sharing seams in qwada/platform/gpu.hpp. CPU only: the text of the driver
 // setting's list, and the calls that must answer without a GPU. Nothing here changes the driver's settings: the claims
 // tried name cards that are not there.
-#include "basalt/platform/gpu.hpp"
+#include "qwada/platform/gpu.hpp"
 
 #include <cstdio>
 #include <string>
@@ -16,7 +16,7 @@ void check(bool ok, const std::string& what) {
 }  // namespace
 
 int main() {
-    using namespace basalt::platform;
+    using namespace qwada::platform;
     const std::string ours = "id,2.0:268410DE,00000C00";
     const std::string full = "id,2.0:268410DE,00000C00,GF - (400,2,161) @ (24576)";
     const std::string other = "id,2.0:13BA10DE,00000200,GL - (272,7,162) @ (4096)";

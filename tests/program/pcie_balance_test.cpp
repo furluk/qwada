@@ -1,10 +1,10 @@
 // tests/program/pcie_balance_test.cpp - pool-rate share rule and decode-window fitting.
-#include "basalt/program/pcie_balance.hpp"
+#include "qwada/program/pcie_balance.hpp"
 
 #include <cmath>
 #include <cstdio>
 
-using namespace basalt::program;
+using namespace qwada::program;
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)

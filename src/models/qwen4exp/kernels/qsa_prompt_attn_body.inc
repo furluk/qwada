@@ -1,5 +1,5 @@
 // qsa_prompt_attn_body.inc - the code of qsa_prompt_attn.cu, included once per shape: Q4_NS names the namespace of the copy and
-// Q4_SHAPE the shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
+// Q4_SHAPE the shape its constants come from (include/qwada/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
 namespace {
 
@@ -798,7 +798,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_prompt_attn_batch: %s", cudaGetErrorString(e));
+        qwada::log::error("qwada", "qsa_prompt_attn_batch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -829,7 +829,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_prompt_attn_batch: %s", cudaGetErrorString(e));
+        qwada::log::error("qwada", "qsa_prompt_attn_batch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;

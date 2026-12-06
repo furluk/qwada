@@ -1,11 +1,11 @@
 # Adding a model
 
-A model lives in `src/models/<arch>/` and `include/basalt/models/<arch>/`. Shared code never names it
+A model lives in `src/models/<arch>/` and `include/qwada/models/<arch>/`. Shared code never names it
 (`tools/check_model_layering.sh` checks this).
 
 ## What a model writes
 
-- An adapter (`include/basalt/model/adapter.hpp`), registered in `src/models/builtin.cpp`: validate the file, describe it, load it,
+- An adapter (`include/qwada/model/adapter.hpp`), registered in `src/models/builtin.cpp`: validate the file, describe it, load it,
   name its tokens, pre-tokenizer and tool-call form.
 - A `ModelSession` with `decode_window`, `prefill_chunk` and the state calls it supports.
 - A dialect in `serve/models/`: prompt rendering, output parsing, stop texts.

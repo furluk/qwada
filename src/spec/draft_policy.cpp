@@ -1,9 +1,9 @@
-// src/spec/draft_policy.cpp - see include/basalt/spec/draft_policy.hpp.
-#include "basalt/spec/draft_policy.hpp"
+// src/spec/draft_policy.cpp - see include/qwada/spec/draft_policy.hpp.
+#include "qwada/spec/draft_policy.hpp"
 
 #include <algorithm>
 
-namespace basalt::spec {
+namespace qwada::spec {
 namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only for sizes not measured yet (the
@@ -116,4 +116,4 @@ void DraftPolicy::count_lookup(int match, int accepted, bool cut) {
     bad_[b] = kDecay * bad_[b] + (cut ? 1.0 : 0.0);
 }
 
-}  // namespace basalt::spec
+}  // namespace qwada::spec

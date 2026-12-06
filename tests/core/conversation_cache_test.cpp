@@ -1,10 +1,10 @@
-#include "basalt/core/conversation_cache.hpp"
+#include "qwada/core/conversation_cache.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 
-using namespace basalt::core;
+using namespace qwada::core;
 
 namespace {
 int checks = 0;

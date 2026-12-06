@@ -9,10 +9,10 @@
 //   5. unless --no-bench: us per call, TFLOP/s of the product and GB/s of the bytes moved, against the two steps.
 //
 //     build/prefill_hc_up_mix_test [--no-bench]
-#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/prefill/gemm.hpp"
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
+#include "qwada/models/qwen4exp/prefill/gemm.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,8 +25,8 @@
 #include <string>
 #include <vector>
 
-namespace P = basalt::prefill;
-namespace K = basalt::kernels;
+namespace P = qwada::prefill;
+namespace K = qwada::kernels;
 
 namespace {
 
@@ -266,7 +266,7 @@ int main(int argc, char** argv) {
     const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
-    namespace Q = basalt::models::qwen4exp;
+    namespace Q = qwada::models::qwen4exp;
     for (int i = 0; i < Q::kShapeCount; ++i) {
         Q::active_shape_index_ref() = i;
         N = Q::active_shape().embd; D = N * HC; LR = Q::active_shape().lr;

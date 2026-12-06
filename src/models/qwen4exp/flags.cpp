@@ -1,11 +1,11 @@
 // The flags Flash-Next takes on top of the common ones.
 #include "models/qwen4exp/adapter.hpp"
 
-#include "basalt/core/diag.hpp"
-#include "basalt/core/draft_cum.hpp"
-#include "basalt/log.hpp"
-#include "basalt/model/flags.hpp"
-#include "basalt/models/qwen4exp/options.hpp"
+#include "qwada/core/diag.hpp"
+#include "qwada/core/draft_cum.hpp"
+#include "qwada/log.hpp"
+#include "qwada/model/flags.hpp"
+#include "qwada/models/qwen4exp/options.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +13,7 @@
 #include <sstream>
 #include <string>
 
-namespace basalt::models::qwen4exp {
+namespace qwada::models::qwen4exp {
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
 constexpr int kRouteTailSkipDefault = 9;
@@ -74,7 +74,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             const float v = std::strtof(args.peek(), &e);
             if (e != args.peek() && *e == '\0') {
                 args.take();
-                if (!(v > 0.0f && v <= 1.0f)) { basalt::log::error("basalt", "--relaxed-drafting: P must be in (0, 1]"); { code = 2; return true; } }
+                if (!(v > 0.0f && v <= 1.0f)) { qwada::log::error("qwada", "--relaxed-drafting: P must be in (0, 1]"); { code = 2; return true; } }
                 o.relaxed_drafting = v;
             }
         }
@@ -86,7 +86,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             const long v = std::strtol(args.peek(), &e, 10);
             if (e != args.peek() && *e == '\0') {
                 args.take();
-                if (v < 1 || v > 9) { basalt::log::error("basalt", "--route-tail-skip: R must be 1..9"); { code = 2; return true; } }
+                if (v < 1 || v > 9) { qwada::log::error("qwada", "--route-tail-skip: R must be 1..9"); { code = 2; return true; } }
                 o.route_tail_skip = (int) v;
             }
         }
@@ -98,7 +98,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             const float v = std::strtof(args.peek(), &e);
             if (e != args.peek() && *e == '\0') {
                 args.take();
-                if (!(v > 0.0f && v <= 16.0f)) { basalt::log::error("basalt", "--route-prior: LAMBDA must be in (0, 16]"); { code = 2; return true; } }
+                if (!(v > 0.0f && v <= 16.0f)) { qwada::log::error("qwada", "--route-prior: LAMBDA must be in (0, 16]"); { code = 2; return true; } }
                 o.route_prior = v;
             }
         }
@@ -107,13 +107,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--read-beside") o.read_beside = true;
     else if (a == "--read-decode-share") {
         const double f = std::atof(args.next("--read-decode-share"));
-        if (f < 0.0 || f > 1.0) { basalt::log::error("basalt", "--read-decode-share needs 0 to 1"); { code = 2; return true; } }
+        if (f < 0.0 || f > 1.0) { qwada::log::error("qwada", "--read-decode-share needs 0 to 1"); { code = 2; return true; } }
         o.read_decode_share = f;
     }
     else if (a == "--read-live-chunk") {
         const long long n = std::atoll(args.next("--read-live-chunk"));
         if (n < 256 || n % 256 != 0) {
-            basalt::log::error("basalt", "--read-live-chunk needs a multiple of 256, at least 256");
+            qwada::log::error("qwada", "--read-live-chunk needs a multiple of 256, at least 256");
             { code = 2; return true; }
         }
         o.read_live_chunk = n;
@@ -123,10 +123,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         char* e = nullptr;
         const float f = std::strtof(v, &e);
         if (e == v || *e != '\0' || !std::isfinite(f) || f < 0.0f) {
-            basalt::log::error("basalt", "--draft-threshold-scale needs a number of 0 or more");
+            qwada::log::error("qwada", "--draft-threshold-scale needs a number of 0 or more");
             { code = 2; return true; }
         }
-        basalt::core::draft_cum_user_scale() = f;
+        qwada::core::draft_cum_user_scale() = f;
     }
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
@@ -140,7 +140,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             char* end = nullptr;
             const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
             if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
+                qwada::log::error("qwada", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
                 { code = 2; return true; }
             }
             o.cvec_files.push_back({item.substr(0, colon), sc});
@@ -154,13 +154,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         const std::string m = args.next("--cvec-mode");
         if (m == "project") o.cvec_mode = 0;
         else if (m == "add") o.cvec_mode = 1;
-        else { basalt::log::error("basalt", "--cvec-mode: add or project, got '%s'", m.c_str()); { code = 2; return true; } }
+        else { qwada::log::error("qwada", "--cvec-mode: add or project, got '%s'", m.c_str()); { code = 2; return true; } }
     }
     else if (a == "--cvec-dir") {
         const std::string d = args.next("--cvec-dir");
         if (d == "per-layer") o.cvec_single = -1;
         else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
-        else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
+        else { qwada::log::error("qwada", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
     }
     else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(args.next("--adapt-swaps"));
     else if (a == "--peer-exclusive") { o.peer_exclusive = true; o.peer_exclusive_given = true; }
@@ -178,11 +178,11 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.resident_headroom = 0;
     }
     else if (a == "--stats") o.stats = true;
-    else if (a == "--profile") basalt::core::diagnostics().profile = true;
-    else if (a == "--wait-stats") basalt::core::diagnostics().wait_stats = true;
-    else if (a == "--force-zero-doorbell") basalt::core::diagnostics().zero_doorbell = true;
-    else if (a == "--decode-timing") basalt::core::diagnostics().decode_timing = true;
-    else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+    else if (a == "--profile") qwada::core::diagnostics().profile = true;
+    else if (a == "--wait-stats") qwada::core::diagnostics().wait_stats = true;
+    else if (a == "--force-zero-doorbell") qwada::core::diagnostics().zero_doorbell = true;
+    else if (a == "--decode-timing") qwada::core::diagnostics().decode_timing = true;
+    else if (a == "--draft-log") qwada::core::diagnostics().draft_log = args.next("--draft-log");
     else if (a == "--exp") {
         const std::string list = args.next("--exp");   // NAME=VALUE[,NAME=VALUE...]
         for (size_t at = 0; at < list.size();) {
@@ -191,8 +191,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             const std::string kv = list.substr(at, end - at);
             at = end + 1;
             const size_t eq = kv.find('=');
-            if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            if (eq == std::string::npos || eq == 0) { qwada::log::error("qwada generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
+            qwada::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
         }
     }
     else return false;
@@ -205,15 +205,15 @@ std::optional<int> finish_flags(Options& o) {
         o.resident_headroom = 0;
     }
     if (o.route_tail_skip > 0 || o.route_prior > 0.0f || o.relaxed_drafting > 0.0f) {
-        basalt::log::warn("basalt", "lossy flags enabled, these flags will affect the accuracy of the served model");
+        qwada::log::warn("qwada", "lossy flags enabled, these flags will affect the accuracy of the served model");
         if (o.relaxed_drafting > 0.0f)
-            basalt::log::warn("basalt", "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
+            qwada::log::warn("qwada", "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         if (o.route_prior > 0.0f)
-            basalt::log::warn("basalt", "--route-prior %g changes expert routing", (double) o.route_prior);
+            qwada::log::warn("qwada", "--route-prior %g changes expert routing", (double) o.route_prior);
         if (o.route_tail_skip > 0)
-            basalt::log::warn("basalt", "--route-tail-skip %d drops low-ranked missed experts", o.route_tail_skip);
+            qwada::log::warn("qwada", "--route-tail-skip %d drops low-ranked missed experts", o.route_tail_skip);
     }
     return std::nullopt;
 }
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace qwada::models::qwen4exp

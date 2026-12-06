@@ -1,12 +1,12 @@
-#include "basalt/models/qwen4exp/decode/native_dense.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/core/direct_upload.hpp"
-#include "basalt/core/load_progress.hpp"
+#include "qwada/models/qwen4exp/decode/native_dense.hpp"
+#include "qwada/model/adapter.hpp"
+#include "qwada/core/direct_upload.hpp"
+#include "qwada/core/load_progress.hpp"
 #include <cstdlib>
-#include "basalt/core/weights.hpp"
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/platform/memory.hpp"
+#include "qwada/core/weights.hpp"
+#include "qwada/artifact/gguf_reader.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -17,7 +17,7 @@
 #include <memory>
 #include <set>
 
-namespace basalt::core {
+namespace qwada::core {
 namespace {
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 bool in_range(const std::string& name) {
@@ -25,7 +25,7 @@ bool in_range(const std::string& name) {
     const int l = std::atoi(name.c_str() + 4);
     return l >= g_layer_lb && l < g_layer_le;
 }
-bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
+bool eligible(const qwada::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
@@ -53,9 +53,9 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
                                std::set<std::string>& out, std::string& err) {
     try {
         for (const auto& path : shards) {
-            basalt::GgufFile gguf(path);
+            qwada::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && basalt::kernels::native_mmvq_supported(tensor.type) &&
+                if (eligible(tensor, include_ple_key) && qwada::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
@@ -76,14 +76,14 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
     out = 0;
     try {
         for (const auto& path : shards) {
-            basalt::GgufFile gguf(path);
+            qwada::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
-                if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
+                if (!qwada::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                out += qwada::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
                                                                  (int) tensor.shape[1]);
             }
         }
@@ -100,13 +100,13 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
     shared = 0;
     try {
         for (const auto& path : shards) {
-            basalt::GgufFile gguf(path);
+            qwada::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || !basalt::kernels::native_mmvq_supported(tensor.type) ||
+                if (!eligible(tensor, include_ple_key) || !qwada::kernels::native_mmvq_supported(tensor.type) ||
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                const uint64_t bytes = qwada::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
                                                                                  (int) tensor.shape[1]);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
@@ -182,12 +182,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
         for (const auto& path : shards) {
-            basalt::GgufFile gguf(path);
+            qwada::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
             if (gguf.get("general.architecture")) {
-                err = basalt::model::check_architecture(gguf);
+                err = qwada::model::check_architecture(gguf);
                 if (!err.empty()) return false;
                 have_architecture = true;
                 if (count && number && tensors && number->u == 0 && count->u > 1) {
@@ -215,7 +215,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             for (const auto& tensor : gguf.tensors()) {
                 int block_elements = 0, block_bytes = 0;
                 uint64_t elements = 1;
-                if (tensor.shape.empty() || !basalt::block_geometry(tensor.type, block_elements, block_bytes) ||
+                if (tensor.shape.empty() || !qwada::block_geometry(tensor.type, block_elements, block_bytes) ||
                     tensor.shape[0] % (uint64_t) block_elements != 0) {
                     err = "native dense: invalid block geometry " + tensor.name; return false;
                 }
@@ -250,7 +250,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
+                if (!qwada::kernels::native_mmvq_supported(tensor.type)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
@@ -258,7 +258,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
+                const auto bytes = qwada::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
                 void* where = nullptr;
                 DevicePtr own;
@@ -287,7 +287,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
-        const auto status = cudaMalloc(&allocation, basalt::kernels::native_q8_1_bytes(max_in));
+        const auto status = cudaMalloc(&allocation, qwada::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
         if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }
         // All checks and allocations finish before publishing any reference.
@@ -309,4 +309,4 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         return false;
     }
 }
-} // namespace basalt::core
+} // namespace qwada::core

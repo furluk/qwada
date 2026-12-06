@@ -1,7 +1,7 @@
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
-namespace basalt::models::qwen4exp::generate {
+namespace qwada::models::qwen4exp::generate {
 
 int layer_plan(Context& context) {
     auto& o = *context.o;
@@ -37,8 +37,8 @@ int layer_plan(Context& context) {
     // books here (without it the cards would fill and the draft head no longer fit).
     const int64_t split_ring_mib =
         (multi_gpu && !pf_borrow && o.prefill_chunk >= 1024)
-            ? (int64_t) (((uint64_t) basalt::prefill::Prefill::ring_slots_for(o.prefill_chunk) *
-                              (uint64_t) basalt::kernels::cpu::expert_layout().max_blob + (1ull << 20) - 1) >> 20)
+            ? (int64_t) (((uint64_t) qwada::prefill::Prefill::ring_slots_for(o.prefill_chunk) *
+                              (uint64_t) qwada::kernels::cpu::expert_layout().max_blob + (1ull << 20) - 1) >> 20)
             : 0;
     const int64_t split_pf_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
@@ -51,17 +51,17 @@ int layer_plan(Context& context) {
     const int64_t kHeadMib = 600;        // the head, on the last stage
     const uint64_t kStage0OtherBytes = 100ull << 20;   // what CUDA0 holds beside its dense weights before the experts: buffers and tables
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
-        const basalt::core::OnDevice on(dev);
+        const qwada::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = cudaMemGetInfo(&fb, &tb); e != cudaSuccess)
-            basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
+            qwada::log::warn("qwada generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_want ? kPairMibLater : 0) : 0) +
                                  extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu && split_auto) {
-        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const auto& lay = qwada::kernels::cpu::expert_layout();
         const int ns = (int) split_devs.size() + 1;
         std::vector<int64_t> cap((size_t) ns), used((size_t) ns);
         std::vector<double> layer_ms((size_t) ns);
@@ -74,7 +74,7 @@ int layer_plan(Context& context) {
             cudaGetLastError();
             const double speed = std::max(1.0, (double) sms * (double) khz / 1e6);   // SMs x GHz
             layer_ms[(size_t) i] = 0.33 * (84.0 * 2.617) / speed;
-            basalt::log::info("basalt generate", "layer split auto: CUDA%d %d SMs at %.2f GHz -> %.2f ms per layer, "
+            qwada::log::info("qwada generate", "layer split auto: CUDA%d %d SMs at %.2f GHz -> %.2f ms per layer, "
                                  "%.2f GiB free before its weights", dev, sms, khz / 1e6, layer_ms[(size_t) i],
                          (double) cap[(size_t) i] / 1073741824.0);
         }
@@ -82,16 +82,16 @@ int layer_plan(Context& context) {
         // projections, the 8-bit hyper-connection copies) and what every stage holds whatever its layers.
         std::vector<uint64_t> pool_l, nat_l, hc8_l((size_t) g.n_layers, 0);
         uint64_t pool_sh = 0, nat_sh = 0, hc8_sh = 0;
-        if (!basalt::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip) ||
-            !basalt::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err)) {
+        if (!qwada::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip) ||
+            !qwada::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err)) {
             return fatal_start_error(err);
         }
         auto block_of = [](const std::string& n) -> long {
             return n.rfind("blk.", 0) == 0 ? std::strtol(n.c_str() + 4, nullptr, 10) : -1;
         };
         for (int64_t l = 0; l < g.n_layers; ++l)
-            hc8_l[(size_t) l] = basalt::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) == l; }, g);
-        hc8_sh = basalt::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) < 0; }, g);
+            hc8_l[(size_t) l] = qwada::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) == l; }, g);
+        hc8_sh = qwada::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) < 0; }, g);
         auto dense_bytes = [&](int i, int64_t lb, int64_t le) -> int64_t {
             uint64_t b = pool_sh + nat_sh + hc8_sh + (i == 0 ? kStage0OtherBytes : 0);
             for (int64_t l = lb; l < le; ++l) b += pool_l[(size_t) l] + nat_l[(size_t) l] + hc8_l[(size_t) l];
@@ -114,7 +114,7 @@ int layer_plan(Context& context) {
                 const int64_t lb = i == 0 ? 0 : at[(size_t) i - 1];
                 const int64_t le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
                 capr[(size_t) i] = cap[(size_t) i] - dense_bytes(i, lb, le) -
-                                   (int64_t) basalt::core::session_bytes(g, o.max_context, K, lb, le);
+                                   (int64_t) qwada::core::session_bytes(g, o.max_context, K, lb, le);
             }
             std::fill(used.begin(), used.end(), 0);
             held_mass = 0;
@@ -167,7 +167,7 @@ int layer_plan(Context& context) {
         split_at = best;
         std::string ks;
         for (const int64_t k : split_at) ks += (ks.empty() ? "" : ",") + std::to_string(k);
-        basalt::log::info("basalt generate", "layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
+        qwada::log::info("qwada generate", "layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
                              "hold %lld of %zu profiled pairs (~%.1f%% of the routed mass)", ks.c_str(), best_ms,
                      (long long) best_held, profile.size(), 100.0 * best_mass);
     }
@@ -184,14 +184,14 @@ int layer_plan(Context& context) {
     };
     if (stage_trim) {
         add_foreign(0, split_at[0], skip);
-        basalt::core::NativeDense::set_layer_range(0, (int) split_at[0]);
-        basalt::log::info("basalt generate", "layer split: CUDA0 loads the dense weights of layers 0-%lld only",
+        qwada::core::NativeDense::set_layer_range(0, (int) split_at[0]);
+        qwada::log::info("qwada generate", "layer split: CUDA0 loads the dense weights of layers 0-%lld only",
                      (long long) split_at[0] - 1);
     }
     // One GPU: the hyper-connection down/up matrices are held only as 8-bit copies - the arena leaves their bf16 form
     // out and they are staged, copied and dropped right after the load
     std::set<std::string> hc8_names;
-    if (basalt::kernels::hc8_only() && !multi_gpu) {
+    if (qwada::kernels::hc8_only() && !multi_gpu) {
         for_each_index_name(pack_files.index, [&](const std::string& n) {
             const bool blk = n.rfind("blk.", 0) == 0 &&
                              (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||
@@ -201,7 +201,7 @@ int layer_plan(Context& context) {
         for (const std::string& n : hc8_names) skip.insert(n);
     }
     uint64_t pool_bytes = 0;
-    if (!basalt::core::WeightTable::pool_bytes(pack_files, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (!qwada::core::WeightTable::pool_bytes(pack_files, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         return fatal_start_error(err);
     }
 

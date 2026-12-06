@@ -1,7 +1,7 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "qwada/kernels/cpu/pool.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,9 +12,9 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-namespace basalt::kernels::cpu {
+namespace qwada::kernels::cpu {
 
 namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
@@ -147,14 +147,14 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool l3_split)
             for (int i = 0; i < n_; ++i) k += dom_of_[(size_t) i] == d ? 1 : 0;
             where += (d ? ", " : "") + std::to_string(k);
         }
-        basalt::log::info("basalt", "expert pool pinned over %d L3 caches: %s threads, the host on processor %d", D,
+        qwada::log::info("qwada", "expert pool pinned over %d L3 caches: %s threads, the host on processor %d", D,
                           where.c_str(), host_cpu_);
     }
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
-    basalt::core::diag_pool_fn().store(&diag_active_pool);
+    qwada::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     marks_.reset(new Mark[(size_t) n_ + 1]);
@@ -264,7 +264,7 @@ int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t epoch) {
 
 uint32_t ExpertPool::begin_batch(int n, bool shares) {
     if (n < 0 || n > 0xffff) {
-        basalt::log::error("basalt", "expert pool batch of %d jobs is out of range", n);
+        qwada::log::error("qwada", "expert pool batch of %d jobs is out of range", n);
         std::abort();
     }
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
@@ -286,7 +286,7 @@ uint32_t ExpertPool::begin_batch(int n, bool shares) {
 }
 
 void ExpertPool::stalled() {
-    basalt::core::release_gpu_waits(basalt::log::stream());   // the GPU may be spinning on this layer's flag
+    qwada::core::release_gpu_waits(qwada::log::stream());   // the GPU may be spinning on this layer's flag
     std::abort();
 }
 
@@ -297,7 +297,7 @@ void ExpertPool::wait_parked(const char* what) {
     while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
         _mm_pause();
         if (clock.expired(parked_.load(std::memory_order_relaxed))) {
-            basalt::log::error("basalt", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
+            qwada::log::error("qwada", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again",
                          what, parked_.load(), n_);
             stalled();
@@ -314,7 +314,7 @@ void ExpertPool::wait_done(int n) {
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
         _mm_pause();
         if (clock.expired(d)) {                                       // progress restarts the clock
-            basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
+            qwada::log::error("qwada", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again",
                          d, n, parked_.load(), n_);
             stalled();
@@ -327,7 +327,7 @@ void ExpertPool::wait_ready(int e) {
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         _mm_pause();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
-            basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
+            qwada::log::error("qwada", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
                                  "start it again",
                          e, done_.load(), njobs_, parked_.load(), n_);
@@ -514,7 +514,7 @@ void ExpertPool::wait_inputs(int e, int r0, int r1) {
     while (inputs_.load(std::memory_order_acquire) == 0) {
         _mm_pause();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
-            basalt::log::error("basalt", "the CPU expert pool stalled: %d of the batch's activations were never quantized "
+            qwada::log::error("qwada", "the CPU expert pool stalled: %d of the batch's activations were never quantized "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
                                  "start it again",
                          in_left_.load(), done_.load(), njobs_, parked_.load(), n_);
@@ -727,4 +727,4 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     mode_ = 0;
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace qwada::kernels::cpu

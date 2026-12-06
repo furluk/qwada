@@ -2,7 +2,7 @@
 
 [English](../../configuration/examples.md)
 
-用 `bin/basalt serve --config basalt_config.json` 启动。模型路径相对于该文件。设置说明：[配置](index.md)。
+用 `bin/qwada serve --config qwada_config.json` 启动。模型路径相对于该文件。设置说明：[配置](index.md)。
 
 ## 一块 GPU（32 GB）加 RAM
 

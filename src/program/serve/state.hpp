@@ -2,28 +2,28 @@
 #pragma once
 
 #include "../cli/tokens.hpp"
-#include "basalt/core/conversation_cache.hpp"
-#include "basalt/core/conversation_memory.hpp"
-#include "basalt/core/conversation_store.hpp"
-#include "basalt/core/device.hpp"
-#include "basalt/core/draft_cum.hpp"
-#include "basalt/core/logit_bias.hpp"
-#include "basalt/core/model_file.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/log.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/gpu.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/process.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/program/conv_cache.hpp"
-#include "basalt/program/grammar/guard.hpp"
-#include "basalt/program/options.hpp"
-#include "basalt/program/ppl_gate.hpp"
-#include "basalt/program/tokenizer.hpp"
-#include "basalt/spec/suffix_drafter.hpp"
+#include "qwada/core/conversation_cache.hpp"
+#include "qwada/core/conversation_memory.hpp"
+#include "qwada/core/conversation_store.hpp"
+#include "qwada/core/device.hpp"
+#include "qwada/core/draft_cum.hpp"
+#include "qwada/core/logit_bias.hpp"
+#include "qwada/core/model_file.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/kernels/sampler.hpp"
+#include "qwada/log.hpp"
+#include "qwada/model/adapter.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/gpu.hpp"
+#include "qwada/platform/memory.hpp"
+#include "qwada/platform/process.hpp"
+#include "qwada/platform/system.hpp"
+#include "qwada/program/conv_cache.hpp"
+#include "qwada/program/grammar/guard.hpp"
+#include "qwada/program/options.hpp"
+#include "qwada/program/ppl_gate.hpp"
+#include "qwada/program/tokenizer.hpp"
+#include "qwada/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,12 +53,12 @@
 #include <thread>
 #include <vector>
 
-namespace basalt::program::serve {
+namespace qwada::program::serve {
 
-namespace cli = basalt::program::cli;
+namespace cli = qwada::program::cli;
 using Clock = std::chrono::steady_clock;
-using ImgKey = basalt::core::ConversationImageKey;
-using ConvCheckpoint = basalt::core::ConversationCheckpoint;
+using ImgKey = qwada::core::ConversationImageKey;
+using ConvCheckpoint = qwada::core::ConversationCheckpoint;
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
@@ -81,7 +81,7 @@ inline constexpr int kOtherProgramMib = 64;
 // The engine's memory on the card dropping by this much between two looks, with at least half as much more of it in
 // system memory, is the driver having moved it there; it does not come back by itself.
 inline constexpr int kMovedMib = 64;
-inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
+inline int vram_floor_mib() { return qwada::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
 // A reserve of 0 keeps no floor, and a negative one sizes the expert cache past the driver's free figure (a driver that
 // pages GPU memory reports one below the card's own): the card's free memory is then checked instead.
 inline int vram_floor_mib(int reserve_mib) { return reserve_mib <= 0 ? 0 : vram_floor_mib(); }
@@ -89,8 +89,8 @@ inline int vram_floor_mib(int reserve_mib) { return reserve_mib <= 0 ? 0 : vram_
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {
 public:
-    Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
-            std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
+    Runtime(qwada::program::CommonOptions& options, qwada::core::ModelFile& file, std::string& error, const int64_t& vocab,
+            std::optional<qwada::program::grammar::PackVocab>& vocab_tables)
         : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {}
     // the stdin reader thread uses this object's state: it ends before the object does
     virtual ~Runtime() {
@@ -112,8 +112,8 @@ public:
     virtual void print_info() = 0;   // the INFO line
     virtual void at_exit() {}
     /// The pack's tokenizer rule, set before the input starts.
-    basalt::model::ModelAdapter::PreTokenizer pre_{};
-    std::vector<basalt::model::ModelAdapter::PreTokenizer> pres_;   // the ones the pack's tokenizer.json may name
+    qwada::model::ModelAdapter::PreTokenizer pre_{};
+    std::vector<qwada::model::ModelAdapter::PreTokenizer> pres_;   // the ones the pack's tokenizer.json may name
     static constexpr int kPenaltyWindowCap = 4096;
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
     virtual bool windows_in_flight() = 0;
@@ -145,11 +145,11 @@ public:
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
-    basalt::program::CommonOptions& o;
-    basalt::core::ModelFile& model_file;
+    qwada::program::CommonOptions& o;
+    qwada::core::ModelFile& model_file;
     std::string& err;
     const int64_t& n_vocab;
-    std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
+    std::optional<qwada::program::grammar::PackVocab>& grammar_vocab;
     // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens it
     // has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the saved
     // points; every one of them is a prefix of `live` (the loop drops the rest), so they form a chain - the radix
@@ -164,10 +164,10 @@ public:
     std::vector<ConvCheckpoint> checks{};
     uint64_t check_clock{};
     bool cvec_cached{};
-    std::optional<basalt::core::ConversationCache> conversations;
+    std::optional<qwada::core::ConversationCache> conversations;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
-    basalt::core::ConversationStore disk{};
+    qwada::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
@@ -183,7 +183,7 @@ public:
     // says so
     std::string ckpt_why{};
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
-    basalt::program::Tokenizer text_tokenizer{};
+    qwada::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
@@ -233,15 +233,15 @@ public:
         std::mt19937_64 rng;
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
-        std::unique_ptr<basalt::program::grammar::Guard> guard;
+        std::unique_ptr<qwada::program::grammar::Guard> guard;
         // the MTP drafter's side of the slot (the draft K/V is the drafter's store of the same index): the drafts and
         // their probabilities for the slot's next window, the request's draft-length rule state, its prompt-lookup
         // history and last proposal
         int32_t dr[16] = {};
         float dprob[16] = {};
         int n_dr = 0;
-        basalt::core::DraftCumAdapt cum;
-        std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        qwada::core::DraftCumAdapt cum;
+        std::unique_ptr<qwada::spec::SuffixDrafter> sfx;
         int32_t sbuf[16] = {};
         int sk = 0, smatch = 0;        ///< the proposal the policy weighed (0: none) and its match length
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
@@ -287,8 +287,8 @@ public:
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {
         int b = -1;
-        std::vector<basalt::core::ConversationCheckpoint> ck;
-        std::vector<std::vector<basalt::core::ConversationKv>> kv;
+        std::vector<qwada::core::ConversationCheckpoint> ck;
+        std::vector<std::vector<qwada::core::ConversationKv>> kv;
     };
     SlotHeld slot_held{};
     std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L);
@@ -300,4 +300,4 @@ public:
     bool try_next_line(std::string& out);
 };
 
-}  // namespace basalt::program::serve
+}  // namespace qwada::program::serve

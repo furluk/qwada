@@ -10,15 +10,15 @@
 //     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N] [--shape a3b]
 //
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
-#include "basalt/core/diag.hpp"
-#include "basalt/kernels/bf16_gemv.hpp"
-#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/native_router.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/core/diag.hpp"
+#include "qwada/kernels/bf16_gemv.hpp"
+#include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/models/qwen4exp/kernels/native_router.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/shared_expert.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -35,7 +35,7 @@
 #include <string>
 #include <vector>
 
-namespace K = basalt::kernels;
+namespace K = qwada::kernels;
 
 
 // the fused read's largest deviation from the plain kernels, relative to the output's largest value
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
     }
     const int iters = pos.size() > 0 ? std::atoi(pos[0].c_str()) : 200;
     const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 8;
-    namespace Q4 = basalt::models::qwen4exp;
+    namespace Q4 = qwada::models::qwen4exp;
     if (a3b) Q4::active_shape_index_ref() = Q4::kA3bShape;
     if (!K::hc_fused_supported()) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");

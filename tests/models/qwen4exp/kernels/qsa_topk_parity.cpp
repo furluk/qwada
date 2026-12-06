@@ -11,8 +11,8 @@
 // Usage: qsa_topk_parity --selftest
 //        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1] [COOP=1]
 //        (COUNT=0: no block count; COOP=0: no cooperative scratch)
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_select.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,7 +24,7 @@
 #include <random>
 #include <vector>
 
-namespace k = basalt::kernels;
+namespace k = qwada::kernels;
 
 namespace {
 void ck(cudaError_t e, const char* w) {

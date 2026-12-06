@@ -1,20 +1,20 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
-#include "basalt/kernels/sampler.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/models/qwen4exp/kernels/q6k_head.hpp"
+#include "qwada/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "qwada/kernels/sampler.hpp"
 #include <exception>
 #include <string>
 #include <vector>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
@@ -41,7 +41,7 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
 }
 
 int Verifier::head_keep() const {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
     if (sampling_.logit_bias != nullptr) return 0;
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
@@ -65,13 +65,13 @@ void Verifier::set_head_keep(int keep) {
 bool Verifier::head_exact_again() const {
     if (!head_screened_) return true;
     const OnDevice on_device(device_);
-    basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
+    qwada::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
     head_screened_ = false;
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool Verifier::exact_head_rows(int T, std::string& err) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     if (head_screened_) {
         if (head_exact_again()) return true;
         err = "verify head: the exact pass failed";
@@ -97,7 +97,7 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
 bool Verifier::reserve_wide_sampler(std::string& err) {
     if (next_ != nullptr) return next_->reserve_wide_sampler(err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
-    if (basalt::kernels::sampler_wide_reserve((int) n_vocab_, cs_)) return true;
+    if (qwada::kernels::sampler_wide_reserve((int) n_vocab_, cs_)) return true;
     err = "the sampler has no VRAM for a list longer than 64 entries (top_k 0 or above 64): about " +
           std::to_string((16 * (int64_t) n_vocab_ >> 20) + 1) + " MiB plus the sort's own";
     return false;
@@ -116,7 +116,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
         return false;
     }
     // a batch window's row draws with its own slot's sampling and position, as the window drew it
-    basalt::kernels::SamplerParams sp;
+    qwada::kernels::SamplerParams sp;
     const int32_t* hist = nullptr;
     int hist_n = 0;
     if (last_batch_ && t < last_t_) {
@@ -130,7 +130,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
     sp.logit_bias = row_bias_device_;
-    basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
+    qwada::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }
     token = ((volatile int32_t*) h_out_)[0];
@@ -145,4 +145,4 @@ bool Verifier::copy_logits(int t, float* host) const {
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

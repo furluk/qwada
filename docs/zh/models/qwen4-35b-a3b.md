@@ -2,7 +2,7 @@
 
 [English](../../models/qwen4-35b-a3b.md)
 
-与任何模型一样用同一条命令运行：`basalt serve PACK`。它支持什么：[模型](index.md)。舍入：
+与任何模型一样用同一条命令运行：`qwada serve PACK`。它支持什么：[模型](index.md)。舍入：
 [精度](../precision/qwen4-35b-a3b.md)。
 
 架构是 Flash-Next 的（`qwen4exp`），宽 2048，共 40 层、每层 256 个专家，top-8。

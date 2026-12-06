@@ -1,22 +1,22 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 
-namespace basalt::program::serve {
+namespace qwada::program::serve {
 
 void Runtime::start_guard() {
-    basalt::platform::stop_memory_watchdog();
-    guard_floor = basalt::platform::ram_reserve();
-    if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
+    qwada::platform::stop_memory_watchdog();
+    guard_floor = qwada::platform::ram_reserve();
+    if (guard_floor > 0) qwada::platform::start_ram_guard(guard_floor);
     disk_floor = guard_floor + (1ull << 30);
     // what a stop's error compares against, to tell the engine's own growth from other programs'
-    ready_avail = basalt::platform::available_memory();
-    ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
+    ready_avail = qwada::platform::available_memory();
+    ready_rss = (uint64_t) qwada::platform::process_memory().rss_mib << 20;
     shed_drop = 0;
 }
 
 void Runtime::shed_if_low() {
-    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) return;
-    const uint64_t drop = basalt::platform::ram_guard_drops();
+    if (qwada::platform::ram_guard_level() == qwada::platform::RamLevel::Ok) return;
+    const uint64_t drop = qwada::platform::ram_guard_drops();
     if (drop == shed_drop) return;
     shed_drop = drop;
     if (conversations) {
@@ -28,16 +28,16 @@ void Runtime::shed_if_low() {
                 disk.put(std::move(sc), kDiskQueueCap))
                 ++to_disk;
         if (freed > 0)
-            basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
+            qwada::log::info("qwada serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
     }
-    if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
-        basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
+    if (const size_t pooled = qwada::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
+        qwada::log::info("qwada serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
                           pooled >> 20);
-    const uint64_t before = basalt::platform::available_memory();
-    basalt::platform::release_free_heap();
-    const uint64_t after = basalt::platform::available_memory();
-    basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
+    const uint64_t before = qwada::platform::available_memory();
+    qwada::platform::release_free_heap();
+    const uint64_t after = qwada::platform::available_memory();
+    qwada::log::info("qwada serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
 }
 
@@ -56,10 +56,10 @@ int Runtime::execute() {
 // by as much, and every request after runs slower. A move that goes on over several looks is reported once it stops,
 // with the program that grew most meanwhile (named while it still runs).
 void Runtime::watch_vram() const {
-    namespace bp = basalt::platform;
+    namespace bp = qwada::platform;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return;
-    const uint64_t luid = basalt::core::device_luid(dev);
+    const uint64_t luid = qwada::core::device_luid(dev);
     std::vector<bp::GpuProcess> first;
     if (!bp::gpu_processes(luid, first, false)) return;   // the OS keeps no such counters
     std::thread([luid, first] {
@@ -94,7 +94,7 @@ void Runtime::watch_vram() const {
                 const std::string by = who.empty() ? std::string()
                                                    : ", " + who + " took " + std::to_string((long long) (grew >> 20)) +
                                                          " MiB on the card";
-                basalt::log::warn("basalt serve", "the driver moved %lld MiB of engine memory to system RAM%s; requests "
+                qwada::log::warn("qwada serve", "the driver moved %lld MiB of engine memory to system RAM%s; requests "
                                   "run slower until the engine restarts", (long long) (moved >> 20), by.c_str());
                 moved = grew = 0;
                 who.clear();
@@ -108,10 +108,10 @@ int Runtime::run_requests() {
     for (;;) {
         const Flow flow = dispatch();
         if (flow == Flow::error) {
-            if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
-                basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
+            if (qwada::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
+                qwada::log::error("qwada serve", "the GPU did not finish a released window: ending without the CUDA teardown");
                 std::fflush(stdout);
-                basalt::platform::cuda_release();   // no atexit on this exit
+                qwada::platform::cuda_release();   // no atexit on this exit
                 std::_Exit(1);
             }
             return 1;
@@ -139,7 +139,7 @@ int Runtime::shutdown() {
         const auto t0 = Clock::now();
         const size_t written = spill_to_disk(true, SIZE_MAX);
         const auto st = disk.stats();
-        basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
+        qwada::log::info("qwada serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
                           "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
@@ -151,4 +151,4 @@ int Runtime::shutdown() {
     return 0;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace qwada::program::serve

@@ -1,5 +1,5 @@
 // dec_gdn_rec_body.inc - the code of dec_gdn_rec.cu, included once per shape: Q4_NS names the namespace of the copy and
-// Q4_SHAPE the shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
+// Q4_SHAPE the shape its constants come from (include/qwada/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
 namespace {
 
@@ -369,7 +369,7 @@ static void launch_head(Kernel kernel, dim3 grid, cudaStream_t stream, Args... a
     constexpr size_t bytes = 4 * sizeof(RecSmem);
     const cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_gdn_rec: shared memory: %s", cudaGetErrorString(e));
+        qwada::log::error("qwada", "dec_gdn_rec: shared memory: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     launch_pdl(kernel, grid, dim3(4 * S), bytes, stream, args...);
@@ -378,7 +378,7 @@ static void launch_head(Kernel kernel, dim3 grid, cudaStream_t stream, Args... a
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > kDecMaxT || a.n_embd != 32 * 8 * NJ || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
+        qwada::log::error("qwada", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) mapped_heads(a));
@@ -387,13 +387,13 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     else if (n_tok <= 4) launch_head(rec_kernel<4>, grid, s, a, n_tok);
     else launch_head(rec_kernel<kDecMaxT>, grid, s, a, n_tok);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { qwada::log::error("qwada", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream) {
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || !rows || a.n_embd != 32 * 8 * NJ || a.h_k <= 0 ||
         a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
+        qwada::log::error("qwada", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) a.h_v, (unsigned) n_rows);
@@ -402,13 +402,13 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     else if (max_n <= 4) launch_head(rec_seg_kernel<4>, grid, s, a, rows, state_off);
     else launch_head(rec_seg_kernel<kDecMaxT>, grid, s, a, rows, state_off);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { qwada::log::error("qwada", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > kDecMaxT || a.n_embd != 32 * 8 * NJ || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
+        qwada::log::error("qwada", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
@@ -417,14 +417,14 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     else if (n_tok <= 4) launch_pdl(rec_split_kernel<4>, grid, block, 0, s, a, n_tok);
     else launch_pdl(rec_split_kernel<kDecMaxT>, grid, block, 0, s, a, n_tok);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { qwada::log::error("qwada", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
     const unsigned blocks = (unsigned) ((n_tok * mapped_heads(a) + 3) / 4);
     launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { qwada::log::error("qwada", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 #endif

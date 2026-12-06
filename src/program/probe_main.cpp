@@ -1,4 +1,4 @@
-// basalt-probe: Basalt's built-in tuner, first stage. It starts the engine as a child process (like basalt-bench),
+// qwada-probe: QwAda's built-in tuner, first stage. It starts the engine as a child process (like qwada-bench),
 // asks it for the machine's rates (PROBE rates), measures cold decode speed on the three standard fixtures at
 // the engine's context, tries the settings it can suggest, and prints a short report with the values that won. Manual
 // only: it prints and saves nothing.
@@ -13,26 +13,26 @@
 #include <string>
 #include <vector>
 
-#include "basalt/core/draft_cum.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/process.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/program/engine_session.hpp"
-#include "basalt/program/gpu_select.hpp"
-#include "basalt/program/options.hpp"
-#include "basalt/program/probe_derive.hpp"
-#include "basalt/program/probe_report.hpp"
-#include "basalt/log.hpp"
+#include "qwada/core/draft_cum.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/process.hpp"
+#include "qwada/platform/system.hpp"
+#include "qwada/program/engine_session.hpp"
+#include "qwada/program/gpu_select.hpp"
+#include "qwada/program/options.hpp"
+#include "qwada/program/probe_derive.hpp"
+#include "qwada/program/probe_report.hpp"
+#include "qwada/log.hpp"
 
-#ifndef BASALT_BENCH_ENGINE
-#define BASALT_BENCH_ENGINE ""
+#ifndef QWADA_BENCH_ENGINE
+#define QWADA_BENCH_ENGINE ""
 #endif
-#ifndef BASALT_BENCH_FIXTURES
-#define BASALT_BENCH_FIXTURES "data/bench"
+#ifndef QWADA_BENCH_FIXTURES
+#define QWADA_BENCH_FIXTURES "data/bench"
 #endif
 
 namespace fs = std::filesystem;
-using namespace basalt::program;
+using namespace qwada::program;
 using Clock = std::chrono::steady_clock;
 
 namespace {
@@ -49,21 +49,21 @@ const Fixture kFixtures[] = {{"conv", "conv.ids"}, {"struct", "struct.ids"}, {"p
 
 void usage() {
     std::printf(
-        "basalt-probe - measures this machine and prints its rates, decode speeds and suggested values\n"
+        "qwada-probe - measures this machine and prints its rates, decode speeds and suggested values\n"
         "\n"
-        "usage: basalt-probe --model FILE.basalt [-- ENGINE ARGS...]\n"
+        "usage: qwada-probe --model FILE.basalt [-- ENGINE ARGS...]\n"
         "\n"
         "  --model FILE          a .basalt model file\n"
         "  --engine BIN          engine binary (default: the one built with this program)\n"
         "  --fixtures DIR        fixture ids (default %s, or the model's own folder in it)\n"
         "  --logs DIR            keep the engine log there\n"
         "  --gpu A,B,..|auto     the GPUs, as for the server and the engine (default: GPU 0 alone)\n"
-        "  -- ARGS...            engine flags, as for basalt-bench (--kv, --spec, ...)\n"
+        "  -- ARGS...            engine flags, as for qwada-bench (--kv, --spec, ...)\n"
         "\n"
         "It runs conv, struct and prose once each (cold: the first request after load counts), %lld tokens each,\n"
         "greedy, then the adaptive tier's settings and the draft threshold's scale, each from the start placement.\n"
         "Nothing is saved; a --expert-profile-save file is compared, not written.\n",
-        BASALT_BENCH_FIXTURES, kTokens);
+        QWADA_BENCH_FIXTURES, kTokens);
 }
 
 constexpr int kDefaultSwaps = 96;   // the engine's --adapt-swaps default
@@ -160,7 +160,7 @@ bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
     t.tps = dms > 0 ? (double) gen * 1000.0 / dms : 0.0;
     if (t.saved) std::snprintf(b, sizeof b, "saved profile");
     else std::snprintf(b, sizeof b, "%d/%d/%.2f", t.every, t.swaps, t.decay);
-    basalt::log::raw("  adapt %s: %.1f tok/s (prose %.1f, struct %.1f; reset %s ms, %s + %s slots moved, %s kept)\n", b,
+    qwada::log::raw("  adapt %s: %.1f tok/s (prose %.1f, struct %.1f; reset %s ms, %s + %s slots moved, %s kept)\n", b,
                      t.tps, rate[0], rate[1], ms.c_str(), moved.c_str(), peer_moved.c_str(), kept.c_str());
     return true;
 }
@@ -191,7 +191,7 @@ bool draft_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
         rate[i] = d.decode_ms > 0 ? (double) d.generated * 1000.0 / d.decode_ms : 0.0;
     }
     t.tps = dms > 0 ? (double) gen * 1000.0 / dms : 0.0;
-    basalt::log::raw("  draft %.2f: %.1f tok/s (conv %.1f, struct %.1f, prose %.1f; %lld of %lld drafts accepted)\n",
+    qwada::log::raw("  draft %.2f: %.1f tok/s (conv %.1f, struct %.1f, prose %.1f; %lld of %lld drafts accepted)\n",
                      t.scale, t.tps, rate[0], rate[1], rate[2], accepted, offered);
     return true;
 }
@@ -223,13 +223,13 @@ double measure_share(Engine& eng, const std::vector<std::vector<int64_t>>& fixtu
         ids.insert(ids.end(), last.begin(), last.end());
         Done d;
         if (!eng.request(" temperature=0", 1, ids, d) || d.prompt_ms <= 0) { err = d.err; return false; }
-        basalt::log::raw("  chunk share %.2f: %.0f ms (%.0f tok/s)%s%s\n", share, d.prompt_ms, 1000.0 * (double) d.prompt / d.prompt_ms,
+        qwada::log::raw("  chunk share %.2f: %.0f ms (%.0f tok/s)%s%s\n", share, d.prompt_ms, 1000.0 * (double) d.prompt / d.prompt_ms,
                      d.reused > 0 ? ", prefix reused" : "", keep ? "" : " (warm-up)");
         if (keep) trials.push_back({share, d.prompt_ms});
         return d.reused == 0;
     };
     if (!run(base, false) || !run(0.0, true) || !run(1.0, true)) {
-        basalt::log::error("basalt-probe", "prefill share: %s", err.c_str());
+        qwada::log::error("qwada-probe", "prefill share: %s", err.c_str());
         return -1;
     }
     const double star = balance_share(mean_ms_at(trials, 0.0), mean_ms_at(trials, 1.0));
@@ -244,21 +244,21 @@ int main(int argc, char** argv) {
     ProbeOptions o;
     std::string err;
     if (!parse_args(argc, argv, o, err)) {
-        basalt::log::error("basalt-probe", "%s", err.c_str());
+        qwada::log::error("qwada-probe", "%s", err.c_str());
         return 2;
     }
-    basalt::platform::ignore_broken_pipe();
-    basalt::platform::install_child_stop_signals();
+    qwada::platform::ignore_broken_pipe();
+    qwada::platform::install_child_stop_signals();
 
-    std::string engine_bin = o.engine.empty() ? std::string(BASALT_BENCH_ENGINE) : o.engine;
+    std::string engine_bin = o.engine.empty() ? std::string(QWADA_BENCH_ENGINE) : o.engine;
     if (engine_bin.empty() || !fs::exists(engine_bin)) {
-        basalt::log::error("basalt-probe", "the engine binary %s does not exist (--engine BIN)", engine_bin.c_str());
+        qwada::log::error("qwada-probe", "the engine binary %s does not exist (--engine BIN)", engine_bin.c_str());
         return 2;
     }
 
     std::vector<std::string> args = {"--model", fs::absolute(o.model).string()};
     // what this model takes, asked of the engine; only its own tests and suggestions run
-    const std::string plan_log = basalt::platform::temp_dir() + "/basalt-probe-plan-" + std::to_string((long long) basalt::platform::process_id());
+    const std::string plan_log = qwada::platform::temp_dir() + "/qwada-probe-plan-" + std::to_string((long long) qwada::platform::process_id());
     const auto model_takes = [&](const char* flag, const char* value) {
         std::string answer;
         return engine_plan(engine_bin, {args[0], args[1], "--gpu", "0", flag, value}, plan_log, answer) == 0;
@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
     if (o.fixtures.empty()) {
         std::string answer;
         (void) engine_plan(engine_bin, {args[0], args[1], "--gpu", "0"}, plan_log, answer);
-        o.fixtures = fixtures_for(BASALT_BENCH_FIXTURES, answer);
+        o.fixtures = fixtures_for(QWADA_BENCH_FIXTURES, answer);
     }
     {
         std::error_code rm_ec;
@@ -288,7 +288,7 @@ int main(int argc, char** argv) {
     const std::vector<std::string> user_args = args;
     {
         uint64_t bytes = 0;
-        if (!saved_profile.empty() && !(basalt::platform::file_size(saved_profile, bytes) && bytes > 0)) saved_profile.clear();
+        if (!saved_profile.empty() && !(qwada::platform::file_size(saved_profile, bytes) && bytes > 0)) saved_profile.clear();
     }
     const std::string swaps_given = arg_value(args, "--adapt-swaps"), every_given = arg_value(args, "--adapt-every");
     const int base_swaps = swaps_given.empty() ? kDefaultSwaps : std::atoi(swaps_given.c_str());
@@ -305,8 +305,8 @@ int main(int argc, char** argv) {
     {
         std::string gpu_value;
         std::vector<GpuCard> used;
-        if (!select_gpus(gpu_given, "basalt-probe", gpu_value, used, err)) {
-            basalt::log::error("basalt-probe", "%s", err.c_str());
+        if (!select_gpus(gpu_given, "qwada-probe", gpu_value, used, err)) {
+            qwada::log::error("qwada-probe", "%s", err.c_str());
             return 2;
         }
         set_arg(args, "--gpu", gpu_value);
@@ -314,11 +314,11 @@ int main(int argc, char** argv) {
 
     // fixtures
     std::vector<std::vector<int64_t>> ids(3);
-    long long need = basalt::program::kDefaultContext;
+    long long need = qwada::program::kDefaultContext;
     for (size_t i = 0; i < 3; ++i) {
         std::vector<std::vector<int64_t>> lines;
         if (!read_id_lines((fs::path(o.fixtures) / kFixtures[i].file).string(), lines, err) || lines.empty()) {
-            basalt::log::error("basalt-probe", "%s", err.empty() ? (std::string(kFixtures[i].file) + " is empty").c_str() : err.c_str());
+            qwada::log::error("qwada-probe", "%s", err.empty() ? (std::string(kFixtures[i].file) + " is empty").c_str() : err.c_str());
             return 2;
         }
         for (auto& l : lines) ids[i].insert(ids[i].end(), l.begin(), l.end());
@@ -330,12 +330,12 @@ int main(int argc, char** argv) {
     std::string work = o.logs;
     bool temp_work = false;
     if (work.empty()) {
-        work = basalt::platform::temp_dir() + "/basalt-probe-" + std::to_string((long long) basalt::platform::process_id());
+        work = qwada::platform::temp_dir() + "/qwada-probe-" + std::to_string((long long) qwada::platform::process_id());
         temp_work = true;
     }
     std::error_code ec;
     fs::create_directories(work, ec);
-    if (ec) { basalt::log::error("basalt-probe", "cannot create %s", work.c_str()); return 2; }
+    if (ec) { qwada::log::error("qwada-probe", "cannot create %s", work.c_str()); return 2; }
     struct Cleanup {
         std::string dir;
         bool on;
@@ -349,10 +349,10 @@ int main(int argc, char** argv) {
     const std::string log_path = (fs::path(work) / "engine.log").string();
 
     Engine eng;
-    eng.label = "basalt-probe";
-    basalt::log::info("basalt-probe", "starting the engine");
+    eng.label = "qwada-probe";
+    qwada::log::info("qwada-probe", "starting the engine");
     if (!eng.start(engine_bin, args, log_path, err)) {
-        basalt::log::error("basalt-probe", "%s", err.c_str());
+        qwada::log::error("qwada-probe", "%s", err.c_str());
         return 1;
     }
     const auto t_ready = Clock::now();
@@ -361,9 +361,9 @@ int main(int argc, char** argv) {
     if (adapt_on) {
         std::vector<std::string> blk;
         if (eng.command("PROBE adapt swaps=" + std::to_string(base_swaps), "PROBE end", blk, err)) {
-            basalt::log::info("basalt-probe", "adaptive tier at the given swap count: %s", blk.back().c_str());
+            qwada::log::info("qwada-probe", "adaptive tier at the given swap count: %s", blk.back().c_str());
         } else {
-            basalt::log::warn("basalt-probe", "no adapt test: %s", err.c_str());
+            qwada::log::warn("qwada-probe", "no adapt test: %s", err.c_str());
             err.clear();
             adapt_on = false;
         }
@@ -373,7 +373,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> block;
     ProbeRates rates;
     if (!eng.command("PROBE rates", "PROBE end", block, err) || !parse_probe_rates(block, rates)) {
-        basalt::log::error("basalt-probe", "PROBE rates failed: %s", err.empty() ? "no GPU in the reply" : err.c_str());
+        qwada::log::error("qwada-probe", "PROBE rates failed: %s", err.empty() ? "no GPU in the reply" : err.c_str());
         return 1;
     }
 
@@ -396,11 +396,11 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < 3; ++i) {
         Done d;
         if (!eng.request(" temperature=0 top_p=0.95 top_k=20", kTokens, ids[i], d) || d.generated <= 0) {
-            basalt::log::error("basalt-probe", "%s: %s", kFixtures[i].name, d.err.empty() ? "no tokens generated" : d.err.c_str());
+            qwada::log::error("qwada-probe", "%s: %s", kFixtures[i].name, d.err.empty() ? "no tokens generated" : d.err.c_str());
             return 1;
         }
         const double ts = d.decode_ms > 0 ? (double) d.generated / (d.decode_ms / 1000.0) : 0.0;
-        basalt::log::raw("  cold %-6s %.1f tok/s, %lld tokens\n", kFixtures[i].name, ts, d.generated);
+        qwada::log::raw("  cold %-6s %.1f tok/s, %lld tokens\n", kFixtures[i].name, ts, d.generated);
         speeds[i].name = kFixtures[i].name;
         speeds[i].cold = ts;
     }
@@ -412,7 +412,7 @@ int main(int argc, char** argv) {
             const std::string s = suggest_workers(rates, wp);
             if (!s.empty()) {
                 suggested.push_back(s);
-                basalt::log::info("basalt-probe", "pool pick %d frees %d cores", wp.workers,
+                qwada::log::info("qwada-probe", "pool pick %d frees %d cores", wp.workers,
                              (rates.active_workers > 0 ? rates.active_workers : rates.pool_workers) - wp.workers);
             }
         }
@@ -422,7 +422,7 @@ int main(int argc, char** argv) {
             std::vector<ShareTrial> trials;
             const double star = measure_share(eng, ids, base, trials);
             const double gain = share_gain(trials, base, star), margin = share_margin(trials, base, star);
-            basalt::log::info("basalt-probe", "prefill share: balance %.2f, %+.1f%% over %.2f (slowest against fastest "
+            qwada::log::info("qwada-probe", "prefill share: balance %.2f, %+.1f%% over %.2f (slowest against fastest "
                               "chunk %+.1f%%)", star, gain * 100.0, base, margin * 100.0);
             if (star >= 0 && gain > kShareMinGain && margin > 0) suggested.push_back(suggest_share(star, base, gain));
         }
@@ -457,7 +457,7 @@ int main(int argc, char** argv) {
         saved_t.saved = true;
         if (ok && !saved_profile.empty() && (ok = adapt_trial(eng, ids, saved_profile, saved_t, aerr))) trials.push_back(saved_t);
         if (!ok) {
-            basalt::log::warn("basalt-probe", "adapt test: %s", aerr.c_str());
+            qwada::log::warn("qwada-probe", "adapt test: %s", aerr.c_str());
         } else {
             const double band = adapt_band(base_t.tps, again.tps, kAdaptBandFloor), base_tps = (base_t.tps + again.tps) / 2.0;
             const std::string sa = suggest_adapt(base_t, base_tps, band, trials);
@@ -467,7 +467,7 @@ int main(int argc, char** argv) {
                 if (!sp.empty()) suggested.push_back(sp);
             }
             adapt_line = format_adapt_line(trials, band);
-            basalt::log::info("basalt-probe", "adapt test: %zu runs in %.1f s", trials.size(),
+            qwada::log::info("qwada-probe", "adapt test: %zu runs in %.1f s", trials.size(),
                               std::chrono::duration<double>(Clock::now() - ta).count());
         }
     }
@@ -477,7 +477,7 @@ int main(int argc, char** argv) {
     if (draft_flag && info_num("spec") >= 2) {
         const auto td = Clock::now();
         const std::string given = arg_value(args, "--draft-threshold-scale");
-        const double base = given.empty() ? (double) basalt::core::kDraftThresholdScale : std::atof(given.c_str());
+        const double base = given.empty() ? (double) qwada::core::kDraftThresholdScale : std::atof(given.c_str());
         std::vector<DraftTrial> trials;
         std::string derr;
         bool ok = true;
@@ -491,22 +491,22 @@ int main(int argc, char** argv) {
             if (std::fabs(s - base) > 1e-6) run(s);
         run(base);
         if (!ok) {
-            basalt::log::warn("basalt-probe", "draft test: %s", derr.c_str());
+            qwada::log::warn("qwada-probe", "draft test: %s", derr.c_str());
         } else {
             const double band = adapt_band(trials.front().tps, trials.back().tps, kDraftBandFloor),
                          base_tps = (trials.front().tps + trials.back().tps) / 2.0;
             const std::string sd = suggest_draft(base, base_tps, band, trials);
             if (!sd.empty()) suggested.push_back(sd);
             draft_line = format_draft_line(trials, band);
-            basalt::log::info("basalt-probe", "draft test: %zu runs in %.1f s", trials.size(),
+            qwada::log::info("qwada-probe", "draft test: %zu runs in %.1f s", trials.size(),
                               std::chrono::duration<double>(Clock::now() - td).count());
         }
     }
     eng.stop();
-    basalt::log::info("basalt-probe", "%.1f s after READY", std::chrono::duration<double>(Clock::now() - t_ready).count());
+    qwada::log::info("qwada-probe", "%.1f s after READY", std::chrono::duration<double>(Clock::now() - t_ready).count());
 
     ReportInput in;
-    in.command_line = "basalt-probe";
+    in.command_line = "qwada-probe";
     in.rates = rates;
     in.experts_line = experts;
     in.kv = kv;

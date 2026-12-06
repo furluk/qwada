@@ -1,11 +1,11 @@
 // src/models/qwen4exp/serve/qfn_restore.cpp - what restoring a conversation does to Flash-Next's sessions.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
-bool QfnRequest::cvec_wanted() const { return basalt::kernels::cvec().loaded() ? req_cvec != 0 : true; }
-void QfnRequest::set_cvec() { if (basalt::kernels::cvec().loaded()) basalt::kernels::cvec_set_enabled(want_cvec); }
+bool QfnRequest::cvec_wanted() const { return qwada::kernels::cvec().loaded() ? req_cvec != 0 : true; }
+void QfnRequest::set_cvec() { if (qwada::kernels::cvec().loaded()) qwada::kernels::cvec_set_enabled(want_cvec); }
 void QfnRequest::select_view() { rview = &(runtime_.rviews[(size_t) std::max(slot_b, 0)]); }
 bool QfnRequest::slot_draft_in(int slot) {
     if (runtime_.batch_spec && !runtime_.mtp.copy_store(slot, runtime_.mtp.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
@@ -19,7 +19,7 @@ bool QfnRequest::release_room() { return runtime_.kv_release(*runtime_.rsp, n + 
 bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
     if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size()) return false;
     for (size_t i = 0; i < runtime_.stages.size(); ++i) {
-        const basalt::core::OnDevice on(runtime_.stages[i]->dev);
+        const qwada::core::OnDevice on(runtime_.stages[i]->dev);
         if (!checkpoint_restore(c.stage_parts[i], runtime_.stages[i]->ss, runtime_.g)) return false;
     }
     return true;
@@ -63,23 +63,23 @@ void QfnRequest::validate_incoming() {
     // Reject the entire image before parking/overwriting the outgoing
     // state. Invalid entries can safely fall back to its existing prefix.
     if (incoming && incoming->stage_images.size() != runtime_.stages.size()) {
-        basalt::log::info("basalt serve", "conversation cache: discard snapshot (stage count)");
+        qwada::log::info("qwada serve", "conversation cache: discard snapshot (stage count)");
         incoming.reset();
     }
     if (incoming) for (size_t i = 0; i < runtime_.stages.size(); ++i) {
-        const basalt::core::OnDevice on(runtime_.stages[i]->dev);
-        if (!basalt::core::conversation_snapshot_validate(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
+        const qwada::core::OnDevice on(runtime_.stages[i]->dev);
+        if (!qwada::core::conversation_snapshot_validate(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
                 nullptr, runtime_.err)) {
-            basalt::log::warn("basalt serve", "conversation cache: discard invalid stage snapshot (%s)",
+            qwada::log::warn("qwada serve", "conversation cache: discard invalid stage snapshot (%s)",
                          runtime_.err.c_str());
             incoming.reset();
             runtime_.err.clear();
             break;
         }
     }
-    if (incoming && !basalt::core::conversation_snapshot_validate(*incoming, *runtime_.rsp, runtime_.g,
+    if (incoming && !qwada::core::conversation_snapshot_validate(*incoming, *runtime_.rsp, runtime_.g,
             runtime_.mtp_kv, runtime_.err)) {
-        basalt::log::warn("basalt serve", "conversation cache: discard invalid snapshot (%s)", runtime_.err.c_str());
+        qwada::log::warn("qwada serve", "conversation cache: discard invalid snapshot (%s)", runtime_.err.c_str());
         incoming.reset();
         runtime_.err.clear();
     }
@@ -115,15 +115,15 @@ Flow QfnRequest::make_room() {
     if (!kv_ok && runtime_.kv_short && slot_source >= 0 && !runtime_.bs[(size_t) slot_source].active &&
         (runtime_.bslot_ss[0][(size_t) slot_source].get() != &runtime_.ss || in_slot) &&
         runtime_.bslot_ss[0][(size_t) slot_source]->gdn_state != runtime_.rsp->gdn_state) {
-        basalt::core::SessionState& from = *runtime_.bslot_ss[0][(size_t) slot_source];
-        const int64_t had = basalt::core::session_kv_cells(from);
+        qwada::core::SessionState& from = *runtime_.bslot_ss[0][(size_t) slot_source];
+        const int64_t had = qwada::core::session_kv_cells(from);
         std::string he;
         if (runtime_.hold_slot(slot_source, slot_ck, he) && runtime_.kv_release(from, 0, he)) {
             runtime_.bs[(size_t) slot_source].cached = false;   // its cells are this request's now
             solo_moved = &from == &runtime_.ss;
             if (solo_moved) runtime_.solo_out = nullptr;
-            basalt::log::info("basalt batch", "slot %d's conversation waits in RAM while its %lld KV cells back "
-                              "this request", slot_source, (long long) (had - basalt::core::session_kv_cells(from)));
+            qwada::log::info("qwada batch", "slot %d's conversation waits in RAM while its %lld KV cells back "
+                              "this request", slot_source, (long long) (had - qwada::core::session_kv_cells(from)));
             runtime_.err.clear();
             kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true, kv_need + runtime_.kKvWindowCells);
         } else {
@@ -135,7 +135,7 @@ Flow QfnRequest::make_room() {
     if (!kv_ok && runtime_.kv_short) {
         // declined: the engine stays up, the solo session and its bookkeeping as they were
         runtime_.slot_held = SlotHeld{};
-        basalt::log::warn("basalt serve", "prompt of %lld tokens refused: %s", (long long) n, runtime_.err.c_str());
+        qwada::log::warn("qwada serve", "prompt of %lld tokens refused: %s", (long long) n, runtime_.err.c_str());
         std::printf("ERR %s\n", runtime_.err.c_str());
         std::fflush(stdout);
         if (in_slot) {
@@ -177,15 +177,15 @@ Flow QfnRequest::restore_image() {
             return Flow::error;
         }
         // a snapshot that cannot be restored is dropped and the prompt read from the start
-        bool restored = basalt::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
-                runtime_.g, runtime_.mtp_kv, runtime_.err) == basalt::core::ConversationRestore::restored;
+        bool restored = qwada::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
+                runtime_.g, runtime_.mtp_kv, runtime_.err) == qwada::core::ConversationRestore::restored;
         if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) incoming->live.ids.size());
         int failed_stage = -1;
         for (size_t i = 0; restored && i < runtime_.stages.size(); ++i) {   // the later stages' parts
-            const basalt::core::OnDevice on(runtime_.stages[i]->dev);
-            if (basalt::core::conversation_snapshot_restore(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
+            const qwada::core::OnDevice on(runtime_.stages[i]->dev);
+            if (qwada::core::conversation_snapshot_restore(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
                     nullptr, runtime_.err) !=
-                basalt::core::ConversationRestore::restored) {
+                qwada::core::ConversationRestore::restored) {
                 restored = false;
                 failed_stage = runtime_.stages[i]->dev;
                 break;
@@ -193,7 +193,7 @@ Flow QfnRequest::restore_image() {
             if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return Flow::error; }
         }
         if (!restored) {
-            basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed%s "
+            qwada::log::warn("qwada serve", "conversation cache: restoring a parked conversation failed%s "
                          "(%s); reading the prompt from the start",
                          failed_stage >= 0 ? (" on CUDA" + std::to_string(failed_stage)).c_str() : "",
                          runtime_.err.c_str());
@@ -214,25 +214,25 @@ void QfnRequest::adopt_checkpoints() {
         if (runtime_.stages.empty()) {
             runtime_.checks = std::move(incoming->checkpoints);
         } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
-            basalt::core::ConversationCheckpointSplit cs;
+            qwada::core::ConversationCheckpointSplit cs;
             cs.stage0 = std::move(incoming->checkpoints);
             for (auto& si : incoming->stage_images) cs.parts.push_back(std::move(si.checkpoints));
-            if (!basalt::core::conversation_checkpoints_merge(std::move(cs), runtime_.checks)) runtime_.checks.clear();
+            if (!qwada::core::conversation_checkpoints_merge(std::move(cs), runtime_.checks)) runtime_.checks.clear();
         }
 }
 
 void QfnRequest::retain_image() {
-        std::vector<std::vector<basalt::core::ConversationKv>> stage_kv;   // every stage's, for its next park
+        std::vector<std::vector<qwada::core::ConversationKv>> stage_kv;   // every stage's, for its next park
         for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
         runtime_.conversations->retain(std::move(incoming->kv), int64_t(runtime_.live.size()), std::move(stage_kv), runtime_.rsp);
 }
 
 bool QfnRequest::session_reset() {
-        basalt::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs);
+        qwada::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs);
         cudaStreamSynchronize(runtime_.main_stream);
         for (auto& st : runtime_.stages) {
-            const basalt::core::OnDevice on(st->dev);
-            basalt::core::session_zero(st->ss, runtime_.g, nullptr, (void*) st->stream);
+            const qwada::core::OnDevice on(st->dev);
+            qwada::core::session_zero(st->ss, runtime_.g, nullptr, (void*) st->stream);
             cudaStreamSynchronize(st->stream);
         }
     return true;
@@ -257,4 +257,4 @@ void QfnRequest::prompt_parts_reset() {
     }
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

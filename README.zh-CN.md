@@ -4,7 +4,7 @@
 
 QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推理引擎。它新增了对 **Qwen4-35B-A3B** 的支持，并针对 Ada Lovelace GPU 优化了推理。
 QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [Basalt](https://github.com/jesdga95/basalt)，
-而 Basalt 源自 [Strata](https://github.com/Niko1221/Strata)。QwAda 也支持 **Qwen3.8-Flash-Next**。
+而 QwAda 源自 [Strata](https://github.com/Niko1221/Strata)。QwAda 也支持 **Qwen3.8-Flash-Next**。
 
 开发和优化主要基于维护者的电脑，配置为 **NVIDIA GeForce RTX 4090**、**AMD Ryzen 9 3950X** 和 **128 GB DDR4 内存**。
 维护者能接触到的其他硬件有限，用于测试的时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
@@ -28,16 +28,16 @@ QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [
 ```sh
 git clone <repository-url> qwada && cd qwada
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
 pip install -r requirements.txt
 hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
 ```
 
 构建默认面向 sm_89，也支持 sm_86；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
 
-当前构建使用 `basalt` 命令名称，并读取 `.basalt` 模型包。
+命令使用 `qwada` 前缀。现有 `.basalt` 模型包可以直接使用。
 
-把你的设置写进 `basalt_config.json`：`models` 列表列出多个 pack，每一项自己的 `gpu` 和 `kv` 优先于顶层的 `engine` 块（[模型与路由](docs/zh/configuration/models.md)）：
+把你的设置写进 `qwada_config.json`：`models` 列表列出多个 pack，每一项自己的 `gpu` 和 `kv` 优先于顶层的 `engine` 块（[模型与路由](docs/zh/configuration/models.md)）：
 
 ```json
 {
@@ -49,7 +49,7 @@ hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --l
 ```
 
 ```sh
-bin/basalt serve --config basalt_config.json
+bin/qwada serve --config qwada_config.json
 ```
 
 服务器默认监听 127.0.0.1。每一项设置：[配置](docs/zh/configuration/index.md)。更多示例：
@@ -59,9 +59,9 @@ bin/basalt serve --config basalt_config.json
 
 开发性测试，不是维护者的官方基准：一块功耗限制设为 **450 W** 的 RTX 4090，用 `tools/convert` 转换的 GSQ-RCO IQ3_S pack，int8 KV，expert cache auto——全部专家驻留在 17.4 GiB VRAM 和 29.4 GiB 页锁定 RAM 中，均不读自 SSD。
 
-一项跨三个 fixture、两种提示词长度的 Adamant 对 Strata 实测开发对比记录在[对比报告](docs/zh/benchmarks/strata-comparison.md)中。
+一项跨三个 fixture、两种提示词长度的 QwAda 对 Strata 实测开发对比记录在[对比报告](docs/zh/benchmarks/strata-comparison.md)中。
 
-`basalt-bench` fixtures，MTP drafter 关 → 开：conv 115 → 190、struct 116 → 372、prose 116 → 169 tok/s（draft 接受率 69%、94%、60%）。这一差距来自不同内容的 drafting 接受率，而不是引擎速度。没有启用任何降低精度的选项（`--route-tail-skip`、`--route-prior`、`--relaxed-drafting` 均为关闭）。
+`qwada-bench` fixtures，MTP drafter 关 → 开：conv 115 → 190、struct 116 → 372、prose 116 → 169 tok/s（draft 接受率 69%、94%、60%）。这一差距来自不同内容的 drafting 接受率，而不是引擎速度。没有启用任何降低精度的选项（`--route-tail-skip`、`--route-prior`、`--relaxed-drafting` 均为关闭）。
 
 ## 模型
 
@@ -82,7 +82,7 @@ bin/basalt serve --config basalt_config.json
 
 - **运行：**[运行](docs/zh/running.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
   [采样](docs/zh/configuration/sampling.md)、[图像来源](docs/zh/configuration/image-sources.md)、
-  [诊断](docs/zh/configuration/diagnostics.md)、[basalt-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
+  [诊断](docs/zh/configuration/diagnostics.md)、[qwada-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
 - **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、
   [`.basalt` 文件](docs/zh/model-file.md)、[文件格式变更](docs/zh/basalt-file-changelog.md)。
 - **质量：**[精度](docs/zh/precision/index.md)、[方法](docs/zh/precision/quality.md)。
@@ -91,7 +91,7 @@ bin/basalt serve --config basalt_config.json
 
 ## 致谢
 
-- [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)：模型本身。pack 依据 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) 发布，而非 Basalt 的 MIT 许可证。
+- [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)：模型本身。pack 依据 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) 发布，而非 QwAda 的 MIT 许可证。
 - [unsloth](https://huggingface.co/unsloth)：pack 构建所基于的 UD 和 Q8_0 GGUF。
 - IST Austria DAS Lab：GSQ-RCO 量化；请引用 [GSQ](https://arxiv.org/abs/2604.18556) 和 [RCO](https://arxiv.org/abs/2605.00649)。
 - [NVIDIA](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)：NVFP4 专家。
@@ -99,4 +99,4 @@ bin/basalt serve --config basalt_config.json
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。
+引擎采用 [MIT 许可证](LICENSE)。随附组件包含采用 Apache 2.0 许可证的代码，详见 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)。

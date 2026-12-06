@@ -39,15 +39,15 @@ class BusyHeartbeat(unittest.TestCase):
             out = io.StringIO()
             t, done = self._start(log, out)
             with open(log, "a") as f:
-                f.write(f"basalt load: total {total}\nbasalt load: plan ram {total}\n")
-                f.write(f"basalt load: plan cuda0 {PLAN}\n")
+                f.write(f"qwada load: total {total}\nqwada load: plan ram {total}\n")
+                f.write(f"qwada load: plan cuda0 {PLAN}\n")
                 for i in range(1, 13):                   # a streaming copy: 3 s in 12 steps
-                    f.write(f"basalt load: ram {total * i // 17} {total}\n")
-                    f.write(f"basalt load: copy cuda0 {PLAN * i // 24} {PLAN}\n")
+                    f.write(f"qwada load: ram {total * i // 17} {total}\n")
+                    f.write(f"qwada load: copy cuda0 {PLAN * i // 24} {PLAN}\n")
                     f.flush()
                     time.sleep(0.25)
                 for i in range(13, 18):                  # ram moves on, the cuda0 copy stands still
-                    f.write(f"basalt load: ram {total * i // 17} {total}\n")
+                    f.write(f"qwada load: ram {total * i // 17} {total}\n")
                     f.flush()
                     time.sleep(0.25)
                 time.sleep(1.3)                          # silence: the idle heartbeat must still fire
@@ -74,9 +74,9 @@ class BusyHeartbeat(unittest.TestCase):
             out = Tty()
             t, done = self._start(log, out)
             with open(log, "a") as f:
-                f.write(f"basalt load: total {PLAN}\nbasalt load: plan ram {PLAN}\n")
+                f.write(f"qwada load: total {PLAN}\nqwada load: plan ram {PLAN}\n")
                 for i in range(1, 9):
-                    f.write(f"basalt load: ram {PLAN * i // 8} {PLAN}\n")
+                    f.write(f"qwada load: ram {PLAN * i // 8} {PLAN}\n")
                     f.flush()
                     time.sleep(0.25)
             done.set()
@@ -147,12 +147,12 @@ class TerminalRates(unittest.TestCase):
                                  kwargs={"out": out, "gpus": [0, 1]}, daemon=True)
             t.start()
             with open(log, "a") as f:
-                f.write(f"basalt load: total {CUDA + RAM}\nbasalt load: plan cuda0 {CUDA}\n"
-                        f"basalt load: plan ram {RAM}\nbasalt load: plan copy cuda1 {COPY}\n")
+                f.write(f"qwada load: total {CUDA + RAM}\nqwada load: plan cuda0 {CUDA}\n"
+                        f"qwada load: plan ram {RAM}\nqwada load: plan copy cuda1 {COPY}\n")
                 for target, size, steps in STREAM:
                     times[target] = [time.monotonic()]
                     for i in range(steps + 1):
-                        f.write(f"basalt load: {target} {size * i // steps} {size}\n")
+                        f.write(f"qwada load: {target} {size * i // steps} {size}\n")
                         f.flush()
                         if i < steps:
                             time.sleep(0.1)

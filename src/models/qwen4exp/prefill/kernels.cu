@@ -1,7 +1,7 @@
-// src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/mrope.hpp"
-#include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+// src/models/qwen4exp/prefill/kernels.cu - see include/qwada/models/qwen4exp/prefill/kernels.hpp.
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/mrope.hpp"
+#include "qwada/models/qwen4exp/kernels/router_top10.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -11,11 +11,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using models::qwen4exp::kA3b;
 using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kFlash;
@@ -36,7 +36,7 @@ static_assert(kShapeCount == 2, "each shape has its own copy of this file's code
 #undef Q4_SHAPE
 
 // the entry points, to the active shape's copy
-void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
+void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const qwada::kernels::KvHostPools* host, const qwada::kernels::KvHostPools* stage) {
     if (shape_index() == kA3bShape) return q4_a3b::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
     return q4_flash::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
 }
@@ -140,7 +140,7 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
     if (shape_index() == kA3bShape) return q4_a3b::rms_rows(x, w, rows, cols, ld, eps, stream);
     return q4_flash::rms_rows(x, w, rows, cols, ld, eps, stream);
 }
-void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, const basalt::kernels::RopeScaling& scaling, void* stream) {
+void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, const qwada::kernels::RopeScaling& scaling, void* stream) {
     if (shape_index() == kA3bShape) return q4_a3b::rope(x, T, heads, dim, ld, pos0, scaling, stream);
     return q4_flash::rope(x, T, heads, dim, ld, pos0, scaling, stream);
 }
@@ -148,7 +148,7 @@ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     if (shape_index() == kA3bShape) return q4_a3b::split_q(q_full, q, T, stream);
     return q4_flash::split_q(q_full, q, T, stream);
 }
-void q_norm_rope(const float* q_full, const float* w_norm, float eps, float* q, int64_t T, int64_t pos0, const basalt::kernels::RopeScaling& scaling, void* stream) {
+void q_norm_rope(const float* q_full, const float* w_norm, float eps, float* q, int64_t T, int64_t pos0, const qwada::kernels::RopeScaling& scaling, void* stream) {
     if (shape_index() == kA3bShape) return q4_a3b::q_norm_rope(q_full, w_norm, eps, q, T, pos0, scaling, stream);
     return q4_flash::q_norm_rope(q_full, w_norm, eps, q, T, pos0, scaling, stream);
 }
@@ -157,4 +157,4 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
     return q4_flash::gate_attn(attn, q_full, out16, T, stream);
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

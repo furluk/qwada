@@ -391,7 +391,7 @@ def make_handler(target: Service | Router):
                 load = shown.load_progress()
                 self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
                                  "images": shown.vision is not None, "api_key": bool(svc.api_key),
-                                 "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                                 "loaded": shown.loaded(), "loading": shown.loading, "service": "qwada",
                                  "percent": load.get("percent") if load else None, "swap": router.swap_status()})
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
@@ -597,7 +597,7 @@ def make_handler(target: Service | Router):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
-                props["build_info"] = "basalt " + str(version)
+                props["build_info"] = "qwada " + str(version)
             self._json(200, props)
 
         def _control_body(self) -> bool:

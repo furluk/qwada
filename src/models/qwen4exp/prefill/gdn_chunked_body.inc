@@ -1,5 +1,5 @@
 // gdn_chunked_body.inc - the code of gdn_chunked.cu, included once per shape: Q4_NS names the namespace of the copy and
-// Q4_SHAPE the shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
+// Q4_SHAPE the shape its constants come from (include/qwada/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
 namespace {
 
@@ -377,7 +377,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        qwada::log::error("qwada", "%s: %s", what, cudaGetErrorString(e));
         std::abort();
     }
 }
@@ -401,11 +401,11 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
         static std::atomic<bool> attr[64];
         int dev = 0;
         cudaGetDevice(&dev);
-        if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "gdn_recurrence: device %d out of range", dev); std::abort(); }
+        if (dev < 0 || dev >= 64) { qwada::log::error("qwada", "gdn_recurrence: device %d out of range", dev); std::abort(); }
         if (!attr[dev].load(std::memory_order_acquire)) {
             if (cudaFuncSetAttribute(gdn_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      (int) sizeof(ChunkShared)) != cudaSuccess) {
-                basalt::log::error("basalt", "gdn_recurrence: shared-memory opt-in failed");
+                qwada::log::error("qwada", "gdn_recurrence: shared-memory opt-in failed");
                 std::abort();
             }
             attr[dev].store(true, std::memory_order_release);

@@ -1,19 +1,19 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_gdn.hpp"
-#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
+#include "qwada/models/qwen4exp/kernels/dense_tc.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const int n = T;
     float* xm = v_.mixed_;
     // ======================= GDN =======================
@@ -178,4 +178,4 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

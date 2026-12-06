@@ -1,40 +1,40 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/kernels/bf16_gemv.hpp"
-#include "basalt/models/qwen4exp/kernels/native_router.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_gdn.hpp"
-#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
-#include "basalt/models/qwen4exp/kernels/gr.hpp"
-#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/ple.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
-#include "basalt/kernels/quantize_act.hpp"
-#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/core/load_progress.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/kernels/bf16_gemv.hpp"
+#include "qwada/models/qwen4exp/kernels/native_router.hpp"
+#include "qwada/kernels/elementwise.hpp"
+#include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
+#include "qwada/models/qwen4exp/kernels/cvec.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
+#include "qwada/models/qwen4exp/kernels/dense_tc.hpp"
+#include "qwada/models/qwen4exp/kernels/gr.hpp"
+#include "qwada/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/ple.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "qwada/kernels/quantize_act.hpp"
+#include "qwada/models/qwen4exp/kernels/shared_expert.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 // pre(l, group): up to the ring
 bool Verifier::WindowRecorder::pre(int64_t l) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const int n = T;
     stamp(l, 0);
     const LayerView v(wt, l);
@@ -121,8 +121,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
     // the fused read's router part: the shape's own experts and picks (a pruned pack routes on its own)
-    const bool read_router = router_multi && NE == basalt::models::qwen4exp::active_shape().n_expert &&
-                             K == basalt::models::qwen4exp::active_shape().top_k;
+    const bool read_router = router_multi && NE == qwada::models::qwen4exp::active_shape().n_expert &&
+                             K == qwada::models::qwen4exp::active_shape().top_k;
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -188,7 +188,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
     if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && read_router && hc_fused_q8_rows_ok()) {
-        const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+        const auto& f = qwada::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
@@ -310,7 +310,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             cudaStreamWaitEvent(v_.dm_->st_s, v_.dm_->st_fork, 0);
             PdlScope pst(false);
             dec_moe_stage(ra, v_.staging_, v_.dm_->stage_stride,
-                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
+                          (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
             cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
         }
     } else if (v_.ar_on()) {
@@ -358,7 +358,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     if (dm) {}   // the route kernel wrote nat_xq_
-    else if (basalt::kernels::cpu::expert_layout().native)
+    else if (qwada::kernels::cpu::expert_layout().native)
         quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
     else
         quantize_q8_0_scaled(xm, v_.hit_xq_, v_.hit_xs_, (int64_t) n * N, cs);
@@ -366,4 +366,4 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

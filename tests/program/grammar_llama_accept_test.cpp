@@ -1,4 +1,4 @@
-// tests/program/grammar_llama_accept_test.cpp - llama.cpp's tests/test-grammar-integration.cpp against Basalt's
+// tests/program/grammar_llama_accept_test.cpp - llama.cpp's tests/test-grammar-integration.cpp against QwAda's
 // grammar state: every grammar (and every grammar generated from a JSON schema) must accept its passing strings and
 // reject its failing ones, with <[id]> token references fed as token ids and text fed as UTF-8 pieces. Cases are
 // copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES).
@@ -6,8 +6,8 @@
 #undef NDEBUG
 #endif
 
-#include "basalt/program/grammar/grammar.hpp"
-#include "basalt/program/grammar/schema.hpp"
+#include "qwada/program/grammar/grammar.hpp"
+#include "qwada/program/grammar/schema.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace basalt::program::grammar;
+using namespace qwada::program::grammar;
 
 typedef int32_t llama_token;
 

@@ -19,12 +19,12 @@
 // All bitwise.  --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the
 // route + wait with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer), and the
 // staged share's copy (us, GB/s over the link).
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
-#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "qwada/artifact/gguf_reader.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/kernels/elementwise.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/native_moe.hpp"
+#include "qwada/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 
 #include <cuda_runtime.h>
 
@@ -44,7 +44,7 @@
 #include <thread>
 #include <vector>
 
-namespace K = basalt::kernels;
+namespace K = qwada::kernels;
 
 namespace {
 
@@ -205,7 +205,7 @@ double time_us(cudaStream_t s, int iters, const std::function<void()>& f) {
 // kernel publishes when it reads a residency table while an upload lands): the peer must neither hang nor fault.
 // `gguf` null: synthetic NVFP4 experts (--nvfp4).  The peer's L2 warm-up runs in warm_pct % of the windows
 // (--stress-warm, default 75), with random predictor rows.
-void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bool dup, bool torn, unsigned seed,
+void stress(const qwada::GgufFile* gguf, int l, int gt, int dt, int windows, bool dup, bool torn, unsigned seed,
             int warm_pct) {
     const auto L = K::native_expert_layout(gt, dt, H, FF);
     constexpr int NX0 = 32, NP = 48, NX1 = 64, RINGS = 48;
@@ -532,8 +532,8 @@ int main(int argc, char** argv) {
     }
     const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
     const bool synth = nvfp4 || kq;
-    std::unique_ptr<basalt::GgufFile> gguf_p;
-    if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
+    std::unique_ptr<qwada::GgufFile> gguf_p;
+    if (!synth) gguf_p = std::make_unique<qwada::GgufFile>(argv[1]);
     int ndev = 0;
     ck(cudaGetDeviceCount(&ndev), "device count");
     const bool two = ndev >= 2;
@@ -549,7 +549,7 @@ int main(int argc, char** argv) {
         auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; stress_n = 0;
     }
     for (int l = 0; !synth && l < 64; ++l) {
-        const basalt::GgufFile& gguf = *gguf_p;
+        const qwada::GgufFile& gguf = *gguf_p;
         const auto* g = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
         const auto* d = gguf.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
         if (!g || !d) continue;
@@ -590,7 +590,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
                                                                     : std::vector<uint8_t>((size_t) NX * L.bytes);
         for (int x = 0; !synth && x < NX; ++x) {
-            const basalt::GgufFile& gguf = *gguf_p;
+            const qwada::GgufFile& gguf = *gguf_p;
             const auto* tg = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
             const auto* tu = gguf.find("blk." + std::to_string(l) + ".ffn_up_exps.weight");
             const auto* td = gguf.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");

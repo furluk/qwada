@@ -1,9 +1,9 @@
 #pragma once
 
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
-namespace basalt::models::qwen4exp::generate {
+namespace qwada::models::qwen4exp::generate {
 
 // Startup phases keep their resources on the stack until the following phases return.
 // This view borrows those resources without changing their construction or destruction order.
@@ -11,11 +11,11 @@ struct Context {
     Options* o = nullptr;
     std::string* ppl_base = nullptr;
     std::string* ppl_out = nullptr;
-    std::vector<basalt::program::GpuCard>* chosen_cards = nullptr;
-    basalt::core::ModelSources* srcs = nullptr;
-    basalt::core::ModelFile* model_file = nullptr;
-    const basalt::core::PackFiles* pack_files = nullptr;
-    const basalt::core::ExpertFiles* expert_files = nullptr;
+    std::vector<qwada::program::GpuCard>* chosen_cards = nullptr;
+    qwada::core::ModelSources* srcs = nullptr;
+    qwada::core::ModelFile* model_file = nullptr;
+    const qwada::core::PackFiles* pack_files = nullptr;
+    const qwada::core::ExpertFiles* expert_files = nullptr;
     const bool* peer_streamed_share = nullptr;
     bool* split_want = nullptr;
     const int* split_cap = nullptr;
@@ -28,10 +28,10 @@ struct Context {
     const bool* pipe_want = nullptr;
     const int* kPairMibLater = nullptr;
     const bool* no_spec = nullptr;
-    basalt::kernels::RopeScaling* rope_cfg = nullptr;
+    qwada::kernels::RopeScaling* rope_cfg = nullptr;
     std::string* err = nullptr;
     double* main_link_gbps = nullptr;
-    basalt::core::ModelGeometry* g = nullptr;
+    qwada::core::ModelGeometry* g = nullptr;
     int64_t* K = nullptr;
     std::set<std::string>* skip = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* profile = nullptr;
@@ -49,17 +49,17 @@ struct Context {
     uint64_t* expert_total_bytes = nullptr;
     uint64_t* cuda0_fixed_bytes = nullptr;
     void ** arena = nullptr;
-    basalt::core::WeightTable* wt = nullptr;
+    qwada::core::WeightTable* wt = nullptr;
     int32_t ** d_mrope = nullptr;
     std::vector<int32_t>* mrope_host = nullptr;
     std::string* cvec_summary = nullptr;
-    basalt::core::SessionState* ss = nullptr;
+    qwada::core::SessionState* ss = nullptr;
     void ** sbuf = nullptr;
     cudaStream_t* main_stream = nullptr;
     void *const* main_cs = nullptr;
-    basalt::core::Doorbell* db = nullptr;
-    basalt::kernels::PleTable* ple_table = nullptr;
-    basalt::vision::CudaEncoder* vis_enc = nullptr;
+    qwada::core::Doorbell* db = nullptr;
+    qwada::kernels::PleTable* ple_table = nullptr;
+    qwada::vision::CudaEncoder* vis_enc = nullptr;
     float ** d_parts = nullptr;
     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
     GpuStage *const* last_st = nullptr;
@@ -70,33 +70,33 @@ struct Context {
     std::vector<int64_t>* slot_cap = nullptr;
     uint64_t* slot_kv_cuda0 = nullptr;
     bool* slot0_is_solo = nullptr;
-    basalt::core::MtpDrafter* mtp = nullptr;
+    qwada::core::MtpDrafter* mtp = nullptr;
     const bool* mtp_on = nullptr;
-    const basalt::core::QsaState *const* mtp_kv = nullptr;
+    const qwada::core::QsaState *const* mtp_kv = nullptr;
     const int64_t* n_vocab = nullptr;
-    std::optional<basalt::program::grammar::PackVocab>* grammar_vocab = nullptr;
-    basalt::core::NativeHead* native_head = nullptr;
-    basalt::core::NativeHead* mtp_head = nullptr;
+    std::optional<qwada::program::grammar::PackVocab>* grammar_vocab = nullptr;
+    qwada::core::NativeHead* native_head = nullptr;
+    qwada::core::NativeHead* mtp_head = nullptr;
     float ** d_logits = nullptr;
-    basalt::core::FileExpertSource* src = nullptr;
-    basalt::core::ArenaExpertSource* arena_src = nullptr;
-    basalt::core::ExpertSource ** srcp = nullptr;
-    std::optional<basalt::kernels::cpu::ExpertPool>* pool_store = nullptr;
+    qwada::core::FileExpertSource* src = nullptr;
+    qwada::core::ArenaExpertSource* arena_src = nullptr;
+    qwada::core::ExpertSource ** srcp = nullptr;
+    std::optional<qwada::kernels::cpu::ExpertPool>* pool_store = nullptr;
     uint64_t* auto_resident_bytes = nullptr;
-    const basalt::core::FileCache* file_cache = nullptr;
+    const qwada::core::FileCache* file_cache = nullptr;
     std::function<uint64_t()> peer_prompt_bytes;
-    basalt::core::ExpertCache* xcache = nullptr;
+    qwada::core::ExpertCache* xcache = nullptr;
     uint64_t* cache_fill_bytes = nullptr;
     std::function<int64_t(int)> peer_split_bytes;
     std::function<uint64_t()> peer_expert_room;
-    basalt::core::PeerExperts* peer = nullptr;
-    std::vector<std::unique_ptr<basalt::core::PeerExperts>>* xpeers = nullptr;
+    qwada::core::PeerExperts* peer = nullptr;
+    std::vector<std::unique_ptr<qwada::core::PeerExperts>>* xpeers = nullptr;
     Drive* drive = nullptr;
     std::FILE ** routing = nullptr;
-    basalt::core::SessionGraphs* gr = nullptr;
+    qwada::core::SessionGraphs* gr = nullptr;
     float ** d_emb = nullptr;
     int ** d_next = nullptr;
-    const basalt::kernels::SamplerParams* sp = nullptr;
+    const qwada::kernels::SamplerParams* sp = nullptr;
     std::vector<int64_t>* produced = nullptr;
     double* total_ms = nullptr;
     double* prefill_ms = nullptr;
@@ -104,11 +104,11 @@ struct Context {
     double* ttft_ms = nullptr;
     const int64_t* n_prompt = nullptr;
     int64_t* tok = nullptr;
-    basalt::core::TokenGraph* tgraph = nullptr;
+    qwada::core::TokenGraph* tgraph = nullptr;
     std::vector<int32_t>* host_res = nullptr;
     std::function<cudaError_t(int32_t *)> res_put;
     int32_t ** d_res = nullptr;
-    basalt::core::TokenHits* thits = nullptr;
+    qwada::core::TokenHits* thits = nullptr;
     const bool* graph_hits = nullptr;
     double* ms_ple = nullptr;
     double* ms_embed = nullptr;
@@ -126,7 +126,7 @@ struct Context {
     const bool* adapt_fast_on = nullptr;
     int64_t* lend_from = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* stage_held = nullptr;
-    basalt::kernels::cpu::ExpertPool* pool = nullptr;
+    qwada::kernels::cpu::ExpertPool* pool = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* peer_only = nullptr;
     uint64_t* peer_only_bytes = nullptr;
     std::vector<std::unique_ptr<PromptStage>>* pstages = nullptr;
@@ -138,7 +138,7 @@ struct Context {
     int64_t* split_peer_rows = nullptr;
     std::function<engine_local::SplitPricing(int64_t, int64_t, int64_t, int)> split_price;
     std::function<std::string (int, const std::vector<int> &)> split_layers_text;
-    std::function<std::basic_string<char> (const basalt::program::PsPrice &)> split_stages_text;
+    std::function<std::basic_string<char> (const qwada::program::PsPrice &)> split_stages_text;
     int* split_stages = nullptr;
     int64_t* spec_pos = nullptr;
 };

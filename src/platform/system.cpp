@@ -1,8 +1,8 @@
-// src/platform/system.cpp - see include/basalt/platform/system.hpp.
-#include "basalt/platform/system.hpp"
+// src/platform/system.cpp - see include/qwada/platform/system.hpp.
+#include "qwada/platform/system.hpp"
 
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/process.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/process.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -13,7 +13,7 @@
 #include <string>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "qwada/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY
 #include <io.h>      // _fileno, _setmode
 #else
@@ -22,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-namespace basalt::platform {
+namespace qwada::platform {
 
 namespace {
 /// An argument for a shell's command line: wrapped in quotes the shell reads literally.
@@ -224,4 +224,4 @@ ThreadWaits threads_in_disk_wait() {
 
 #endif
 
-}  // namespace basalt::platform
+}  // namespace qwada::platform

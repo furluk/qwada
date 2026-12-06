@@ -1,8 +1,8 @@
 // src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans, the split.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 bool QfnRequest::prompt_begin() {
     ov_copied = false;
@@ -22,7 +22,7 @@ Flow QfnRequest::set_sampling() {
     runtime_.ver.set_sampling(req_sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the first window
     if (!req_sp.greedy &&
-        basalt::kernels::sampler_list_len(req_sp.top_k, (int) runtime_.n_vocab) > basalt::kernels::kSamplerNarrowMax &&
+        qwada::kernels::sampler_list_len(req_sp.top_k, (int) runtime_.n_vocab) > qwada::kernels::kSamplerNarrowMax &&
         (!runtime_.ver.reserve_wide_sampler(runtime_.err) ||
          (runtime_.pipe_on && !runtime_.ver_b.reserve_wide_sampler(runtime_.err)))) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -114,7 +114,7 @@ Flow QfnRequest::read_to(int64_t to) {
         for (PfPart& p : runtime_.pf_parts) {
             if (p.lent.empty()) continue;
             std::string re;
-            const basalt::core::OnDevice on(p.dev);
+            const qwada::core::OnDevice on(p.dev);
             if (!refill_issue(p, re, false) || !p.cache->sync_queued(re)) { runtime_.ckpt_why = ": " + re; return false; }
         }
         ov_copied = true;
@@ -127,7 +127,7 @@ Flow QfnRequest::read_to(int64_t to) {
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
                              : read_part(at, to, runtime_.err);
     if (!sp_ok && !split_ran) {   // the split could not start: the main card reads the part
-        basalt::log::warn("basalt serve", "%s; read on CUDA0", runtime_.err.c_str());
+        qwada::log::warn("qwada serve", "%s; read on CUDA0", runtime_.err.c_str());
         runtime_.err.clear();
         sp_ok = read_part(at, to, runtime_.err);
     }
@@ -136,13 +136,13 @@ Flow QfnRequest::read_to(int64_t to) {
     if (sp_ok && win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
         if (yielded_at < 0 && (batch_fatal || !(runtime_.stop_req.load() || runtime_.stdin_lost.load() || runtime_.ram_stop.load()))) {
-            basalt::log::error("basalt serve", "%s", runtime_.err.c_str());
+            qwada::log::error("qwada serve", "%s", runtime_.err.c_str());
             std::printf("ERR %s\n", runtime_.err.c_str());
             // a CUDA fault (an illegal address) poisons the context for the whole process, and unwinding
             // the destructors on it could hang until the watchdog: leave at once
             if (cudaPeekAtLastError() != cudaSuccess) {
                 std::fflush(stdout);
-                basalt::platform::cuda_release();   // no atexit on this exit
+                qwada::platform::cuda_release();   // no atexit on this exit
                 std::_Exit(1);
             }
             return Flow::error;
@@ -166,9 +166,9 @@ Flow QfnRequest::prompt_end() {
         return Flow::error;
     }
     if (il_parts > 0)
-        basalt::log::info("basalt batch", "the prompt was read in %lld parts, the slots decoding %.0f ms between "
+        qwada::log::info("qwada batch", "the prompt was read in %lld parts, the slots decoding %.0f ms between "
                              "them", (long long) il_parts + 1, il_ms);
     return Flow::proceed;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

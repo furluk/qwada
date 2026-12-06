@@ -10,12 +10,12 @@
 // how many tokens share the call; (3) the dot rows against a double reference (dequantize, then sum in double), whose
 // error is reported.  The fixture uses only the raw generator output, so it is the same on every standard library.
 // `--print` prints the hashes, `--bench` one in-cache thread's rate per format and token count.
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/ggml/ggml.h"
-#include "basalt/kernels/cpu/expert.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/iq_avx512.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/ggml/ggml.h"
+#include "qwada/kernels/cpu/expert.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/kernels/cpu/iq_avx512.hpp"
+#include "qwada/kernels/cpu/native_expert.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-namespace cpu = basalt::kernels::cpu;
+namespace cpu = qwada::kernels::cpu;
 
 namespace {
 

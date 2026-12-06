@@ -2,7 +2,7 @@
 
 [简体中文](zh/running.md)
 
-Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. Several models: [models and the router](configuration/models.md).
+Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/qwada --help`. Several models: [models and the router](configuration/models.md).
 
 ## Start-up
 
@@ -37,9 +37,9 @@ Each request ends with one `done` line:
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe.
 
-The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
+The engine's own `qwada ...` lines go to `~/.cache/qwada/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
 taken from the file); `[server] engine log: PATH` names it when the engine fails to start. The folder also holds the conversation
-cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `basalt-vision`
+cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `qwada-vision`
 read the vision projector inside it.
 
 ## The stats page
@@ -62,7 +62,7 @@ free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
 
 ## Memory floors
 
-Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
+QwAda refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
 - `--vram-reserve-mib 0` leaves no extra VRAM free after the engine's own allocations. The auto expert cache still budgets allocations made after sizing. Nonzero values below 256 MiB on Windows and WSL2 (128 MiB on Linux) are refused; a shared GPU with less free VRAM can page memory and stall requests.
 - A negative `--vram-reserve-mib` (Windows, one GPU) sizes the expert cache that many MiB past the free VRAM the driver
@@ -98,7 +98,7 @@ Control Panel > Manage 3D settings > CUDA - GPUs. Windows only.
 
 ## Vision: `--vision`
 
-`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in a model entry). The encoder is Basalt's own, and all modes give bitwise
+`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in a model entry). The encoder is QwAda's own, and all modes give bitwise
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
@@ -106,7 +106,7 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | Mode | Encoder runs | VRAM cost |
 | --- | --- | --- |
 | `off` | none | none |
-| GPU number | sidecar `bin/basalt-vision` on that card | about 2.2 GiB of its expert cache |
+| GPU number | sidecar `bin/qwada-vision` on that card | about 2.2 GiB of its expert cache |
 | `dynamic` | inside the engine, on the main GPU | none at rest (0.85 GiB pinned RAM) |
 | `cpu` | sidecar on the CPU | none |
 

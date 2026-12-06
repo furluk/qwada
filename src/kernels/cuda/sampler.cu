@@ -23,8 +23,8 @@
 // A list longer than 64 (top_k 0 = the whole vocabulary, or top_k > 64) takes the WIDE PATH: each row's penalised
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/core/diag.hpp"
+#include "qwada/kernels/sampler.hpp"
+#include "qwada/core/diag.hpp"
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
@@ -36,9 +36,9 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 namespace {
 
 // Philox 4x32-10, a counter-based generator.  Counter-based matters because it makes the stream a function of
@@ -1504,7 +1504,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
                  const SamplerParams& p, int k, int* out, const int* query, int n_query, float* qprob, void* stream) {
     WideBuffers w{};
     if (!wide_buffers(stream, n_vocab, w)) {
-        basalt::log::error("basalt", "sample_tokens: no memory for a %d-entry list (top_k %d)", k, p.top_k);
+        qwada::log::error("qwada", "sample_tokens: no memory for a %d-entry list (top_k %d)", k, p.top_k);
         std::exit(1);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
@@ -1523,7 +1523,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
             const cudaError_t se = cub::DeviceRadixSort::SortPairs(w.temp, temp, w.keys_in + o, w.keys + o, w.ids_in + o,
                                                                    w.ids + o, n_vocab, 0, 32, cs);
             if (se != cudaSuccess) {
-                basalt::log::error("basalt", "sample_tokens sort: %s", cudaGetErrorString(se));
+                qwada::log::error("qwada", "sample_tokens sort: %s", cudaGetErrorString(se));
                 std::exit(1);
             }
         }
@@ -1590,7 +1590,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
+        qwada::log::error("qwada", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -1634,7 +1634,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_top_prob_cluster_kernel, logits, n_vocab, map, out,
                                              probs);
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
+        qwada::log::error("qwada", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -1658,7 +1658,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (qprob == nullptr) n_query = 0;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        basalt::log::error("basalt", "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)",
+        qwada::log::error("qwada", "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)",
                      p.penalty_last_n, (const void*) history, history_len);
         std::exit(1);
     }
@@ -1707,7 +1707,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_tokens launch: %s", cudaGetErrorString(e));
+        qwada::log::error("qwada", "sample_tokens launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
@@ -1727,4 +1727,4 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
     sample_tokens_impl(split, logits, n_tokens, n_vocab, history, history_len, p, out, query, n_query, qprob, stream);
 }
 
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

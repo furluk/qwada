@@ -2,7 +2,7 @@
 
 [English](../../configuration/gpus.md)
 
-一个设置决定用哪些卡：`gpu`。它在服务器里（配置文件 `server` 段的 `"gpu"`，或 `--gpu`）、在 `basalt` 本身、在 `basalt-bench` 和 `basalt-probe` 中含义相同。
+一个设置决定用哪些卡：`gpu`。它在服务器里（配置文件 `server` 段的 `"gpu"`，或 `--gpu`）、在 `qwada` 本身、在 `qwada-bench` 和 `qwada-probe` 中含义相同。
 
 | 取值 | 使用的卡 | 主卡 |
 | --- | --- | --- |

@@ -1,50 +1,50 @@
 #pragma once
 
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/draft_cum.hpp"
-#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
-#include "basalt/core/direct_upload.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/on_device.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/core/diag.hpp"
+#include "qwada/core/draft_cum.hpp"
+#include "qwada/models/qwen4exp/decode/kv_arena.hpp"
+#include "qwada/core/direct_upload.hpp"
+#include "qwada/core/load_progress.hpp"
+#include "qwada/core/on_device.hpp"
 
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/kernels/bf16_gemv.hpp"
-#include "basalt/kernels/cpu/expert.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/kernels/gr.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
-#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/native_rope.hpp"
-#include "basalt/models/qwen4exp/kernels/native_router.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
-#include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_proxy.hpp"
-#include "basalt/kernels/quantize_act.hpp"
-#include "basalt/models/qwen4exp/kernels/rope.hpp"
-#include "basalt/models/qwen4exp/kernels/router_top10.hpp"
-#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/memory.hpp"
+#include "qwada/kernels/bf16_gemv.hpp"
+#include "qwada/kernels/cpu/expert.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/kernels/elementwise.hpp"
+#include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
+#include "qwada/models/qwen4exp/kernels/gr.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q4.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q8.hpp"
+#include "qwada/models/qwen4exp/kernels/native_moe.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/models/qwen4exp/kernels/native_qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/native_rope.hpp"
+#include "qwada/models/qwen4exp/kernels/native_router.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "qwada/models/qwen4exp/kernels/q5k_head.hpp"
+#include "qwada/models/qwen4exp/kernels/q6k_head.hpp"
+#include "qwada/models/qwen4exp/kernels/q80_proxy.hpp"
+#include "qwada/kernels/quantize_act.hpp"
+#include "qwada/models/qwen4exp/kernels/rope.hpp"
+#include "qwada/models/qwen4exp/kernels/router_top10.hpp"
+#include "qwada/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "qwada/kernels/sampler.hpp"
+#include "qwada/models/qwen4exp/kernels/shared_expert.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
+#include "qwada/models/qwen4exp/kernels/dense_tc.hpp"
+#include "qwada/kernels/pdl.hpp"
 
 #include <memory>
 #include <algorithm>
@@ -58,11 +58,11 @@
 #include <optional>
 #include <sstream>
 #include <vector>
-#include "basalt/platform/compiler.hpp"
-#include "basalt/log.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/log.hpp"
 
 
-namespace basalt::core::mtp_detail {
+namespace qwada::core::mtp_detail {
 
 constexpr float EPS = 1e-6f;
 constexpr int GGML_Q8_0 = 8;
@@ -76,7 +76,7 @@ constexpr int64_t kDraftCtxPromptRows = 384;
 constexpr int64_t kDraftCtxPickRows = 64;
 
 double ms_since(Clock::time_point t);
-basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g);
+qwada::kernels::QsaShapes shapes_of(const ModelGeometry& g);
 bool read_file(const FileRange& r, std::vector<uint8_t>& out);
 
 }

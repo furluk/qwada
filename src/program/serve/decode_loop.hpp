@@ -7,7 +7,7 @@
 #include "request.hpp"
 #include "reply_rows.hpp"
 
-namespace basalt::program::serve {
+namespace qwada::program::serve {
 
 template <class B>
 Flow Request::decode_loop(B& b) {
@@ -60,7 +60,7 @@ Flow Request::decode_loop(B& b) {
             // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
             // head `x` (it joins `consumed` only after this window commits), then the drafts before that row -
             // what plain decode would have counted there
-            basalt::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
+            qwada::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
                                           hist_n, b.history_stage());
             b.upload_history(T);
         }
@@ -97,7 +97,7 @@ Flow Request::decode_loop(B& b) {
                 outv[(size_t) miss] = gtok;
                 a = miss;
                 if (!gguard->take(gtok))
-                    basalt::log::info("basalt grammar", "the masked draw at row %d of %d was token %d", miss, T, (int) gtok);
+                    qwada::log::info("qwada grammar", "the masked draw at row %d of %d was token %d", miss, T, (int) gtok);
                 ++grammar_resamples;
             }
         }
@@ -144,7 +144,7 @@ Flow Request::decode_loop(B& b) {
             if (!hold) tier.after_commit();
             for (int i = e0; i <= a && produced_n < max_new && !eos; ++i) {
                 std::printf("T %d\n", (int) outv[(size_t) i]);
-                basalt::core::progress_beat();
+                qwada::core::progress_beat();
                 ++produced_n;
                 b.on_token(outv[(size_t) i]);
                 eos = ppl == nullptr &&
@@ -187,7 +187,7 @@ Flow Request::decode_loop(B& b) {
         b.stamp_loop_end();
     }
     if (gguard != nullptr)
-        basalt::log::info("basalt grammar", "%lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)",
+        qwada::log::info("qwada grammar", "%lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)",
                      (long long) gguard->windows(), (long long) grammar_resamples, gguard->ms(),
                      gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
     b.decode_end();
@@ -198,4 +198,4 @@ Flow Request::decode_loop(B& b) {
     return Flow::proceed;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace qwada::program::serve

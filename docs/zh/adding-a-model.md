@@ -2,12 +2,12 @@
 
 [English](../adding-a-model.md)
 
-一个模型位于 `src/models/<arch>/` 和 `include/basalt/models/<arch>/`。共享代码绝不提它的名字
+一个模型位于 `src/models/<arch>/` 和 `include/qwada/models/<arch>/`。共享代码绝不提它的名字
 （`tools/check_model_layering.sh` 会检查这一点）。
 
 ## 模型要写什么
 
-- 一个 adapter（`include/basalt/model/adapter.hpp`），在 `src/models/builtin.cpp` 注册：校验文件、描述文件、加载文件，
+- 一个 adapter（`include/qwada/model/adapter.hpp`），在 `src/models/builtin.cpp` 注册：校验文件、描述文件、加载文件，
   命名它的 token、pre-tokenizer 和 tool-call 形式。
 - 一个 `ModelSession`，带 `decode_window`、`prefill_chunk` 和它支持的状态调用。
 - `serve/models/` 里的一个方言：提示词渲染、输出解析、停止文本。

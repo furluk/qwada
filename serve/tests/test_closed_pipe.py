@@ -45,7 +45,7 @@ class ClosedPipe(unittest.TestCase):
         for p in self.patches:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in self.patches])
-        self.engine = ProcessEngine("basalt", ["--serve"])
+        self.engine = ProcessEngine("qwada", ["--serve"])
         self.addCleanup(self.engine.close)
 
     def close_the_pipe(self):

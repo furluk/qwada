@@ -1,22 +1,22 @@
 #pragma once
 
 #include "run.hpp"
-#include "basalt/ggml/ggml.h"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/prefill/gemm.hpp"
-#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
-#include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/core/peer_experts.hpp"
+#include "qwada/ggml/ggml.h"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/prefill/gemm.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "qwada/prefill/moe_mmq.hpp"
+#include "qwada/core/peer_experts.hpp"
 #include <vector>
 #include <future>
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 struct Prefill::Run::Chunk::Experts {
@@ -89,7 +89,7 @@ struct Prefill::Run::Chunk::Experts {
     // activations in Xq, the int8 H in H, the grouping tables in GU).  Chunks below stream_all_min()
     // keep MMQ.  A native pack's layer takes the native kernels
     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
-    const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
+    const qwada::kernels::cpu::ExpertLayout& lay = qwada::kernels::cpu::expert_layout();
     const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
@@ -232,4 +232,4 @@ struct Prefill::Run::Chunk::Experts::Group {
     const uint8_t* in_place[MMQ_GROUP] = {};   // the open group's experts read where they lie (null: gathered)
 };
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

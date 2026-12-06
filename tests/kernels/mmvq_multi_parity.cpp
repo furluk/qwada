@@ -2,11 +2,11 @@
 //
 //     build/mmvq_multi_parity
 //
-// WHY IT EXISTS.  `include/basalt/kernels/native_mmvq.hpp` says of `native_mmvq_set_multi_exact`:
+// WHY IT EXISTS.  `include/qwada/kernels/native_mmvq.hpp` says of `native_mmvq_set_multi_exact`:
 //
 //     "true (default): the ncols == 1 layout, every column bitwise equal to a single-column call"
 //
-// and `include/basalt/models/qwen4exp/decode/verify.hpp` counts "multi-column MMVQ in exact mode" among the reasons the verify window
+// and `include/qwada/models/qwen4exp/decode/verify.hpp` counts "multi-column MMVQ in exact mode" among the reasons the verify window
 // produces what greedy decode would, bit for bit.  Nothing tested that sentence: `iq_parity` calls `native_mmvq`
 // with two columns and compares against a float64 reference at 2e-2, which cannot see a difference between one
 // column and T columns.
@@ -40,10 +40,10 @@
 //     build/mmvq_multi_parity [--bench] [--pair-bench --power-limit-w W]
 //     --bench: the existing dp4a and tensor-core kernels timed at the model's shapes
 //     --pair-bench: paired and separate gate/up MMVQ calls at N=2560, M=640, T=8; W labels the enforced limit
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/artifact/dequant.hpp"
-#include "basalt/kernels/f16_bits.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/artifact/dequant.hpp"
+#include "qwada/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -101,11 +101,11 @@ bool ck(cudaError_t e, const char* what) {
 // outputs that are finite in both paths.
 long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, long long& diff_finite, bool& ran) {
     ran = false;
-    if (!basalt::kernels::native_mmvq_supported(c.type)) return -1;
+    if (!qwada::kernels::native_mmvq_supported(c.type)) return -1;
 
-    const std::size_t wbytes = basalt::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
-    const std::size_t qcol = basalt::kernels::native_q8_1_bytes(c.n_in, 1);   // Q8_1 bytes of ONE column
-    const std::size_t qall = basalt::kernels::native_q8_1_bytes(c.n_in, T);
+    const std::size_t wbytes = qwada::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
+    const std::size_t qcol = qwada::kernels::native_q8_1_bytes(c.n_in, 1);   // Q8_1 bytes of ONE column
+    const std::size_t qall = qwada::kernels::native_q8_1_bytes(c.n_in, T);
     if (qall != qcol * (std::size_t) T) {
         std::printf("%-12s T=%d: the Q8_1 bytes of T columns (%zu) are not T times those of one (%zu): the test "
                     "assumes contiguous columns and they are not\n", c.name, T, qall, qcol);
@@ -146,13 +146,13 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
         return -1;
 
     // ONE quantization, shared by both paths: the quantization is not under test
-    basalt::kernels::quantize_q8_1_rows(dx, T, c.n_in, xq, s);
+    qwada::kernels::quantize_q8_1_rows(dx, T, c.n_in, xq, s);
     if (!ck(cudaStreamSynchronize(s), "quantize")) return -1;
 
     try {
-        basalt::kernels::native_mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
+        qwada::kernels::native_mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
         for (int j = 0; j < T; ++j)
-            basalt::kernels::native_mmvq(c.type, dw, (const uint8_t*) xq + (std::size_t) j * qcol,
+            qwada::kernels::native_mmvq(c.type, dw, (const uint8_t*) xq + (std::size_t) j * qcol,
                                          dsingle + (std::size_t) j * c.n_out, c.n_in, c.n_out, 1, s);
     } catch (const std::exception& e) {
         std::printf("%-12s T=%d: %s\n", c.name, T, e.what());
@@ -191,8 +191,8 @@ struct Totals {
 };
 
 int sweep(bool exact, cudaStream_t s, Totals& t) {
-    basalt::kernels::native_mmvq_set_multi_exact(exact);
-    if (basalt::kernels::native_mmvq_multi_exact() != exact) {
+    qwada::kernels::native_mmvq_set_multi_exact(exact);
+    if (qwada::kernels::native_mmvq_multi_exact() != exact) {
         std::printf("native_mmvq_multi_exact() does not reflect what was set\n");
         return 1;
     }
@@ -237,7 +237,7 @@ uint16_t pair_sane_half(std::mt19937& rng) {
 }
 
 bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
-    namespace k = basalt::kernels;
+    namespace k = qwada::kernels;
     const int block_elems = type == 8 ? 32 : 256;
     const int block_bytes = type == 8 ? 34 : 210;
     const int scale_offset = type == 8 ? 0 : 208;
@@ -384,8 +384,8 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
             for (int block = 0; block < n_in / block_elems; ++block) {
                 const uint8_t* packed_block = weight + std::size_t(block) * block_bytes;
                 float* decoded = weight_row.data() + std::size_t(block) * block_elems;
-                if (type == 8) basalt::dequantize_q8_0(packed_block, decoded);
-                else basalt::dequantize_q6_K(packed_block, decoded);
+                if (type == 8) qwada::dequantize_q8_0(packed_block, decoded);
+                else qwada::dequantize_q6_K(packed_block, decoded);
             }
             for (int token = 0; token < ncols; ++token) {
                 const auto* q = reinterpret_cast<const PairQ81Block*>(
@@ -435,25 +435,25 @@ int pair_section(cudaStream_t stream) {
                 failures += !pair_case(type, 2560, n_out, ncols, stream);
         }
     }
-    basalt::kernels::native_mmvq_set_multi_exact(false);
+    qwada::kernels::native_mmvq_set_multi_exact(false);
     bool unexpected_launch = false;
     float *ya = nullptr, *yb = nullptr;
     void *wa = nullptr, *wb = nullptr, *xq = nullptr;
     const int n_in = 2560, n_out = 640, ncols = 2;
-    bool allocated = ck(cudaMalloc(&wa, basalt::kernels::native_mmvq_weight_bytes(8, n_in, n_out)), "pair control weights A") &&
-                     ck(cudaMalloc(&wb, basalt::kernels::native_mmvq_weight_bytes(8, n_in, n_out)), "pair control weights B") &&
-                     ck(cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(n_in, ncols)), "pair control input") &&
+    bool allocated = ck(cudaMalloc(&wa, qwada::kernels::native_mmvq_weight_bytes(8, n_in, n_out)), "pair control weights A") &&
+                     ck(cudaMalloc(&wb, qwada::kernels::native_mmvq_weight_bytes(8, n_in, n_out)), "pair control weights B") &&
+                     ck(cudaMalloc(&xq, qwada::kernels::native_q8_1_bytes(n_in, ncols)), "pair control input") &&
                      ck(cudaMalloc((void**)&ya, std::size_t(ncols) * n_out * sizeof(float)), "pair control output A") &&
                      ck(cudaMalloc((void**)&yb, std::size_t(ncols) * n_out * sizeof(float)), "pair control output B");
     if (!allocated) {
         cudaFree(wa); cudaFree(wb); cudaFree(xq); cudaFree(ya); cudaFree(yb);
-        basalt::kernels::native_mmvq_set_multi_exact(true);
+        qwada::kernels::native_mmvq_set_multi_exact(true);
         return failures + 1;
     }
     cudaMemset(ya, 0xa5, std::size_t(ncols) * n_out * sizeof(float));
     cudaMemset(yb, 0xa5, std::size_t(ncols) * n_out * sizeof(float));
     try {
-        unexpected_launch = basalt::kernels::native_mmvq_pair(8, wa, wb, xq, ya, yb, n_in, n_out, ncols, stream);
+        unexpected_launch = qwada::kernels::native_mmvq_pair(8, wa, wb, xq, ya, yb, n_in, n_out, ncols, stream);
     } catch (...) { unexpected_launch = true; }
     std::vector<uint32_t> untouched(std::size_t(ncols) * n_out * 2);
     ck(cudaMemcpy(untouched.data(), ya, std::size_t(ncols) * n_out * sizeof(float), cudaMemcpyDeviceToHost),
@@ -466,7 +466,7 @@ int pair_section(cudaStream_t stream) {
     failures += unexpected_launch || !untouched_ok;
     std::printf("native_mmvq_pair negative control: %s\n", (!unexpected_launch && untouched_ok) ? "PASS" : "FAIL");
     cudaFree(wa); cudaFree(wb); cudaFree(xq); cudaFree(ya); cudaFree(yb);
-    basalt::kernels::native_mmvq_set_multi_exact(true);
+    qwada::kernels::native_mmvq_set_multi_exact(true);
     return failures;
 }
 
@@ -497,8 +497,8 @@ struct Buffers {
 
 // random IQ4_XS weights with sane fp16 scales and normal activations, quantized once; offsets in bytes (multiples of 4)
 bool fill(Buffers& b, int n_in, int n_out, int T, int w_off, int x_off, unsigned seed, cudaStream_t s) {
-    const std::size_t wbytes = basalt::kernels::native_mmvq_weight_bytes(IQ4XS, n_in, n_out);
-    const std::size_t qall = basalt::kernels::native_q8_1_bytes(n_in, T);
+    const std::size_t wbytes = qwada::kernels::native_mmvq_weight_bytes(IQ4XS, n_in, n_out);
+    const std::size_t qall = qwada::kernels::native_q8_1_bytes(n_in, T);
     const std::size_t ybytes = (std::size_t) T * n_out * 4;
     std::mt19937 rng(seed);
     std::vector<uint8_t> w(wbytes);
@@ -521,7 +521,7 @@ bool fill(Buffers& b, int n_in, int n_out, int T, int w_off, int x_off, unsigned
     if (!ck(cudaMemset(b.y_mma, 0xff, ybytes), "memset") || !ck(cudaMemset(b.y_old, 0xfe, ybytes), "memset") ||
         !ck(cudaMemset(b.y_one, 0xfd, ybytes), "memset"))
         return false;
-    basalt::kernels::quantize_q8_1_rows(b.x, T, n_in, b.xq + x_off, s);
+    qwada::kernels::quantize_q8_1_rows(b.x, T, n_in, b.xq + x_off, s);
     return ck(cudaStreamSynchronize(s), "quantize");
 }
 
@@ -540,7 +540,7 @@ long long count_diff(const std::vector<uint32_t>& a, const std::vector<uint32_t>
 // One case: the tensor-core call against the dp4a multi-column call and T single-column calls.  False on a
 // difference, a non-finite output, a call that did not take the tensor-core kernel, or an error.
 bool compare_mma(const MmaCase& c, int T, int w_off, int x_off, cudaStream_t s) {
-    namespace k = basalt::kernels;
+    namespace k = qwada::kernels;
     Buffers b;
     if (!fill(b, c.n_in, c.n_out, T, w_off, x_off, 777u + (unsigned) c.n_in * 3u + (unsigned) c.n_out + (unsigned) T,
               s))
@@ -582,7 +582,7 @@ bool compare_mma(const MmaCase& c, int T, int w_off, int x_off, cudaStream_t s) 
 }
 
 int mma_section(cudaStream_t s) {
-    namespace k = basalt::kernels;
+    namespace k = qwada::kernels;
     std::printf("\n=== tensor-core IQ4_XS (MMVQ_MMA) ===\n");
     if (!k::native_mmvq_mma_available()) {
         std::printf("not available on this device or build (needs int8 tensor cores): skipped\n");
@@ -599,7 +599,7 @@ int mma_section(cudaStream_t s) {
 }
 
 void bench(cudaStream_t s) {
-    namespace k = basalt::kernels;
+    namespace k = qwada::kernels;
     if (!k::native_mmvq_mma_available()) {
         std::printf("\n--bench: the tensor-core kernel is not available here\n");
         return;
@@ -654,7 +654,7 @@ double half_to_double(uint16_t h) {
 }
 
 bool compare_q80(const Q80Geom& g, cudaStream_t s) {
-    namespace k = basalt::kernels;
+    namespace k = qwada::kernels;
     constexpr int Q8_0 = 8, BYTES = 34;
     const std::size_t wbytes = k::native_mmvq_weight_bytes(Q8_0, g.n_in, g.n_out);
     const std::size_t qcol = k::native_q8_1_bytes(g.n_in, 1);
@@ -732,7 +732,7 @@ int q80_section(cudaStream_t s) {
 // The one-column Q8_0 kernel's time per call and its weight bytes' rate, at the shapes above (warm L2 excluded by
 // cycling through enough distinct weights).
 void bench_q80(cudaStream_t s) {
-    namespace k = basalt::kernels;
+    namespace k = qwada::kernels;
     std::printf("\n=== --bench: Q8_0 one column, us per call (weights cycled past L2) ===\n");
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
@@ -774,7 +774,7 @@ void bench_q80(cudaStream_t s) {
 }
 
 void bench_pair(cudaStream_t stream, int power_limit_w) {
-    namespace k = basalt::kernels;
+    namespace k = qwada::kernels;
     constexpr int n_in = 2560, n_out = 640, ncols = 8, repeats = 100, rounds = 8;
     const std::size_t qbytes = k::native_q8_1_bytes(n_in, ncols);
     std::vector<float> input(std::size_t(n_in) * ncols, 0.25f);
@@ -862,7 +862,7 @@ int main(int argc, char** argv) {
     Totals on, off;
     const int bad = sweep(true, s, on);
     const int bad_off = sweep(false, s, off);
-    basalt::kernels::native_mmvq_set_multi_exact(true);   // back to the default
+    qwada::kernels::native_mmvq_set_multi_exact(true);   // back to the default
     const int bad_pair = pair_section(s);
     const int bad_mma = mma_section(s);
     const int bad_q80 = q80_section(s);

@@ -1,11 +1,11 @@
-// src/program/multi_gpu_plan.cpp - see include/basalt/program/multi_gpu_plan.hpp.
-#include "basalt/program/multi_gpu_plan.hpp"
+// src/program/multi_gpu_plan.cpp - see include/qwada/program/multi_gpu_plan.hpp.
+#include "qwada/program/multi_gpu_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 
-namespace basalt::program {
+namespace qwada::program {
 
 namespace {
 // Window model, fitted to cold decode windows of one pack on one card, on two unlike cards and on the layer split:
@@ -346,4 +346,4 @@ std::vector<int64_t> prompt_chunk_list(int64_t tokens, int64_t chunk, int64_t he
     return v;
 }
 
-}  // namespace basalt::program
+}  // namespace qwada::program

@@ -1,19 +1,19 @@
 // src/models/qwen4exp/serve/probe_peer.cpp - the peer path `PROBE rates` measures: dec_moe_parity's host-rung rings on a
 // small synthetic expert set on the peer card, so no tier's residency or cache is read or written.
-#include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/program/probe_rates.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/program/probe_rates.hpp"
 
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 
 #include <algorithm>
 #include <memory>
 
-namespace basalt::models::qwen4exp {
+namespace qwada::models::qwen4exp {
 
-using namespace basalt::models::qwen4exp;
-namespace K = basalt::kernels;
-namespace C = basalt::kernels::cpu;
+using namespace qwada::models::qwen4exp;
+namespace K = qwada::kernels;
+namespace C = qwada::kernels::cpu;
 
 namespace {
 
@@ -124,4 +124,4 @@ public:
 
 std::shared_ptr<ProbePeerPath> make_probe_peer_path() { return std::make_shared<DecMoeRings>(); }
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace qwada::models::qwen4exp

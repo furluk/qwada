@@ -59,7 +59,7 @@ class Migration(unittest.TestCase):
             cfg = load_config_file(str(new), build_parser())
             self.assertEqual(len(cfg.models), 1)
             self.assertIn("--max-context", cfg.models[0].own_words)
-            with self.assertRaisesRegex(ValueError, "Basalt requires v2 config"):
+            with self.assertRaisesRegex(ValueError, "QwAda requires v2 config"):
                 load_config_file(str(src), build_parser())
 
     def test_an_output_file_must_be_new(self):

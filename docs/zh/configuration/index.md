@@ -12,12 +12,12 @@
 ## 设置如何给出
 
 ```sh
-bin/basalt serve --config basalt_config.json [options]
-bin/basalt serve MODEL.basalt [--python PY] [options]
+bin/qwada serve --config qwada_config.json [options]
+bin/qwada serve MODEL.basalt [--python PY] [options]
 ```
 
 - **服务器选项**（Python 服务器）：模型、地址、端口、槽位、视觉、日志。命令行上写作 `--name value`。
-- **引擎标志**（`bin/basalt --help`）：上下文、KV、专家缓存、prefill、speculation。像任何标志一样给出；服务器按顺序传递，并询问引擎接受哪些。
+- **引擎标志**（`bin/qwada --help`）：上下文、KV、专家缓存、prefill、speculation。像任何标志一样给出；服务器按顺序传递，并询问引擎接受哪些。
 
 配置文件是一个 JSON 对象。`models` 列出模型；`engine` 对所有接受它的模型生效；`server` 是共享的：
 
@@ -83,7 +83,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
-| `gpu` | 条目、`basalt`、`basalt-bench`、`basalt-probe` | `"0"`、`"0,1"`、`"auto"` | 仅 GPU 0 | 按 `nvidia-smi` 编号的卡。第一张是主卡。`auto` 取每一块 Ada（sm_89）或 Ampere（sm_86）卡，并把最快的一张作为主卡。[GPU](gpus.md) |
+| `gpu` | 条目、`qwada`、`qwada-bench`、`qwada-probe` | `"0"`、`"0,1"`、`"auto"` | 仅 GPU 0 | 按 `nvidia-smi` 编号的卡。第一张是主卡。`auto` 取每一块 Ada（sm_89）或 Ampere（sm_86）卡，并把最快的一张作为主卡。[GPU](gpus.md) |
 | `exclusive-cuda` | engine | 开关 | 关闭 | 仅 Windows。引擎运行期间启动的 CUDA 程序看不到它的 GPU（WSL2 或容器中的除外）：即 NVIDIA 驱动的全局 "CUDA - GPUs" 设置，在引擎启动 CUDA 之后设置，结束时恢复（[运行](../running.md#gpu-上的其他程序--exclusive-cuda)）。 |
 | `peer-reserve-mib` | engine | MiB | 600 | 第二张卡在其专家和提示词缓冲之外保留的空闲 VRAM。启动信息提示对等卡缓冲放不下时调高它。[GPU](gpus.md#两张-16-gb-卡) |
 
@@ -143,7 +143,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `suffix-draft` | engine | token | 3（`0` 表示只做 MTP） | 仅 Flash-Next。提示词查重：用至少 N 个 token 的更早重复填充窗口。 |
 | `mtp-max-t` | engine | 整数 | 0（= `spec`） | 仅 Flash-Next。限制 MTP 自身的窗口。 |
 | `mtp-window` | engine | cell | 32768（`0` 表示全部） | 仅 Flash-Next。drafter 只看最后 N 个 cell。 |
-| `draft-threshold-scale` | engine | 数字，0 或更大 | 1.75 | 仅 Flash-Next。窗口在 draft 的联合接受概率不低于 0.35 乘以此值（GPU 持有全部专家时再乘以 0.5，留在 RAM 的专家字节越多，升至 1.5）时保留它们。越高则校验的 draft 越少，CPU 从较慢的 RAM 读取专家时更划算；`0` 让每个窗口都填满。启动行 `draft threshold` 显示结果；[basalt-probe](../probe.md#建议值) 会测量其他取值。 |
+| `draft-threshold-scale` | engine | 数字，0 或更大 | 1.75 | 仅 Flash-Next。窗口在 draft 的联合接受概率不低于 0.35 乘以此值（GPU 持有全部专家时再乘以 0.5，留在 RAM 的专家字节越多，升至 1.5）时保留它们。越高则校验的 draft 越少，CPU 从较慢的 RAM 读取专家时更划算；`0` 让每个窗口都填满。启动行 `draft threshold` 显示结果；[qwada-probe](../probe.md#建议值) 会测量其他取值。 |
 | `relaxed-drafting` | engine（`[P]`） | `true` 或 0 到 1 | 关闭 | 仅 Flash-Next。**改变输出。** 采样时保留模型给出概率不低于 P 的 draft。贪婪、`logit_bias`、JSON 和工具调用保持精确。[精度](../precision/qwen38-flash-next.md#宽松起草) |
 | `route-tail-skip` | engine（`[R]`） | `true` 或 1 到 9 | 关闭 | 仅 Flash-Next。**改变输出。** 若某专家在每个窗口条目里排在 R 或更后且没有 GPU 持有它，就跳过它。需要设备端 MoE tail。[精度](../precision/qwen38-flash-next.md#有损路由标志) |
 | `route-prior` | engine（`[LAMBDA]`） | `true` 或 0 到 16 | 关闭 | 仅 Flash-Next。**改变输出。** 给已持有的专家的路由 logit 加上 LAMBDA。需要设备端 MoE tail。[精度](../precision/qwen38-flash-next.md#有损路由标志) |

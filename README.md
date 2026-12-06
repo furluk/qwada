@@ -38,7 +38,7 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 ```sh
 git clone <repository-url> qwada && cd qwada
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
 pip install -r requirements.txt
 hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
 ```
@@ -48,9 +48,9 @@ accepts `86`, `89` or `86;89`, and anything else is refused. The toolchain and t
 used for the results below are in [Ada execution and validation](docs/precision/ada.md), which
 also lists what is still open on Ampere.
 
-The current build uses `basalt` command names and reads `.basalt` model packs.
+The commands use the `qwada` prefix. Existing `.basalt` model packs work directly.
 
-Put your settings in `basalt_config.json`: the `models` list names the packs, and each entry's own `gpu` and `kv` win over the
+Put your settings in `qwada_config.json`: the `models` list names the packs, and each entry's own `gpu` and `kv` win over the
 top-level `engine` block ([models and the router](docs/configuration/models.md)):
 
 ```json
@@ -63,7 +63,7 @@ top-level `engine` block ([models and the router](docs/configuration/models.md))
 ```
 
 ```sh
-bin/basalt serve --config basalt_config.json
+bin/qwada serve --config qwada_config.json
 ```
 
 The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). More examples:
@@ -79,7 +79,7 @@ page-locked RAM, none read from the SSD.
 A measured Adamant-versus-Strata development comparison across three fixtures
 and two prompt lengths is documented in [the comparison report](docs/benchmarks/strata-comparison.md).
 
-`basalt-bench` fixtures, MTP drafter off → on: conv 115 → 190, struct 116 → 372,
+`qwada-bench` fixtures, MTP drafter off → on: conv 115 → 190, struct 116 → 372,
 prose 116 → 169 tok/s (draft acceptance 69%, 94%, 60%). The spread is drafting
 acceptance per content, not engine speed. No accuracy-reducing option is enabled
 (`--route-tail-skip`, `--route-prior`, `--relaxed-drafting` are off).
@@ -108,7 +108,7 @@ quant the measurements above used, and the recommended starting point on a
 
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
+  [diagnostics](docs/configuration/diagnostics.md), [qwada-probe](docs/probe.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality.md).
@@ -125,4 +125,4 @@ quant the measurements above used, and the recommended starting point on a
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+The engine uses the [MIT license](LICENSE). Bundled components include Apache 2.0 code. See [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

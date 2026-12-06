@@ -15,7 +15,7 @@ from serve.api.openai import openai_collect
 def reply(*deltas, finish="stop"):
     """The chunk stream a reply of those deltas produces, in the shape openai_chunks writes."""
     def wrap(delta, done=None):
-        return {"id": "chatcmpl-x", "object": "chat.completion.chunk", "created": 1700000000, "model": "basalt",
+        return {"id": "chatcmpl-x", "object": "chat.completion.chunk", "created": 1700000000, "model": "qwada",
                 "choices": [{"index": 0, "delta": delta, "finish_reason": done}]}
     out = [wrap({"role": "assistant", "content": ""})] + [wrap(d) for d in deltas]
     last = wrap({}, finish)

@@ -1,7 +1,7 @@
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
-namespace basalt::models::qwen4exp::generate {
+namespace qwada::models::qwen4exp::generate {
 
 namespace {
 // Creates the stage device's context before the host arena registers pinned memory; spin scheduling and mapped host
@@ -63,17 +63,17 @@ int sessions(Context& context) {
         GpuStage& st = *stages.back();
         st.dev = split_devs[i];
         if (!stage_preflight(st.dev, err)) return fatal_start_error(err);
-        const basalt::core::OnDevice on(st.dev);
+        const qwada::core::OnDevice on(st.dev);
         std::set<std::string> skip_s = skip_base;
         uint64_t pool_s = pool_bytes;
         if (stage_trim) {
             const int64_t lb = split_at[i], le = i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
             add_foreign(lb, le, skip_s);
-            basalt::core::NativeDense::set_layer_range((int) lb, (int) le);
-            if (!basalt::core::WeightTable::pool_bytes(pack_files, pool_s, err, &skip_s)) {
+            qwada::core::NativeDense::set_layer_range((int) lb, (int) le);
+            if (!qwada::core::WeightTable::pool_bytes(pack_files, pool_s, err, &skip_s)) {
                 return fatal_start_error(err);
             }
-            basalt::log::info("basalt generate", "layer split: CUDA%d loads the dense weights of layers %lld-%lld only",
+            qwada::log::info("qwada generate", "layer split: CUDA%d loads the dense weights of layers %lld-%lld only",
                          st.dev, (long long) lb, (long long) le - 1);
         } else {
             skip_s = skip;
@@ -84,7 +84,7 @@ int sessions(Context& context) {
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // what that card had free
             cudaMemGetInfo(&free_b, &total_b);
-            basalt::log::error("basalt generate", "layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
+            qwada::log::error("qwada generate", "layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
                                  "MiB free on that card)", st.dev,
                          err.empty() ? "the weight arena does not fit" : err.c_str(),
                          (unsigned long long) (pool_s >> 20), (unsigned long long) (free_b >> 20),
@@ -92,13 +92,13 @@ int sessions(Context& context) {
             return 1;
         }
         if (!st.dense.load(o.native_shards, st.wt, err, true)) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
+            qwada::log::error("qwada generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());
             return 1;
         }
         // this stage's fused hyper-connection reads need its device's copies
-        if (!basalt::core::Verifier::prepare_hc8(st.wt, g, err)) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+        if (!qwada::core::Verifier::prepare_hc8(st.wt, g, err)) {
+            qwada::log::error("qwada generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }
         // THE SESSION AND THE HEAD WAIT FOR THE SPLIT SEARCH.  `session_bytes` prices a stage's session by its LAYER
@@ -107,12 +107,12 @@ int sessions(Context& context) {
         if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d: its streams failed", st.dev);
+            qwada::log::error("qwada generate", "layer split, CUDA%d: its streams failed", st.dev);
             return 1;
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
-        if (!basalt::kernels::cvec_replicate(err)) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+        if (!qwada::kernels::cvec_replicate(err)) {
+            qwada::log::error("qwada generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
@@ -121,10 +121,10 @@ int sessions(Context& context) {
             if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
                 cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
-                basalt::log::error("basalt generate", "layer split, CUDA%d: the image position table failed", st.dev);
+                qwada::log::error("qwada generate", "layer split, CUDA%d: the image position table failed", st.dev);
                 return 1;
             }
-            basalt::kernels::mrope_table_set(st.mrope);
+            qwada::kernels::mrope_table_set(st.mrope);
         }
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed)
         st.pcie_frac = o.pcie_frac;
@@ -132,19 +132,19 @@ int sessions(Context& context) {
             std::string bursts;
             const double bw = probe_pcie_h2d_gbps(&bursts);
             if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
-            basalt::log::info("basalt generate", "layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
+            qwada::log::info("qwada generate", "layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
                                  "%.2f", st.dev, bw, bursts.c_str(), st.pcie_frac);
         }
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
-        basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights; %.2f GiB free (its session "
+        qwada::log::info("qwada generate", "layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                              "follows the split search)", st.dev, (double) fb / 1073741824.0);
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
 
     for (size_t i = 0; i < split_at.size(); ++i)
         if (split_at[i] >= g.n_layers) {
-            basalt::log::error("basalt generate", "--layer-split: layer %lld is past the last (%lld)",
+            qwada::log::error("qwada generate", "--layer-split: layer %lld is past the last (%lld)",
                          (long long) split_at[i], (long long) (g.n_layers - 1));
             return 2;
         }
@@ -180,67 +180,67 @@ int sessions(Context& context) {
     const int64_t kv_base = o.batch > 0 ? kKvElasticFloorBatch : kKvElasticFloor;
     const int64_t kv_floor = o.serve && !multi_gpu && o.kv_resident == 0 && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
-    basalt::core::qsa_set_kv_elastic(kv_floor);
+    qwada::core::qsa_set_kv_elastic(kv_floor);
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
     {
-        const basalt::core::OnDevice on0(0);
+        const qwada::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
-            basalt::log::error("basalt generate", "session state allocation failed");
+        if (cudaMalloc(&sbuf, qwada::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+            qwada::log::error("qwada generate", "session state allocation failed");
             return 1;
         }
-        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
-            basalt::log::error("basalt generate", "session_init failed");
+        solo_kv_bytes = qwada::core::session_bytes(g, o.max_context, K, 0, hi0);
+        if (qwada::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+            qwada::log::error("qwada generate", "session_init failed");
             return 1;
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+            qwada::log::info("qwada generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+                         (long long) o.max_context, (double) qwada::core::qsa_kv_host_bytes() / 1073741824.0);
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or
         // the verifier reads it (--serve zeroes it per request when nothing is reused)
-        basalt::core::session_zero(ss, g, nullptr, main_cs);
+        qwada::core::session_zero(ss, g, nullptr, main_cs);
         if (cudaDeviceSynchronize() != cudaSuccess) {
-            basalt::log::error("basalt generate", "zeroing the session state failed");
+            qwada::log::error("qwada generate", "zeroing the session state failed");
             return 1;
         }
         if (!ss.ple.ready()) {
-            basalt::log::error("basalt generate", "the PLE run is not ready after construction");
+            qwada::log::error("qwada generate", "the PLE run is not ready after construction");
             return 1;
         }
-        basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
+        qwada::log::info("qwada generate", "PLE on, table %llu rows of %s",
                      (unsigned long long) ple_table.rows(), (o.ple_gguf.empty() ? o.model : o.ple_gguf).c_str());
     }
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
-        const basalt::core::OnDevice on(st.dev);
+        const qwada::core::OnDevice on(st.dev);
         void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
-            basalt::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d: the session state failed", st.dev);
+        if (cudaMalloc(&sbuf_s, qwada::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
+            qwada::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+            qwada::log::error("qwada generate", "layer split, CUDA%d: the session state failed", st.dev);
             return 1;
         }
-        basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
-                                       basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
+        qwada::core::LoadProgress::kv(qwada::core::LoadProgress::cuda(st.dev),
+                                       qwada::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
         const bool last = i + 1 == stages.size();
-        const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
+        const qwada::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
             (last && !st.head.load(o.native_shards, g.n_embd, wo_s->ne1, err))) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d head: %s%s", st.dev,
+            qwada::log::error("qwada generate", "layer split, CUDA%d head: %s%s", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
             return 1;
         }
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
-        basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
+        qwada::log::info("qwada generate", "layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
                              "%.2f GiB free", st.dev, (long long) st.lb, (long long) st.le,
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
@@ -254,20 +254,20 @@ int sessions(Context& context) {
     uint64_t slot_kv_cuda0 = 0;      // the batch slots' sessions on CUDA0 beyond the solo one: VRAM the expert cache does not get
     bool slot0_is_solo = false;      // slot 0 is the solo session (no separate solo state)
     if (o.batch != 0) {
-        const int cap = basalt::kernels::kVerifyMaxT;
+        const int cap = qwada::kernels::kVerifyMaxT;
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
-            basalt::log::warn("basalt generate", "--batch %d is off: %s", o.batch, off);
+            qwada::log::warn("qwada generate", "--batch %d is off: %s", o.batch, off);
             o.batch = 0;
         } else if (o.batch > cap) {
-            basalt::log::warn("basalt generate", "--batch %d: a batch window holds at most %d rows, so %d "
+            qwada::log::warn("qwada generate", "--batch %d: a batch window holds at most %d rows, so %d "
                                  "slots", o.batch, cap, cap);
             o.batch = cap;
         }
     }
     if (o.batch > 0 && o.batch_groups > 1 && (stages.empty() || o.batch % o.batch_groups != 0)) {
-        basalt::log::warn("basalt generate", "--batch-groups %d needs a layer split and to divide --batch %d; "
+        qwada::log::warn("qwada generate", "--batch-groups %d needs a layer split and to divide --batch %d; "
                              "one group", o.batch_groups, o.batch);
         o.batch_groups = 1;
     }
@@ -280,44 +280,44 @@ int sessions(Context& context) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
-            const basalt::core::OnDevice on_k(dev);
+            const qwada::core::OnDevice on_k(dev);
             uint64_t total = 0;
             for (int b = 0; b < fit; ++b) {
-                const uint64_t bytes = basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi);
+                const uint64_t bytes = qwada::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi);
                 if (k == 0 && b == 0 && slot0_is_solo) {
                     bslot_ss[0].push_back(SlotSession(&ss, SlotDelete{false}));
-                    basalt::log::info("basalt generate", "--batch: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
+                    qwada::log::info("qwada generate", "--batch: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
                                  (double) bytes / 1073741824.0);
                     continue;
                 }
-                SlotSession u(new basalt::core::SessionState());
+                SlotSession u(new qwada::core::SessionState());
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || basalt::core::session_init(g, slot_cap[(size_t) b], K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || qwada::core::session_init(g, slot_cap[(size_t) b], K, buf, *u, lo, hi) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
-                    basalt::log::warn("basalt generate", "--batch %d: slot %d's session does not fit on CUDA%d "
+                    qwada::log::warn("qwada generate", "--batch %d: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB, %.2f GiB free); %d slot%s", o.batch, b, dev,
                                  (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
                     fit = b;
                     break;
                 }
-                basalt::core::session_zero(*u, g, nullptr, nullptr);
+                qwada::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
                 total += bytes;
-                basalt::log::info("basalt generate", "--batch: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
+                qwada::log::info("qwada generate", "--batch: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
                              (long long) slot_cap[(size_t) b], (double) bytes / 1073741824.0);
             }
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            basalt::log::info("basalt generate", "--batch: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
+            qwada::log::info("qwada generate", "--batch: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
                          (int) bslot_ss[k].size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
-            basalt::log::warn("basalt generate", "--batch is off: not two slot sessions fit (a smaller "
+            qwada::log::warn("qwada generate", "--batch is off: not two slot sessions fit (a smaller "
                                  "--max-context, or KV streaming, --kv-resident, makes them smaller)");
             bslot_ss.clear();
             slot_cap.clear();
@@ -328,13 +328,13 @@ int sessions(Context& context) {
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session allocated, solo state included
                 for (int b = 0; b < o.batch; ++b)
                 {
-                    const uint64_t sb = basalt::core::session_bytes(g, slot_cap[(size_t) b], K, k == 0 ? 0 : stages[k - 1]->lb,
+                    const uint64_t sb = qwada::core::session_bytes(g, slot_cap[(size_t) b], K, k == 0 ? 0 : stages[k - 1]->lb,
                                                                     k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
-                    const basalt::core::SessionState& u = *bslot_ss[k][(size_t) b];
-                    basalt::core::LoadProgress::kv(
-                        basalt::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
-                        sb + basalt::core::session_kv_mapped_bytes(u), slot_cap[(size_t) b], "slot",
-                        sb + basalt::core::session_kv_bytes_for(u, u.max_cells));
+                    const qwada::core::SessionState& u = *bslot_ss[k][(size_t) b];
+                    qwada::core::LoadProgress::kv(
+                        qwada::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
+                        sb + qwada::core::session_kv_mapped_bytes(u), slot_cap[(size_t) b], "slot",
+                        sb + qwada::core::session_kv_bytes_for(u, u.max_cells));
                 }
             slot_cap.resize((size_t) fit);
             if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
@@ -342,10 +342,10 @@ int sessions(Context& context) {
             // were first carved when a later stage ran out)
             uint64_t kept = 0;
             for (int b = slot0_is_solo ? 1 : 0; b < o.batch; ++b)
-                kept += basalt::core::session_bytes(g, slot_cap[(size_t) b], K, 0, multi_gpu ? split_at[0] : -1);
+                kept += qwada::core::session_bytes(g, slot_cap[(size_t) b], K, 0, multi_gpu ? split_at[0] : -1);
             slot_kv_cuda0 = kept;
-            const uint64_t per_slot = basalt::core::session_bytes(g, slot_cap[0], K, 0, multi_gpu ? split_at[0] : -1);
-            basalt::log::info("basalt generate", "--batch %d: %.2f GiB of KV cache and state per slot (%lld tokens), "
+            const uint64_t per_slot = qwada::core::session_bytes(g, slot_cap[0], K, 0, multi_gpu ? split_at[0] : -1);
+            qwada::log::info("qwada generate", "--batch %d: %.2f GiB of KV cache and state per slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
@@ -355,75 +355,75 @@ int sessions(Context& context) {
 
     // --read-beside runs a prompt read beside the slots' windows: with no slots there is nothing to run it beside
     if (o.read_beside && o.batch < 2) {
-        basalt::log::warn("basalt generate", "--read-beside is off: it needs --serve and --batch 2 or more");
+        qwada::log::warn("qwada generate", "--read-beside is off: it needs --serve and --batch 2 or more");
         o.read_beside = false;
     }
 
     // the drafter's K/V is elastic like the sessions' (MtpDrafter::load keeps it whole with a K/V per batch slot)
-    basalt::core::qsa_set_kv_elastic(kv_floor);
+    qwada::core::qsa_set_kv_elastic(kv_floor);
     if (!slot0_is_solo)
-        basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(0),
-                                       solo_kv_bytes + basalt::core::session_kv_mapped_bytes(ss), o.max_context, "",
-                                       solo_kv_bytes + basalt::core::session_kv_bytes_for(ss, ss.max_cells));
+        qwada::core::LoadProgress::kv(qwada::core::LoadProgress::cuda(0),
+                                       solo_kv_bytes + qwada::core::session_kv_mapped_bytes(ss), o.max_context, "",
+                                       solo_kv_bytes + qwada::core::session_kv_bytes_for(ss, ss.max_cells));
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts: the driver can
     // refuse the draft weights after mapping tens of GiB of host pages.
-    basalt::core::MtpDrafter mtp;
+    qwada::core::MtpDrafter mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) o.mtp.clear();
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (o.batch > 0) mtp.set_stores(o.batch, slot_cap);   // a draft K/V per batch slot
         // the draft layer is the canonical model's MTP head (all its experts) even when the target is pruned: the model's
         // widths with the drafter's own expert count; `static` because MtpDrafter keeps a reference
-        static basalt::core::ModelGeometry draft_geometry;
-        draft_geometry = basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g);
+        static qwada::core::ModelGeometry draft_geometry;
+        draft_geometry = qwada::core::MtpDrafter::draft_geometry(qwada::core::MtpFiles::from(srcs), g);
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
-        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
+        if (!o.mtp.empty() && !mtp.load(qwada::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? qwada::core::kMtpChainMax : o.spec, err, o.mtp_window)) { qwada::log::error("qwada generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
     }
-    basalt::core::qsa_set_kv_elastic(0);   // every later state: whole
+    qwada::core::qsa_set_kv_elastic(0);   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
-    const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
+    const qwada::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  Loaded first, the cache is sized around the native
     // head, and the head is not refused after the expert arena has registered tens of GiB of host pages, like the
     // drafter above.
-    const basalt::core::WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { basalt::log::error("basalt generate", "output.weight is missing"); return 1; }
+    const qwada::core::WeightRef* wo = wt.find("output.weight");
+    if (wo == nullptr) { qwada::log::error("qwada generate", "output.weight is missing"); return 1; }
     const int64_t n_vocab = wo->ne1;
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
-    std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
+    std::optional<qwada::program::grammar::PackVocab> grammar_vocab;
     if (o.serve && o.grammar) {
         std::vector<uint8_t> vj, tj;
         std::string gerr;
-        basalt::program::grammar::PackVocab pv;
-        if (!basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
-            !basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr))
+        qwada::program::grammar::PackVocab pv;
+        if (!qwada::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
+            !qwada::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr))
             return fatal_start_error("--grammar on: the pack has no tokenizer files: " + gerr);
         std::vector<int32_t> ends;
         for (int64_t e : o.eos_ids) ends.push_back((int32_t) e);
-        if (!basalt::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
+        if (!qwada::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
                                                        std::string_view((const char*) tj.data(), tj.size()),
                                                        (size_t) n_vocab, ends, pv, gerr))
             return fatal_start_error("--grammar on: " + gerr);
         grammar_vocab = std::move(pv);
     }
-    basalt::core::NativeHead native_head;
-    basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
+    qwada::core::NativeHead native_head;
+    qwada::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
     if (multi_gpu && mtp_on) {
         if (!mtp_head.load(o.native_shards, g.n_embd, n_vocab, err)) {
-            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            qwada::log::error("qwada generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
     }
     if (!multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_shards, g.n_embd, n_vocab, err)) {
-            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            qwada::log::error("qwada generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
-        basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
-                     basalt::ggml_type_name((uint32_t) native_head.type()),
+        qwada::log::info("qwada generate", "native head: %s, %llu bytes, in %.1f s",
+                     qwada::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }
@@ -431,7 +431,7 @@ int sessions(Context& context) {
     float* d_logits = nullptr;
     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
-        basalt::log::error("basalt generate", "the logits buffer failed%s", vram_free_note().c_str());
+        qwada::log::error("qwada generate", "the logits buffer failed%s", vram_free_note().c_str());
         return 1;
     }
 

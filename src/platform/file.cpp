@@ -1,8 +1,8 @@
-// src/platform/file.cpp - see include/basalt/platform/file.hpp.
+// src/platform/file.cpp - see include/qwada/platform/file.hpp.
 //
 // One implementation per platform behind one spelling per call. The Linux half is the plain POSIX call the engine
 // made there before; the Windows half is the wide-call form of it, plus what reading a CRT descriptor needs there.
-#include "basalt/platform/file.hpp"
+#include "qwada/platform/file.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -14,7 +14,7 @@
 #include <unordered_set>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "qwada/platform/win.hpp"
 #include <direct.h>   // _wchdir, _wfullpath
 #include <fcntl.h>    // _O_RDONLY, _O_BINARY
 #include <io.h>       // _wopen, _waccess, _close, _fileno, _get_osfhandle
@@ -25,7 +25,7 @@
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
 
-namespace basalt::platform {
+namespace qwada::platform {
 
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
@@ -490,4 +490,4 @@ std::string install_root() {
     return dir;
 }
 
-}  // namespace basalt::platform
+}  // namespace qwada::platform

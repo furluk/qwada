@@ -1,4 +1,4 @@
-Basalt includes or is derived from the following projects.
+QwAda includes or is derived from the following projects.
 
 ================================================================================
 Strata (https://github.com/Niko1221/Strata)
@@ -29,10 +29,10 @@ SOFTWARE.
 ================================================================================
 ggml and llama.cpp (https://github.com/ggml-org/ggml, https://github.com/ggml-org/llama.cpp)
 Extracted from llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d into
-  include/basalt/ggml/, src/kernels/cpu/ggml/ and src/prefill/mmq/;
+  include/qwada/ggml/, src/kernels/cpu/ggml/ and src/prefill/mmq/;
 kernels adapted from it elsewhere in src/ (src/kernels/cuda/, src/prefill/, src/kernels/cpu/);
 the GBNF grammar engine and the JSON-schema-to-grammar builder, reworked from src/llama-grammar.cpp and
-  common/json-schema-to-grammar.cpp into include/basalt/program/grammar/ and src/program/grammar/;
+  common/json-schema-to-grammar.cpp into include/qwada/program/grammar/ and src/program/grammar/;
 the Qwen3.5 pre-tokenizer and the Unicode category table, reworked from src/unicode.cpp
   (unicode_regex_split_custom_qwen35, by Kabir Potdar) and src/unicode-data.cpp (unicode_ranges_flags) at commit
   f5027fb21 into src/program/tokenizer/
@@ -121,7 +121,7 @@ By Ian Ranson and the Infernix contributors.
 
 The int8 prompt-attention kernel adapts ideas and code from Infernix (src/ops/qsa/qsa_prompt.cu): the
 per-warp 16-cell tiles with one merge, the k-step query ordering, and the exact int8 widening to FP16.
-The chunked gated delta rule in src/prefill/gdn_chunked.cu adapts the Infernix chunked formulation.
+The chunked gated delta rule in src/models/qwen4exp/prefill/gdn_chunked.cu adapts the Infernix chunked formulation.
 
 Licensed under the Apache License, Version 2.0, reproduced below.
 

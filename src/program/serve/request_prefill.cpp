@@ -1,7 +1,7 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
 #include "request.hpp"
 
-namespace basalt::program::serve {
+namespace qwada::program::serve {
 
 Flow Request::read_prompt() {
     yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
@@ -76,4 +76,4 @@ Flow Request::read_prompt() {
     return Flow::proceed;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace qwada::program::serve

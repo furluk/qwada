@@ -1,21 +1,21 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
-#include "basalt/log.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 // A host-to-device upload in pieces of at most kSmallCopy bytes: a copy that small passes the expert copies queued on
@@ -105,7 +105,7 @@ bool Verifier::dm_sync(std::string& err) {
             return d->shadow1[i] >= 0 ? (unsigned long long) peer_->slot_address(d->shadow1[i]) : 0ull;
         };
         const OnDevice on(d->pdev);
-        if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
+        if (ch.size() > (size_t) qwada::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
             std::vector<unsigned long long> pv;
             unsigned long long* p = pin_ptab1 + a;
             if (!pin) { pv.resize(b - a); p = pv.data(); }
@@ -117,15 +117,15 @@ bool Verifier::dm_sync(std::string& err) {
         } else {
             // the changed entries ride in kernel arguments: the peer window behind them on the stream never waits
             // for the refill copies queued ahead of it on the card's copy engine
-            basalt::kernels::DmTablePut tp;
+            qwada::kernels::DmTablePut tp;
             tp.tab = d->ptab;
-            for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
-                tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
+            for (size_t k = 0; k < ch.size(); k += (size_t) qwada::kernels::kDmTablePutMax) {
+                tp.n = (int) std::min(ch.size() - k, (size_t) qwada::kernels::kDmTablePutMax);
                 for (int j = 0; j < tp.n; ++j) {
                     tp.idx[j] = ch[k + (size_t) j];
                     tp.val[j] = addr(ch[k + (size_t) j]);
                 }
-                if (!basalt::kernels::dec_moe_table_put(tp, d->ps)) {
+                if (!qwada::kernels::dec_moe_table_put(tp, d->ps)) {
                     err = "verify: device-planned MoE peer table update";
                     return false;
                 }
@@ -151,7 +151,7 @@ bool Verifier::dm_sync(std::string& err) {
             return x.shadow[i] >= 0 ? (unsigned long long) x.peer->slot_address(x.shadow[i]) : 0ull;
         };
         const OnDevice on(x.dev);
-        if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
+        if (ch.size() > (size_t) qwada::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
             std::vector<unsigned long long> pv(b - a);
             for (size_t i = a; i < b; ++i) pv[i - a] = addr(i);
             if (cudaMemcpyAsync(x.ptab + a, pv.data(), (b - a) * 8, cudaMemcpyHostToDevice, x.ps) != cudaSuccess) {
@@ -160,15 +160,15 @@ bool Verifier::dm_sync(std::string& err) {
             }
             continue;
         }
-        basalt::kernels::DmTablePut tp;
+        qwada::kernels::DmTablePut tp;
         tp.tab = x.ptab;
-        for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
-            tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
+        for (size_t k = 0; k < ch.size(); k += (size_t) qwada::kernels::kDmTablePutMax) {
+            tp.n = (int) std::min(ch.size() - k, (size_t) qwada::kernels::kDmTablePutMax);
             for (int j = 0; j < tp.n; ++j) {
                 tp.idx[j] = ch[k + (size_t) j];
                 tp.val[j] = addr(ch[k + (size_t) j]);
             }
-            if (!basalt::kernels::dec_moe_table_put(tp, x.ps)) {
+            if (!qwada::kernels::dec_moe_table_put(tp, x.ps)) {
                 err = "verify: device-planned MoE table update of a further peer";
                 return false;
             }
@@ -210,4 +210,4 @@ bool Verifier::dm_fence(cudaStream_t s) {
     return cudaEventRecord(fence_ev_, cs_) == cudaSuccess && cudaStreamWaitEvent(s, fence_ev_, 0) == cudaSuccess;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

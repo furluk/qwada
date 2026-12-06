@@ -1,15 +1,15 @@
 // src/models/qwen4exp/serve/prompt_split.cpp - request prompt_split operations.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char* no_split) {
     SplitPlan plan;
     if (!runtime_.split_ready) return plan;   // (the start line said why)
     // every part longer than a chunk that is not read across says why, with its numbers
     auto decline = [&](const std::string& why) {
-        basalt::log::info("basalt serve", "prompt split: %lld tokens read on CUDA0 (%s)", (long long) (b0 - a0),
+        qwada::log::info("qwada serve", "prompt split: %lld tokens read on CUDA0 (%s)", (long long) (b0 - a0),
                           why.c_str());
     };
     const char* skip = no_split != nullptr ? no_split : runtime_.batch_on() ? "slots are decoding" : !runtime_.req_imgs.empty() ? "the prompt has images" : nullptr;
@@ -29,7 +29,7 @@ QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char*
         decline("no stage set fits the cards' layer windows");
         return plan;
     }
-    basalt::log::info("basalt serve", "prompt split: %lld tokens priced %.0f ms on CUDA0, %.0f ms with %s%s; read %s",
+    qwada::log::info("qwada serve", "prompt split: %lld tokens priced %.0f ms on CUDA0, %.0f ms with %s%s; read %s",
                       (long long) (b0 - a0), pr.price.tier_ms, pr.price.split_ms,
                       runtime_.split_layers_text(pr.price.stages, pr.price.cuts).c_str(),
                       runtime_.split_stages_text(pr.price).c_str(), pr.price.split ? "across" : "on CUDA0");
@@ -37,10 +37,10 @@ QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char*
     for (int k = 1; k < pr.price.stages; ++k) {
         PromptStage& st = *runtime_.pstages[(size_t) (pr.price.stages - 1 - k)];
         const int64_t l1 = k + 1 < pr.price.stages ? pr.price.cuts[(size_t) k] : runtime_.g.n_layers;
-        const basalt::core::OnDevice on(st.dev);
+        const qwada::core::OnDevice on(st.dev);
         uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
         if (!runtime_.split_region(st, b0 + 64, pr.chunk, pr.price.cuts[(size_t) k - 1], l1, w_at, s_at, b_at)) {
-            basalt::log::info("basalt serve", "prompt split: %lld tokens do not fit CUDA%d's slots; read on CUDA0",
+            qwada::log::info("qwada serve", "prompt split: %lld tokens do not fit CUDA%d's slots; read on CUDA0",
                               (long long) (b0 - a0), st.dev);
             return plan;
         }
@@ -78,9 +78,9 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         run.push_back(st);
     }
     PromptStage& last = *run.back();
-    std::vector<basalt::prefill::PrefillStats> st0;
+    std::vector<qwada::prefill::PrefillStats> st0;
     for (PromptStage* st : run) st0.push_back(st->sp.stats());
-    const basalt::prefill::PrefillStats sm0 = runtime_.sp.stats();
+    const qwada::prefill::PrefillStats sm0 = runtime_.sp.stats();
     // the tiers' swaps land first: no copy may still write a slot a stage takes
     for (PromptStage* st : run) {
         st->tier->apply_pending(true);
@@ -89,7 +89,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     }
     auto give_back_now = [&](PromptStage& st) {
         std::string ge;
-        const basalt::core::OnDevice on(st.dev);
+        const qwada::core::OnDevice on(st.dev);
         (void) cudaDeviceSynchronize();
         (void) cudaGetLastError();
         (void) (st.tier->give_back(st.lent, ge) && st.tier->give_back_wait(st.lent, ge));
@@ -99,8 +99,8 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     };
     for (PromptStage* stp : run) {
         PromptStage& st = *stp;
-        const basalt::core::OnDevice on(st.dev);
-        const basalt::core::ExpertCache& pc = st.tier->cache();
+        const qwada::core::OnDevice on(st.dev);
+        const qwada::core::ExpertCache& pc = st.tier->cache();
         uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
         if (st.l0 >= st.l1 || !runtime_.split_region(st, b0 + 64, chunk, st.l0, st.l1, w_at, s_at, b_at)) {
             e = "prompt split: too few tier slots for the prompt";
@@ -116,11 +116,11 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         }
         if (st.tier_at == 0) runtime_.peer_due_lent(st.lent);
         st.buf = base + (pc.slot_offsets() ? (size_t) pc.slot_offsets()[first]
-                                           : (size_t) first * basalt::kernels::cpu::expert_layout().max_blob);
+                                           : (size_t) first * qwada::kernels::cpu::expert_layout().max_blob);
         st.buf_bytes = (uint64_t) (s_at - st.buf);
         // the stage's experts in the tier: its layers' that kept their slots
         const std::vector<int32_t>& r = st.tier->residency();
-        std::fill(st.res.begin(), st.res.end(), basalt::core::kNotResident);
+        std::fill(st.res.begin(), st.res.end(), qwada::core::kNotResident);
         std::copy(r.begin() + (std::ptrdiff_t) (st.l0 * runtime_.g.n_expert), r.begin() + (std::ptrdiff_t) (st.l1 * runtime_.g.n_expert),
                   st.res.begin() + (std::ptrdiff_t) (st.l0 * runtime_.g.n_expert));
         if (cudaMemcpyAsync(w_at, st.image, (size_t) st.image_bytes, cudaMemcpyHostToDevice, st.stream) !=
@@ -129,16 +129,16 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             give_back_all();
             return false;
         }
-        basalt::core::prompt_session_clear(st.ss, runtime_.g, (void*) st.stream);
+        qwada::core::prompt_session_clear(st.ss, runtime_.g, (void*) st.stream);
     }
     // a part after the start of the context: each stage's layers' state so far, every cell (after the clear),
     // all cards at once
     if (a0 > 0) {
         bool ok = true;
         for (PromptStage* st : run) {
-            const basalt::core::OnDevice on(st->dev);
+            const qwada::core::OnDevice on(st->dev);
             ok = ok && cudaStreamSynchronize(st->stream) == cudaSuccess &&
-                 basalt::core::session_copy_state(st->ss, *runtime_.rsp, runtime_.g, st->l0, st->l1, 0, a0,
+                 qwada::core::session_copy_state(st->ss, *runtime_.rsp, runtime_.g, st->l0, st->l1, 0, a0,
                                                   [&](void* d, const void* sr, uint64_t nb) {
                                                       return st->state_in.copy(d, sr, nb, e);
                                                   }, e);
@@ -153,7 +153,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     // (relayout waits for the stream: the weights and the session are in place after it); each stage runs alone
     // until the chain is set below
     for (PromptStage* st : run) {
-        const basalt::core::OnDevice on(st->dev);
+        const qwada::core::OnDevice on(st->dev);
         st->sp.set_stage(st->l0, st == &last ? -1 : st->l1, nullptr);
         if (!st->sp.relayout(chunk, st->buf, st->buf_bytes, e)) {
             give_back_all();
@@ -199,7 +199,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             c_cut.store(main_done);
             return true;
         }
-        basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld", ys, (long long) done,
+        qwada::log::info("qwada batch", "BYIELD %d not taken at %lld of %lld", ys, (long long) done,
                           (long long) n);
         return false;
     };
@@ -228,7 +228,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             at += cl[i];
         }
     }
-    const basalt::prefill::Prefill& before_last = run.size() >= 2 ? run[run.size() - 2]->sp : runtime_.sp;
+    const qwada::prefill::Prefill& before_last = run.size() >= 2 ? run[run.size() - 2]->sp : runtime_.sp;
     const int64_t aside_rows = std::max<int64_t>(0, before_last.hand_rows() - chunk);
     int aside_buf = 0;
     int64_t aside_at = 0;
@@ -261,7 +261,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             const auto it = ck_main.find(done);
             std::string se;
             if (it != ck_main.end() &&
-                !basalt::core::conversation_checkpoint_save_layers(it->second, stp->ss, runtime_.g, stp->l0, stp->l1, se)) {
+                !qwada::core::conversation_checkpoint_save_layers(it->second, stp->ss, runtime_.g, stp->l0, stp->l1, se)) {
                 ce = "saving a conversation checkpoint failed: " + se;
                 return false;
             }
@@ -274,7 +274,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         const auto tc = Clock::now();
         bool ok = true;
         for (PromptStage* st : run)
-            ok = ok && basalt::core::session_copy_state(*runtime_.rsp, st->ss, runtime_.g, st->l0, st->l1, a0, c_end,
+            ok = ok && qwada::core::session_copy_state(*runtime_.rsp, st->ss, runtime_.g, st->l0, st->l1, a0, c_end,
                                                         [&](void* d, const void* sr, uint64_t nb) {
                                                             return st->state_back.copy(d, sr, nb, ce);
                                                         }, ce);
@@ -340,7 +340,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         }
         std::string se;
         if (!whole[0].ids.empty() &&
-            (!basalt::core::conversation_checkpoint_save_layers(whole[0], last.ss, runtime_.g, last.l0, last.l1, se) ||
+            (!qwada::core::conversation_checkpoint_save_layers(whole[0], last.ss, runtime_.g, last.l0, last.l1, se) ||
              !runtime_.checkpoint_at(p0 + T, &whole))) {
             ce = "saving a conversation checkpoint failed" + (se.empty() ? runtime_.ckpt_why : ": " + se);
             return false;
@@ -353,8 +353,8 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - runtime_.pp_t0).count();
         std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) runtime_.pp_total, ms,
                     ms > 0.0 ? 1000.0 * (double) (done - runtime_.pp_from) / ms : 0.0);
-        basalt::core::progress_at("reading the prompt (batched), done up to token", done);
-        basalt::core::progress_beat();
+        qwada::core::progress_at("reading the prompt (batched), done up to token", done);
+        qwada::core::progress_beat();
         std::fflush(stdout);
         return true;
     };
@@ -376,11 +376,11 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     }
     // KV streaming: the stages wrote their layers' host copies, so a block resident before may be stale
     if (given && runtime_.g.n_qsa_layers() > 0 && runtime_.rsp->qsa_states[runtime_.rsp->qsa_primary()].kv_mode == 1) {
-        const basalt::core::OnDevice on0(0);
+        const qwada::core::OnDevice on0(0);
         const int64_t I = std::max<int64_t>(runtime_.g.qsa_interval, 1);
         for (PromptStage* st : run)
             for (int64_t q = st->l0 / I; q < st->l1 / I; ++q)
-                basalt::kernels::kv_stream_reset(runtime_.rsp->qsa_states[q].map, nullptr);
+                qwada::kernels::kv_stream_reset(runtime_.rsp->qsa_states[q].map, nullptr);
         if (cudaStreamSynchronize(nullptr) != cudaSuccess && ok) {
             ok = false;
             e = "prompt split: resetting the streamed K/V's residency";
@@ -417,7 +417,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     {
         const bool issued = refill_issue.valid() && refill_issue.get();
         for (PromptStage* st : run) {
-            const basalt::core::OnDevice on(st->dev);
+            const qwada::core::OnDevice on(st->dev);
             std::string ge;
             if (!st->lent.empty() && !(ok && issued && st->tier->give_back_wait(st->lent, ge)))
                 give_back_now(*st);   // stopped early: nothing of the stage may still write the slots
@@ -438,21 +438,21 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             e = "BYIELD: parking the prompt read failed: " + ye;
             return false;
         }
-        basalt::log::info("basalt batch", "the prompt read gives way at %lld of %lld tokens; slot %d holds it "
+        qwada::log::info("qwada batch", "the prompt read gives way at %lld of %lld tokens; slot %d holds it "
                              "(copied in %.1f ms)", (long long) yield_q, (long long) n, yield_ys,
                           std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
         e = "yield";
         return false;
     }
     if (!ok) return false;
-    const basalt::prefill::PrefillStats& sm1 = runtime_.sp.stats();
+    const qwada::prefill::PrefillStats& sm1 = runtime_.sp.stats();
     std::string where, cards;
     for (size_t k = 0; k < run.size(); ++k) {
         const PromptStage& st = *run[k];
-        const basalt::prefill::PrefillStats& st1 = st.sp.stats();
+        const qwada::prefill::PrefillStats& st1 = st.sp.stats();
         size_t pfree = 0, ptotal = 0;
         {
-            const basalt::core::OnDevice on(st.dev);
+            const qwada::core::OnDevice on(st.dev);
             if (cudaMemGetInfo(&pfree, &ptotal) != cudaSuccess) (void) cudaGetLastError();
         }
         char b[256];
@@ -464,7 +464,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                       (long long) (st1.experts_streamed - st0[k].experts_streamed), pfree >> 20);
         cards += b;
     }
-    basalt::log::info("basalt serve", "prompt split: %lld tokens in chunks of %lld (%s), %.0f ms (setup %.1f, stages "
+    qwada::log::info("qwada serve", "prompt split: %lld tokens in chunks of %lld (%s), %.0f ms (setup %.1f, stages "
                          "%.0f, state back %.0f, draft rows %.0f); %sCUDA0 %.0f ms, %lld streamed",
                       (long long) n_tok, (long long) chunk, where.c_str(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), ms_setup, ms_stages,
@@ -473,4 +473,4 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     return true;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

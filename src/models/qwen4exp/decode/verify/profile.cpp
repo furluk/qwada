@@ -1,12 +1,12 @@
 #include "common.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/log.hpp"
+#include "qwada/core/load_progress.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 std::string Verifier::profile_report() {
@@ -149,7 +149,7 @@ std::string DecodeEvents::report() {
                                 "window", "run entry>launch"};
     std::string out;
     char b[400];
-    std::snprintf(b, sizeof b, "basalt decode events (GPU ms, %zu windows; median / mean):", v[0].size());
+    std::snprintf(b, sizeof b, "qwada decode events (GPU ms, %zu windows; median / mean):", v[0].size());
     out = b;
     for (int i = 0; i < 8; ++i) {
         if (v[i].empty()) continue;
@@ -292,4 +292,4 @@ void Verifier::collect_profile() {
     ++prof_windows_;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

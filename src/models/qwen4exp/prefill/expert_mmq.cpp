@@ -1,15 +1,15 @@
 #include "experts.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/prefill/gemm.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
-#include "basalt/log.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/models/qwen4exp/prefill/gemm.hpp"
+#include "qwada/prefill/moe_mmq.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <cstring>
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
@@ -137,4 +137,4 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
 
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

@@ -1,12 +1,12 @@
-// src/core/peer_experts.cpp - see include/basalt/core/peer_experts.hpp.
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/peer_experts.hpp"
+// src/core/peer_experts.cpp - see include/qwada/core/peer_experts.hpp.
+#include "qwada/core/load_progress.hpp"
+#include "qwada/core/peer_experts.hpp"
 
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/quantize_act.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/kernels/elementwise.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/kernels/quantize_act.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -15,9 +15,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-namespace basalt::core {
+namespace qwada::core {
 
 static bool g_peer_portable = false;
 void set_peer_portable(bool on) { g_peer_portable = on; }
@@ -25,7 +25,7 @@ bool peer_portable() { return g_peer_portable; }
 
 namespace {
 
-constexpr int64_t CAP = basalt::kernels::cpu::MAXT * 10;   // entries per layer: MAXT tokens x top-10
+constexpr int64_t CAP = qwada::kernels::cpu::MAXT * 10;   // entries per layer: MAXT tokens x top-10
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];
@@ -94,7 +94,7 @@ namespace {
 size_t g_min_scratch = 0;
 
 size_t scratch_bytes(int64_t n_ff) {
-    return std::max<size_t>(g_min_scratch, basalt::kernels::native_expert_scratch_bytes(CAP, n_ff));
+    return std::max<size_t>(g_min_scratch, qwada::kernels::native_expert_scratch_bytes(CAP, n_ff));
 }
 
 }  // namespace
@@ -130,7 +130,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
 }
 
 uint64_t PeerExperts::slot_bytes(int64_t layer) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     const uint64_t b = lay.blob_bytes(layer);
     return lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
 }
@@ -192,7 +192,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
         ck(cudaMalloc((void**) &d_out_, row_bytes * CAP), "rows", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (size_t) (n_embd / 32) * 36), "q8_1 rows", err) &&
-        ck(cudaMalloc(&d_scratch_, basalt::kernels::native_expert_scratch_bytes((int) CAP, n_ff)), "scratch", err);
+        ck(cudaMalloc(&d_scratch_, qwada::kernels::native_expert_scratch_bytes((int) CAP, n_ff)), "scratch", err);
     if (!ok) close();
     return ok;
 }
@@ -227,7 +227,7 @@ bool PeerExperts::read_wait(std::string& err) {
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std::string& err, bool exclusive) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     const int device = device_;
     const int64_t n_layers = n_layers_, n_expert = n_expert_;
     ExpertSource& src = *src_;
@@ -280,13 +280,13 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     if (!lay.native) {
         err = "peer experts: only native packs are supported";
         return false;
     }
     const auto& f = lay.fmt[(size_t) layer];
-    const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
+    const auto L = qwada::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
     return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
 }
 
@@ -347,23 +347,23 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
             if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
             x_host_ = x;
         }
-        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, (int) (sizeof(Meta) / 4), s);
+        qwada::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, (int) (sizeof(Meta) / 4), s);
     } else {
         // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
         if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
         if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
             !ck(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(Meta), cudaMemcpyHostToDevice, s), "plan", err))
             return false;
-        basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s);
+        qwada::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s);
     }
     Meta* dm = (Meta*) d_meta_;
-    basalt::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
-    basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
+    qwada::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
+    qwada::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
                                            d_scratch_, d_out_, s);
-    basalt::kernels::native_grouped_set_mma_hint(false);
+    qwada::kernels::native_grouped_set_mma_hint(false);
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
         try {
-            basalt::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, n_embd_, s);
+            qwada::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, n_embd_, s);
         } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
         launched_direct_ = true;
         return true;
@@ -400,7 +400,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         inflight.assign((size_t) (n_layers_ * n_expert_), 0);
         for (const auto& p : pending_) inflight[(size_t) p.first] = 1;
     }
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
     std::vector<Swap> swaps;
     std::vector<std::pair<float, int32_t>> cand, vict;
@@ -485,7 +485,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
         if (p.second == slot) return true;
     for (const Evict& x : evicting_)
         if (x.slot == slot) return true;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     On on(device_);
     if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_bytes(lout), cudaMemcpyHostToDevice,
                             refill_), "reassign", err))
@@ -498,7 +498,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) qwada::kernels::cpu::expert_layout().blob_bytes(layer),
                                   stream), "copy to the primary", err);
 }
 
@@ -516,7 +516,7 @@ bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& 
 
 bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
     if (lent.empty()) return true;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     On on(device_);
     for (const auto& [i, slot] : lent) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
@@ -556,7 +556,7 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
         if (holder[(size_t) slot] >= 0) res_[(size_t) holder[(size_t) slot]] = kNotResident;
         if (res_[(size_t) i] >= 0) res_[(size_t) i] = kNotResident;
     }
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     On on(device_);
     std::vector<std::pair<int32_t, int32_t>> done;
     for (const auto& [slot, i] : change) {
@@ -598,7 +598,7 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };
     std::vector<Copy> copies;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     for (const auto& [i, slot] : asleep_) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
@@ -642,7 +642,7 @@ bool PeerExperts::issue_pending(bool wait) {
     if (wait) cudaEventSynchronize(evict_ev_);
     else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
     // the victims are in RAM now: they are computed from there while their slots take the incoming experts
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     for (const Evict& x : evicting_) {
         const bool placed = x.off == kHasPlace;
         // the slot may have been reassigned or its victim promoted since the round was planned
@@ -658,7 +658,7 @@ bool PeerExperts::issue_pending(bool wait) {
         if (b == nullptr ||
             cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_bytes(x.layer), cudaMemcpyHostToDevice,
                             refill_) != cudaSuccess) {
-            basalt::log::warn("basalt", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
+            qwada::log::warn("qwada", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
                          (int) x.in);
             continue;
         }
@@ -685,4 +685,4 @@ void PeerExperts::apply_pending(bool wait) {
     pending_.clear();
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

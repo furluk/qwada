@@ -46,7 +46,7 @@ class ConnectionClose(unittest.TestCase):
         self.assertEqual(cm.exception.headers["Connection"], "close")
 
     def test_a_stream_says_close(self):
-        with self.get("/v1/chat/completions", {"model": "basalt", "stream": True,
+        with self.get("/v1/chat/completions", {"model": "qwada", "stream": True,
                                                "messages": [{"role": "user", "content": "hi"}]}) as r:
             self.assertEqual(r.headers["Connection"], "close")
             self.assertTrue(r.read().startswith(b"data: "))

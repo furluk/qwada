@@ -1,16 +1,16 @@
 #pragma once
 
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
-#include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/prefill/gemm.hpp"
 #include <algorithm>
 #include <chrono>
 #include <string>
 
-namespace basalt::prefill::detail {
+namespace qwada::prefill::detail {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
@@ -18,13 +18,13 @@ constexpr float EPS = 1e-6f;
 // `sync_dims` copies them in at each entry (init, bytes_needed, layout_fits), before anything here is read.
 struct Dims {
     int64_t N, D, C, ZV, HV, FF, NH, LR, K, NE;
-    constexpr explicit Dims(const basalt::models::qwen4exp::Shape& s)
+    constexpr explicit Dims(const qwada::models::qwen4exp::Shape& s)
         : N(s.embd), D(4 * s.embd), C(s.conv()), ZV(s.value()), HV(s.gdn_v), FF(s.ff), NH(s.heads), LR(s.lr), K(s.top_k),
           NE(s.n_expert) {}
 };
-inline Dims g_dims{basalt::models::qwen4exp::kFlash};
+inline Dims g_dims{qwada::models::qwen4exp::kFlash};
 inline void sync_dims(const core::ModelGeometry& g) {
-    g_dims = Dims(basalt::models::qwen4exp::active_shape());
+    g_dims = Dims(qwada::models::qwen4exp::active_shape());
     g_dims.K = g.n_expert_used;
     g_dims.NE = g.n_expert;
 }
@@ -32,7 +32,7 @@ inline const int64_t &N = g_dims.N, &D = g_dims.D, &C = g_dims.C, &ZV = g_dims.Z
                      &NH = g_dims.NH, &LR = g_dims.LR, &K = g_dims.K, &NE = g_dims.NE;
 constexpr int64_t HC = 4;
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
-inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }
+inline int64_t MAXBLOB() { return (int64_t) qwada::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
 // copied into again only once the group that read it has run
 constexpr int STAGE = 32;
@@ -75,4 +75,4 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
 extern double g_pinned_share;
-}  // namespace basalt::prefill::detail
+}  // namespace qwada::prefill::detail

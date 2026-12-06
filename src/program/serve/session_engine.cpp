@@ -2,18 +2,18 @@
 #include "session_engine.hpp"
 
 #include "decode_loop.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/device.hpp"
-#include "basalt/core/draft_cum.hpp"
-#include "basalt/program/community_row.hpp"
-#include "basalt/program/conv_cache.hpp"
-#include "basalt/program/probe_rates.hpp"
-#include "basalt/protocol.hpp"
+#include "qwada/core/diag.hpp"
+#include "qwada/core/device.hpp"
+#include "qwada/core/draft_cum.hpp"
+#include "qwada/program/community_row.hpp"
+#include "qwada/program/conv_cache.hpp"
+#include "qwada/program/probe_rates.hpp"
+#include "qwada/protocol.hpp"
 
 #include <iterator>
 #include <sstream>
 
-namespace basalt::program::serve {
+namespace qwada::program::serve {
 
 namespace {
 
@@ -43,15 +43,15 @@ struct Block {
 
 class SessionRuntime final : public Runtime {
 public:
-    SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error, basalt::model::LoadedModel& model)
+    SessionRuntime(CommonOptions& options, qwada::core::ModelFile& file, std::string& error, qwada::model::LoadedModel& model)
         : Runtime(options, file, error, model.desc().n_vocab, vocab_), model_(model) {}
 
     int init_before_input() override {
         const int slots = std::max(o.batch, 1);
         sessions_.resize((size_t) slots);
         for (auto& s : sessions_) {
-            const basalt::model::Result r = model_.make_session(s);
-            if (!r.ok()) { basalt::log::error("basalt serve", "%s", r.message.c_str()); return 1; }
+            const qwada::model::Result r = model_.make_session(s);
+            if (!r.ok()) { qwada::log::error("qwada serve", "%s", r.message.c_str()); return 1; }
         }
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);
@@ -60,18 +60,18 @@ public:
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
-            const std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
-            const uint64_t identity = basalt::core::conversation_store_hash_file(
-                o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+            const std::string text = "qwada conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+            const uint64_t identity = qwada::core::conversation_store_hash_file(
+                o.model, qwada::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;
             if (o.prompt_cache <= 0) {
-                basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
+                qwada::log::warn("qwada serve", "conversation cache on disk off: --prompt-cache 0");
             } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
-                basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
+                qwada::log::warn("qwada serve", "conversation cache on disk off: %s", de.c_str());
             } else {
                 conversations->set_spill(true);
                 const auto st = disk.stats();
-                basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
+                qwada::log::info("qwada serve", "conversation cache on disk: %s, %zu conversations of this model "
                                   "(%.2f GiB), budget %lld MiB, indexed in %.0f ms", o.conversation_cache_dir.c_str(),
                                   st.files, (double) st.bytes / 1073741824.0, (long long) o.conversation_cache_disk_mib,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -80,14 +80,14 @@ public:
         if (o.grammar) {   // the token texts the grammar walks, read from the pack's tokenizer files
             std::vector<uint8_t> vj, tj;
             std::string gerr;
-            basalt::program::grammar::PackVocab pv;
+            qwada::program::grammar::PackVocab pv;
             std::vector<int32_t> ends(o.eos_ids.begin(), o.eos_ids.end());
-            if (!basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
-                !basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr) ||
-                !basalt::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
+            if (!qwada::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
+                !qwada::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr) ||
+                !qwada::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
                                                            std::string_view((const char*) tj.data(), tj.size()),
                                                            (size_t) n_vocab, ends, pv, gerr)) {
-                basalt::log::error("basalt serve", "--grammar on: %s", gerr.c_str());
+                qwada::log::error("qwada serve", "--grammar on: %s", gerr.c_str());
                 return 2;
             }
             vocab_ = std::move(pv);
@@ -97,19 +97,19 @@ public:
     // the pack's quantization label and the PCI bus ids of the cards this engine computes on, primary first: what a
     // benchmark row records
     std::string identity_words() const {
-        const basalt::core::Json* nm = model_file.meta().get("name");
+        const qwada::core::Json* nm = model_file.meta().get("name");
         std::string ids;
-        for (int d : basalt::program::engine_gpu_order(o.peer_device, o.peer_devices, {})) {
+        for (int d : qwada::program::engine_gpu_order(o.peer_device, o.peer_devices, {})) {
             std::string bus;
-            if (basalt::core::device_pci_bus_id(d, bus)) ids += (ids.empty() ? "" : ",") + bus;
+            if (qwada::core::device_pci_bus_id(d, bus)) ids += (ids.empty() ? "" : ",") + bus;
         }
-        return "quant=" + basalt::program::pack_quant_label(nm != nullptr && nm->is_string() ? nm->s : std::string()) +
+        return "quant=" + qwada::program::pack_quant_label(nm != nullptr && nm->is_string() ? nm->s : std::string()) +
                " gpus=" + ids + " ";
     }
     int init_after_input() override {
         for (auto& s : sessions_)
-            if (const basalt::model::Result r = s->prepare(); !r.ok()) {
-                basalt::log::error("basalt serve", "%s", r.message.c_str());
+            if (const qwada::model::Result r = s->prepare(); !r.ok()) {
+                qwada::log::error("qwada serve", "%s", r.message.c_str());
                 return 1;
             }
         start_guard();
@@ -122,7 +122,7 @@ public:
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1"
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" QWADA_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
     }
     bool windows_in_flight() override { return false; }
@@ -133,8 +133,8 @@ public:
         std::fflush(stdout);
     }
     void probe_command(const std::string& line, std::string& e) override {
-        basalt::program::ProbeEnv env;
-        if (const basalt::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
+        qwada::program::ProbeEnv env;
+        if (const qwada::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
         if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K: a live value for the next requests
             std::istringstream kvs(line.substr(10));
             for (std::string kv; kvs >> kv;) {
@@ -144,7 +144,7 @@ public:
             }
             if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
         } else if (line == "PROBE rates") {
-            basalt::program::probe_rates(env, stdout, e);
+            qwada::program::probe_rates(env, stdout, e);
         } else {
             e = "PROBE: expected PROBE rates or PROBE set";
         }
@@ -155,7 +155,7 @@ public:
         const long long reserve = cmd.size() > 4 ? std::strtoll(cmd.c_str() + 4, &end, 10) : -1;
         if (cmd.size() > 4 && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
         int64_t slots = 0;
-        if (const basalt::model::Result r = session().set_vram_reserve(reserve, slots); !r.ok()) {
+        if (const qwada::model::Result r = session().set_vram_reserve(reserve, slots); !r.ok()) {
             e = r.message;
             return false;
         }
@@ -164,7 +164,7 @@ public:
     void sleep_command(bool down, std::string& e) override {
         std::string reply;
         int64_t slots = 0;
-        if (const basalt::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
+        if (const qwada::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
             e = r.message;
             return;
         }
@@ -181,7 +181,7 @@ public:
         size_t written = 0;
         if (at_exit)
             while (conversations->size() > 0) {
-                basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
+                qwada::core::SavedConversation s = conversations->take(conversations->size() - 1);
                 if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec) && disk.put(std::move(s), kDiskQueueCap)) ++written;
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
@@ -189,13 +189,13 @@ public:
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
             if (!capture_admit(session().running_bytes() + session().cells_bytes(positions), floor)) {
-                basalt::log::info("basalt serve", "conversation cache: %zu tokens not written to disk (physical RAM admission)", ids.size());
+                qwada::log::info("qwada serve", "conversation cache: %zu tokens not written to disk (physical RAM admission)", ids.size());
                 return;
             }
-            basalt::core::SavedConversation image;
+            qwada::core::SavedConversation image;
             std::string se;
             if (!capture(image, ids, imgs, cks, cvec, se)) {
-                basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
+                qwada::log::warn("qwada serve", "conversation cache: not written to disk (%s)", se.c_str());
                 return;
             }
             if (disk.put(std::move(image), kDiskQueueCap)) ++written;
@@ -218,17 +218,17 @@ public:
     }
     bool park_idle_engine(std::string&) override { return false; }
     bool capture_admit(uint64_t need, uint64_t floor) override {
-        return basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok &&
-               basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), need, floor);
+        return qwada::platform::ram_guard_level() == qwada::platform::RamLevel::Ok &&
+               qwada::core::conversation_memory_admit(qwada::core::conversation_available_memory(), need, floor);
     }
     /// The session's conversation as an image: its running state and its positional state by layer.
-    bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+    bool capture(qwada::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
         image.live.state_a.resize(session().running_bytes());
-        basalt::model::Result r = session().save_running(image.live.state_a.data(), positions);
+        qwada::model::Result r = session().save_running(image.live.state_a.data(), positions);
         if (r.ok()) r = session().save_cells(image.kv, positions);
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
@@ -252,10 +252,10 @@ public:
         if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!capture_admit(estimate, floor)) {
-            basalt::log::info("basalt serve", "conversation cache: %zu tokens not parked (physical RAM admission)", live.size());
+            qwada::log::info("qwada serve", "conversation cache: %zu tokens not parked (physical RAM admission)", live.size());
             return true;
         }
-        basalt::core::SavedConversation image;
+        qwada::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err)) return false;
         (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
         for (auto& s : conversations->take_spilled())
@@ -287,7 +287,7 @@ public:
         c.ids.assign(prompt.begin(), prompt.begin() + to);
         c.imgs = imgs_below(req_imgs, to);
         c.state_a.resize(session().running_bytes());
-        if (const basalt::model::Result r = session().save_running(c.state_a.data(), to); !r.ok()) {
+        if (const qwada::model::Result r = session().save_running(c.state_a.data(), to); !r.ok()) {
             err = r.message;
             return false;
         }
@@ -297,18 +297,18 @@ public:
             std::vector<uint64_t> stamps;
             stamps.reserve(checks.size());
             for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-            checks.erase(checks.begin() + (std::ptrdiff_t) basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache));
+            checks.erase(checks.begin() + (std::ptrdiff_t) qwada::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache));
         }
         return true;
     }
 
-    basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
+    qwada::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     void set_active(int slot) { active_ = slot; }
-    void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) { slot_sampling_[(size_t) slot] = sp; }
-    const basalt::model::ModelDesc& desc() const { return model_.desc(); }
+    void set_slot_sampling(int slot, const qwada::kernels::SamplerParams& sp) { slot_sampling_[(size_t) slot] = sp; }
+    const qwada::model::ModelDesc& desc() const { return model_.desc(); }
     /// --draft-log FILE, opened once.
     FILE* draft_log() {
-        static FILE* const f = std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a");
+        static FILE* const f = std::fopen(qwada::core::diagnostics().draft_log.c_str(), "a");
         return f;
     }
 
@@ -324,10 +324,10 @@ private:
         return true;
     }
 
-    std::optional<basalt::program::grammar::PackVocab> vocab_;
-    basalt::model::LoadedModel& model_;
-    std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
-    std::vector<basalt::kernels::SamplerParams> slot_sampling_;
+    std::optional<qwada::program::grammar::PackVocab> vocab_;
+    qwada::model::LoadedModel& model_;
+    std::vector<std::unique_ptr<qwada::model::ModelSession>> sessions_;
+    std::vector<qwada::kernels::SamplerParams> slot_sampling_;
     std::vector<int32_t> win_, out_;   // a batch window's fed tokens and picks
     int active_ = 0;
 };
@@ -350,13 +350,13 @@ public:
     void decode_state_begin() {
         draws_ = 0;
         n_draft_ = 0;
-        cum_ = basalt::core::DraftCumAdapt{};
+        cum_ = qwada::core::DraftCumAdapt{};
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
     }
     void decode_stats_begin() {
         counts0_ = rt_.session().expert_counts();
-        draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
+        draft_log_ = qwada::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
         if (draft_log_ != nullptr) {
             std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
             std::fflush(draft_log_);
@@ -378,7 +378,7 @@ public:
     void upload_history(int) {}
     void mark_before_run() {}
     bool run_window(int T, int, int&) {
-        basalt::model::DecodeRequest d;
+        qwada::model::DecodeRequest d;
         d.tokens = window.data();
         d.n_tokens = T;
         d.pos = p;
@@ -387,7 +387,7 @@ public:
         d.history = hist_n > 0 ? history_.data() : nullptr;
         d.history_len = hist_n;
         req_sp.counter = draws_;
-        const basalt::model::Result r = rt_.session().decode_window(d);
+        const qwada::model::Result r = rt_.session().decode_window(d);
         if (!r.ok()) error_ = r.message;
         return r.ok();
     }
@@ -401,7 +401,7 @@ public:
         return a;
     }
     bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
-        const basalt::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
+        const qwada::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
         if (!r.ok()) e = r.message;
         return r.ok();
     }
@@ -427,13 +427,13 @@ public:
         cum_.observe_chances(conf_.data(), T - 1, a);
         n_draft_ = 0;
         if (!will_draft || max_window() < 2) return true;
-        if (basalt::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1); !r.ok()) {
-            if (r.status == basalt::model::Status::NotImplemented) return true;
+        if (qwada::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1); !r.ok()) {
+            if (r.status == qwada::model::Status::NotImplemented) return true;
             runtime_.err = r.message;
             return false;
         }
         after_launch();
-        if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_); !r.ok()) {
+        if (qwada::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_); !r.ok()) {
             runtime_.err = r.message;
             return false;
         }
@@ -459,13 +459,13 @@ private:
     Flow decode() override { return decode_loop(*this); }
     bool release_room() override { return true; }
     bool checkpoint_mount(const ConvCheckpoint& c) override {
-        const basalt::model::Result r = rt_.session().restore_running(c.state_a.data(), (int64_t) c.ids.size());
+        const qwada::model::Result r = rt_.session().restore_running(c.state_a.data(), (int64_t) c.ids.size());
         if (!r.ok()) runtime_.err = r.message;
         return r.ok();
     }
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
-        const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
+        const qwada::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
         if (!r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
@@ -476,11 +476,11 @@ private:
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();
-        basalt::model::Result r = rt_.session().restore_cells(incoming->kv, positions);
+        qwada::model::Result r = rt_.session().restore_cells(incoming->kv, positions);
         if (r.ok()) r = rt_.session().restore_running(incoming->live.state_a.data(), positions);
         if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
         if (!r.ok()) {
-            basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
+            qwada::log::warn("qwada serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
             incoming.reset();
             runtime_.live.clear();
             runtime_.live_imgs.clear();
@@ -499,7 +499,7 @@ private:
     }
     bool turn_checkpoint_at_last_token() const override { return true; }
     DoneCounts done_counts() override {
-        const basalt::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
+        const qwada::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
         DoneCounts dc;
         dc.hits = c.hits - counts0_.hits;
         dc.lookups = c.lookups - counts0_.lookups;
@@ -511,7 +511,7 @@ private:
 
     void progress_line(const char* tag, int64_t at_pos) {
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
-        basalt::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
+        qwada::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
                                ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);
     }
 
@@ -522,9 +522,9 @@ private:
     std::vector<int32_t> drafts_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
-    basalt::core::DraftCumAdapt cum_;
+    qwada::core::DraftCumAdapt cum_;
     FILE* draft_log_ = nullptr;
-    basalt::model::ModelSession::ExpertCounts counts0_;
+    qwada::model::ModelSession::ExpertCounts counts0_;
     std::string error_;
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
@@ -550,8 +550,8 @@ bool SessionRuntime::next_batch_window() {
         out_.assign((size_t) T, -1);
         win_[0] = sl.x;
         std::copy(sl.dr, sl.dr + (T - 1), win_.begin() + 1);
-        basalt::kernels::SamplerParams& sp = slot_sampling_[(size_t) b];
-        basalt::model::DecodeRequest d;
+        qwada::kernels::SamplerParams& sp = slot_sampling_[(size_t) b];
+        qwada::model::DecodeRequest d;
         d.tokens = win_.data();
         d.n_tokens = T;
         d.pos = sl.p;
@@ -559,12 +559,12 @@ bool SessionRuntime::next_batch_window() {
         d.sampling = &sp;
         if (sl.pen_n > 0) {
             history.resize((size_t) T * sl.pen_n);
-            basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), win_.data(), T, sl.pen_n, history.data());
+            qwada::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), win_.data(), T, sl.pen_n, history.data());
             d.history = history.data();
             d.history_len = sl.pen_n;
         }
         sp.counter = (uint64_t) sl.produced;
-        if (const basalt::model::Result r = session().decode_window(d); !r.ok()) return failed(r.message);
+        if (const qwada::model::Result r = session().decode_window(d); !r.ok()) return failed(r.message);
         int a = 0;
         while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
         if (sl.guard != nullptr && sl.guard->on()) {
@@ -573,10 +573,10 @@ bool SessionRuntime::next_batch_window() {
             if (miss >= 0) {
                 sl.guard->mask_bias({}, grammar_bias);
                 int32_t y = -1;
-                if (const basalt::model::Result r = session().resample_row(miss, grammar_bias.data(), y); !r.ok()) return failed(r.message);
+                if (const qwada::model::Result r = session().resample_row(miss, grammar_bias.data(), y); !r.ok()) return failed(r.message);
                 out_[(size_t) miss] = y;
                 a = miss;
-                if (!sl.guard->take(y)) basalt::log::info("basalt grammar", "slot %d: the masked draw was token %d", b, (int) y);
+                if (!sl.guard->take(y)) qwada::log::info("qwada grammar", "slot %d: the masked draw was token %d", b, (int) y);
             }
         }
         sl.cum.observe_chances(sl.dprob, T - 1, a);
@@ -597,15 +597,15 @@ bool SessionRuntime::next_batch_window() {
         sl.n_dr = 0;
         bool drafting = false;
         if (fin == nullptr && session().max_window() > 1) {
-            const basalt::model::Result r = session().draft_begin(sl.x, sl.p);
-            if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
+            const qwada::model::Result r = session().draft_begin(sl.x, sl.p);
+            if (!r.ok() && r.status != qwada::model::Status::NotImplemented) return failed(r.message);
             drafting = r.ok();
         }
-        basalt::protocol::emit_text(line + "\n");
-        basalt::core::progress_beat();
+        qwada::protocol::emit_text(line + "\n");
+        qwada::core::progress_beat();
         if (drafting) {
             const int max_n = std::min(session().max_window() - 1, (int) std::size(sl.dr));
-            if (const basalt::model::Result r = session().draft_end(sl.dr, sl.dprob, max_n, sl.n_dr); !r.ok()) return failed(r.message);
+            if (const qwada::model::Result r = session().draft_end(sl.dr, sl.dprob, max_n, sl.n_dr); !r.ok()) return failed(r.message);
         }
         if (fin != nullptr) {
             std::printf("BDONE %d %lld %s %.1f %lld %lld\n", b, (long long) sl.produced, fin,
@@ -669,14 +669,14 @@ Flow SessionRequest::read_to(int64_t to) {
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     while (at < to) {
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
-        basalt::model::Result r;
+        qwada::model::Result r;
         if (image) {
             const Block& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at);
             at += b.n_rows;
         } else {
             const int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
-            basalt::model::PrefillRequest pr;
+            qwada::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
@@ -684,9 +684,9 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             const int64_t base = at;
-            pr.progress = [this, base](int k) { progress_line("PP", base + k); basalt::core::progress_beat(); };
+            pr.progress = [this, base](int k) { progress_line("PP", base + k); qwada::core::progress_beat(); };
             pr.live = [this, base](int k) {
-                basalt::core::progress_beat();
+                qwada::core::progress_beat();
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
                 if (ms - live_ms_ < 500.0 && ms >= live_ms_) return;
                 live_ms_ = ms;
@@ -697,7 +697,7 @@ Flow SessionRequest::read_to(int64_t to) {
             at = end;
         }
         if (!r.ok()) {
-            basalt::log::error("basalt serve", "%s", r.message.c_str());
+            qwada::log::error("qwada serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
@@ -727,7 +727,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         std::vector<float> rows;
         int rows_n = 0;
         const auto te = Clock::now();
-        const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
+        const qwada::model::Result er = bytes.empty() ? qwada::model::Result{qwada::model::Status::Error, "cannot read the image " + words[i]}
                                                        : session().encode_image(bytes.data(), bytes.size(), rows, rows_n);
         if (!er.ok()) { fail = er.message; break; }
         const int32_t nx = 0, ny = 0, width = (int32_t) (rows.size() / (size_t) rows_n);
@@ -748,8 +748,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
 
 }  // namespace
 
-int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
-                basalt::model::LoadedModel& model) {
+int run_session(CommonOptions& o, qwada::core::ModelFile& file, const qwada::model::ModelAdapter& adapter,
+                qwada::model::LoadedModel& model) {
     std::string err;
     SessionRuntime runtime(o, file, err, model);
     runtime.pre_ = adapter.pretokenizer();
@@ -757,4 +757,4 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     return runtime.execute();
 }
 
-}  // namespace basalt::program::serve
+}  // namespace qwada::program::serve

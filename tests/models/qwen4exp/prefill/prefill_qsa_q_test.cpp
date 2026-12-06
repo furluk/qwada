@@ -6,8 +6,8 @@
 //   2. unless --no-bench: us per call of both at a long prompt's chunk, and GB/s of the bytes the fused kernel moves.
 //
 //     build/prefill_qsa_q_test [--no-bench]
-#include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/rope_scaling.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,10 +19,10 @@
 #include <string>
 #include <vector>
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace P = basalt::prefill;
-namespace K = basalt::kernels;
+namespace P = qwada::prefill;
+namespace K = qwada::kernels;
 
 namespace {
 
@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--no-bench") == 0) bench = false;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
-    namespace Q = basalt::models::qwen4exp;
+    namespace Q = qwada::models::qwen4exp;
     for (int i = 0; i < Q::kShapeCount; ++i) {
         Q::active_shape_index_ref() = i;
         H = Q::active_shape().heads;

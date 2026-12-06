@@ -1,13 +1,13 @@
-// src/models/qwen4exp/kernels/hc_fused.cu - see include/basalt/models/qwen4exp/kernels/hc_fused.hpp.
+// src/models/qwen4exp/kernels/hc_fused.cu - see include/qwada/models/qwen4exp/kernels/hc_fused.hpp.
 //
 // Built WITHOUT fast math, like fused_gr.cu, so the hc arithmetic below is fused_gr.cu's expressions compiled the
 // same way.  The router part reproduces kernels built WITH fast math (the MMVF GEMV and the native top-10): those
 // operations are spelled out as the flush-to-zero PTX instructions that build emits.
-#include "basalt/core/diag.hpp"
-#include "basalt/cuda_target.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "qwada/core/diag.hpp"
+#include "qwada/cuda_target.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/kernels/q8_1_finite.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -23,18 +23,18 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 // the read once for each shape, each in its own translation unit: Flash-Next's copy (the code it always had) here
 #define Q4_NS q4_flash
-#define Q4_SHAPE basalt::models::qwen4exp::kFlash
+#define Q4_SHAPE qwada::models::qwen4exp::kFlash
 #include "hc_fused_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kShapeCount;
 using models::qwen4exp::shape_index;
@@ -132,7 +132,7 @@ bool hc8_make(const uint16_t* w, int rows, int cols, Hc8Copy& c) {
     c.srow = srow;
     if (hc8_alloc((void**) &c.q, c.bytes) != cudaSuccess) {
         cudaGetLastError();
-        basalt::log::error("basalt hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
+        qwada::log::error("qwada hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
         return false;
     }
     c.s = reinterpret_cast<uint16_t*>(c.q + n);
@@ -206,7 +206,7 @@ const void* hc8_upload(const uint16_t* w, const int8_t* q, const uint16_t* s, in
     c.bytes = (size_t) n + (size_t) rows * c.srow * 2;
     if (hc8_alloc((void**) &c.q, c.bytes) != cudaSuccess) {
         cudaGetLastError();
-        basalt::log::error("basalt hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
+        qwada::log::error("qwada hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
         return nullptr;
     }
     c.s = reinterpret_cast<uint16_t*>(c.q + n);
@@ -284,4 +284,4 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
     cudaFuncSetAttribute(hold_sms_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     hold_sms_kernel<<<k, 32, bytes, (cudaStream_t) stream>>>(go, started);
 }
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

@@ -1,18 +1,18 @@
 #include "gpu.hpp"
 
-#include "basalt/core/device.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/gpu.hpp"
-#include "basalt/program/options.hpp"
+#include "qwada/core/device.hpp"
+#include "qwada/log.hpp"
+#include "qwada/platform/gpu.hpp"
+#include "qwada/program/options.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cuda_runtime.h>
 
-namespace basalt::program::cli {
+namespace qwada::program::cli {
 
 std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_cards, int max_expert_tiers) {
-    namespace bp = basalt::program;
+    namespace bp = qwada::program;
     bp::GpuSpec spec;
     std::string gerr;
     if (!bp::parse_gpu_spec(o.gpu, spec, gerr)) {
@@ -21,7 +21,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             bad.error = gerr;
             std::printf("%s\n", bp::gpu_plan_json({}, bad).c_str());
         } else {
-            basalt::log::error("basalt", "%s", gerr.c_str());
+            qwada::log::error("qwada", "%s", gerr.c_str());
         }
         return 2;
     }
@@ -32,15 +32,15 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         std::printf("%s\n", bp::gpu_plan_json(visible, choice, o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context, o.model_name).c_str());
         return choice.error.empty() ? 0 : 2;
     }
-    if (!choice.error.empty()) { basalt::log::error("basalt", "%s", choice.error.c_str()); return 2; }
-    for (const std::string& s : choice.notes) basalt::log::info("basalt", "%s", s.c_str());
-    if (!choice.warning.empty()) basalt::log::warn("basalt", "%s", choice.warning.c_str());
+    if (!choice.error.empty()) { qwada::log::error("qwada", "%s", choice.error.c_str()); return 2; }
+    for (const std::string& s : choice.notes) qwada::log::info("qwada", "%s", s.c_str());
+    if (!choice.warning.empty()) qwada::log::warn("qwada", "%s", choice.warning.c_str());
     bp::apply_gpus(visible, choice.cards);
     // before CUDA starts: a card an ended run hid from CUDA programs (--exclusive-cuda) would be hidden from this one
-    for (const std::string& s : basalt::platform::cuda_recover()) basalt::log::info("basalt", "%s", s.c_str());
+    for (const std::string& s : qwada::platform::cuda_recover()) qwada::log::info("qwada", "%s", s.c_str());
     int seen = 0;
     if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {
-        basalt::log::error("basalt", "gpu %s: CUDA sees %d of the %zu GPUs chosen", o.gpu.empty() ? "0" : o.gpu.c_str(),
+        qwada::log::error("qwada", "gpu %s: CUDA sees %d of the %zu GPUs chosen", o.gpu.empty() ? "0" : o.gpu.c_str(),
                            seen, choice.cards.size());
         return 2;
     }
@@ -48,12 +48,12 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     if (o.exclusive_cuda)
         for (int d = 0; d < (int) choice.cards.size(); ++d) {
             std::string bus, note, err = "the card has no PCI bus id";
-            if (!basalt::core::device_pci_bus_id(d, bus) || !basalt::platform::cuda_claim(bus, note, err)) {
-                basalt::log::error("basalt", "--exclusive-cuda: %s", err.c_str());
+            if (!qwada::core::device_pci_bus_id(d, bus) || !qwada::platform::cuda_claim(bus, note, err)) {
+                qwada::log::error("qwada", "--exclusive-cuda: %s", err.c_str());
                 return 2;
             }
             if (note.empty()) note = bus + " hidden from CUDA programs started from now on (--exclusive-cuda)";
-            basalt::log::info("basalt", "%s", note.c_str());
+            qwada::log::info("qwada", "%s", note.c_str());
         }
     bp::RoleInputs ri;
     for (int i : choice.cards) ri.cards.push_back((size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{});
@@ -69,13 +69,13 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             o.peer_gbps.push_back(c.mem_gbps);
         }
     }
-    basalt::log::info("basalt", "gpus: %s", line.c_str());
+    qwada::log::info("qwada", "gpus: %s", line.c_str());
     if (std::count(roles.begin(), roles.end(), bp::GpuRole::Idle) > 0)
-        basalt::log::warn("basalt", "%s",
+        qwada::log::warn("qwada", "%s",
                           ("expert tiers max " + std::to_string(ri.max_expert_tiers) + "; later cards idle").c_str());
     if (!o.peer_devices.empty()) o.peer_device = o.peer_devices[0];
     chosen_cards = ri.cards;
     return std::nullopt;
 }
 
-}  // namespace basalt::program::cli
+}  // namespace qwada::program::cli

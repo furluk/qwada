@@ -1,8 +1,8 @@
 // src/models/qwen4exp/serve/vision.cpp - vision operations for the persistent engine.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 // ---- ENC <image> <out> [<image> <out> ...] (--vision), between requests and between batch windows.  The
 // images are decoded on the host first; then the encoder borrows the last expert-cache slots (the prompt path's
@@ -11,7 +11,7 @@ namespace basalt::models::qwen4exp::serve {
 // One reply line per image: `ENC OK <n> <nx> <ny> <ms>`, or a single `ENC ERR <message>`.
 void QfnRuntime::enc_command(const std::string& cmd) {
     auto reply_err = [&](const std::string& m, bool logged = false) {
-        if (!logged) basalt::log::warn("basalt serve", "image encoder: refused: %s", m.c_str());
+        if (!logged) qwada::log::warn("qwada serve", "image encoder: refused: %s", m.c_str());
         std::printf("ENC ERR %s\n", m.c_str());
         std::fflush(stdout);
     };
@@ -34,9 +34,9 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     }
     if (words.empty() || words.size() % 2 != 0) { reply_err("expected: ENC <image> <output> [<image> <output> ...]"); return; }
     const auto t0 = Clock::now();
-    struct Job { std::string out; basalt::vision::Size sz; std::vector<float> patches; };
+    struct Job { std::string out; qwada::vision::Size sz; std::vector<float> patches; };
     std::vector<Job> jobs;
-    basalt::vision::Geometry geo;
+    qwada::vision::Geometry geo;
     if (o.vision_max_tokens > 0) geo.max_tokens = o.vision_max_tokens;
     int max_patches = 0;
     for (size_t i = 0; i < words.size(); i += 2) {
@@ -44,18 +44,18 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         const bool read_ok = (bool) f;
         f.close();
-        basalt::vision::Image img;
+        qwada::vision::Image img;
         std::string ierr;
-        if (!read_ok || bytes.empty() || !basalt::vision::decode_image(bytes.data(), bytes.size(), img, ierr)) {
+        if (!read_ok || bytes.empty() || !qwada::vision::decode_image(bytes.data(), bytes.size(), img, ierr)) {
             reply_err("cannot read the image " + words[i]);
             return;
         }
         Job j;
         j.out = words[i + 1];
-        j.sz = basalt::vision::fit_size(img.w, img.h, geo);
+        j.sz = qwada::vision::fit_size(img.w, img.h, geo);
         std::vector<float> planar;
-        basalt::vision::normalize_planar(basalt::vision::to_canvas(img, j.sz), planar);
-        basalt::vision::patchify(planar, j.sz, geo, j.patches);
+        qwada::vision::normalize_planar(qwada::vision::to_canvas(img, j.sz), planar);
+        qwada::vision::patchify(planar, j.sz, geo, j.patches);
         max_patches = std::max(max_patches, j.sz.w / 16 * (j.sz.h / 16));
         jobs.push_back(std::move(j));
     }
@@ -80,7 +80,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             for (size_t i = 0; i < host_res.size(); ++i)
                 in_ram[i] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
         }
-        const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, p.cache->slots());
+        const int64_t floor = qwada::program::image_lend_floor(host_res, in_ram, p.cache->slots());
         int64_t r = p.cache->slots() - std::min<int64_t>(floor, p.first);
         if (batch_on()) r = std::min<int64_t>(r, kLendCapDecoding);
         return r;
@@ -95,7 +95,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         return;
     }
     if (k <= 0 || k > room) {
-        basalt::log::warn("basalt serve", "image encoder: refused, %lld cache slots needed, %lld lendable "
+        qwada::log::warn("qwada serve", "image encoder: refused, %lld cache slots needed, %lld lendable "
                              "(cache %lld slots, %lld KV cells given back, the rest held by the sessions)",
                      (long long) k, (long long) room, (long long) p.cache->slots(), (long long) kv_given);
         reply_err("the image needs " + std::to_string((long long) k) + " expert-cache slots and " +
@@ -104,7 +104,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         return;
     }
     if (kv_given > 0)
-        basalt::log::info("basalt serve", "image encoder: %lld KV cells given back for %lld cache slots",
+        qwada::log::info("qwada serve", "image encoder: %lld KV cells given back for %lld cache slots",
                      (long long) kv_given, (long long) k);
     const int32_t first = (int32_t) (p.cache->slots() - k);
     for (int64_t l = p.lb; l < p.le; ++l)
@@ -112,7 +112,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             const size_t i = (size_t) (l * g.n_expert + ex);
             if (host_res[i] >= first) {
                 p.lent.emplace_back((int32_t) i, host_res[i]);
-                host_res[i] = basalt::core::kNotResident;
+                host_res[i] = qwada::core::kNotResident;
             }
         }
     res_upload();
@@ -143,16 +143,16 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     // the slots get their experts back from RAM, in the same slots, then the table goes up again
     for (const auto& [i, slot] : p.lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+        const int64_t nb = (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
         if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
+            qwada::log::error("qwada serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
             reply_err("refilling the expert cache failed: " + e, true);
             return;
         }
         host_res[(size_t) i] = slot;
     }
     if (!p.cache->sync_queued(e)) {
-        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
+        qwada::log::error("qwada serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         reply_err("refilling the expert cache failed: " + e, true);
         return;
     }
@@ -162,7 +162,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
     res_upload();
     const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    basalt::log::info("basalt serve", "image encoder: %zu image(s) up to %d tokens in %lld cache slots (%.2f GiB), "
+    qwada::log::info("qwada serve", "image encoder: %zu image(s) up to %d tokens in %lld cache slots (%.2f GiB), "
                          "%lld expert rows lent; decode %.0f ms, lend %.0f ms, weights %.0f ms, encode %.0f ms, refill %.0f ms",
                  jobs.size(), tokens, (long long) k, (double) vis_enc.arena_bytes(tokens) / 1073741824.0, (long long) n_lent,
                  ms(t0, t_dec), ms(t_dec, t_lent), ms(t_lent, t_up), ms(t_up, t_enc), ms(t_enc, Clock::now()));
@@ -171,4 +171,4 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     std::fflush(stdout);
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

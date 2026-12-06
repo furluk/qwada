@@ -1,11 +1,11 @@
 // src/models/qwen4exp/serve/batch_pipeline.cpp - batch pipeline operations.
-#include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/protocol.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/protocol.hpp"
 #include "qfn_request.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
-basalt::core::Verifier & QfnRuntime::stage_verifier(int k) { return k == 0 ? ver : stages[(size_t) k - 1]->ver; }
+qwada::core::Verifier & QfnRuntime::stage_verifier(int k) { return k == 0 ? ver : stages[(size_t) k - 1]->ver; }
 
 bool QfnRuntime::pipe_inflight() { for (const PGroup& x : pg) if (x.inflight) return true; return false; }
 
@@ -25,7 +25,7 @@ bool QfnRuntime::pump(bool may_start) {
     for (int k = 0; k < n_pipe; ++k) {
         const int gi = stage_group[(size_t) k];
         if (gi < 0) continue;
-        basalt::core::Verifier& vk = stage_verifier(k);
+        qwada::core::Verifier& vk = stage_verifier(k);
         const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
         if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
         if (r == 0) continue;
@@ -38,7 +38,7 @@ bool QfnRuntime::pump(bool may_start) {
             BSlot& sl = bs[(size_t) (gi * GS + t)];
             if (!sl.active) continue;
             const int32_t y = outb[t];
-            basalt::protocol::emit("BT %d %d\n", gi * GS + t, (int) y);
+            qwada::protocol::emit("BT %d %d\n", gi * GS + t, (int) y);
             ++sl.produced;
             ++bt_rows;
             const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -90,7 +90,7 @@ bool QfnRuntime::pump(bool may_start) {
             apply_pending(false);
         }
         PGroup& G = pg[(size_t) pick];
-        basalt::core::progress().busy.store(true);
+        qwada::core::progress().busy.store(true);
         if (!stage_verifier(k).batch_launch(pick * GS, GS, G.tok, G.pos, err)) {
             std::printf("ERR %s\n", err.c_str());
             return false;
@@ -100,15 +100,15 @@ bool QfnRuntime::pump(bool may_start) {
     if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
     if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
         const double wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
-        basalt::log::raw("basalt batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
+        qwada::log::raw("qwada batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
                              "%.1f rows/s (admissions included)\n", o.batch_groups, GS, (long long) bt_windows,
                      (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9));
         for (int k = 0; k < n_pipe; ++k) {
             const std::string pr = stage_verifier(k).profile_report();
-            if (!pr.empty()) basalt::log::raw("basalt batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
+            if (!pr.empty()) qwada::log::raw("qwada batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
         }
         bt_windows = bt_rows = 0;
-        basalt::core::progress().busy.store(false);
+        qwada::core::progress().busy.store(false);
     }
     return true;
 }
@@ -119,4 +119,4 @@ bool QfnRuntime::pipe_drain() {
     return true;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

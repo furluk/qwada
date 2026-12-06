@@ -1,7 +1,7 @@
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
-namespace basalt::models::qwen4exp::generate {
+namespace qwada::models::qwen4exp::generate {
 
 // A byte count in GiB with one decimal, rounded down (a safe limit must not round up past itself).
 std::string gib_text(uint64_t bytes) {
@@ -10,9 +10,9 @@ std::string gib_text(uint64_t bytes) {
     return buf;
 }
 
-// A start-ending failure: one `basalt error:` line, which the server shows as the reason.  Returns the exit code.
+// A start-ending failure: one `qwada error:` line, which the server shows as the reason.  Returns the exit code.
 int fatal_start_error(const std::string& text) {
-    basalt::log::error("basalt", "%s", text.c_str());
+    qwada::log::error("qwada", "%s", text.c_str());
     return 1;
 }
 // " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
@@ -30,10 +30,10 @@ std::string vram_free_note() {
 }
 
 /// Calls `f` with the tensor name of every row of a pack index (the first field of each non-comment line).
-bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f) {
+bool for_each_index_name(const qwada::core::FileRange& index, const std::function<void(const std::string&)>& f) {
     std::vector<uint8_t> raw;
     std::string err;
-    if (!basalt::core::read_range(index, raw, err)) return false;
+    if (!qwada::core::read_range(index, raw, err)) return false;
     const std::string text(raw.begin(), raw.end());
     size_t at = 0;
     while (at < text.size()) {
@@ -121,7 +121,7 @@ double probe_h2d_together_gbps(const std::vector<int>& devs) {
     bool ok = !devs.empty();
     for (int dev : devs) {
         if (!ok) break;
-        const basalt::core::OnDevice on(dev);
+        const qwada::core::OnDevice on(dev);
         Card c{dev};
         ok = cudaHostAlloc(&c.h, kBytes, cudaHostAllocPortable) == cudaSuccess && cudaMalloc(&c.d, kBytes) == cudaSuccess &&
              cudaStreamCreateWithFlags(&c.s, cudaStreamNonBlocking) == cudaSuccess;
@@ -135,18 +135,18 @@ double probe_h2d_together_gbps(const std::vector<int>& devs) {
         const auto t0 = std::chrono::steady_clock::now();
         for (int b = 0; ok && b < kBursts; ++b)
             for (const Card& c : cards) {
-                const basalt::core::OnDevice on(c.dev);
+                const qwada::core::OnDevice on(c.dev);
                 ok = ok && cudaMemcpyAsync(c.d, c.h, kBytes, cudaMemcpyHostToDevice, c.s) == cudaSuccess;
             }
         for (const Card& c : cards) {
-            const basalt::core::OnDevice on(c.dev);
+            const qwada::core::OnDevice on(c.dev);
             ok = cudaStreamSynchronize(c.s) == cudaSuccess && ok;
         }
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (ok && sec > 0) bw = std::max(bw, (double) kBytes * kBursts * (double) cards.size() / sec / 1e9);
     }
     for (const Card& c : cards) {
-        const basalt::core::OnDevice on(c.dev);
+        const qwada::core::OnDevice on(c.dev);
         if (c.s != nullptr) cudaStreamDestroy(c.s);
         if (c.d != nullptr) cudaFree(c.d);
         if (c.h != nullptr) cudaFreeHost(c.h);

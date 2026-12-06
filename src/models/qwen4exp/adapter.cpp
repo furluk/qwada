@@ -3,14 +3,14 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/meta.hpp"
 
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/core/model_file.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/artifact/gguf_reader.hpp"
+#include "qwada/core/model_file.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 #include "unicode_flags.hpp"
-#include "basalt/models/qwen4exp/options.hpp"
+#include "qwada/models/qwen4exp/options.hpp"
 
-namespace basalt::models::qwen4exp {
+namespace qwada::models::qwen4exp {
 namespace {
 
 constexpr const char* kPrefix = "qwen4exp.";
@@ -90,10 +90,10 @@ public:
 
 std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(); }
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace qwada::models::qwen4exp
 
-namespace basalt::models::qwen4exp::tokenizer {
+namespace qwada::models::qwen4exp::tokenizer {
 std::vector<model::ModelAdapter::PreTokenizer> pretokenizers() {
     return {{"qwen35", pretok_qwen35}, {"qwen4", pretok_qwen35, true}};
 }
-}  // namespace basalt::models::qwen4exp::tokenizer
+}  // namespace qwada::models::qwen4exp::tokenizer

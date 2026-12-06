@@ -9,10 +9,10 @@
 // the rows are whole 256-value tiles, false at 640 values of a 32-value block type.  Then a microbench line: one layer
 // at a 16384-token chunk (256 experts, top 8, 16 groups) - gathers and products against products in place.
 // --no-bench.  Exit 77 without a CUDA device.
-#include "basalt/models/qwen4exp/shape.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
+#include "qwada/prefill/moe_mmq.hpp"
 
-#include "basalt/ggml/ggml.h"
+#include "qwada/ggml/ggml.h"
 
 #include <cuda_runtime.h>
 
@@ -28,8 +28,8 @@
 #include <vector>
 
 namespace {
-namespace mmq = basalt::prefill::mmq;
-namespace Q4 = basalt::models::qwen4exp;
+namespace mmq = qwada::prefill::mmq;
+namespace Q4 = qwada::models::qwen4exp;
 
 constexpr int N = Q4::kA3b.embd, FF = Q4::kA3b.ff, K = Q4::kA3b.top_k, GROUP = 16;
 

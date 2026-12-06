@@ -1,5 +1,5 @@
 // A card the runtime cannot serve is reported with the call, the error and the card, and leaves no error behind.
-#include "basalt/core/device.hpp"
+#include "qwada/core/device.hpp"
 
 #include <cuda_runtime.h>
 
@@ -18,7 +18,7 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-    using namespace basalt::core;
+    using namespace qwada::core;
     std::string why;
     uint64_t f = 0, t = 0;
     check(!device_memory(99, f, t, why), "a card that does not exist has no memory to read");

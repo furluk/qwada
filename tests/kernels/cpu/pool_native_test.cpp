@@ -10,12 +10,12 @@
 // quantizing the activations itself, all of it once more on a pool with the L3 shares (one claim list per L3 cache),
 // and fails on the first differing word or untouched output.
 // `--bench` prints the time and rate of one layer of 15 experts.
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/ggml/ggml.h"
-#include "basalt/kernels/cpu/expert.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/ggml/ggml.h"
+#include "qwada/kernels/cpu/expert.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/kernels/cpu/native_expert.hpp"
+#include "qwada/kernels/cpu/pool.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -28,7 +28,7 @@
 #include <thread>
 #include <vector>
 
-namespace cpu = basalt::kernels::cpu;
+namespace cpu = qwada::kernels::cpu;
 
 namespace {
 

@@ -1,19 +1,19 @@
-# basalt-probe
+# qwada-probe
 
 [English](../probe.md)
 
-`bin/basalt-probe` 把引擎作为子进程启动（`--serve`，与 `basalt-bench` 相同），向它索取本机的速率，在三个标准 fixture 上测量冷启动 decode 速度，并打印一份带建议值的简短报告。它是手动的：不保存任何东西（`--expert-profile-save` 文件只被比较，从不写入）。它是一个独立的程序，不是 `basalt` 的子命令。
+`bin/qwada-probe` 把引擎作为子进程启动（`--serve`，与 `qwada-bench` 相同），向它索取本机的速率，在三个标准 fixture 上测量冷启动 decode 速度，并打印一份带建议值的简短报告。它是手动的：不保存任何东西（`--expert-profile-save` 文件只被比较，从不写入）。它是一个独立的程序，不是 `qwada` 的子命令。
 
 ```
-basalt-probe --model PACK.basalt -- ENGINE FLAGS...
+qwada-probe --model PACK.basalt -- ENGINE FLAGS...
 ```
 
 | 选项 | 含义 |
 |---|---|
 | `--model FILE` | 模型文件 |
-| `--engine BIN`、`--fixtures DIR`、`--logs DIR` | 与 `basalt-bench` 相同 |
+| `--engine BIN`、`--fixtures DIR`、`--logs DIR` | 与 `qwada-bench` 相同 |
 | `--gpu A,B` 或 `auto` | 选卡，与服务器相同；默认 GPU 0 |
-| `-- ARGS` | 引擎 flag，与 `basalt-bench` 相同；报告会打印它用到的 flag。`--expert-profile-save FILE` 只被比较，从不写入 |
+| `-- ARGS` | 引擎 flag，与 `qwada-bench` 相同；报告会打印它用到的 flag。`--expert-profile-save FILE` 只被比较，从不写入 |
 
 ## 它做什么
 

@@ -1,9 +1,9 @@
-// src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
+// src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/qwada/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 #include <cstdlib>
 #include <cstring>
-#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q8.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -14,11 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 using models::qwen4exp::kA3b;
 using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kFlash;
@@ -48,4 +48,4 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
     return q4_flash::qsa_prompt_attn_batch_gated(q, pools, ids, steps, cap, s, q_full, out16, n_q, stream);
 }
 
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

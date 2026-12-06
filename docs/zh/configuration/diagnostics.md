@@ -3,7 +3,7 @@
 [English](../../configuration/diagnostics.md)
 
 用于测量、调试和测试引擎的标志。全部默认关闭，都不是设置项。
-所属程序：**CLI** = `bin/basalt` 一次性模式（`--tokens IDS`），**serve** = `--serve` 引擎，**bench** = `basalt-bench`。
+所属程序：**CLI** = `bin/qwada` 一次性模式（`--tokens IDS`），**serve** = `--serve` 引擎，**bench** = `qwada-bench`。
 
 ## 一次性生成
 
@@ -84,7 +84,7 @@
 | `--hardware` | | 测量 CPU、RAM 和每块 GPU 的链路，然后退出。 |
 | `--community`、`--submitter NAME`、`--community-file PATH` | | 社区预设及它那一行，行里记录模型（[社区实测](../community.md)）。 |
 
-`basalt-device` 是构建目录里的辅助程序，接受 `--list-devices`（运行时可见的每块 GPU，以及本构建能否运行它）、`--link-rates`
+`qwada-device` 是构建目录里的辅助程序，接受 `--list-devices`（运行时可见的每块 GPU，以及本构建能否运行它）、`--link-rates`
 （每块 GPU 一行 `pcie_h2d BUS_ID GB_PER_S`，`--hardware` 会读它）和 `--selftest`；不带标志时它打印主 GPU 和内存规划。
 
 ## 实验键（`--exp`）

@@ -1,19 +1,19 @@
 #pragma once
 
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include <optional>
 #include <string>
 #include <vector>
 
-namespace basalt::core { struct Json; }
-namespace basalt::models::qwen4exp { struct Options; }
-namespace basalt::kernels { struct RopeScaling; struct SamplerParams; }
+namespace qwada::core { struct Json; }
+namespace qwada::models::qwen4exp { struct Options; }
+namespace qwada::kernels { struct RopeScaling; struct SamplerParams; }
 
-namespace basalt::models::qwen4exp::cli {
+namespace qwada::models::qwen4exp::cli {
 
 // The name of the engine's expert profile for a model (data/profiles/<key>.prof): "<architecture>-<layers>x
 // <expert_count>" from meta.gguf_kv (layers: block_count less the draft layers); empty when the metadata does not say.
-std::string profile_key(const basalt::core::Json& meta);
+std::string profile_key(const qwada::core::Json& meta);
 
 // The file names under data/profiles the engine ships for the pack `key` names; empty for any other pack.
 std::vector<std::string> shipped_profiles(const std::string& key);
@@ -31,7 +31,7 @@ bool normalize_speculation_options(Options& o);
 
 // Check CLI ranges and conflicts before allocating weights; seed the RoPE type for model resolution.
 std::optional<int> validate_generation_options(const Options& o, bool multi_gpu, int min_vram_reserve_mib,
-                                              basalt::kernels::RopeScaling& rope_cfg);
-basalt::kernels::SamplerParams sampling_options(const Options& o);
+                                              qwada::kernels::RopeScaling& rope_cfg);
+qwada::kernels::SamplerParams sampling_options(const Options& o);
 
-}  // namespace basalt::models::qwen4exp::cli
+}  // namespace qwada::models::qwen4exp::cli

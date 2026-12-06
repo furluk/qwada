@@ -1,11 +1,11 @@
 // src/models/qwen4exp/serve/qfn_commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "models/qwen4exp/adapter.hpp"
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 #include "../../../program/tokenizer/unicode_flags.hpp"
 #include "../../../program/cli/tokens.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 bool QfnRuntime::windows_in_flight() { return piped && pipe_inflight(); }
 bool QfnRuntime::next_batch_window() { return piped ? pump(true) : batch_step(); }
@@ -39,7 +39,7 @@ if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F draft=F
                 const double v = eq == std::string::npos ? -1.0 : std::atof(kv.c_str() + eq + 1);
                 if (key == "workers" && v >= 1) pool.set_active_workers((int) v);
                 else if (key == "share" && v >= 0 && v <= 1) sp.set_cpu_share(v);
-                else if (key == "draft" && v >= 0) basalt::core::draft_cum_user_scale() = (float) v;
+                else if (key == "draft" && v >= 0) qwada::core::draft_cum_user_scale() = (float) v;
                 else perr = "PROBE: bad setting " + kv;
             }
             if (perr.empty()) std::printf("PROBE end workers=%d\n", pool.active_workers());
@@ -52,15 +52,15 @@ if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F draft=F
     } else if (line != "PROBE rates") perr = "PROBE: expected PROBE rates, PROBE set or PROBE adapt";
     else {
         if (ba_job) { ba_thr.join(); ba_job = false; }
-        basalt::program::ProbeEnv penv;
+        qwada::program::ProbeEnv penv;
         penv.pool = &pool;
         penv.ram_blob = [this](int64_t l, int64_t e) { return srcp->resident_blob(l, e); };
-        if (const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout(); lay.native) penv.fmt = lay.fmt;
+        if (const qwada::kernels::cpu::ExpertLayout& lay = qwada::kernels::cpu::expert_layout(); lay.native) penv.fmt = lay.fmt;
         penv.peer_device = peer.valid() ? peer.device() : -1;
-        penv.peer_path = basalt::models::qwen4exp::make_probe_peer_path();
+        penv.peer_path = qwada::models::qwen4exp::make_probe_peer_path();
         penv.n_layers = g.n_layers;
         penv.n_expert = g.n_expert;
-        basalt::program::probe_rates(penv, stdout, perr);
+        qwada::program::probe_rates(penv, stdout, perr);
     }
 }
 
@@ -81,25 +81,25 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
     vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
     if (repin) {
         if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
-        basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
+        qwada::log::info("qwada serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
     if (down && verr.empty() && src.complement_ready()) {
         const auto tu = Clock::now();
         if (src.unpin_complement(uerr))
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
+            qwada::log::info("qwada serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
                               std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
         else
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+            qwada::log::info("qwada serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
     }
     if (!down && peer.valid() && peer_ok && !peer.wake_wait(perr)) {
         if (verr.empty()) verr = "WAKE: the peer card's tier could not come back (" + perr + ")";
     } else if (!down && !peer_ok) {
         if (verr.empty()) verr = "WAKE: the peer card's tier could not come back (" + perr + ")";
     } else if (!peer_ok) {
-        basalt::log::warn("basalt serve", "SLEEP: the peer tier stays as it is (%s)", perr.c_str());
+        qwada::log::warn("qwada serve", "SLEEP: the peer tier stays as it is (%s)", perr.c_str());
     } else if (peer.valid()) {
-        basalt::log::info("basalt serve", "%s: the peer tier %s; %.0f ms with the main cache",
+        qwada::log::info("qwada serve", "%s: the peer tier %s; %.0f ms with the main cache",
                           line.c_str(), down ? "gave its VRAM back" : "is back",
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
@@ -133,9 +133,9 @@ void QfnRuntime::print_info() {
         // bus ids of the cards this engine computes on, primary first: what a benchmark row records
         std::string quant_label, gpu_ids;
         {
-            const basalt::core::Json* nm = model_file.meta().get("name");
-            quant_label = basalt::program::pack_quant_label(nm != nullptr && nm->is_string() ? nm->s : std::string());
-            for (int d : basalt::program::engine_gpu_order(o.peer_device, o.peer_devices,
+            const qwada::core::Json* nm = model_file.meta().get("name");
+            quant_label = qwada::program::pack_quant_label(nm != nullptr && nm->is_string() ? nm->s : std::string());
+            for (int d : qwada::program::engine_gpu_order(o.peer_device, o.peer_devices,
                                                            multi_gpu ? split_devs : std::vector<int>())) {
                 char bus[32] = {};
                 if (cudaDeviceGetPCIBusId(bus, sizeof bus, d) == cudaSuccess)
@@ -146,7 +146,7 @@ void QfnRuntime::print_info() {
                     "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                     "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                     "conversation_cache_mib=%lld conversation_cache_slots=%d "
-                    "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d%s quant=%s gpus=%s engine=" BASALT_VERSION "\n",
+                    "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d%s quant=%s gpus=%s engine=" QWADA_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.kv.c_str(),
                     (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                      ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
@@ -154,7 +154,7 @@ void QfnRuntime::print_info() {
                     (long long) slots_primary, (long long) mib_primary,
                     o.spec, o.mtp_max_t,
                     o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
-                    (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
+                    (long long) ((o.mmap_experts ? src.resident_bytes() : qwada::kernels::cpu::expert_layout().total) >> 20),
                     pool.workers(), o.pcie_frac,
                     (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                     (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token, o.vram_elastic && xcache.segmented() ? 1 : 0,
@@ -186,7 +186,7 @@ int QfnRuntime::init_after_input() {
 
 void QfnRuntime::at_exit() {
     for (int st = 0; st < std::max(n_stages, 1); ++st)
-        for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
+        for (const std::string& r : stage_ver(st).route_report()) qwada::log::info("qwada serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin
     homes_thr.join();
     src.homes_drop(homes_job);
@@ -194,9 +194,9 @@ void QfnRuntime::at_exit() {
 
 int run(Context& context) {
     QfnRuntime runtime(context);
-    runtime.pres_ = basalt::models::qwen4exp::tokenizer::pretokenizers();
+    runtime.pres_ = qwada::models::qwen4exp::tokenizer::pretokenizers();
     runtime.pre_ = runtime.pres_.front();
     return runtime.execute();
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

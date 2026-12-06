@@ -1,17 +1,17 @@
 #pragma once
 
 #include "common.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_stream.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q4.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include <vector>
 
-namespace basalt::prefill::detail {
+namespace qwada::prefill::detail {
 
 // Either cudaMalloc (owned, freed with the object) or a bump allocation from a borrowed region; with no base and
 // no region it only counts, which is how `bytes_needed` sizes the region.
@@ -64,15 +64,15 @@ constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
-void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
-                basalt::kernels::KvHostPools& st, bool& ok);
-basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);
+void take_stage(Alloc& o, const core::SessionState& ss, const qwada::kernels::QsaShapes& s,
+                qwada::kernels::KvHostPools& st, bool& ok);
+qwada::kernels::QsaAttnPools pools_of(const qwada::kernels::KvHostPools& h, const int32_t* table);
 uint64_t gdn_qkv_bytes(size_t T);
 uint64_t gdn_set_bytes(size_t T);
 uint64_t hc_set_bytes(size_t T);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const basalt::kernels::QsaShapes& s);
+                       const qwada::kernels::QsaShapes& s);
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused);
 bool fused_layout(size_t T, bool src);
 
-}  // namespace basalt::prefill::detail
+}  // namespace qwada::prefill::detail

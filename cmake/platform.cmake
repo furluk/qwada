@@ -2,7 +2,7 @@
 # `tools/vision` configuration alike, so the platform source list and the warning flags are written once.
 # Paths hang off this file's own directory, so either project can include it wherever it is configured.
 
-get_filename_component(BASALT_CMAKE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+get_filename_component(QWADA_CMAKE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
 # Warnings live on an INTERFACE target the project's own C++ code links, NOT in add_compile_options: applied
 # globally they would also hit the extracted ggml C and CUDA sources, whose warnings are not this project's to fix.
@@ -27,12 +27,12 @@ endif()
 # Host-only: no CUDA runtime, which is why the header-only `artifact` target, the vision library, the bench and the
 # standalone test programs can all link it.
 add_library(platform STATIC
-  ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/gpu.cpp)
-target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
+  ${QWADA_CMAKE_ROOT}/src/platform/file.cpp ${QWADA_CMAKE_ROOT}/src/platform/memory.cpp
+  ${QWADA_CMAKE_ROOT}/src/platform/direct_file.cpp ${QWADA_CMAKE_ROOT}/src/platform/process.cpp
+  ${QWADA_CMAKE_ROOT}/src/platform/mapped_file.cpp ${QWADA_CMAKE_ROOT}/src/platform/cpu.cpp
+  ${QWADA_CMAKE_ROOT}/src/platform/system.cpp ${QWADA_CMAKE_ROOT}/src/platform/dynlib.cpp
+  ${QWADA_CMAKE_ROOT}/src/platform/gpu.cpp)
+target_include_directories(platform PUBLIC ${QWADA_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
 
@@ -42,6 +42,6 @@ endif()
 
 # The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
 # place, link the one copy.
-add_library(model_file STATIC ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp)
-target_include_directories(model_file PUBLIC ${BASALT_CMAKE_ROOT}/include)
+add_library(model_file STATIC ${QWADA_CMAKE_ROOT}/src/core/model_file.cpp)
+target_include_directories(model_file PUBLIC ${QWADA_CMAKE_ROOT}/include)
 target_link_libraries(model_file PUBLIC platform warnings)

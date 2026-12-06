@@ -3,7 +3,7 @@
 
 #include "state.hpp"
 
-namespace basalt::program::serve {
+namespace qwada::program::serve {
 
 class Request {
 public:
@@ -44,10 +44,10 @@ protected:
     bool ids_ok{};
     bool from_text{};
     int64_t n{};
-    std::unique_ptr<basalt::program::grammar::Guard> gguard{};
+    std::unique_ptr<qwada::program::grammar::Guard> gguard{};
     std::vector<float> grammar_bias{};
     int64_t grammar_resamples{};
-    basalt::program::PplGate* ppl{};
+    qwada::program::PplGate* ppl{};
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
@@ -69,17 +69,17 @@ protected:
     int64_t resumed_chunk{};
     const ConvCheckpoint* slot_ck{};
     int own_slot{};
-    basalt::core::ConversationCache::Match parked{};
-    std::optional<basalt::core::SavedConversation> incoming{};
+    qwada::core::ConversationCache::Match parked{};
+    std::optional<qwada::core::SavedConversation> incoming{};
     int64_t in_tokens{};
     bool in_live{};
-    basalt::core::ConversationStore::Match on_disk{};
+    qwada::core::ConversationStore::Match on_disk{};
     bool from_disk{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
     // per-request sampling (greedy when temperature is absent)
-    basalt::kernels::SamplerParams req_sp{};
+    qwada::kernels::SamplerParams req_sp{};
     bool cancelled{};
     std::vector<int32_t> window{};
     std::vector<int32_t> outv{};
@@ -166,4 +166,4 @@ protected:
     virtual void prompt_parts_reset() {}
 };
 
-}  // namespace basalt::program::serve
+}  // namespace qwada::program::serve

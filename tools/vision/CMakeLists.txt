@@ -1,8 +1,8 @@
-# tools/vision - basalt-vision, the image encoder for the multimodal path, on Basalt's own kernels (no ggml or
+# tools/vision - qwada-vision, the image encoder for the multimodal path, on QwAda's own kernels (no ggml or
 # llama.cpp).  Built with the root project, or on its own:
 #
 #   cmake -S tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release
-#   cmake --build build-vision --target basalt-vision
+#   cmake --build build-vision --target qwada-vision
 cmake_minimum_required(VERSION 3.24)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -11,10 +11,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-(real|virtual)$" "" _base "${_a}")
     if(NOT _base MATCHES "^(86|89)$")
-      message(FATAL_ERROR "Adamant vision builds for compute capability 8.9 or 8.6 only")
+      message(FATAL_ERROR "QwAda vision builds for compute capability 8.9 or 8.6 only")
     endif()
   endforeach()
-  project(basalt_vision CXX CUDA)
+  project(qwada_vision CXX CUDA)
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CUDA_STANDARD 20)
   if(NOT CMAKE_BUILD_TYPE)
@@ -57,16 +57,16 @@ add_library(vision_cuda STATIC
 target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
 target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart CUDA::cublas)
 
-add_executable(basalt-vision vision.cpp)
-target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
-target_link_libraries(basalt-vision PRIVATE vision_cuda)
-set_target_properties(basalt-vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${VISION_ROOT}/bin)
+add_executable(qwada-vision vision.cpp)
+target_compile_definitions(qwada-vision PRIVATE QWADA_VISION_CUDA)
+target_link_libraries(qwada-vision PRIVATE vision_cuda)
+set_target_properties(qwada-vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${VISION_ROOT}/bin)
 # The image and projector paths arrive on the command line, so this program needs the same manifest as the engine:
 # UTF-8 as the process code page and long paths. Built here directly rather than through the root project's helper,
 # because this project also configures on its own.
 if(MSVC)
-  target_link_options(basalt-vision PRIVATE "/MANIFEST:EMBED"
-                      "/MANIFESTINPUT:${VISION_ROOT}/src/platform/basalt.exe.manifest")
+  target_link_options(qwada-vision PRIVATE "/MANIFEST:EMBED"
+                      "/MANIFESTINPUT:${VISION_ROOT}/src/platform/qwada.exe.manifest")
 endif()
 
 if(BUILD_TESTING)

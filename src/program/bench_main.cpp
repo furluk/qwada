@@ -1,4 +1,4 @@
-// basalt-bench: the standard benchmark. It starts the engine as a child process and drives it over its
+// qwada-bench: the standard benchmark. It starts the engine as a child process and drives it over its
 // stdin/stdout protocol (GEN requests, T / DONE lines) with pre-tokenized fixtures, so the tokenizer and the
 // chat template cannot move the numbers. Decode fixtures run in a fixed order (draft state carries across
 // requests), prefill runs on scaled, cache-busted prompts, and an optional quality session reports PPL / KLD.
@@ -22,49 +22,49 @@
 #include <string>
 #include <vector>
 
-#include "basalt/platform/cpu.hpp"
-#include "basalt/platform/dynlib.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/process.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/program/community_row.hpp"
-#include "basalt/program/host_rates.hpp"
-#include "basalt/program/engine_session.hpp"
-#include "basalt/program/gpu_select.hpp"
-#include "basalt/program/options.hpp"
+#include "qwada/platform/cpu.hpp"
+#include "qwada/platform/dynlib.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/memory.hpp"
+#include "qwada/platform/process.hpp"
+#include "qwada/platform/system.hpp"
+#include "qwada/program/community_row.hpp"
+#include "qwada/program/host_rates.hpp"
+#include "qwada/program/engine_session.hpp"
+#include "qwada/program/gpu_select.hpp"
+#include "qwada/program/options.hpp"
 
 #include <errno.h>
 
-#ifndef BASALT_VERSION
-#define BASALT_VERSION "unknown"
+#ifndef QWADA_VERSION
+#define QWADA_VERSION "unknown"
 #endif
-#ifndef BASALT_BENCH_ENGINE
-#define BASALT_BENCH_ENGINE ""
+#ifndef QWADA_BENCH_ENGINE
+#define QWADA_BENCH_ENGINE ""
 #endif
-#ifndef BASALT_BENCH_FIXTURES
-#define BASALT_BENCH_FIXTURES "data/bench"
+#ifndef QWADA_BENCH_FIXTURES
+#define QWADA_BENCH_FIXTURES "data/bench"
 #endif
-#if __has_include("basalt_git.h")
-#include "basalt_git.h"
-#include "basalt/log.hpp"
+#if __has_include("qwada_git.h")
+#include "qwada_git.h"
+#include "qwada/log.hpp"
 #endif
-#ifndef BASALT_BENCH_GIT
-#define BASALT_BENCH_GIT "unknown"
+#ifndef QWADA_BENCH_GIT
+#define QWADA_BENCH_GIT "unknown"
 #endif
-#ifndef BASALT_BENCH_DIRTY
-#define BASALT_BENCH_DIRTY 0
+#ifndef QWADA_BENCH_DIRTY
+#define QWADA_BENCH_DIRTY 0
 #endif
-#ifndef BASALT_BENCH_BUILD_TYPE
-#define BASALT_BENCH_BUILD_TYPE "unknown"
+#ifndef QWADA_BENCH_BUILD_TYPE
+#define QWADA_BENCH_BUILD_TYPE "unknown"
 #endif
-#ifndef BASALT_BENCH_CUDA
-#define BASALT_BENCH_CUDA "unknown"
+#ifndef QWADA_BENCH_CUDA
+#define QWADA_BENCH_CUDA "unknown"
 #endif
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-using namespace basalt::program;
+using namespace qwada::program;
 
 namespace {
 
@@ -85,7 +85,7 @@ std::string fmt(const char* f, ...) {
 
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
-using basalt::program::json_quote;
+using qwada::program::json_quote;
 
 // Streaming JSON writer: commas and key/value pairing are tracked here.
 class JW {
@@ -132,7 +132,7 @@ public:
     };
 
     bool open() {
-        lib_ = basalt::platform::DynLib::open_nvml();
+        lib_ = qwada::platform::DynLib::open_nvml();
         if (!lib_) return false;
         init_ = lib_.sym<int (*)()>("nvmlInit_v2");
         shut_ = lib_.sym<int (*)()>("nvmlShutdown");
@@ -206,7 +206,7 @@ private:
         if (maxwid_ && maxwid_(h, &c) == 0) s.pcie_width = (int) c;
         return s;
     }
-    basalt::platform::DynLib lib_;
+    qwada::platform::DynLib lib_;
     bool ok_ = false;
     std::vector<void*> dev_;
     int (*enf_)(void*, unsigned*) = nullptr;
@@ -248,9 +248,9 @@ struct Options {
 
 void usage(const std::string& engine) {
     std::printf(
-        "basalt-bench - the standard benchmark: decode fixtures, prefill depths, optional quality gate\n"
+        "qwada-bench - the standard benchmark: decode fixtures, prefill depths, optional quality gate\n"
         "\n"
-        "usage: basalt-bench --model FILE.basalt [options] [-- ENGINE ARGS...]\n"
+        "usage: qwada-bench --model FILE.basalt [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
         "  -t LIST            decode fixtures, any of conv,struct,prose; they always run in that order, because\n"
@@ -289,7 +289,7 @@ void usage(const std::string& engine) {
         "engine\n"
         "  --model FILE       a .basalt model file\n"
         "  --gpu A,B,..|auto  the GPUs, as for the server and the engine (default: GPU 0 alone). Every\n"
-        "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n"
+        "                     other --flag is an engine flag, passed on as given (same names as `qwada`; the engine\n"
         "                     rejects a bad one at startup); --print-command shows the command and exits\n"
         "  --engine BIN       engine binary (default: the one built with this program)\n"
         "  --set \"F V ...\"    FLAG VALUE pairs that replace or add engine arguments (repeatable)\n"
@@ -327,13 +327,13 @@ void usage(const std::string& engine) {
         "      [{'role':'user','content':p}], enable_thinking=False), parse_special=True)\n"
         "      print(','.join(map(str, r(PROMPT))))\"\n"
         "  (for prefill, render with a marker in place of the body and split the ids around it)\n",
-        BASALT_BENCH_FIXTURES);
+        QWADA_BENCH_FIXTURES);
     // the engine's flags are defined once, in the engine: print its own help
-    std::string bin = engine.empty() ? std::string(BASALT_BENCH_ENGINE) : engine;
+    std::string bin = engine.empty() ? std::string(QWADA_BENCH_ENGINE) : engine;
     if (!bin.empty() && fs::exists(bin)) {
-        std::printf("\nEngine flags (passed to basalt):\n");
+        std::printf("\nEngine flags (passed to qwada):\n");
         std::fflush(stdout);
-        if (const auto help = basalt::platform::capture_output({bin, "--help"}, true)) std::fputs(help->c_str(), stdout);
+        if (const auto help = qwada::platform::capture_output({bin, "--help"}, true)) std::fputs(help->c_str(), stdout);
     }
 }
 
@@ -634,19 +634,19 @@ struct Hardware {
 
 Hardware measure_hardware() {
     Hardware h;
-    const basalt::platform::CpuInfo c = basalt::platform::cpu_info();
-    h.cpu = basalt::program::cpu_label(c.name, c.physical_cores);
-    h.ram_gbps = basalt::program::measure_ram_read_gbps();
-    const std::string dev = BASALT_BENCH_DEVICE;
+    const qwada::platform::CpuInfo c = qwada::platform::cpu_info();
+    h.cpu = qwada::program::cpu_label(c.name, c.physical_cores);
+    h.ram_gbps = qwada::program::measure_ram_read_gbps();
+    const std::string dev = QWADA_BENCH_DEVICE;
     if (!dev.empty() && fs::exists(dev))
-        if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = basalt::program::parse_link_rates(*out);
+        if (const auto out = qwada::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = qwada::program::parse_link_rates(*out);
     return h;
 }
 
 double h2d_of(const Hardware& h, const std::string& bus_id) {
-    const std::string k = basalt::program::normalize_bus_id(bus_id);
+    const std::string k = qwada::program::normalize_bus_id(bus_id);
     for (const auto& x : h.h2d)
-        if (basalt::program::normalize_bus_id(x.first) == k) return x.second;
+        if (qwada::program::normalize_bus_id(x.first) == k) return x.second;
     return 0;
 }
 
@@ -680,15 +680,15 @@ int main(int argc, char** argv) {
     Options o;
     std::string err;
     if (!parse_args(argc, argv, o, err)) {
-        basalt::log::error("basalt-bench", "%s", err.c_str());
+        qwada::log::error("qwada-bench", "%s", err.c_str());
         return 2;
     }
-    basalt::platform::ignore_broken_pipe();   // a closed pipe surfaces as a failed write
-    basalt::platform::install_child_stop_signals();
+    qwada::platform::ignore_broken_pipe();   // a closed pipe surfaces as a failed write
+    qwada::platform::install_child_stop_signals();
 
     if (o.hardware) {
         Nvml nvml;
-        if (!nvml.open()) basalt::log::warn("basalt-bench", "NVML is unavailable: PCIe links are NOT recorded");
+        if (!nvml.open()) qwada::log::warn("qwada-bench", "NVML is unavailable: PCIe links are NOT recorded");
         const Hardware hw = measure_hardware();
         std::vector<std::pair<std::string, Nvml::Snap>> cards;
         for (const auto& x : hw.h2d) {
@@ -715,7 +715,7 @@ int main(int argc, char** argv) {
     const bool do_prefill = !o.depths.empty();
     const bool do_perf = do_decode || do_prefill;
     if (do_quality && o.kld_base.empty()) {
-        basalt::log::error("basalt-bench", "the quality gate needs --kld-base FILE");
+        qwada::log::error("qwada-bench", "the quality gate needs --kld-base FILE");
         return 2;
     }
 
@@ -725,22 +725,22 @@ int main(int argc, char** argv) {
     if (!o.model.empty()) {
         args = {"--model", fs::absolute(o.model).string()};
     }
-    if (engine_bin.empty()) engine_bin = BASALT_BENCH_ENGINE;
-    if (o.engine.empty() && std::string(BASALT_BENCH_ENGINE).size() > 0 && fs::exists(BASALT_BENCH_ENGINE)) engine_bin = BASALT_BENCH_ENGINE;
+    if (engine_bin.empty()) engine_bin = QWADA_BENCH_ENGINE;
+    if (o.engine.empty() && std::string(QWADA_BENCH_ENGINE).size() > 0 && fs::exists(QWADA_BENCH_ENGINE)) engine_bin = QWADA_BENCH_ENGINE;
     if (engine_bin.empty() || !fs::exists(engine_bin)) {
-        basalt::log::error("basalt-bench", "the engine binary %s does not exist (--engine BIN)", engine_bin.c_str());
+        qwada::log::error("qwada-bench", "the engine binary %s does not exist (--engine BIN)", engine_bin.c_str());
         return 2;
     }
     std::string community_model, community_arch;
     std::string community_kv;   // the cache format a community run passes; empty when the model takes neither
     if (o.fixtures.empty() || o.community) {   // the model's own fixtures, when it has them; the community row's model name
         std::string answer;
-        const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id());
+        const std::string plan_log = qwada::platform::temp_dir() + "/qwada-bench-plan-" + std::to_string((long long) qwada::platform::process_id());
         const std::string abs_model = fs::absolute(o.model).string();
         const int asked = o.model.empty() ? 0 : engine_plan(engine_bin, {"--model", abs_model, "--gpu", "0"}, plan_log, answer);
         if (o.community) {
-            community_model = asked == 0 ? basalt::program::plan_field(answer, "model") : std::string();
-            community_arch = basalt::program::plan_field(answer, "arch");
+            community_model = asked == 0 ? qwada::program::plan_field(answer, "model") : std::string();
+            community_arch = qwada::program::plan_field(answer, "arch");
             // the cache format users run, when the engine accepts one of the flags for this model
             std::string unused;
             if (engine_plan(engine_bin, {"--model", abs_model, "--gpu", "0", "--kv", "int8"}, plan_log, unused) == 0) community_kv = "int8";
@@ -748,21 +748,21 @@ int main(int argc, char** argv) {
         }
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);
-        if (o.fixtures.empty()) o.fixtures = fixtures_for(BASALT_BENCH_FIXTURES, answer);
+        if (o.fixtures.empty()) o.fixtures = fixtures_for(QWADA_BENCH_FIXTURES, answer);
     }
     std::vector<std::string> quality_flags;
     if (do_quality && !o.model.empty()) {   // what the gate starts this model with, and the window it scores
         std::string answer;
-        const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id()) + ".log";
+        const std::string plan_log = qwada::platform::temp_dir() + "/qwada-bench-plan-" + std::to_string((long long) qwada::platform::process_id()) + ".log";
         const int asked = engine_plan(engine_bin, {"--model", fs::absolute(o.model).string(), "--gpu", "0", "--ppl-base", o.kld_base}, plan_log, answer);
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);
         if (asked != 0) {
-            basalt::log::error("basalt-bench", "--quality: the engine cannot plan this model");
+            qwada::log::error("qwada-bench", "--quality: the engine cannot plan this model");
             return 1;
         }
-        quality_flags = split(basalt::program::plan_field(answer, "quality_flags"), ' ');
-        const int window = std::atoi(basalt::program::plan_field(answer, "quality_window").c_str());
+        quality_flags = split(qwada::program::plan_field(answer, "quality_flags"), ' ');
+        const int window = std::atoi(qwada::program::plan_field(answer, "quality_window").c_str());
         if (window > 0) o.quality_t = std::min(o.quality_t, window);
     }
     for (const auto& kv : o.sets) set_arg(args, kv.first, kv.second);
@@ -772,11 +772,11 @@ int main(int argc, char** argv) {
     // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
     if (!o.model.empty()) {
         std::string gpu_value, gerr;
-        std::vector<basalt::program::GpuCard> used;
+        std::vector<qwada::program::GpuCard> used;
         // a community run uses every visible card; CUDA_VISIBLE_DEVICES picks them
         const std::string want = o.community ? "auto" : has_arg(args, "--gpu") ? arg_value(args, "--gpu") : o.gpu;
-        if (!basalt::program::select_gpus(want, "basalt-bench", gpu_value, used, gerr)) {
-            basalt::log::error("basalt-bench", "%s", gerr.c_str());
+        if (!qwada::program::select_gpus(want, "qwada-bench", gpu_value, used, gerr)) {
+            qwada::log::error("qwada-bench", "%s", gerr.c_str());
             return 2;
         }
         set_arg(args, "--gpu", gpu_value);
@@ -790,21 +790,21 @@ int main(int argc, char** argv) {
             if (!wants(kDecode[i].name)) continue;
             std::vector<std::vector<int64_t>> lines;
             if (!read_id_lines((fs::path(o.fixtures) / kDecode[i].file).string(), lines, err) || lines.empty()) {
-                basalt::log::error("basalt-bench", "%s", err.empty() ? (std::string(kDecode[i].file) + " is empty").c_str() : err.c_str());
+                qwada::log::error("qwada-bench", "%s", err.empty() ? (std::string(kDecode[i].file) + " is empty").c_str() : err.c_str());
                 return 2;
             }
             for (auto& l : lines) decode_ids[i].insert(decode_ids[i].end(), l.begin(), l.end());
         }
     if (do_prefill) {
         if (!read_id_lines((fs::path(o.fixtures) / "prefill.ids").string(), prefill_parts, err) || prefill_parts.size() != 3) {
-            basalt::log::error("basalt-bench", "%s", err.empty() ? "prefill.ids needs three lines (before, body, after)" : err.c_str());
+            qwada::log::error("qwada-bench", "%s", err.empty() ? "prefill.ids needs three lines (before, body, after)" : err.c_str());
             return 2;
         }
     }
 
     // the context the fixtures need, unless the command line gives one
     if (!has_arg(args, "--max-context")) {
-        long long need = basalt::program::kDefaultContext;
+        long long need = qwada::program::kDefaultContext;
         for (size_t i = 0; i < 3; ++i)
             if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
         if (do_prefill)
@@ -823,7 +823,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (o.community && community_model.empty()) {
-        basalt::log::error("basalt-bench", "--community: the engine reports no community model name for %s (architecture '%s'); "
+        qwada::log::error("qwada-bench", "--community: the engine reports no community model name for %s (architecture '%s'); "
                            "no row was written", o.model.c_str(), community_arch.c_str());
         return 1;
     }
@@ -832,12 +832,12 @@ int main(int argc, char** argv) {
     std::string work = o.logs;
     bool temp_work = false;
     if (work.empty()) {
-        work = basalt::platform::temp_dir() + "/basalt-bench-" + std::to_string((long long) basalt::platform::process_id());
+        work = qwada::platform::temp_dir() + "/qwada-bench-" + std::to_string((long long) qwada::platform::process_id());
         temp_work = true;
     }
     std::error_code ec;
     fs::create_directories(work, ec);
-    if (ec) { basalt::log::error("basalt-bench", "cannot create %s", work.c_str()); return 2; }
+    if (ec) { qwada::log::error("qwada-bench", "cannot create %s", work.c_str()); return 2; }
     struct Cleanup {
         std::string dir;
         bool on;
@@ -851,24 +851,24 @@ int main(int argc, char** argv) {
 
     Nvml nvml;
     const bool have_nvml = nvml.open();
-    if (!have_nvml) basalt::log::warn("basalt-bench", "NVML is unavailable: power limits and clocks are NOT recorded");
+    if (!have_nvml) qwada::log::warn("qwada-bench", "NVML is unavailable: power limits and clocks are NOT recorded");
     if (o.community && (!have_nvml || nvml.count() == 0)) {
-        basalt::log::error("basalt-bench", "--community needs NVML (the NVIDIA driver's management library) to read the GPU names, "
+        qwada::log::error("qwada-bench", "--community needs NVML (the NVIDIA driver's management library) to read the GPU names, "
                              "VRAM and enforced power limits for the row; it could not be loaded");
         return 1;
     }
-    if (o.community && std::string(BASALT_BENCH_GIT).find_first_not_of("0123456789abcdef") != std::string::npos) {
-        basalt::log::error("basalt-bench", "--community needs a build from a git checkout: the row records the commit");
+    if (o.community && std::string(QWADA_BENCH_GIT).find_first_not_of("0123456789abcdef") != std::string::npos) {
+        qwada::log::error("qwada-bench", "--community needs a build from a git checkout: the row records the commit");
         return 1;
     }
-    if (o.community && BASALT_BENCH_DIRTY)
-        basalt::log::warn("basalt-bench", "tracked files differ from commit %s; the row names that commit", BASALT_BENCH_GIT);
+    if (o.community && QWADA_BENCH_DIRTY)
+        qwada::log::warn("qwada-bench", "tracked files differ from commit %s; the row names that commit", QWADA_BENCH_GIT);
     Hardware hw;
     if (o.community) {
         hw = measure_hardware();
-        if (hw.cpu.empty()) basalt::log::warn("basalt-bench", "the CPU could not be read; the row has no cpu");
-        if (hw.ram_gbps <= 0) basalt::log::warn("basalt-bench", "the RAM read speed could not be measured (needs 3 GiB free); the row has no ram_gbps");
-        if (hw.h2d.empty()) basalt::log::warn("basalt-bench", "the host-to-device copy speed could not be measured; the rows' gpus have no h2d_gbps");
+        if (hw.cpu.empty()) qwada::log::warn("qwada-bench", "the CPU could not be read; the row has no cpu");
+        if (hw.ram_gbps <= 0) qwada::log::warn("qwada-bench", "the RAM read speed could not be measured (needs 3 GiB free); the row has no ram_gbps");
+        if (hw.h2d.empty()) qwada::log::warn("qwada-bench", "the host-to-device copy speed could not be measured; the rows' gpus have no h2d_gbps");
     }
     std::vector<Nvml::Snap> gpus_start;
     for (size_t i = 0; i < nvml.count(); ++i) gpus_start.push_back(nvml.snap(i));
@@ -886,7 +886,7 @@ int main(int argc, char** argv) {
     if (do_perf) {
         if (windows_on) {
             if (!prepare_log_file(draft_log, err)) {
-                basalt::log::error("basalt-bench", "%s", err.c_str());
+                qwada::log::error("qwada-bench", "%s", err.c_str());
                 return 2;
             }
             set_arg(perf_args, "--draft-log", draft_log);
@@ -905,16 +905,16 @@ int main(int argc, char** argv) {
         } else {
             sessions.push_back({o.decode, o.depths});
         }
-        std::mt19937_64 rng((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t) basalt::platform::process_id() << 32));
+        std::mt19937_64 rng((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t) qwada::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
         bool failed = false;
         for (size_t si = 0; si < sessions.size() && !failed; ++si) {
         const Session& sess = sessions[si];
         const std::string log_path = (fs::path(work) / (si == 0 ? "engine.log" : fmt("engine-%zu.log", si))).string();
         Engine eng;
-        basalt::log::info("basalt-bench", "starting %s (log: %s)", engine_bin.c_str(), log_path.c_str());
+        qwada::log::info("qwada-bench", "starting %s (log: %s)", engine_bin.c_str(), log_path.c_str());
         if (!eng.start(engine_bin, perf_args, log_path, err)) {
-            basalt::log::error("basalt-bench", "%s", err.c_str());
+            qwada::log::error("qwada-bench", "%s", err.c_str());
             return 1;
         }
         if (o.community) {
@@ -924,9 +924,9 @@ int main(int argc, char** argv) {
             if (spill != 0.0) {
                 eng.stop();
                 if (spill < 0)
-                    basalt::log::warn("basalt-bench", "the engine did not report where the experts live; cannot check for SSD spill");
+                    qwada::log::warn("qwada-bench", "the engine did not report where the experts live; cannot check for SSD spill");
                 else
-                    basalt::log::error("basalt-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
+                    qwada::log::error("qwada-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
                                  "expert in VRAM, the peer GPU or RAM: free roughly %.0f GiB more RAM (close other programs) "
                                  "and run again. No row was written.", spill, std::ceil(spill));
                 return 1;
@@ -946,7 +946,7 @@ int main(int argc, char** argv) {
                 r.name = kDecode[i].name;
                 r.run = run;
                 if (!eng.request(sampling_keys(kDecode[i].temperature, o.seed), kDecode[i].max_new, decode_ids[i], r.d)) {
-                    basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
+                    qwada::log::error("qwada-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
@@ -956,7 +956,7 @@ int main(int argc, char** argv) {
                 r.checksum_bad = r.name == "struct" && r.d.generated != kStructTokens;
                 ++n_requests;
                 ++n_decode_requests;
-                basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
+                qwada::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
                 results.push_back(std::move(r));
             }
             for (size_t pi = 0; pi < sess.depths.size() && !failed; ++pi) {
@@ -978,7 +978,7 @@ int main(int argc, char** argv) {
                 r.run = run;
                 r.depth = depth;
                 if (!eng.request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1, ids, r.d)) {
-                    basalt::log::error("basalt-bench", "pp%lld (run %d): %s", depth, run, r.d.err.c_str());
+                    qwada::log::error("qwada-bench", "pp%lld (run %d): %s", depth, run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
@@ -986,7 +986,7 @@ int main(int argc, char** argv) {
                 r.sm_mhz = s.sm_mhz;
                 r.mem_mhz = s.mem_mhz;
                 ++n_requests;
-                basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
+                qwada::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
                              prefill_engine_ts(r.d), prefill_wall_ts(r.d));
                 results.push_back(std::move(r));
             }
@@ -996,7 +996,7 @@ int main(int argc, char** argv) {
         eng.stop();
         for (size_t i = 0; i < gpus_end.size() && i < gpus_start.size(); ++i)
             if (gpus_end[i].power_limit_w != gpus_start[i].power_limit_w)
-                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
+                qwada::log::warn("qwada-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
                              gpus_start[i].power_limit_w, gpus_end[i].power_limit_w);
         }
         if (failed) return 1;
@@ -1011,7 +1011,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < results.size(); ++i)
                     if (results[i].name != "prefill") order.push_back(i);
             } else {
-                basalt::log::warn("basalt-bench", "the draft log has %zu request blocks for %d requests: window statistics skipped",
+                qwada::log::warn("qwada-bench", "the draft log has %zu request blocks for %d requests: window statistics skipped",
                              blocks.size(), n_requests);
             }
             for (size_t k = 0; k < order.size(); ++k) results[order[k]].win = window_stats(blocks[k]);
@@ -1026,7 +1026,7 @@ int main(int argc, char** argv) {
         quality.t = o.quality_t;
         quality.n_chunks_asked = o.quality_chunks;
         if (!read_kld_base(o.kld_base, n_ctx, n_vocab, n_chunk, chunks, o.quality_chunks, quality.err)) {
-            basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+            qwada::log::error("qwada-bench", "%s", quality.err.c_str());
         } else {
             std::vector<std::string> qa = args;
             for (size_t f = 0; f < quality_flags.size(); ++f) {
@@ -1045,9 +1045,9 @@ int main(int argc, char** argv) {
             for (const auto& a : qa) quality.args += (quality.args.empty() ? "" : " ") + a;
             Engine eng;
             const auto t0 = Clock::now();
-            basalt::log::info("basalt-bench", "starting the engine for the quality gate");
+            qwada::log::info("qwada-bench", "starting the engine for the quality gate");
             if (!eng.start(engine_bin, qa, (fs::path(work) / "engine-quality.log").string(), quality.err)) {
-                basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                qwada::log::error("qwada-bench", "%s", quality.err.c_str());
             } else {
                 quality.load_s = secs(t0, Clock::now());
                 const auto t1 = Clock::now();
@@ -1065,7 +1065,7 @@ int main(int argc, char** argv) {
                     }
                     pp_ms += d.prompt_ms;
                     dec_ms += d.decode_ms;
-                    if ((k + 1) % 10 == 0) basalt::log::raw("  quality %zu/%zu chunks, %.0f s\n", k + 1, chunks.size(), secs(t1, Clock::now()));
+                    if ((k + 1) % 10 == 0) qwada::log::raw("  quality %zu/%zu chunks, %.0f s\n", k + 1, chunks.size(), secs(t1, Clock::now()));
                 }
                 quality.run_s = secs(t1, Clock::now());
                 eng.stop();
@@ -1095,12 +1095,12 @@ int main(int argc, char** argv) {
         power = fmt("%.0f W", primary.power_limit_w);
     } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].power_limit_w > 0) {
         power = fmt("%.0f W", gpus_start[0].power_limit_w);
-    } else if (const auto smi = basalt::platform::capture_output(
+    } else if (const auto smi = qwada::platform::capture_output(
                    {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus, "--query-gpu=power.limit", "--format=csv,noheader,nounits"}, false);
                smi && std::atof(smi->c_str()) > 0) {
         power = fmt("%.0f W", std::atof(smi->c_str()));
     }
-    if (power == "unknown") basalt::log::warn("basalt-bench", "the power limit could not be read; pass --power-label W");
+    if (power == "unknown") qwada::log::warn("qwada-bench", "the power limit could not be read; pass --power-label W");
 
     // one table row per test: values over the repetitions
     struct Row {
@@ -1151,7 +1151,7 @@ int main(int argc, char** argv) {
 
     std::string rep;
     if (o.format == "md" && do_perf) {
-        rep += fmt("basalt-bench  build %s  power limit %s\n\n", BASALT_BENCH_GIT, power.c_str());
+        rep += fmt("qwada-bench  build %s  power limit %s\n\n", QWADA_BENCH_GIT, power.c_str());
         std::vector<std::array<std::string, 4>> cells;
         cells.push_back({"test", "t/s", "accept %", "draft len"});
         for (const Row& r : rows) {
@@ -1181,7 +1181,7 @@ int main(int argc, char** argv) {
                 rep += fmt("\nnote: struct produced %lld tokens, the expected count is %lld\n", x.d.generated, kStructTokens);
     }
     std::string community_row;
-    basalt::program::CommunityRow crow;
+    qwada::program::CommunityRow crow;
     if (o.community) {
         // one aggregate per direction over the single cold pass: tokens over time summed across requests
         double pre_tps[2] = {0, 0}, pre_s[2] = {0, 0}, dec_tok = 0, dec_ms = 0;
@@ -1197,7 +1197,7 @@ int main(int argc, char** argv) {
         }
         std::string gpu_err;
         std::vector<std::pair<std::string, Nvml::Snap>> cards;
-        for (const std::string& id : basalt::program::split_gpu_ids(info.count("gpus") ? info["gpus"] : "")) {
+        for (const std::string& id : qwada::program::split_gpu_ids(info.count("gpus") ? info["gpus"] : "")) {
             Nvml::Snap g;
             if (!nvml.snap_bus(id, g) || g.name.empty() || g.vram_gib <= 0 || g.power_enforced_w <= 0) {
                 gpu_err = "NVML could not read the GPU at " + id;
@@ -1207,12 +1207,12 @@ int main(int argc, char** argv) {
             crow.gpus.push_back({g.name, g.vram_gib, g.power_enforced_w, pcie_text(g), h2d_of(hw, id)});
             cards.emplace_back(id, g);
         }
-        const uint64_t ram_b = basalt::platform::total_physical_memory();
+        const uint64_t ram_b = qwada::platform::total_physical_memory();
         if (gpu_err.empty() && crow.gpus.empty()) gpu_err = "the engine did not report which GPUs it used";
         if (gpu_err.empty() && (pre_tps[0] <= 0 || pre_tps[1] <= 0 || dec_ms <= 0)) gpu_err = "a request reported no time";
         if (gpu_err.empty() && ram_b == 0) gpu_err = "the system RAM size could not be read";
         if (!gpu_err.empty()) {
-            basalt::log::error("basalt-bench", "cannot write the community row: %s", gpu_err.c_str());
+            qwada::log::error("qwada-bench", "cannot write the community row: %s", gpu_err.c_str());
             std::fputs(rep.c_str(), stdout);
             return 1;
         }
@@ -1221,23 +1221,23 @@ int main(int argc, char** argv) {
         std::strftime(day, sizeof day, "%Y-%m-%d", std::localtime(&now));
         crow.submitter = o.submitter;
         crow.date = day;
-        crow.commit = BASALT_BENCH_GIT;
+        crow.commit = QWADA_BENCH_GIT;
         crow.preset = "community-1";
         crow.model = community_model;
         if (!info.count("kv") || info["kv"].empty()) {
-            basalt::log::error("basalt-bench", "cannot write the community row: the engine did not report its KV cache format");
+            qwada::log::error("qwada-bench", "cannot write the community row: the engine did not report its KV cache format");
             return 1;
         }
         crow.kv = info["kv"];
         crow.ram_gib = (double) ram_b / (double) (1ull << 30);
         crow.cpu = hw.cpu;
         crow.ram_gbps = hw.ram_gbps;
-        crow.os = basalt::platform::host_os_name();
+        crow.os = qwada::platform::host_os_name();
         crow.quant = info.count("quant") ? info["quant"] : "unknown";
         crow.prefill_16k_tps = pre_tps[0];
         crow.prefill_64k_tps = pre_tps[1];
         crow.decode_tps = dec_tok / (dec_ms / 1000.0);
-        community_row = basalt::program::community_row_text(crow);
+        community_row = qwada::program::community_row_text(crow);
         rep += "\n" + hardware_text(hw, cards);
         rep += fmt("\ncommunity-1: prefill 16K %.1f t/s (%.1f s), prefill 64K %.1f t/s (%.1f s), decode %.1f t/s (%.0f tokens in %.1f s), "
                    "each measured cold\n",
@@ -1258,10 +1258,10 @@ int main(int argc, char** argv) {
     if (o.format == "json") {
         JW j;
         j.begin_obj();
-        j.key("engine_version"); j.str(BASALT_VERSION);
-        j.key("commit"); j.str(BASALT_BENCH_GIT);
-        j.key("build_type"); j.str(BASALT_BENCH_BUILD_TYPE);
-        j.key("cuda_toolkit"); j.str(BASALT_BENCH_CUDA);
+        j.key("engine_version"); j.str(QWADA_VERSION);
+        j.key("commit"); j.str(QWADA_BENCH_GIT);
+        j.key("build_type"); j.str(QWADA_BENCH_BUILD_TYPE);
+        j.key("cuda_toolkit"); j.str(QWADA_BENCH_CUDA);
         j.key("power_limit"); j.str(power);
         j.key("repetitions"); j.integer(o.reps);
         j.key("driver"); j.str(nvml.driver());
@@ -1378,16 +1378,16 @@ int main(int argc, char** argv) {
     }
     std::fputs(rep.c_str(), stdout);
     if (!community_row.empty()) {
-        const std::string path = o.community_file.empty() ? std::string(BASALT_BENCH_SOURCE_DIR) + "/docs/community/benchmarks.json"
+        const std::string path = o.community_file.empty() ? std::string(QWADA_BENCH_SOURCE_DIR) + "/docs/community/benchmarks.json"
                                                           : o.community_file;
         std::string why;
         std::printf("\nCOMMUNITY ROW:\n%s\n", community_row.c_str());
         std::fflush(stdout);
-        if (basalt::program::community_add_row_file(path, crow, why))
-            basalt::log::info("basalt-bench", "the row was added to %s; review it, commit it and open a pull request (docs/community.md)",
+        if (qwada::program::community_add_row_file(path, crow, why))
+            qwada::log::info("qwada-bench", "the row was added to %s; review it, commit it and open a pull request (docs/community.md)",
                               path.c_str());
         else
-            basalt::log::warn("basalt-bench", "the row was not added to %s (%s); paste it at the end of the runs list of docs/community/benchmarks.json, "
+            qwada::log::warn("qwada-bench", "the row was not added to %s (%s); paste it at the end of the runs list of docs/community/benchmarks.json, "
                               "run python3 tools/check_benchmarks.py --fix on it and open a pull request (docs/community.md)",
                               path.c_str(), why.c_str());
     }

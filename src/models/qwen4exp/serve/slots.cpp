@@ -1,13 +1,13 @@
 // src/models/qwen4exp/serve/slots.cpp - slots operations.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 // a view of the solo session carrying slot b's state: what the request path and the solo verifier work on for a
 // request that runs in that slot
-void QfnRuntime::make_view(basalt::core::SessionState& v, int b) {
-    const basalt::core::SessionState& t = *bslot_ss[0][(size_t) b];
+void QfnRuntime::make_view(qwada::core::SessionState& v, int b) {
+    const qwada::core::SessionState& t = *bslot_ss[0][(size_t) b];
     v = ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
@@ -24,25 +24,25 @@ void QfnRuntime::make_view(basalt::core::SessionState& v, int b) {
 bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) {
     const int64_t upto = (int64_t) ids.size();
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-        basalt::core::SessionState& from = k == 0 ? *rsp : stages[k - 1]->ss;
-        basalt::core::SessionState& to = *bslot_ss[k][(size_t) b];
+        qwada::core::SessionState& from = k == 0 ? *rsp : stages[k - 1]->ss;
+        qwada::core::SessionState& to = *bslot_ss[k][(size_t) b];
         if (from.gdn_state == to.gdn_state) continue;   // the same state (slot 0, or the request's own slot)
-        const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+        const qwada::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
         // the elastic KV: the slot backs the copied cells and its room past them, and gives back the rest
         if (k == 0 && (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)))
             return false;
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-        basalt::core::ConversationCheckpoint ck;
+        qwada::core::ConversationCheckpoint ck;
         ck.ids = ids;
-        if (!basalt::core::conversation_checkpoint_save(ck, from, g, e) ||
-            !basalt::core::conversation_checkpoint_restore(ck, to, g, e))
+        if (!qwada::core::conversation_checkpoint_save(ck, from, g, e) ||
+            !qwada::core::conversation_checkpoint_restore(ck, to, g, e))
             return false;
         for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-            basalt::core::ConversationKv img;
-            if (!basalt::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+            qwada::core::ConversationKv img;
+            if (!qwada::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
                 return false;
             if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-            if (!basalt::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+            if (!qwada::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
                 return false;
         }
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
@@ -57,18 +57,18 @@ bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
     slot_held.ck.resize(bslot_ss.size());
     slot_held.kv.resize(bslot_ss.size());
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-        basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
-        const basalt::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
+        qwada::core::SessionState& from = *bslot_ss[k][(size_t) b];
+        const qwada::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
         if (from.gdn_state == to.gdn_state) continue;
-        const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+        const qwada::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot hold: device sync failed"; return false; }
         if (at == nullptr) {
             slot_held.ck[k].ids = bs[(size_t) b].ids;
-            if (!basalt::core::conversation_checkpoint_save(slot_held.ck[k], from, g, e)) return false;
+            if (!qwada::core::conversation_checkpoint_save(slot_held.ck[k], from, g, e)) return false;
         }
         for (int64_t j = 0; j < from.qsa_alloc; ++j) {
             slot_held.kv[k].emplace_back();
-            if (!basalt::core::conversation_kv_save(slot_held.kv[k].back(), from.qsa_states[from.qsa_ord0 + j], g,
+            if (!qwada::core::conversation_kv_save(slot_held.kv[k].back(), from.qsa_states[from.qsa_ord0 + j], g,
                                                     upto, true, e))
                 return false;
             if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot hold: device sync failed"; return false; }
@@ -86,28 +86,28 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
     if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
     const bool held = slot_held.b == b;
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-        basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
-        basalt::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
+        qwada::core::SessionState& from = *bslot_ss[k][(size_t) b];
+        qwada::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
         if (from.gdn_state == to.gdn_state) continue;   // the same state (slot 0, or the request's own slot)
-        const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+        const qwada::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
         if (at != nullptr) {
-            if (!basalt::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
+            if (!qwada::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
                 return false;
         } else if (held) {
-            if (!basalt::core::conversation_checkpoint_restore(slot_held.ck[k], to, g, e)) return false;
+            if (!qwada::core::conversation_checkpoint_restore(slot_held.ck[k], to, g, e)) return false;
         } else {
-            basalt::core::ConversationCheckpoint ck;
+            qwada::core::ConversationCheckpoint ck;
             ck.ids = bs[(size_t) b].ids;
-            if (!basalt::core::conversation_checkpoint_save(ck, from, g, e) ||
-                !basalt::core::conversation_checkpoint_restore(ck, to, g, e))
+            if (!qwada::core::conversation_checkpoint_save(ck, from, g, e) ||
+                !qwada::core::conversation_checkpoint_restore(ck, to, g, e))
                 return false;
         }
         for (int64_t j = 0; j < from.qsa_alloc; ++j) {
             // the slot's cells straight into the request's session (a held slot's from its RAM copy)
-            if (held ? !basalt::core::conversation_kv_restore(slot_held.kv[k][(size_t) j],
+            if (held ? !qwada::core::conversation_kv_restore(slot_held.kv[k][(size_t) j],
                                                               to.qsa_states[to.qsa_ord0 + j], g, upto, true, e)
-                     : !basalt::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
+                     : !qwada::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
                                                            to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
                 return false;
         }
@@ -125,7 +125,7 @@ void QfnRuntime::solo_draft_back(bool keep) {
     solo_draft_in0 = false;
     std::string e;
     if (keep && live_ok && !live.empty() && !mtp.copy_store(0, mtp.main_store(), (int64_t) live.size(), e))
-        basalt::log::warn("basalt serve", "the solo conversation's draft K/V: %s", e.c_str());
+        qwada::log::warn("qwada serve", "the solo conversation's draft K/V: %s", e.c_str());
 }
 
 // hashes of everything slot b's sessions hold for its first `upto` tokens, per part (GDN state, PLE history,
@@ -146,18 +146,18 @@ bool QfnRuntime::slot_digest(int b, int64_t upto, uint64_t* part) {
         part[i] = h;
     };
     std::string e;
-    const basalt::core::SessionState& from = *bslot_ss[0][(size_t) b];
+    const qwada::core::SessionState& from = *bslot_ss[0][(size_t) b];
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
-    basalt::core::ConversationCheckpoint ck;
+    qwada::core::ConversationCheckpoint ck;
     ck.ids.assign((size_t) upto, 0);
-    if (!basalt::core::conversation_checkpoint_save(ck, from, g, e)) return false;
-    const basalt::core::CheckpointBytes* cv[5] = {&ck.state_a, &ck.state_b, &ck.state_c, &ck.state_d, &ck.state_e};
+    if (!qwada::core::conversation_checkpoint_save(ck, from, g, e)) return false;
+    const qwada::core::CheckpointBytes* cv[5] = {&ck.state_a, &ck.state_b, &ck.state_c, &ck.state_d, &ck.state_e};
     for (int i = 0; i < 5; ++i) mix(i, cv[i]->data(), cv[i]->size());
     for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-        basalt::core::ConversationKv img;
-        if (!basalt::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto & ~int64_t(3), true, e)) return false;   // whole pages: the cells past `upto` may hold rejected rows
+        qwada::core::ConversationKv img;
+        if (!qwada::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto & ~int64_t(3), true, e)) return false;   // whole pages: the cells past `upto` may hold rejected rows
         if (cudaDeviceSynchronize() != cudaSuccess) return false;
-        const basalt::core::ConversationBuffer* kb[5] = {&img.k, &img.v, &img.k_scale, &img.v_scale, &img.pooled};
+        const qwada::core::ConversationBuffer* kb[5] = {&img.k, &img.v, &img.k_scale, &img.v_scale, &img.pooled};
         for (int i = 0; i < 5; ++i) {   // (the pooled rows past the completed blocks are not state)
             const size_t cnt = i == 4 ? std::min(kb[i]->size(), (size_t) (upto >> 2) * (size_t) img.idx_dim * 4) : kb[i]->size();
             kb[i]->visit(0, cnt, [&](const uint8_t* p, size_t n, size_t) { mix(5 + i, p, n); return true; });
@@ -166,4 +166,4 @@ bool QfnRuntime::slot_digest(int b, int64_t upto, uint64_t* part) {
     return true;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

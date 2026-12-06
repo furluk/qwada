@@ -2,7 +2,7 @@
 
 [简体中文](zh/platforms.md)
 
-Adamant runs natively on Linux x64 and Windows x64, on NVIDIA Ada Lovelace (sm_89) and Ampere (sm_86). Linux is where
+QwAda runs natively on Linux x64 and Windows x64, on NVIDIA Ada Lovelace (sm_89) and Ampere (sm_86). Linux is where
 the engine is tested and benchmarked. CI builds both and runs the CPU tests on each. The GPU
 tests and the quality gate run on a machine with a card. The sm_86 build compiles; parity, quality
 and performance on Ampere are still to be measured.
@@ -18,26 +18,26 @@ and performance on Ampere are still to be measured.
 
 ## Release archives
 
-`tools/package_release.py` packs a built tree into `basalt-vX.Y.Z-linux-x64.tar.gz` or `basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
-`basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
+`tools/package_release.py` packs a built tree into `qwada-vX.Y.Z-linux-x64.tar.gz` or `qwada-vX.Y.Z-windows-x64.zip`: `bin/` (`qwada`, `qwada-bench`,
+`qwada-probe`, `qwada-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
 - An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA
   publishes no Windows minimum since 13.0, so use a current driver there.
 - The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
-- Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
+- Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/qwada serve` uses when it is there:
 
 ```sh
-cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
+cd qwada-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 On Windows: `py -3 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
-model download on: `bin/basalt serve --config basalt_config.json`. Run `basalt-bench` from the top directory (it reads `data/bench`).
+model download on: `bin/qwada serve --config qwada_config.json`. Run `qwada-bench` from the top directory (it reads `data/bench`).
 
 ## Platform code
 
-OS code lives only in `src/platform/` and `include/basalt/platform/`, and CMake `if(WIN32)` blocks. Anywhere else there is no `_WIN32`,
+OS code lives only in `src/platform/` and `include/qwada/platform/`, and CMake `if(WIN32)` blocks. Anywhere else there is no `_WIN32`,
 `_MSC_VER`, `__linux__`, `<windows.h>`, `<sys/mman.h>`, `<unistd.h>` or raw OS call (mmap, madvise, pread, pthread/affinity,
 fork/exec/pipe, dlopen, /proc or /sys reads). `tools/check_platform_boundary.sh` enforces it. Each seam has a Linux and a Windows body,
 the Linux body being the code you would have written anyway, and a test in `tests/platform/` that runs on both. Paths are UTF-8 and go
@@ -48,7 +48,7 @@ through the platform file calls.
 - Pinned memory is capped under WDDM: the pinned slices are limited to `RAM/2 - 8 GiB` when the whole arena cannot be registered.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
-- `basalt serve` runs the Python server as a child.
+- `qwada serve` runs the Python server as a child.
 - A display-attached GPU can hit the driver's timeout (TDR). Raise `TdrDelay` under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.

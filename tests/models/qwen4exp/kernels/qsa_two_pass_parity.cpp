@@ -17,9 +17,9 @@
 //                                    does not run
 //   qsa_two_pass_parity --bench      per-call times and TFLOP/s of both scorers at 32K to 1M, and of the top-k over
 //                                    the two-pass row from the short lists and from the rows
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_select.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_two_pass.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,8 +32,8 @@
 #include <random>
 #include <vector>
 
-namespace k = basalt::kernels;
-namespace tp = basalt::kernels::two_pass;
+namespace k = qwada::kernels;
+namespace tp = qwada::kernels::two_pass;
 
 namespace {
 void ck(cudaError_t e) {

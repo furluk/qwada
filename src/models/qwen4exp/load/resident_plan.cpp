@@ -1,7 +1,7 @@
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
-namespace basalt::models::qwen4exp::generate {
+namespace qwada::models::qwen4exp::generate {
 
 int resident_plan(Context& context) {
     auto& o = *context.o;
@@ -50,25 +50,25 @@ int resident_plan(Context& context) {
     auto measure_pinned_share = [&]() {
         if (srcp == nullptr || o.prefill_chunk <= 0) return;
         uint64_t pinned = 0, total = 0;
-        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const auto& lay = qwada::kernels::cpu::expert_layout();
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const uint64_t b = lay.blob_bytes(l);
                 total += b;
                 if (srcp->pinned(l, e)) pinned += b;
             }
-        basalt::prefill::Prefill::set_pinned_share(total ? (double) pinned / (double) total : 1.0);
+        qwada::prefill::Prefill::set_pinned_share(total ? (double) pinned / (double) total : 1.0);
     };
     measure_pinned_share();
     // The share of a cache a lent prompt chunk may take: 90% when the copies are DMA from pinned RAM, 85% when host
     // copies are the limit (lending more only streams more through them).
-    auto lend_pct_for_share = [] { return basalt::prefill::Prefill::pinned_share() >= 0.9 ? (int64_t) 90 : (int64_t) 85; };
+    auto lend_pct_for_share = [] { return qwada::prefill::Prefill::pinned_share() >= 0.9 ? (int64_t) 90 : (int64_t) 85; };
     int64_t auto_lend_pct = lend_pct_for_share();
     // The largest chunk --prefill auto may pick: the operator's ceiling (--prefill auto:N) and never past the context,
     // but never below 8192.  A bare `auto` is cut back once the RAM complement is built (below) to what the lend can
     // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
     // complement to size it from, so it stays at 8192.
-    const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
+    const int64_t kMaxAutoChunk = qwada::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tier's fill.  `exclusive` (--peer-exclusive): done before the RAM complement, which then leaves the
@@ -82,10 +82,10 @@ int resident_plan(Context& context) {
         if (o.peer_devices.size() <= 1) {
             if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, g.n_embd, g.n_ff, peer_reserve, o.peer_slots,
                            err, exclusive)) {
-                basalt::log::error("basalt generate", "%s", err.c_str());
+                qwada::log::error("qwada generate", "%s", err.c_str());
                 return false;
             }
-            basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (filled in %.1f s); with the primary's "
+            qwada::log::info("qwada generate", "peer GPU %d: %lld experts, %.2f GiB (filled in %.1f s); with the primary's "
                                  "%lld that is %lld of %lld on the GPUs", o.peer_device, (long long) peer.resident(), peer.gib(),
                          std::chrono::duration<double>(Clock::now() - tp0).count(), (long long) xcache.slots(),
                          (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
@@ -95,19 +95,19 @@ int resident_plan(Context& context) {
         // bandwidth (gpu_select.hpp), each card's room shared by the tiers it holds
         const size_t np = o.peer_devices.size();
         xpeers.clear();
-        for (size_t i = 1; i < np; ++i) xpeers.push_back(std::make_unique<basalt::core::PeerExperts>());
-        auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
+        for (size_t i = 1; i < np; ++i) xpeers.push_back(std::make_unique<qwada::core::PeerExperts>());
+        auto tier = [&](size_t i) -> qwada::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
         for (size_t i = 0; i < np; ++i)
             if (!tier(i).prepare(o.peer_devices[i], *srcp, g.n_layers, g.n_expert, g.n_embd, g.n_ff, err)) {
-                basalt::log::error("basalt generate", "%s", err.c_str());
+                qwada::log::error("qwada generate", "%s", err.c_str());
                 return false;
             }
-        std::vector<basalt::program::TierRoom> rooms(np);
+        std::vector<qwada::program::TierRoom> rooms(np);
         for (size_t i = 0; i < np; ++i) {
             const int dev = o.peer_devices[i];
             size_t fb = 0, tb = 0;
             {
-                const basalt::core::OnDevice on(dev);
+                const qwada::core::OnDevice on(dev);
                 cudaMemGetInfo(&fb, &tb);
             }
             const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, 128) << 20) +
@@ -121,33 +121,33 @@ int resident_plan(Context& context) {
         for (const auto& pr : profile)
             if (xcache.slot_of(pr.first, pr.second) < 0) {
                 ranked.push_back(pr);
-                bytes.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
+                bytes.push_back(qwada::core::PeerExperts::slot_bytes(pr.first));
             }
-        const std::vector<int> owner = basalt::program::spread_experts(bytes, rooms);
+        const std::vector<int> owner = qwada::program::spread_experts(bytes, rooms);
         int64_t held = xcache.slots();
         for (size_t i = 0; i < np; ++i) {
             std::vector<std::pair<int32_t, int32_t>> pick;
             for (size_t j = 0; j < ranked.size(); ++j)
                 if (owner[j] == (int) i) pick.push_back(ranked[j]);
             if (!tier(i).fill(pick, err)) {
-                basalt::log::error("basalt generate", "%s", err.c_str());
+                qwada::log::error("qwada generate", "%s", err.c_str());
                 return false;
             }
             held += tier(i).resident();
-            basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (tier %zu of %zu)", o.peer_devices[i],
+            qwada::log::info("qwada generate", "peer GPU %d: %lld experts, %.2f GiB (tier %zu of %zu)", o.peer_devices[i],
                               (long long) tier(i).resident(), tier(i).gib(), i + 1, np);
         }
-        basalt::log::info("basalt generate", "%zu peer tiers filled in %.1f s; with the primary's %lld that is %lld of %lld "
+        qwada::log::info("qwada generate", "%zu peer tiers filled in %.1f s; with the primary's %lld that is %lld of %lld "
                              "on the GPUs", np, std::chrono::duration<double>(Clock::now() - tp0).count(),
                           (long long) xcache.slots(), (long long) held, (long long) (g.n_layers * g.n_expert));
         return true;
     };
     // what experts left in the file read through the OS file cache: every expert of the largest layer, and one prompt
     // chunk's reads for the lent slots the copy leaves out (sized below, with the lent slots)
-    basalt::core::FileCache file_cache;
+    qwada::core::FileCache file_cache;
     for (int64_t l = 0; l < g.n_layers; ++l)
         file_cache.layer_bytes = std::max<uint64_t>(file_cache.layer_bytes,
-                                                    (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l));
+                                                    (uint64_t) g.n_expert * qwada::kernels::cpu::expert_layout().blob_bytes(l));
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
@@ -158,19 +158,19 @@ int resident_plan(Context& context) {
         const int64_t chunk_max = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
         bool ok = true;
         if (o.serve && chunk_max > 0) {
-            for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) chunk_max * (size_t) g.n_embd * sizeof(float));
+            for (int b = 0; ok && b < 2; ++b) ok = qwada::core::host_plan((size_t) chunk_max * (size_t) g.n_embd * sizeof(float));
             for (size_t i = 0; ok && i < stages.size(); ++i)   // the main card and every stage but the last hand rows on
                 for (int b = 0; ok && b < 2; ++b)
-                    ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
+                    ok = qwada::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
         if (ok && o.serve && o.prompt_cache > 0) {
             const size_t keep = (size_t) (o.prompt_cache + 1) * (size_t) std::max(o.batch, 1);
-            auto reserve = [&](const basalt::core::SessionState& u, bool deferral) {
-                basalt::core::ConversationStateSizes z;
+            auto reserve = [&](const qwada::core::SessionState& u, bool deferral) {
+                qwada::core::ConversationStateSizes z;
                 std::string ze;
-                return !basalt::core::conversation_session_sizes(g, u, z, ze) ||
-                       (basalt::core::CheckpointBytes::allocator_type::reserve(z.gdn, keep) &&
-                        (!deferral || basalt::core::host_plan(z.gdn)));
+                return !qwada::core::conversation_session_sizes(g, u, z, ze) ||
+                       (qwada::core::CheckpointBytes::allocator_type::reserve(z.gdn, keep) &&
+                        (!deferral || qwada::core::host_plan(z.gdn)));
             };
             ok = reserve(ss, !multi_gpu);
             for (size_t i = 0; ok && i < stages.size(); ++i) ok = reserve(stages[i]->ss, false);
@@ -192,13 +192,13 @@ int resident_plan(Context& context) {
     uint64_t stage_lent_bytes = 0;
     for (const auto& stp : stages) {
         const int64_t first = lend_from >= 0
-            ? stp->cache.slots() - serve_loans::cache_slots_for(stp->cache, basalt::prefill::Prefill::bytes_needed(g, stp->ss, lend_chunk))
+            ? stp->cache.slots() - serve_loans::cache_slots_for(stp->cache, qwada::prefill::Prefill::bytes_needed(g, stp->ss, lend_chunk))
             : stp->cache.slots();
         for (const auto& pr : stp->profile) {
             const int32_t slot = stp->cache.slot_of(pr.first, pr.second);
             if (slot < 0) continue;
             if (slot < first) stage_held.push_back(pr);
-            else stage_lent_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(pr.first);
+            else stage_lent_bytes += qwada::kernels::cpu::expert_layout().blob_bytes(pr.first);
         }
     }
     // The elastic KV's tail is not part of this plan.  Its slots hold experts only while no request has taken the VRAM
@@ -210,14 +210,14 @@ int resident_plan(Context& context) {
     // size): one pure rule over what this machine and pack have, so a given setting is never replaced.  The pool is
     // built here, with the picks.
     {
-        namespace bp = basalt::program;
-        namespace cpu = basalt::kernels::cpu;
-        const auto topo = basalt::platform::detect_cpu_topology(true, basalt::platform::CpuAffinity::All);
+        namespace bp = qwada::program;
+        namespace cpu = qwada::kernels::cpu;
+        const auto topo = qwada::platform::detect_cpu_topology(true, qwada::platform::CpuAffinity::All);
         bp::AutoInputs in;
-        in.ram_total = basalt::platform::total_physical_memory();
+        in.ram_total = qwada::platform::total_physical_memory();
         // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
-        in.ram_available = basalt::platform::available_memory();
-        if (basalt::core::detail::HostMemory hm; basalt::core::detail::host_available_memory(hm) && hm.available > 0)
+        in.ram_available = qwada::platform::available_memory();
+        if (qwada::core::detail::HostMemory hm; qwada::core::detail::host_available_memory(hm) && hm.available > 0)
             in.ram_available = in.ram_available > 0 ? std::min(in.ram_available, hm.available) : hm.available;
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
@@ -227,24 +227,24 @@ int resident_plan(Context& context) {
         in.hybrid = topo.is_hybrid;
         in.cpu_quota = cpu::cgroup_cpu_quota();
         const uint64_t lent_bytes =
-            (lend_from >= 0 ? (uint64_t) (xcache.slots() - lend_from) * basalt::kernels::cpu::expert_layout().max_blob : 0) +
+            (lend_from >= 0 ? (uint64_t) (xcache.slots() - lend_from) * qwada::kernels::cpu::expert_layout().max_blob : 0) +
             stage_lent_bytes;
-        file_cache.prompt_file_bytes = std::min<uint64_t>(lent_bytes, basalt::platform::kPromptFileReadBytes);
+        file_cache.prompt_file_bytes = std::min<uint64_t>(lent_bytes, qwada::platform::kPromptFileReadBytes);
         in.file_cache = file_cache;
         in.complement_full = expert_total_bytes - std::min(expert_total_bytes, cache_fill_bytes);
         in.complement_peer_excl = in.complement_full - std::min(in.complement_full, peer_expert_room());
         // the RAM copy also holds the free places the adaptive swaps use (see set_spares)
-        const uint64_t blob = basalt::kernels::cpu::expert_layout().max_blob;
+        const uint64_t blob = qwada::kernels::cpu::expert_layout().max_blob;
         const uint64_t spares_full = adapt_fast_on ? (uint64_t) o.adapt_swaps * kSatBoost * blob : 0;
         const uint64_t spares_excl =
             adapt_fast_on ? (uint64_t) (o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)) * blob : 0;
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits
         in.extra_full = lent_bytes + spares_full;
         in.extra_peer_excl = lent_bytes + spares_excl;
-        in.floor_bytes = in.ram_available - basalt::core::ram_tier_room(
+        in.floor_bytes = in.ram_available - qwada::core::ram_tier_room(
             in.ram_available,
-            std::max(o.resident_headroom, basalt::platform::ram_reserve()) +
-                basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()),
+            std::max(o.resident_headroom, qwada::platform::ram_reserve()) +
+                qwada::core::pin_tracking_bytes(qwada::core::host_plan_bytes()),
             o.resident_pin);
         bp::AutoGiven& gv = in.given;
         if (!(in.peer && in.serve) || o.peer_exclusive_given) {   // not applicable, or given
@@ -278,19 +278,19 @@ int resident_plan(Context& context) {
         if (!line.empty()) {
             // the server reads the engine's status lines on stdout
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
-            else basalt::log::info("basalt generate", "%s", line.c_str());
+            else qwada::log::info("qwada generate", "%s", line.c_str());
         }
         auto& pool = pool_store.emplace(plan.pool_workers, affinity, /*l3_split=*/true);
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
-            basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
+            qwada::log::info("qwada generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
                          pool.p_cores(), pool.p_threads(), pool.e_cores(), pool.workers(), aff_str);
         }
         char quota_note[64] = "";
         if (plan.pool_workers_src == bp::AutoSource::Auto && in.cpu_quota > 0 &&
             plan.pool_workers == (std::max)(1, (int) in.cpu_quota - 1))
             std::snprintf(quota_note, sizeof quota_note, " (quota %.2f CPUs)", in.cpu_quota);
-        basalt::log::info("basalt generate", "%d expert-pool workers%s + the host thread%s", pool.workers(), quota_note,
+        qwada::log::info("qwada generate", "%d expert-pool workers%s + the host thread%s", pool.workers(), quota_note,
                      o.no_pool ? " (UNUSED: --no-pool)" : "");
         drive.d.pool = &pool;
     }
@@ -303,7 +303,7 @@ int resident_plan(Context& context) {
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
                     peer_only.emplace_back((int32_t) l, (int32_t) e);
-                    peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                    peer_only_bytes += qwada::kernels::cpu::expert_layout().blob_bytes(l);
                 }
     }
 

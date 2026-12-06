@@ -1,9 +1,9 @@
-// src/program/image_loan.cpp - see include/basalt/program/image_loan.hpp.
-#include "basalt/program/image_loan.hpp"
+// src/program/image_loan.cpp - see include/qwada/program/image_loan.hpp.
+#include "qwada/program/image_loan.hpp"
 
 #include <algorithm>
 
-namespace basalt::program {
+namespace qwada::program {
 
 int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live) {
     int64_t floor = 0;
@@ -34,4 +34,4 @@ std::vector<std::pair<int, int64_t>> kv_giveback_order(const std::vector<KvHold>
     return out;
 }
 
-}  // namespace basalt::program
+}  // namespace qwada::program

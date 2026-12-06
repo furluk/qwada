@@ -1,14 +1,14 @@
-// src/platform/dynlib.cpp - see include/basalt/platform/dynlib.hpp.
-#include "basalt/platform/dynlib.hpp"
+// src/platform/dynlib.cpp - see include/qwada/platform/dynlib.hpp.
+#include "qwada/platform/dynlib.hpp"
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "qwada/platform/win.hpp"
 #include <string>
 #else
 #include <dlfcn.h>
 #endif
 
-namespace basalt::platform {
+namespace qwada::platform {
 
 #if defined(_WIN32)
 namespace {
@@ -69,4 +69,4 @@ void* DynLib::address(const char* name) const { return h_ == nullptr ? nullptr :
 void DynLib::reset() { h_ = nullptr; }   // never dlclosed, as before: the management library stays loaded
 #endif
 
-}  // namespace basalt::platform
+}  // namespace qwada::platform

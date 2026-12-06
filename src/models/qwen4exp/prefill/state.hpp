@@ -3,21 +3,21 @@
 #include "common.hpp"
 #include "staging.hpp"
 #include "peer.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/core/peer_experts.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/kernels/cpu/pool.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_stream.hpp"
+#include "qwada/prefill/moe_mmq.hpp"
+#include "qwada/core/peer_experts.hpp"
 #include <algorithm>
 #include <vector>
 #include <memory>
 #include <future>
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 struct Prefill::Impl {
@@ -124,7 +124,7 @@ struct Prefill::Impl {
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
-    basalt::kernels::KvHostPools stage;
+    qwada::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
@@ -150,4 +150,4 @@ struct Prefill::Impl {
     } warm;
 };
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

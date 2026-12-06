@@ -23,10 +23,10 @@
 // the projection.  Bitwise equality with the previous kernels is the contract; on top of it a double-precision
 // host reference of every up row and every down row checks that the fixture computes an expert at all - two
 // kernels agreeing on garbage would otherwise pass.
-#include "basalt/kernels/f16_bits.hpp"
-#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/kernels/f16_bits.hpp"
+#include "qwada/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -42,7 +42,7 @@
 #include <string>
 #include <vector>
 
-namespace k = basalt::kernels;
+namespace k = qwada::kernels;
 
 namespace {
 // The blob geometry, `cpu/expert.hpp`'s (restated as in the kernel).
@@ -643,7 +643,7 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    namespace q4 = basalt::models::qwen4exp;
+    namespace q4 = qwada::models::qwen4exp;
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
@@ -656,9 +656,9 @@ int main(int argc, char** argv) {
         }
     }
     set_widths(q4::active_shape().embd, q4::active_shape().ff);
-    if (BLOB != basalt::kernels::cpu::q2_blob_bytes(H, FF)) {
+    if (BLOB != qwada::kernels::cpu::q2_blob_bytes(H, FF)) {
         std::fprintf(stderr, "the test's blob layout (%zu bytes) is not the engine's (%llu)\n", BLOB,
-                     (unsigned long long) basalt::kernels::cpu::q2_blob_bytes(H, FF));
+                     (unsigned long long) qwada::kernels::cpu::q2_blob_bytes(H, FF));
         return 1;
     }
     std::printf("s2_expert_grouped_parity: new expert kernels vs the previous ones, bitwise, at %d / %d\n", H, FF);

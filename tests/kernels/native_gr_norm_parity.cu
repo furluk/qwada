@@ -1,6 +1,6 @@
 // Native GR RMSNorm prefetch parity and microbenchmark.
 
-#include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
+#include "qwada/models/qwen4exp/kernels/native_gr_norm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -103,7 +103,7 @@ bool run_case(int cols, int rows, int pattern, bool bench, int power_limit_w, cu
     check(cudaMemcpyAsync(d.x, x.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream), "copy x");
     check(cudaMemcpyAsync(d.gamma, gamma.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream), "copy gamma");
     run_baseline(d.x, d.gamma, d.old_y, cols, rows, stream);
-    basalt::kernels::native_gr_rms_norm_weighted(d.x, d.gamma, d.new_y, cols, rows, kEpsilon, stream);
+    qwada::kernels::native_gr_rms_norm_weighted(d.x, d.gamma, d.new_y, cols, rows, kEpsilon, stream);
     check(cudaMemcpyAsync(old_y.data(), d.old_y, count * sizeof(float), cudaMemcpyDeviceToHost, stream), "read old output");
     check(cudaMemcpyAsync(new_y.data(), d.new_y, count * sizeof(float), cudaMemcpyDeviceToHost, stream), "read new output");
     check(cudaStreamSynchronize(stream), "parity sync");
@@ -131,7 +131,7 @@ bool run_case(int cols, int rows, int pattern, bool bench, int power_limit_w, cu
             if (error > 2.0e-5 * std::max(1.0, std::abs(reference))) ok = false;
         }
 
-        basalt::kernels::native_gr_rms_norm_weighted(d.x + std::size_t(row) * cols,
+        qwada::kernels::native_gr_rms_norm_weighted(d.x + std::size_t(row) * cols,
             d.gamma + std::size_t(row) * cols, d.row_y, cols, 1, kEpsilon, stream);
         std::vector<float> one_row(cols);
         check(cudaMemcpyAsync(one_row.data(), d.row_y, std::size_t(cols) * sizeof(float), cudaMemcpyDeviceToHost, stream),
@@ -153,7 +153,7 @@ bool run_case(int cols, int rows, int pattern, bool bench, int power_limit_w, cu
             check(cudaEventRecord(start, stream), "record start");
             for (int i = 0; i < iterations_per_sample; ++i) {
                 if (baseline) run_baseline(d.x, d.gamma, d.old_y, cols, rows, stream);
-                else basalt::kernels::native_gr_rms_norm_weighted(d.x, d.gamma, d.new_y, cols, rows, kEpsilon, stream);
+                else qwada::kernels::native_gr_rms_norm_weighted(d.x, d.gamma, d.new_y, cols, rows, kEpsilon, stream);
             }
             check(cudaEventRecord(stop, stream), "record stop");
             check(cudaEventSynchronize(stop), "bench sync");

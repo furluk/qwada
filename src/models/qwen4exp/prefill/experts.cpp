@@ -1,10 +1,10 @@
 #include "experts.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
-#include "basalt/core/peer_experts.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused.hpp"
+#include "qwada/core/peer_experts.hpp"
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::execute() {
@@ -33,4 +33,4 @@ bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_
     return compute_fp16(j, blob_dev, slot);
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

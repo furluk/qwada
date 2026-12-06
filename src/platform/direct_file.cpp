@@ -1,7 +1,7 @@
-// src/platform/direct_file.cpp - see include/basalt/platform/direct_file.hpp.
-#include "basalt/platform/direct_file.hpp"
+// src/platform/direct_file.cpp - see include/qwada/platform/direct_file.hpp.
+#include "qwada/platform/direct_file.hpp"
 
-#include "basalt/platform/file.hpp"
+#include "qwada/platform/file.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -14,14 +14,14 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "qwada/platform/win.hpp"
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
-namespace basalt::platform {
+namespace qwada::platform {
 
 double now_us() {
     using namespace std::chrono;
@@ -452,4 +452,4 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 }
 #endif
 
-}  // namespace basalt::platform
+}  // namespace qwada::platform

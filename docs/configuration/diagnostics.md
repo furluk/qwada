@@ -3,7 +3,7 @@
 [简体中文](../zh/configuration/diagnostics.md)
 
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
-Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
+Binary: **CLI** = `bin/qwada` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `qwada-bench`.
 
 ## One-shot generation
 
@@ -84,7 +84,7 @@ The request keys go on a `GEN` line of the engine's stdin protocol, before the t
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
 | `--community`, `--submitter NAME`, `--community-file PATH` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
-`basalt-device`, a helper in the build directory, takes `--list-devices` (every GPU the runtime sees and whether this
+`qwada-device`, a helper in the build directory, takes `--list-devices` (every GPU the runtime sees and whether this
 build runs on it), `--link-rates` (one `pcie_h2d BUS_ID GB_PER_S` line per GPU, which `--hardware` reads) and
 `--selftest`; with no flag it prints the main GPU and the memory plan.
 

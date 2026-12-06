@@ -19,7 +19,7 @@ switch. Several entries can share one address ([router](../configuration/models.
 | Parallel slots | yes; each slot drafts | yes; each slot drafts |
 | Lossy flags | `--relaxed-drafting`, `--route-prior`, `--route-tail-skip` (off) | the same flags (off), untested |
 | Idle sleep, wake | yes (Linux) | untested |
-| `basalt-bench --quality` | yes | yes |
+| `qwada-bench --quality` | yes | yes |
 | Guide | [guide](qwen38-flash-next.md) | [guide](qwen4-35b-a3b.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/qwen4-35b-a3b.md) |
 

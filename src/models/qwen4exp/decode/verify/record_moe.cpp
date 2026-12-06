@@ -1,30 +1,30 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
-#include "basalt/models/qwen4exp/kernels/gr.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/kernels/iq_kernels.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/models/qwen4exp/kernels/native_moe.hpp"
+#include "qwada/kernels/elementwise.hpp"
+#include "qwada/models/qwen4exp/kernels/cvec.hpp"
+#include "qwada/models/qwen4exp/kernels/gr.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 #include <exception>
 #include <string>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 // post(l, group): experts, combine
 bool Verifier::WindowRecorder::post(int64_t l) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const int n = T;
     const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
@@ -39,7 +39,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     const int32_t* p_start2 = pl + ptr_off + 4 * capx;
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
     // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
@@ -77,8 +77,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 for (const char* nm : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_up.weight",
                                        "hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight"}) {
                     const WeightRef* w = nv.get(nm);
-                    basalt::kernels::Hc8View hv;
-                    if (w != nullptr && basalt::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
+                    qwada::kernels::Hc8View hv;
+                    if (w != nullptr && qwada::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
                 }
                 for (const char* nm : {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"}) {
                     const WeightRef* w = nv.get(nm);
@@ -223,4 +223,4 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

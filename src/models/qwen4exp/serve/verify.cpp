@@ -1,24 +1,24 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
-basalt::core::Verifier & QfnRuntime::stage_ver(int st) {
+qwada::core::Verifier & QfnRuntime::stage_ver(int st) {
     return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
 }
 
 int QfnRuntime::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }
 
-basalt::core::Verifier & QfnRuntime::stage_verb(int st) { return st == 0 ? ver_b : stages[(size_t) st - 1]->ver_b; }
+qwada::core::Verifier & QfnRuntime::stage_verb(int st) { return st == 0 ? ver_b : stages[(size_t) st - 1]->ver_b; }
 
 int QfnRuntime::init_verify() {
 
     d_hist = nullptr;
     hist_stage = std::vector<int32_t>(kHistSlots, -1);
     hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-    if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
-        basalt::log::error("basalt serve", "the penalty-history allocation failed");
+    if (const qwada::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+        qwada::log::error("qwada serve", "the penalty-history allocation failed");
         return 1;
     }
 
@@ -36,14 +36,14 @@ int QfnRuntime::init_verify() {
     pipe_on = pipe_want && n_stages == 2;
 
     if (n_stages > 1) {
-        const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
-                          (size_t) basalt::core::Verifier::handoff_floats(g) * sizeof(float);
+        const size_t hb = (size_t) qwada::kernels::kVerifyMaxT *
+                          (size_t) qwada::core::Verifier::handoff_floats(g) * sizeof(float);
         std::vector<float*> hand((size_t) n_stages - 1, nullptr);
         for (float*& h : hand) {
             float* hh = nullptr;
             if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
-                basalt::log::error("basalt serve", "the layer-split hand-off allocation failed");
+                qwada::log::error("qwada serve", "the layer-split hand-off allocation failed");
                 return 1;
             }
             std::memset(hh, 0, hb);
@@ -66,8 +66,8 @@ int QfnRuntime::init_verify() {
                 ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err);
             } else {
                 GpuStage& gs = *stages[(size_t) st - 1];
-                const basalt::core::OnDevice on(gs.dev);
-                basalt::core::VerifyHits vs;
+                const qwada::core::OnDevice on(gs.dev);
+                qwada::core::VerifyHits vs;
                 vs.d_res = gs.d_res;
                 vs.h_res = host_res.empty() ? nullptr : host_res.data();
                 vs.cache_base = gs.cache.device_slot(0);
@@ -80,7 +80,7 @@ int QfnRuntime::init_verify() {
                 split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
             }
             if (!ok_s) {
-                basalt::log::error("basalt serve", "layer split, stage %d: %s", st + 1, err.c_str());
+                qwada::log::error("qwada serve", "layer split, stage %d: %s", st + 1, err.c_str());
                 return 1;
             }
         }
@@ -91,8 +91,8 @@ int QfnRuntime::init_verify() {
             float* hand_b = nullptr;
             if (cudaHostAlloc((void**) &hb_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**) &hand_b, hb_host, 0) != cudaSuccess ||
-                cudaMalloc(&pair_snap, basalt::core::Verifier::pair_snapshot_bytes(g, ss, 0, split_at[0])) != cudaSuccess) {
-                basalt::log::error("basalt serve", "the pipelined windows' buffers failed");
+                cudaMalloc(&pair_snap, qwada::core::Verifier::pair_snapshot_bytes(g, ss, 0, split_at[0])) != cudaSuccess) {
+                qwada::log::error("qwada serve", "the pipelined windows' buffers failed");
                 return 1;
             }
             std::memset(hb_host, 0, hb);
@@ -104,8 +104,8 @@ int QfnRuntime::init_verify() {
             gs.ver_b.set_stage(split_at[0], -1, hand_b, nullptr);
             ver.set_pipelined(pair_snap);
             ver_b.set_pipelined(pair_snap);
-            const basalt::core::OnDevice on(gs.dev);
-            basalt::core::VerifyHits vs;
+            const qwada::core::OnDevice on(gs.dev);
+            qwada::core::VerifyHits vs;
             vs.d_res = gs.d_res;
             vs.h_res = host_res.empty() ? nullptr : host_res.data();
             vs.cache_base = gs.cache.device_slot(0);
@@ -113,18 +113,18 @@ int QfnRuntime::init_verify() {
             vs.slot_off = gs.cache.slot_offsets();
             vs.n_slots = gs.cache.slots();
             if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
-                basalt::log::error("basalt serve", "pipelined windows, stage 2: %s", err.c_str());
+                qwada::log::error("qwada serve", "pipelined windows, stage 2: %s", err.c_str());
                 return 1;
             }
             ver_b.set_next(&gs.ver_b, &split_drive_b);
             split_drive_b = split_drive;
-            basalt::log::info("basalt serve", "pipelined windows: on");
+            qwada::log::info("qwada serve", "pipelined windows: on");
         }
         std::string plan_s = "0-" + std::to_string(split_at[0] - 1) + " (CUDA0)";
         for (int st = 1; st < n_stages; ++st)
             plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                       " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
-        basalt::log::info("basalt serve", "layer split: layers %s, one hand-off per window", plan_s.c_str());
+        qwada::log::info("qwada serve", "layer split: layers %s, one hand-off per window", plan_s.c_str());
     }
     ver.set_route_tail_skip(o.route_tail_skip);
     ver.set_route_prior(o.route_prior);
@@ -135,22 +135,22 @@ int QfnRuntime::init_verify() {
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
-        basalt::log::error("basalt serve", "%s", err.c_str());
+        qwada::log::error("qwada serve", "%s", err.c_str());
         return 1;
     }
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
-        basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
+        qwada::log::error("qwada serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
     // each stage's verifier gets its stage's slot sessions
     if (o.batch > 0) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            std::vector<basalt::core::SessionState*> ptrs;
+            std::vector<qwada::core::SessionState*> ptrs;
             for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
-            basalt::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
-            const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            qwada::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
+            const qwada::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
             if (!vk.init_slots(ptrs, err)) {
-                basalt::log::error("basalt serve", "--batch, stage %zu: %s", k + 1, err.c_str());
+                qwada::log::error("qwada serve", "--batch, stage %zu: %s", k + 1, err.c_str());
                 return 1;
             }
         }
@@ -169,7 +169,7 @@ int QfnRuntime::capture_windows() {
 
     // every window width's graph is captured before READY, not by the first request that needs it
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
-        basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
+        qwada::log::error("qwada serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }
     // the solo windows of every slot session, so a lone request in any slot runs the solo path in place
@@ -180,21 +180,21 @@ int QfnRuntime::capture_windows() {
         for (int b = 1; b < o.batch; ++b) {
             make_view(rviews[(size_t) b], b);
             if (!ver.warm_session(&rviews[(size_t) b], err)) {
-                basalt::log::error("basalt serve", "capturing slot %d's solo windows failed: %s", b, err.c_str());
+                qwada::log::error("qwada serve", "capturing slot %d's solo windows failed: %s", b, err.c_str());
                 return 1;
             }
         }
         size_t free1 = 0;
         cudaMemGetInfo(&free1, &total0);
-        basalt::log::info("basalt serve", "solo windows of %d more slot sessions captured in %.0f ms (%.1f MiB of VRAM)",
+        qwada::log::info("qwada serve", "solo windows of %d more slot sessions captured in %.0f ms (%.1f MiB of VRAM)",
                      o.batch - 1, std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
                      (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0);
     }
     S = o.spec;
     S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
-    if (mtp_on && (pipe_want || S_mtp < S)) mtp.set_max_drafts((pipe_on ? basalt::core::kMtpChainMax : S_mtp) - 1);
+    if (mtp_on && (pipe_want || S_mtp < S)) mtp.set_max_drafts((pipe_on ? qwada::core::kMtpChainMax : S_mtp) - 1);
     if (mtp_on && !mtp.prewarm(err)) {
-        basalt::log::error("basalt serve", "capturing the draft graphs failed: %s", err.c_str());
+        qwada::log::error("qwada serve", "capturing the draft graphs failed: %s", err.c_str());
         return 1;
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
@@ -202,7 +202,7 @@ int QfnRuntime::capture_windows() {
     res_at_start = host_res;
     peer_at_start = peer.valid() ? peer.residency() : std::vector<int32_t>();
     prof_rank_start = prof_rank;
-    std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds
+    std::printf("INFO %s\n", qwada::program::spill_words(tier_spill).c_str());   // experts only the file holds
     std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
     std::fflush(stdout);
 
@@ -210,7 +210,7 @@ int QfnRuntime::capture_windows() {
     sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
     policy.emplace(S);   // MTP or lookup window: round costs learned over the whole process, lookup rates per request
     // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
-    // or more basalt-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
+    // or more qwada-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
     // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
     // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
     mrope_identity = true;
@@ -240,4 +240,4 @@ int QfnRuntime::capture_windows() {
     return 0;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

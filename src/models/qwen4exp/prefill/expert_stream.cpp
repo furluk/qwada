@@ -1,15 +1,15 @@
 #include "experts.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/log.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <utility>
 #include <vector>
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 // set_ring_remote: an expert with no pinned host copy that the other card's cache holds (its blob there), or null
@@ -157,4 +157,4 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
     return true;
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

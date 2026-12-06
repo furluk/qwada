@@ -1,11 +1,11 @@
 // hc_fused_body.inc - the fused hyper-connection read, built once per shape by its own translation unit
 // (hc_fused.cu, hc_fused_a3b.cu): Q4_NS names the namespace of the copy and Q4_SHAPE the shape its widths, experts
-// and picks come from (include/basalt/models/qwen4exp/shape.hpp).
-#include "basalt/core/diag.hpp"
-#include "basalt/cuda_target.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
+// and picks come from (include/qwada/models/qwen4exp/shape.hpp).
+#include "qwada/core/diag.hpp"
+#include "qwada/cuda_target.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/kernels/q8_1_finite.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -21,11 +21,11 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 namespace Q4_NS {
 namespace {
 
@@ -1155,7 +1155,7 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
             d.sms = sms;
-            d.ok = basalt::cuda_target::supports(major, minor) && optin >= SMEM + 1024 &&
+            d.ok = qwada::cuda_target::supports(major, minor) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess &&
@@ -1188,7 +1188,7 @@ void read(const HcFusedArgs& a, void* stream) {
         (a.pub_ctr && (!a.w_router || !a.xq)) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
         (a.xq_sh && !a.w_router)) {
-        basalt::log::error("basalt", "hc_fused_read: invalid arguments or unsupported device");
+        qwada::log::error("qwada", "hc_fused_read: invalid arguments or unsupported device");
         std::exit(1);
     }
     HcLaunch L{};
@@ -1218,7 +1218,7 @@ void read(const HcFusedArgs& a, void* stream) {
                  (a.w_inject == nullptr || (h.q_inject != nullptr && h.s_inject != nullptr));
         }
         if (!q8) {
-            basalt::log::error("basalt", "hc_fused_read: the matrices need their 8-bit copies (hc8_prepare)");
+            qwada::log::error("qwada", "hc_fused_read: the matrices need their 8-bit copies (hc8_prepare)");
             std::exit(1);
         }
         if (a.w_inject == nullptr) h.q_inject = nullptr;
@@ -1231,10 +1231,10 @@ void read(const HcFusedArgs& a, void* stream) {
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "hc_fused_read: %s", cudaGetErrorString(e));
+        qwada::log::error("qwada", "hc_fused_read: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
 }  // namespace Q4_NS
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

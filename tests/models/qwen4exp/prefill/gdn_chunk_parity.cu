@@ -11,8 +11,8 @@
 // and state must be finite.
 //   gdn_chunk_parity [seed]          the checks
 //   gdn_chunk_parity --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
-#include "basalt/models/qwen4exp/prefill/kernels.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,7 +31,7 @@ namespace {
 #define GDN_TEST_HV 48
 #endif
 constexpr int S = 128, HK = 16, HV = GDN_TEST_HV, C = 2 * HK * S + HV * S;
-static_assert(HV == basalt::models::qwen4exp::kFlash.gdn_v || HV == basalt::models::qwen4exp::kA3b.gdn_v, "a built shape's value heads");
+static_assert(HV == qwada::models::qwen4exp::kFlash.gdn_v || HV == qwada::models::qwen4exp::kA3b.gdn_v, "a built shape's value heads");
 constexpr float EPS = 1e-6f;
 
 void ck(cudaError_t e, const char* what) {
@@ -255,7 +255,7 @@ struct Bufs {
         state = dalloc<float>((size_t) S * HV * S);
         y = dalloc<float>((size_t) T * HV * S);
         y16 = dalloc<uint16_t>((size_t) T * HV * S);
-        ck(cudaMalloc(&work, basalt::prefill::gdn_work_bytes(T) + 256), "work");
+        ck(cudaMalloc(&work, qwada::prefill::gdn_work_bytes(T) + 256), "work");
     }
     ~Bufs() { cudaFree(state); cudaFree(y); cudaFree(y16); cudaFree(work); }
 };
@@ -266,7 +266,7 @@ void run_old(const Inputs& in, Bufs& b, int64_t T) {
 }
 void run_new(const Inputs& in, Bufs& b, int64_t T) {
     ck(cudaMemcpy(b.state, in.state0, (size_t) S * HV * S * 4, cudaMemcpyDeviceToDevice), "state");
-    basalt::prefill::gdn_recurrence(b.state, in.h, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.y, b.y16, T, nullptr);
+    qwada::prefill::gdn_recurrence(b.state, in.h, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.y, b.y16, T, nullptr);
 }
 
 struct Err {
@@ -375,8 +375,8 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
     if (T > 40) {
         const int64_t T1 = 37 + (T / 3 / 16) * 16;
         ck(cudaMemcpy(n.state, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "state");
-        basalt::prefill::gdn_recurrence(n.state, in.h, in.gate, in.beta, in.z, in.gamma, EPS, n.work, n.y, n.y16, T1, nullptr);
-        basalt::prefill::gdn_recurrence(n.state, in.h + T1 * C, in.gate + T1 * HV, in.beta + T1 * HV, in.z + T1 * HV * S,
+        qwada::prefill::gdn_recurrence(n.state, in.h, in.gate, in.beta, in.z, in.gamma, EPS, n.work, n.y, n.y16, T1, nullptr);
+        qwada::prefill::gdn_recurrence(n.state, in.h + T1 * C, in.gate + T1 * HV, in.beta + T1 * HV, in.z + T1 * HV * S,
                                         in.gamma, EPS, n.work, n.y + T1 * HV * S, n.y16 + T1 * HV * S, T - T1, nullptr);
         ck(cudaDeviceSynchronize(), "split");
         const auto ys = down(n.y, y_n), ss = down(n.state, st_n);
@@ -409,7 +409,7 @@ void bench(int64_t T) {
                 gdn_rec_wl_kernel<<<HK * GDN_WNCB, GDN_WC * 8>>>(b.state, in.hn, in.gate, in.beta, b.y, T);
                 gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, EPS, b.y, b.y16);
             } else {
-                basalt::prefill::gdn_recurrence(b.state, in.h, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.y, b.y16, T,
+                qwada::prefill::gdn_recurrence(b.state, in.h, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.y, b.y16, T,
                                                 nullptr);
             }
             cudaEventRecord(e1);
@@ -439,7 +439,7 @@ int main(int argc, char** argv) {
     }
     cudaDeviceProp p{};
     ck(cudaGetDeviceProperties(&p, 0), "props");
-    namespace Q = basalt::models::qwen4exp;
+    namespace Q = qwada::models::qwen4exp;
     Q::active_shape_index_ref() = HV == Q::kA3b.gdn_v ? Q::kA3bShape : Q::kFlashShape;
     std::printf("gdn_chunk_parity on %s (sm_%d%d), %d value heads, seed %llu\n", p.name, p.major, p.minor, HV,
                 (unsigned long long) seed);

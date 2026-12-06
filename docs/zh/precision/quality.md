@@ -2,12 +2,12 @@
 
 [English](../../precision/quality.md)
 
-Basalt 在同一段文本上把模型对照一个全精度参考打分，走的是生成 token 的 decode 路径。
+QwAda 在同一段文本上把模型对照一个全精度参考打分，走的是生成 token 的 decode 路径。
 [Qwen3.8-Flash-Next](qwen38-flash-next.md) 就是这样打分的。
 
 ## 门槛
 
-`basalt-bench --quality` 运行门槛。`tools/ppl_gate.py` 对照构建好的 engine 离线运行它（[命令](#复现参考基准)）。
+`qwada-bench --quality` 运行门槛。`tools/ppl_gate.py` 对照构建好的 engine 离线运行它（[命令](#复现参考基准)）。
 
 - **文本：** wikitext-2，每个 chunk 512 个 token。每个 chunk 的前 256 个 token 做 prefill。
 - **打分的行：** 第 256 到 510 行，经 decode 路径、按 `--quality-t`（默认 3）的验证窗口进行。窗口的 token 就是参考文本，
@@ -47,7 +47,7 @@ int8 KV、专家常驻、层级固定。
 强制窗口一致性（同样的窗口宽度必须给出同样的行）：
 
 ```sh
-python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/basalt --base flashnext-bf16-base.kld \
+python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/qwada --base flashnext-bf16-base.kld \
     --chunks 20 --t {1|3|7} --out DIR --expert-cache N --kv int8 --resident-experts --peer-exclusive --prefill auto
 python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR7/rows.tsv
 ```
@@ -55,7 +55,7 @@ python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR7/rows.tsv
 MTP 开与关，逐 token：每种配置一个 engine 会话，通过 `--serve`：
 
 ```sh
-bin/basalt --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N --prefill auto --kv int8 \
+bin/qwada --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N --prefill auto --kv int8 \
     --vram-reserve-mib 700 --resident-experts --peer-exclusive --gpu 0,1 --max-context 8192 \
     --adapt-swaps 0 --peer-adapt-swaps 0 --exp concur9_logit_hash=1
 ```

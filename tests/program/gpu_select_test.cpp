@@ -1,15 +1,15 @@
 // tests/program/gpu_select_test.cpp - the gpu setting over fake card tables: parsing, the card choice, the roles.
-#include "basalt/program/gpu_select.hpp"
-#include "basalt/cuda_target.hpp"
+#include "qwada/program/gpu_select.hpp"
+#include "qwada/cuda_target.hpp"
 
-#include "basalt/platform/process.hpp"
+#include "qwada/platform/process.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <utility>
 
-using namespace basalt::program;
+using namespace qwada::program;
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \
@@ -78,11 +78,11 @@ int main() {
     }
     // Exact capability matching is shared with the runtime.
     {
-        static_assert(basalt::cuda_target::supports(8, 9));
-        static_assert(basalt::cuda_target::supports(8, 6));
-        static_assert(!basalt::cuda_target::supports(8, 0));
-        static_assert(!basalt::cuda_target::supports(9, 0));
-        static_assert(!basalt::cuda_target::supports(12, 0));
+        static_assert(qwada::cuda_target::supports(8, 9));
+        static_assert(qwada::cuda_target::supports(8, 6));
+        static_assert(!qwada::cuda_target::supports(8, 0));
+        static_assert(!qwada::cuda_target::supports(9, 0));
+        static_assert(!qwada::cuda_target::supports(12, 0));
         CHECK(gpu_supported(card(0, "unknown", 0, 0, 0, 0)));
         CHECK(!gpu_supported(card(0, "invalid", 0, 9, 0, 0)));
         for (const auto& cc : {std::pair{8, 0}, std::pair{9, 0},
@@ -159,7 +159,7 @@ int main() {
     }
     // Under CUDA_VISIBLE_DEVICES the numbers count within its list, and the narrowed list keeps its tokens.
     {
-        basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "1,0");
+        qwada::platform::set_env("CUDA_VISIBLE_DEVICES", "1,0");
         bool known = false;
         const std::vector<GpuCard> v = visible_gpus(known);
         CHECK(known && v.size() == 2);
@@ -172,7 +172,7 @@ int main() {
             const char* order = std::getenv("CUDA_DEVICE_ORDER");
             CHECK_STR(order ? order : "", "PCI_BUS_ID");
         }
-        basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
+        qwada::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
         CHECK(visible_gpus(known).empty() && known);
     }
     CHECK_STR(gpu_identity(3), "0,1,2");

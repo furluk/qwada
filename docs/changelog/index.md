@@ -2,7 +2,7 @@
 
 [简体中文](../zh/changelog/index.md)
 
-Releases, newest first. Entries up to the fork point are Basalt's; Adamant starts its own history from the Ada port. Versions are 0.x: a minor release adds a model or another large change; a patch release brings fixes and smaller features, and can rename or remove a flag (a removed or renamed flag breaks a config, as Basalt keeps no shims, so each entry's Upgrading section lists them). Each release is an annotated tag `vX.Y.Z` with a GitHub Release carrying its entry; there are no prebuilt binaries, build from source ([building](../building.md)) or pack a built tree ([platforms](../platforms.md#release-archives)).
+Releases appear newest first. QwAda inherits Basalt's release history and Adamant's Ada port. A minor release adds a model or another large change. A patch release brings fixes and smaller features and may rename or remove flags. Check each release's Upgrading section for changes to config files. Each release has an annotated `vX.Y.Z` tag and a GitHub Release. Build from source or package a built tree using the [build guide](../building.md) and [release archive instructions](../platforms.md#release-archives).
 
 | Release | Date | Summary |
 | --- | --- | --- |

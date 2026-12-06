@@ -3,15 +3,15 @@
 //   community_row_test                         the built-in cases
 //   community_row_test --apply IN OUT CASE     writes IN with the case row added to OUT (community_row_fix_test.py
 //                                              compares it with what tools/check_benchmarks.py --fix writes)
-#include "basalt/program/community_row.hpp"
-#include "basalt/program/host_rates.hpp"
+#include "qwada/program/community_row.hpp"
+#include "qwada/program/host_rates.hpp"
 
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
-using namespace basalt::program;
+using namespace qwada::program;
 
 namespace {
 int failures = 0;
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
     std::string out, err;
     check(community_row_text(plain_row()) == one, "the row text", community_row_text(plain_row()));
 
-    const std::string head = "{\n  \"preset\": \"basalt-bench --community\",\n  \"runs\": [\n";
+    const std::string head = "{\n  \"preset\": \"qwada-bench --community\",\n  \"runs\": [\n";
     const std::string prev = "    {\n      \"submitter\": \"a\"\n    }";
     check(community_add_row(head + prev + "\n  ]\n}", plain_row(), out, err) && out == head + prev + ",\n" + one + "\n  ]\n}",
           "a row is added after the last one with a comma", out);

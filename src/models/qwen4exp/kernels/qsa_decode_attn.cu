@@ -1,8 +1,8 @@
-// src/models/qwen4exp/kernels/qsa_decode_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp.
-#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+// src/models/qwen4exp/kernels/qsa_decode_attn.cu - see include/qwada/models/qwen4exp/kernels/qsa_decode_attn.hpp.
+#include "qwada/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q8.hpp"
+#include "qwada/kernels/packed_byte.hpp"
+#include "qwada/models/qwen4exp/kernels/kv_q4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,11 +10,11 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 using models::qwen4exp::kA3b;
 using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kFlash;
@@ -48,4 +48,4 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     return q4_flash::qsa_decode_attn_step(q, pools, ids, step, cap, s, scratch, attn, stream);
 }
 
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

@@ -1,8 +1,8 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 // the expert cache never shrinks below the slots the prompt path's smallest loan needs (a 256-token chunk, and
 // the 128 slots a loan leaves), so the next prompt can always be read
@@ -26,7 +26,7 @@ bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& 
         first >= xcache.slots())
         return true;
     const auto t0 = Clock::now();
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = qwada::kernels::cpu::expert_layout();
     int64_t moved = 0, routed = 0, from_ram = 0;
     std::vector<uint8_t> out_of;
     if (lent_out != nullptr && !lent_out->empty()) {
@@ -50,8 +50,8 @@ bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& 
         (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaGetLastError();
         for (const Moved& d : done) {
-            d.row[d.hot] = basalt::core::kNotResident;
-            d.row[d.cold] = basalt::core::kNotResident;
+            d.row[d.hot] = qwada::core::kNotResident;
+            d.row[d.cold] = qwada::core::kNotResident;
         }
         e = why;
         return false;
@@ -88,7 +88,7 @@ bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& 
         d.row[d.cold] = d.cold_slot;
     }
     const std::string ram_note = from_ram > 0 ? std::to_string(from_ram) + " from RAM, " : std::string();
-    basalt::log::info("basalt batch", "%s: %lld of the %lld routed experts in the cache's last %lld slots moved "
+    qwada::log::info("qwada batch", "%s: %lld of the %lld routed experts in the cache's last %lld slots moved "
                          "below them (%s%.1f ms)", why, (long long) moved, (long long) routed,
                  (long long) (xcache.slots() - first), ram_note.c_str(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -120,12 +120,12 @@ void QfnRuntime::homes_settle() {
     if (!homes_job.experts.empty()) {
         const size_t n = homes_job.experts.size();
         if (!homes_job.err.empty()) {
-            basalt::log::info("basalt serve", "elastic KV: no RAM homes for %zu displaced experts: %s", n,
+            qwada::log::info("qwada serve", "elastic KV: no RAM homes for %zu displaced experts: %s", n,
                               homes_job.err.c_str());
             src.homes_drop(homes_job);
         } else {
             if (xq_stage != 0 || !src.homes_adopt(homes_job)) return;
-            basalt::log::info("basalt serve", "elastic KV: %zu displaced experts in RAM homes (%.0f MiB held)", n,
+            qwada::log::info("qwada serve", "elastic KV: %zu displaced experts in RAM homes (%.0f MiB held)", n,
                               (double) src.homes_bytes() / 1048576.0);
         }
         homes_job.experts.clear();
@@ -140,7 +140,7 @@ void QfnRuntime::homes_settle() {
     int dev = 0;
     (void) cudaGetDevice(&dev);
     homes_thr.run([this, dev] {
-        const basalt::core::OnDevice on(dev);
+        const qwada::core::OnDevice on(dev);
         (void) src.homes_fill(homes_job);
     });
 }
@@ -155,7 +155,7 @@ bool QfnRuntime::cache_regrow(int64_t released, std::string& e) {
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20);
-    if (o.vram_reserve_mib < 0 && free_b < std::max<uint64_t>(basalt::core::vmm::granularity(), 1))
+    if (o.vram_reserve_mib < 0 && free_b < std::max<uint64_t>(qwada::core::vmm::granularity(), 1))
         room = std::min(room, released);
     if (room <= 0) return true;
     std::string gerr;
@@ -184,7 +184,7 @@ bool QfnRuntime::cache_regrow(int64_t released, std::string& e) {
         if (pick < 0) continue;
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(layer))) {
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }
@@ -240,7 +240,7 @@ bool QfnRuntime::peer_take(const std::vector<int32_t>& off, std::string& e) {
     for (const auto& d : due) want.emplace_back(d[0], d[2]);
     int64_t moved = 0;
     if (!peer.place(want, moved, e)) { e = "elastic KV: " + e; return false; }
-    basalt::log::info("basalt serve", "elastic KV: the peer took %lld of the %zu experts the KV moved off CUDA0 (%.1f ms)",
+    qwada::log::info("qwada serve", "elastic KV: the peer took %lld of the %zu experts the KV moved off CUDA0 (%.1f ms)",
                       (long long) moved, off.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
 }
@@ -277,7 +277,7 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
     peer_due.clear();
     int64_t moved = 0;
     if (!want.empty() && !peer.place(want, moved, e)) { e = "elastic KV: " + e; return false; }
-    basalt::log::info("basalt serve", "elastic KV: the peer took %lld of the %lld experts the KV moved off CUDA0 (%lld "
+    qwada::log::info("qwada serve", "elastic KV: the peer took %lld of the %lld experts the KV moved off CUDA0 (%lld "
                       "with the prompt's loan, the rest in %.1f ms)", (long long) (moved + peer_due_lent_n), (long long) peer_due_off,
                       (long long) peer_due_lent_n,
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -289,17 +289,17 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
 // cache's last slots) - false with `e` empty when that is not enough
 // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
-bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
+bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
     kv_short = false;
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
-    int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+    int64_t add = (int64_t) qwada::core::session_kv_grow_bytes(s, cells);
     if (add <= 0) return true;
     const auto t0 = Clock::now();
-    const int64_t had = basalt::core::session_kv_cells(s);
+    const int64_t had = qwada::core::session_kv_cells(s);
     if (shrink && !kv_drain(e)) return false;
     const int64_t before = xcache.slots(), cache_had = xcache.mapped_bytes();
-    const uint64_t kv_had = basalt::core::session_kv_mapped_bytes(s);
+    const uint64_t kv_had = qwada::core::session_kv_mapped_bytes(s);
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     // the cells never go past the free figure (a negative reserve is the expert cache's): past it they take its slots
@@ -320,13 +320,13 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     };
     if (!park(false)) return false;
     if (add > room && xcache.segmented()) {
-        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t gran = (int64_t) std::max<uint64_t>(qwada::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
             return std::max<int64_t>(0, (xcache.mapped_bytes() - (a - room)) / gran * gran);
         };
         const int64_t floor = cache_floor_slots();
         auto leaves_floor = [&](int64_t c) {
-            const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
+            const int64_t a = (int64_t) qwada::core::session_kv_grow_bytes(s, c);
             return a <= room || xcache.slots_after_shrink(keep_for(a)) >= floor;
         };
         if (!leaves_floor(cells) && !park(true)) return false;
@@ -345,20 +345,20 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
                 kv_short = true;
                 const int64_t want = min_cells > 0 && min_cells < cells ? min_cells : cells;
                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +
-                    std::to_string((int64_t) basalt::core::session_kv_grow_bytes(s, want) >> 20) +
+                    std::to_string((int64_t) qwada::core::session_kv_grow_bytes(s, want) >> 20) +
                     " MiB) would take the expert cache below the " + std::to_string(floor) +
                     " slots the next prompt chunk needs (" + std::to_string(xcache.slots()) + " now, " +
                     std::to_string(room >> 20) + " MiB free above the reserve)";
                 return false;
             }
             cells = best;
-            add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+            add = (int64_t) qwada::core::session_kv_grow_bytes(s, cells);
         }
     }
     int64_t displaced = 0, with_home = 0, routed_no_home = 0;   // what this move costs: see the line below
     if (add > room && xcache.segmented()) {
         // whole tail segments: everything from the first one at or past `keep` goes
-        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t gran = (int64_t) std::max<uint64_t>(qwada::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         // The experts these cells displace with no RAM copy are read from the file until homes_settle has given them
@@ -369,7 +369,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         for (size_t i = 0; i < host_res.size(); ++i)
             if (host_res[i] >= live) {
                 vram_evicted.emplace_back((int32_t) i, host_res[i]);
-                host_res[i] = basalt::core::kNotResident;
+                host_res[i] = qwada::core::kNotResident;
                 off.push_back((int32_t) i);
                 ++displaced;
                 const int64_t l = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
@@ -387,36 +387,36 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
         homes_settle();
     }
-    if (!basalt::core::session_kv_map(s, cells, e)) { e = "elastic KV: " + e; return false; }
+    if (!qwada::core::session_kv_map(s, cells, e)) { e = "elastic KV: " + e; return false; }
     // the rest of what they held is the cache's again: what they gave back and the cache gave up, less these cells
-    const int64_t kv_took = (int64_t) basalt::core::session_kv_mapped_bytes(s) - (int64_t) kv_had;
+    const int64_t kv_took = (int64_t) qwada::core::session_kv_mapped_bytes(s) - (int64_t) kv_had;
     if (parked > 0 && !cache_regrow(parked + (cache_had - xcache.mapped_bytes()) - kv_took, e)) return false;
     ++kv_moves;
-    basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
+    qwada::log::info("qwada serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
                          "slots, %lld experts displaced (%lld with a RAM copy, %lld routed of the rest), in %.1f ms",
-                 (long long) basalt::core::session_kv_cells(s), (double) add / 1048576.0, (long long) before,
+                 (long long) qwada::core::session_kv_cells(s), (double) add / 1048576.0, (long long) before,
                  (long long) xcache.slots(), (long long) displaced, (long long) with_home,
                  (long long) routed_no_home, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
 }
 
-bool QfnRuntime::kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e) {
+bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e) {
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
-    if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
-        basalt::core::session_kv_bytes_for(s, cells)) return true;
+    if (qwada::core::session_kv_bytes_for(s, qwada::core::session_kv_cells(s)) <=
+        qwada::core::session_kv_bytes_for(s, cells)) return true;
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
-    const int64_t before = xcache.slots(), had = basalt::core::session_kv_cells(s);
-    const uint64_t mapped = basalt::core::session_kv_mapped_bytes(s);
-    if (!basalt::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
+    const int64_t before = xcache.slots(), had = qwada::core::session_kv_cells(s);
+    const uint64_t mapped = qwada::core::session_kv_mapped_bytes(s);
+    if (!qwada::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
     // the arenas give back whole extents, so a cut inside one frees nothing
-    if (!cache_regrow((int64_t) (mapped - basalt::core::session_kv_mapped_bytes(s)), e)) return false;
+    if (!cache_regrow((int64_t) (mapped - qwada::core::session_kv_mapped_bytes(s)), e)) return false;
     // the slots are the experts' again: the homes above the loan go (see release_loan_homes), the loan keeps its own
     release_loan_homes("elastic KV");
     ++kv_moves;
-    basalt::log::info("basalt serve", "elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld "
-                         "slots, in %.1f ms", (long long) had, (long long) basalt::core::session_kv_cells(s),
+    qwada::log::info("qwada serve", "elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld "
+                         "slots, in %.1f ms", (long long) had, (long long) qwada::core::session_kv_cells(s),
                  (long long) before, (long long) xcache.slots(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
@@ -425,10 +425,10 @@ bool QfnRuntime::kv_release(basalt::core::SessionState& s, int64_t cells, std::s
 // the elastic KV's spare cells back to the expert cache: every session keeps what it holds (the solo session
 // `ss_keep` cells, a decoding slot its next window too), idle ones first; `skip` and slot `skip_slot` are left
 // alone, and it stops once `enough` (if set) is true
-bool QfnRuntime::kv_give_back(int64_t ss_keep, const basalt::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e) {
-    std::vector<basalt::core::SessionState*> sess;
-    std::vector<basalt::program::KvHold> holds;
-    auto add = [&](basalt::core::SessionState& s, int64_t keep, bool active) {
+bool QfnRuntime::kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e) {
+    std::vector<qwada::core::SessionState*> sess;
+    std::vector<qwada::program::KvHold> holds;
+    auto add = [&](qwada::core::SessionState& s, int64_t keep, bool active) {
         if (&s == skip) return;
         for (size_t i = 0; i < sess.size(); ++i)
             if (sess[i] == &s) {
@@ -437,7 +437,7 @@ bool QfnRuntime::kv_give_back(int64_t ss_keep, const basalt::core::SessionState*
                 return;
             }
         sess.push_back(&s);
-        holds.push_back({basalt::core::session_kv_cells(s), keep, active});
+        holds.push_back({qwada::core::session_kv_cells(s), keep, active});
     };
     add(ss, ss_keep, false);
     for (size_t b = 0; !bslot_ss.empty() && b < bslot_ss[0].size() && b < bs.size(); ++b) {
@@ -446,13 +446,13 @@ bool QfnRuntime::kv_give_back(int64_t ss_keep, const basalt::core::SessionState*
         add(*bslot_ss[0][b], std::max<int64_t>((int64_t) sb.ids.size(), sb.active ? sb.p + kKvWindowCells : 0),
             sb.active);
     }
-    for (const auto& [i, keep] : basalt::program::kv_giveback_order(holds, kv_floor)) {
+    for (const auto& [i, keep] : qwada::program::kv_giveback_order(holds, kv_floor)) {
         if (holds[(size_t) i].backed < 0) continue;
         if (!kv_release(*sess[(size_t) i], keep, e)) return false;
-        given += holds[(size_t) i].backed - basalt::core::session_kv_cells(*sess[(size_t) i]);
+        given += holds[(size_t) i].backed - qwada::core::session_kv_cells(*sess[(size_t) i]);
         if (enough && enough()) break;
     }
     return true;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

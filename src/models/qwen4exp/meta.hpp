@@ -2,14 +2,14 @@
 // check it without linking the model.
 #pragma once
 
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/artifact/gguf_reader.hpp"
+#include "qwada/model/adapter.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <string>
 
-namespace basalt::models::qwen4exp {
+namespace qwada::models::qwen4exp {
 
 /// The index of the built shape a geometry's widths make, or -1 when they are none of them.
 inline int shape_of(const core::ModelGeometry& g) {
@@ -152,4 +152,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace qwada::models::qwen4exp

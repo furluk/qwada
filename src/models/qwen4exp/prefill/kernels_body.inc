@@ -1,5 +1,5 @@
 // kernels_body.inc - the code of kernels.cu, included once per shape: Q4_NS names the namespace of the copy and
-// Q4_SHAPE the shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
+// Q4_SHAPE the shape its constants come from (include/qwada/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
 namespace {
 
@@ -46,7 +46,7 @@ __device__ float block_sum(float v, float* sh) {
 }
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "prefill %s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { qwada::log::error("qwada", "prefill %s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
 
@@ -525,17 +525,17 @@ template <bool TAB>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
                             float theta_scale, float freq_scale, float corr_low, float corr_high,
                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
-                            basalt::kernels::RopeTab rt) {
+                            qwada::kernels::RopeTab rt) {
     const int64_t row = blockIdx.x;             // t * heads + h
     const int pair = threadIdx.x;               // 0..31
     const int64_t t = row / heads, h = row % heads;
     float* p = x + t * ld + h * dim;
     float c, s;
-    if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+    if (!(TAB && qwada::kernels::rope_tab_cs(rt, qwada::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
                                               s))) {
         const float theta_extrap =
-            (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-        basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+            (float) qwada::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+        qwada::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                            pair, c, s);
     }
     const float a = p[pair], b = p[pair + 32];
@@ -556,7 +556,7 @@ __global__ void __launch_bounds__(256) q_norm_rope_kernel(const float* __restric
                                                           float theta_scale, float freq_scale, float corr_low,
                                                           float corr_high, float ext_factor, float mscale,
                                                           const int32_t* __restrict__ mtab,
-                                                          basalt::kernels::RopeTab rt) {
+                                                          qwada::kernels::RopeTab rt) {
     __shared__ float sh[32];
     __shared__ float y[64];
     const int64_t row = blockIdx.x;             // t * NH + h
@@ -573,11 +573,11 @@ __global__ void __launch_bounds__(256) q_norm_rope_kernel(const float* __restric
     if (d < 32) {
         const int pair = d;
         float c, sn;
-        if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+        if (!(TAB && qwada::kernels::rope_tab_cs(rt, qwada::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
                                                   sn))) {
             const float theta_extrap =
-                (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-            basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                (float) qwada::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            qwada::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                                pair, c, sn);
         }
         const float a = y[pair], b = y[pair + 32];
@@ -600,7 +600,7 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 __global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 basalt::kernels::KvHostPools host, basalt::kernels::KvHostPools stage) {
+                                 qwada::kernels::KvHostPools host, qwada::kernels::KvHostPools stage) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
@@ -661,11 +661,11 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
+               void* stream, const qwada::kernels::KvHostPools* host, const qwada::kernels::KvHostPools* stage) {
     if (T <= 0) return;
     kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{});
+        host ? *host : qwada::kernels::KvHostPools{}, stage ? *stage : qwada::kernels::KvHostPools{});
     check("kv_append");
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
@@ -758,7 +758,7 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     else if (n_expert == 256 && k == 8)
         route_kernel<8, 8><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
     else
-        basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream);
+        qwada::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream);
     check("route");
 }
 __global__ void route_count_kernel(const int32_t* __restrict__ ids, int64_t n, uint32_t* __restrict__ hist, int n_expert) {
@@ -832,24 +832,24 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
     check("rms_rows");
 }
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-          const basalt::kernels::RopeScaling& scaling, void* stream) {
+          const qwada::kernels::RopeScaling& scaling, void* stream) {
     // The engine validates the resolved config at startup with the same rule (src/models/qwen4exp/load/model.cpp), so this only
     // fires for a caller that bypassed it; the prompt path has no error return here, so it stops the process.
-    if (const char* why = basalt::kernels::rope_scaling_invalid(scaling)) {
-        basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
+    if (const char* why = qwada::kernels::rope_scaling_invalid(scaling)) {
+        qwada::log::error("qwada", "prefill rope: invalid rope scaling: %s", why);
         std::exit(1);
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
-    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
-    const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
+    const qwada::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
+    const qwada::kernels::RopeTab rt = qwada::kernels::rope_table_for(scaling);
     if (rt.cos != nullptr)
         rope_kernel<true><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            basalt::kernels::mrope_table(), rt);
+            qwada::kernels::mrope_table(), rt);
     else
         rope_kernel<false><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            basalt::kernels::mrope_table(), rt);
+            qwada::kernels::mrope_table(), rt);
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
@@ -857,23 +857,23 @@ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     check("split_q");
 }
 void q_norm_rope(const float* q_full, const float* w_norm, float eps, float* q, int64_t T, int64_t pos0,
-                 const basalt::kernels::RopeScaling& scaling, void* stream) {
+                 const qwada::kernels::RopeScaling& scaling, void* stream) {
     if (T <= 0) return;
-    if (const char* why = basalt::kernels::rope_scaling_invalid(scaling)) {
-        basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
+    if (const char* why = qwada::kernels::rope_scaling_invalid(scaling)) {
+        qwada::log::error("qwada", "prefill rope: invalid rope scaling: %s", why);
         std::exit(1);
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
-    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);
-    const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
+    const qwada::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const qwada::kernels::RopeTab rt = qwada::kernels::rope_table_for(scaling);
     if (rt.cos != nullptr)
         q_norm_rope_kernel<true><<<(unsigned) (T * NH), 256, 0, (cudaStream_t) stream>>>(
             q_full, w_norm, eps, q, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-            k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.attn_factor, qwada::kernels::mrope_table(), rt);
     else
         q_norm_rope_kernel<false><<<(unsigned) (T * NH), 256, 0, (cudaStream_t) stream>>>(
             q_full, w_norm, eps, q, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-            k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.attn_factor, qwada::kernels::mrope_table(), rt);
     check("q_norm_rope");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {

@@ -1,21 +1,21 @@
 #include "state.hpp"
 #include "layout.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/log.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/prefill/moe_mmq.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/platform/memory.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <cmath>
 #include <string>
 #include <utility>
 #include <memory>
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 void Prefill::set_ring_peer(core::PeerExperts* peer) {
@@ -88,7 +88,7 @@ static bool make_peer(core::PeerExperts* peer, int64_t T_max, std::unique_ptr<Pe
         err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or use --no-peer-prefill)";
         return false;
     }
-    basalt::log::info("basalt prefill", "peer GPU %d computes its experts' rows of each prompt chunk up to %lld tokens, "
+    qwada::log::info("qwada prefill", "peer GPU %d computes its experts' rows of each prompt chunk up to %lld tokens, "
                          "with compact group buffers; %zu MiB left free on it", pp->dev, (long long) Tp, fb >> 20);
     out = std::move(pp);
     return true;
@@ -116,4 +116,4 @@ bool Prefill::set_peer(core::PeerExperts* peer, bool streamed_share, std::string
     return true;
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

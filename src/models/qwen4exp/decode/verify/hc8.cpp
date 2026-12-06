@@ -1,29 +1,29 @@
 #include "common.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/log.hpp"
+#include "qwada/core/load_progress.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
-bool hc8_table_has(const std::string& name, int rows, int cols) { return basalt::core::hc8_find(name, rows, cols) != nullptr; }
+bool hc8_table_has(const std::string& name, int rows, int cols) { return qwada::core::hc8_find(name, rows, cols) != nullptr; }
 
 const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols) {
     const Hc8Copy* c = hc8_find(name, rows, cols);
     if (c == nullptr) return nullptr;
-    return basalt::kernels::hc8_upload(w, c->q(), c->s(), rows, cols);
+    return qwada::kernels::hc8_upload(w, c->q(), c->s(), rows, cols);
 }
 
 namespace {
@@ -50,7 +50,7 @@ uint64_t hc8_copy_bytes(const Hc8Tensor& t) { return (uint64_t) t.rows * (uint64
 }  // namespace
 
 uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>& has, const ModelGeometry& g) {
-    if (!basalt::kernels::hc8_enabled()) return 0;
+    if (!qwada::kernels::hc8_enabled()) return 0;
     uint64_t total = 0;
     for (const Hc8Tensor& t : hc8_tensors(g))
         if (has(t.name)) total += hc8_copy_bytes(t);
@@ -58,7 +58,7 @@ uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>&
 }
 
 bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, std::string& err) {
-    if (!basalt::kernels::hc8_enabled()) return true;
+    if (!qwada::kernels::hc8_enabled()) return true;
     const std::vector<Hc8Tensor> tensors = hc8_tensors(g);
     const uint64_t total = hc8_plan_bytes([&](const std::string& n) { return wt.find(n) != nullptr; }, g);
     int dev = 0;
@@ -74,9 +74,9 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, std::s
         progress.add(hc8_copy_bytes(t));
     }
     progress.finish();
-    basalt::log::info("basalt hc8", "8-bit hyper-connection copies, %.0f MiB of VRAM",
-                 (double) basalt::kernels::hc8_bytes() / 1048576.0);
+    qwada::log::info("qwada hc8", "8-bit hyper-connection copies, %.0f MiB of VRAM",
+                 (double) qwada::kernels::hc8_bytes() / 1048576.0);
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

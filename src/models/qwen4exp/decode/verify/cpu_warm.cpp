@@ -1,13 +1,13 @@
 #include "cpu_warm.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
-#include "basalt/log.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -16,17 +16,17 @@
 #include <vector>
 #include <immintrin.h>
 
-namespace basalt::core::verify_detail {
+namespace qwada::core::verify_detail {
 
 // layer `c.layer`'s router rows [e0, e1) on the job's tokens
-BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+QWADA_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     const int NB = c.n_embd / 32, pt = c.n_tok;
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
     const __m128i lo4 = _mm_set1_epi8(0x0f), off = _mm_set1_epi8(8);
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
-        __m256 acc[basalt::kernels::kVerifyMaxT];
+        __m256 acc[qwada::kernels::kVerifyMaxT];
         for (int t = 0; t < pt; ++t) acc[t] = _mm256_setzero_ps();
         const uint8_t* row = R + (size_t) e * (c.n_embd / 2);
         for (int b = 0; b < NB; ++b) {
@@ -127,8 +127,8 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
         }
     }
     if (c.n_blobs == 0) return;
-    const basalt::kernels::cpu::NativeFmt& f = (*c.fmt)[(size_t) c.layer];
-    const int D = c.pool != nullptr ? c.pool->domains() : 1, d = basalt::kernels::cpu::ExpertPool::thread_domain();
+    const qwada::kernels::cpu::NativeFmt& f = (*c.fmt)[(size_t) c.layer];
+    const int D = c.pool != nullptr ? c.pool->domains() : 1, d = qwada::kernels::cpu::ExpertPool::thread_domain();
     uint64_t x = 0;
     bool halted = false;
     if (D > 1 && d >= 0) {
@@ -175,7 +175,7 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
 bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,
                   std::vector<uint8_t>* q4, std::vector<float>* s4) {
     const int64_t N = g.n_embd, NE = g.n_expert, L = g.n_layers, NB = N / 32;
-    if (NE > basalt::kernels::kDmPredExperts || N % 32 != 0) return false;
+    if (NE > qwada::kernels::kDmPredExperts || N % 32 != 0) return false;
     std::vector<uint16_t> src((size_t) (NE * N));
     if (q8 != nullptr) {
         q8->assign((size_t) (L * NE * N), 0);
@@ -236,4 +236,4 @@ bool warm_router(const std::vector<int8_t>& q, const std::vector<float>& sc, int
     return true;
 }
 
-}  // namespace basalt::core::verify_detail
+}  // namespace qwada::core::verify_detail

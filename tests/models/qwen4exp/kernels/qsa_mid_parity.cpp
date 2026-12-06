@@ -9,15 +9,15 @@
 //   - the error of both against a double reference over the dequantized weights and the q8_1 columns.
 // --bench: dense_tc, the query half and the gate half on the launcher's grids, per T, timed as CUDA graphs over enough
 // weight copies that the L2 holds none.
-#include "basalt/ggml/ggml.h"
-#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/ggml/ggml.h"
+#include "qwada/models/qwen4exp/kernels/dense_tc.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_mid.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
-#include "basalt/cuda_target.hpp"
+#include "qwada/cuda_target.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-namespace k = basalt::kernels;
+namespace k = qwada::kernels;
 
 namespace {
 
@@ -47,7 +47,7 @@ struct Geo {
     const char* name;
     int nin, nout;
 };
-namespace Q4 = basalt::models::qwen4exp;
+namespace Q4 = qwada::models::qwen4exp;
 const Geo GEOS[] = {{"Flash-Next", Q4::kFlash.embd, Q4::kFlash.heads * 512}, {"A3B", Q4::kA3b.embd, Q4::kA3b.heads * 512}};
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
     }
     cudaDeviceProp pr;
     cudaGetDeviceProperties(&pr, 0);
-    if (!basalt::cuda_target::supports(pr.major, pr.minor)) {
+    if (!qwada::cuda_target::supports(pr.major, pr.minor)) {
         std::printf("qsa_mid_parity: needs compute capability 8.9 or 8.6\n");
         return 77;
     }

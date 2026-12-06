@@ -1,8 +1,8 @@
-// src/platform/gpu.cpp - see include/basalt/platform/gpu.hpp.
-#include "basalt/platform/gpu.hpp"
+// src/platform/gpu.cpp - see include/qwada/platform/gpu.hpp.
+#include "qwada/platform/gpu.hpp"
 
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/system.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/system.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,15 +17,15 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include "basalt/platform/dynlib.hpp"
-#include "basalt/platform/win.hpp"
+#include "qwada/platform/dynlib.hpp"
+#include "qwada/platform/win.hpp"
 #include <csignal>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <tlhelp32.h>
 #endif
 
-namespace basalt::platform {
+namespace qwada::platform {
 
 namespace {
 /// The list's entries; "none" and empty pieces are none.
@@ -342,7 +342,7 @@ struct Marker {
     std::string bus, entry;
 };
 
-const char kMarkerPrefix[] = "basalt-cuda-claim-";
+const char kMarkerPrefix[] = "qwada-cuda-claim-";
 
 std::string marker_path(const std::string& bus_id) {
     std::string k;
@@ -568,4 +568,4 @@ std::vector<std::string> cuda_recover() { return {}; }
 
 #endif
 
-}  // namespace basalt::platform
+}  // namespace qwada::platform

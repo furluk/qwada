@@ -1,14 +1,14 @@
 // src/program/community_row.cpp - appends a community benchmark row to docs/community/benchmarks.json.
-#include "basalt/program/community_row.hpp"
+#include "qwada/program/community_row.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 
-#include "basalt/platform/file.hpp"
+#include "qwada/platform/file.hpp"
 
-namespace basalt::program {
+namespace qwada::program {
 
 std::string json_quote(const std::string& s) {
     std::string o = "\"";
@@ -187,4 +187,4 @@ std::vector<std::string> split_gpu_ids(const std::string& csv) {
     return out;
 }
 
-}  // namespace basalt::program
+}  // namespace qwada::program

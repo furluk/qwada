@@ -1,16 +1,16 @@
 #include "common.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <atomic>
 #include <string>
 #include <immintrin.h>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 // ================================ PIPELINED WINDOWS (see run_pair) ================================
@@ -28,7 +28,7 @@ uint64_t Verifier::pair_snapshot_bytes(const ModelGeometry& g, const SessionStat
 // the indexer's pooled rows it can complete and its block position.
 bool Verifier::pl_save(std::string& err) {
     if (pair_snap_ == nullptr) { err = "verify: the pair has no snapshot"; return false; }
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -51,7 +51,7 @@ bool Verifier::pl_save(std::string& err) {
 }
 
 bool Verifier::pl_restore(std::string& err) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -76,7 +76,7 @@ bool Verifier::pl_restore(std::string& err) {
 
 // The indexer part of the snapshot, to (save) or from (restore) the buffer after the recurrent state.
 bool Verifier::pl_qsa_copy(bool save, std::string& err) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -227,4 +227,4 @@ bool Verifier::pair_miss(Verifier& b, PoolMultiFn pool, void* userb, std::string
     return pl_restore(err);
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

@@ -1,18 +1,18 @@
 #include "help.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/program/options.hpp"
+#include "qwada/log.hpp"
+#include "qwada/program/options.hpp"
 
-namespace basalt::program::cli {
+namespace qwada::program::cli {
 
 void usage() {
-    basalt::log::raw("basalt serve --config FILE [--python PY] [server args...]\n"
-                 "basalt serve MODEL.basalt [--python PY] [server args...]\n"
+    qwada::log::raw("qwada serve --config FILE [--python PY] [server args...]\n"
+                 "qwada serve MODEL.basalt [--python PY] [server args...]\n"
                  "    runs the Python server (serve/) over this binary: the server reads its options and the engine flags\n"
                  "    from the config file and the command line (the model is the config's or MODEL.basalt, which stands\n"
                  "    for --model); --python defaults to .venv/bin/python in the source tree, else python3; the other\n"
                  "    arguments go to the server.  It runs in the source tree; --model and --config paths are made absolute.\n"
-                 "basalt generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"
+                 "qwada generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --model FILE         the .basalt model file (required): the dense weights, experts, source tensors\n"
                  "                       (embedding, native projections, head; the PLE table too unless\n"
@@ -78,7 +78,7 @@ void usage() {
                  "  --vision             --serve takes images, encoded in this process (it reads the model file's\n"
                  "                       vision/mmproj in place): ENC requests borrow expert-cache slots for the\n"
                  "                       encoder and give them back refilled\n"
-                 "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
+                 "  --vision-external    --serve takes images whose embeddings come from qwada-vision --model FILE\n"
                  "                       (GENI requests)\n"
                  "  --vision-max-tokens N  --vision: at most N image tokens per image (default 4096; minimum 8)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
@@ -231,7 +231,7 @@ void usage() {
                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
                  "                       auto when not set: what fits);\n"
                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"
-                 "                       the largest safe value.\n", (long long) basalt::program::kDefaultContext);
+                 "                       the largest safe value.\n", (long long) qwada::program::kDefaultContext);
 }
 
-}  // namespace basalt::program::cli
+}  // namespace qwada::program::cli

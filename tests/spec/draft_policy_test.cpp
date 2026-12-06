@@ -10,11 +10,11 @@
 //      again once those tokens show its drafts would have held, and agreement up to the end of the committed tokens
 //      is not a miss;
 //   7. a new request starts the lookup rates again from their priors and keeps the measured costs.
-#include "basalt/spec/draft_policy.hpp"
+#include "qwada/spec/draft_policy.hpp"
 
 #include <cstdio>
 
-using basalt::spec::DraftPolicy;
+using qwada::spec::DraftPolicy;
 
 namespace {
 int g_fail = 0;

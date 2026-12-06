@@ -23,11 +23,11 @@
 #include <thread>
 #include <vector>
 
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 
 namespace {
 
-using namespace basalt::kernels;
+using namespace qwada::kernels;
 
 constexpr int kKeyDim = 128;       // the model's indexer key dimension
 constexpr int kRows = 4;           // pooled rows a window's commit can complete

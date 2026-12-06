@@ -52,12 +52,12 @@ class PromptUsage(unittest.TestCase):
             real = subprocess.Popen
             with mock.patch.object(subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), str(seen), *cmd[1:]], **kw)):
-                engine = ProcessEngine("basalt", [])
+                engine = ProcessEngine("qwada", [])
                 svc = Service(engine, ByteTokenizer(), ChatTemplate.from_file(TEMPLATE))
                 httpd = serve(svc, host="127.0.0.1", port=0)
                 port = httpd.server_address[1]
                 text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi"
-                body = {"model": "basalt", "max_output_tokens": 8, "stream": stream,
+                body = {"model": "qwada", "max_output_tokens": 8, "stream": stream,
                         "input": [{"type": "message", "role": "user", "content": text}]}
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/responses",
                                              json.dumps(body).encode(), {"Content-Type": "application/json"})

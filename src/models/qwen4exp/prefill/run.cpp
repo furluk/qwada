@@ -1,14 +1,14 @@
 #include "run.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/core/diag.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/core/diag.hpp"
 #include <algorithm>
 #include <string>
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -52,8 +52,8 @@ bool Prefill::Run::finish() {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
-    static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
-                                 basalt::core::exp_flag("qsa_select_3x", 0) == 0;
+    static const bool tp_check = qwada::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
+                                 qwada::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
     owner.stats_.ms_total += ms_since(t_start);
     return true;
@@ -71,4 +71,4 @@ bool Prefill::Run::Chunk::execute() {
     return true;
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

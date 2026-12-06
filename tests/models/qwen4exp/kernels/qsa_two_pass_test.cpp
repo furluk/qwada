@@ -13,7 +13,7 @@
 //    top-k of the resulting row (block_topk_kernel's rule) must be the top-k of the 3xTF32 row, id for id; so must
 //    the top-k over the query's short list alone (the list kernel's rule).
 // Exits non-zero on the first failure.  No GPU, no model.
-#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_two_pass.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,7 +25,7 @@
 #include <random>
 #include <vector>
 
-namespace tp = basalt::kernels::two_pass;
+namespace tp = qwada::kernels::two_pass;
 
 namespace {
 

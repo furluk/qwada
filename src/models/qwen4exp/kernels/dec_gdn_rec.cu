@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dec_gdn_rec.cu - see include/basalt/models/qwen4exp/kernels/dec_gdn.hpp: the recurrence stage.
+// src/models/qwen4exp/kernels/dec_gdn_rec.cu - see include/qwada/models/qwen4exp/kernels/dec_gdn.hpp: the recurrence stage.
 //
 // Built with the flags of verify_kernels.cu, whose kernels it fuses: gdn_conv_l2_multi (conv1d + SiLU + q/k L2
 // norm), gdn_ab_multi (alpha/beta gates), gdn_step_norm_multi (the recurrence and the gated RMS norm).  The q8_1 of
@@ -6,21 +6,21 @@
 //
 // Four column groups share a block for a complete head. Split recurrence uses one block per group;
 // the following norm launch combines the groups in the same order.
-#include "basalt/models/qwen4exp/kernels/dec_gdn.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 using models::qwen4exp::kA3b;
 using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kFlash;
@@ -63,4 +63,4 @@ void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
 }
 
 #endif
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

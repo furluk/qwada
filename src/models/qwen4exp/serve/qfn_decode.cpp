@@ -1,23 +1,23 @@
 // src/models/qwen4exp/serve/qfn_decode.cpp - Flash-Next's side of the window loop: verify windows, drafts, adaptive rounds.
-#include "basalt/core/spin_wait.hpp"
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/core/spin_wait.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 #include "../../../program/serve/decode_loop.hpp"
 
-namespace basalt::models::qwen4exp::serve {
+namespace qwada::models::qwen4exp::serve {
 
 namespace {
 // --draft-log FILE: one line per window (T, accepted, draft probabilities, ms) for draft-policy study
 FILE* draft_log_file() {
-    static FILE* const f = basalt::core::diagnostics().draft_log.empty() ? nullptr
-        : std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a");
+    static FILE* const f = qwada::core::diagnostics().draft_log.empty() ? nullptr
+        : std::fopen(qwada::core::diagnostics().draft_log.c_str(), "a");
     return f;
 }
 // spec_log: per window, the target's sampling distribution at each verified row beside the draft head's top-4
 // of the draft that row checks, for offline tree-draft studies (written next to --draft-log as FILE.tk)
 FILE* tk_log_file() {
-    static FILE* const f = basalt::core::exp_flag("spec_log", 0) != 0 && !basalt::core::diagnostics().draft_log.empty()
-        ? std::fopen((basalt::core::diagnostics().draft_log + ".tk").c_str(), "a") : nullptr;
+    static FILE* const f = qwada::core::exp_flag("spec_log", 0) != 0 && !qwada::core::diagnostics().draft_log.empty()
+        ? std::fopen((qwada::core::diagnostics().draft_log + ".tk").c_str(), "a") : nullptr;
     return f;
 }
 }  // namespace
@@ -26,23 +26,23 @@ FILE* tk_log_file() {
 void QfnRequest::pcie_balance_round() {
     const size_t L = (size_t) runtime_.g.n_layers;
     if (!runtime_.pcie_bal_init) {
-        const bool on = basalt::core::exp_flag("pcie_balance", 0) != 0 && runtime_.o.pcie_probe_gbps > 0.0;
+        const bool on = qwada::core::exp_flag("pcie_balance", 0) != 0 && runtime_.o.pcie_probe_gbps > 0.0;
         const int seed = std::max(0, std::min(256, (int) (runtime_.o.pcie_frac * 256.0 + 0.5)));
         runtime_.pcie_bal_init = true;
-        runtime_.pcie_bal_layer.assign(L, basalt::program::PcieBalance{});
+        runtime_.pcie_bal_layer.assign(L, qwada::program::PcieBalance{});
         runtime_.pcie_bal_ms.assign(L, 0.0);
         runtime_.pcie_bal_jobs.assign(L, 0);
         runtime_.pcie_num_layer.assign(L, seed);
         for (size_t l = 0; l < L; ++l) {
             runtime_.pcie_bal_layer[l].on = on;
             runtime_.pcie_bal_layer[l].link_gbps = runtime_.o.pcie_probe_gbps;
-            runtime_.pcie_bal_layer[l].blob_bytes = (double) basalt::kernels::cpu::expert_layout().blob_bytes((int64_t) l);
+            runtime_.pcie_bal_layer[l].blob_bytes = (double) qwada::kernels::cpu::expert_layout().blob_bytes((int64_t) l);
             runtime_.pcie_bal_layer[l].mark(0.0, 0);
         }
         runtime_.drive.d.pcie_num_layer = runtime_.pcie_num_layer.data();
         runtime_.ver.reset_layer_costs(L);
         if (on)
-            basalt::log::info("basalt serve", "PCIe share: %.2f seeded from the %.1f GB/s link, fitted per layer "
+            qwada::log::info("qwada serve", "PCIe share: %.2f seeded from the %.1f GB/s link, fitted per layer "
                               "over the first decode windows", runtime_.o.pcie_frac, runtime_.o.pcie_probe_gbps);
         return;
     }
@@ -56,7 +56,7 @@ void QfnRequest::pcie_balance_round() {
         const double f = runtime_.pcie_bal_layer[l].window(runtime_.pcie_bal_ms[l], runtime_.pcie_bal_jobs[l], cur, &tc, &rate);
         if (f >= 0.0) {
             runtime_.pcie_num_layer[l] = std::max(0, std::min(256, (int) (f * 256.0 + 0.5)));
-            basalt::log::info("basalt serve", "PCIe share: layer %zu %.2f from the pool's %.1f GB/s (%.1f us "
+            qwada::log::info("qwada serve", "PCIe share: layer %zu %.2f from the pool's %.1f GB/s (%.1f us "
                               "an expert) and the %.1f GB/s link (was %.2f)", l, f, rate, tc,
                               runtime_.pcie_bal_layer[l].link_gbps, cur);
         }
@@ -92,8 +92,8 @@ void QfnRequest::seed_tiers() {
 }
 
 void QfnRequest::decode_state_begin() {
-    drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0);
-    dprob = std::vector<float>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0.0f);
+    drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, qwada::core::kMtpChainMax), 0);
+    dprob = std::vector<float>((size_t) std::max(runtime_.S, qwada::core::kMtpChainMax), 0.0f);
     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
     if (runtime_.o.suffix_draft > 0) {
         runtime_.sfx->reset();
@@ -116,14 +116,14 @@ void QfnRequest::decode_state_begin() {
     pair_hint = false;                // windows are accepted whole often enough to run the chain on for a guess
     pair_req = runtime_.pipe_on && ppl == nullptr && !relax_on && gguard == nullptr && hist_n == 0 && !in_slot &&
                           runtime_.kv_floor == 0;
-    if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? basalt::core::kMtpChainMax : runtime_.S_mtp) - 1);
+    if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? qwada::core::kMtpChainMax : runtime_.S_mtp) - 1);
     pair_runs = 0;
     pair_holds = 0;
 }
 
 void QfnRequest::decode_stats_begin() {
     // --decode-timing: where a request's decode time goes (one line per request)
-    dec_timing = basalt::core::diagnostics().decode_timing;
+    dec_timing = qwada::core::diagnostics().decode_timing;
     runtime_.pool.set_timeline(dec_timing);
     (void) runtime_.pool.take_timeline();   // from this request's decode on
 
@@ -161,7 +161,7 @@ inline int QfnRequest::draft_window() {
     int T = 1;
         if (held.on) T = held.T;
         else
-        while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+        while (T < runtime_.S_mtp && qwada::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
     return T;
 }
 
@@ -171,7 +171,7 @@ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
             if (k > 0 && sbuf[0] == drafts[0]) {
-                const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
+                const qwada::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
                 if (pk.lookup) { T = pk.t; from_sfx = true; }
                 else sfx_offer = k;
             }
@@ -190,23 +190,23 @@ inline int QfnRequest::before_window(int T, int64_t) {
         runtime_.drive.d.failed = false;
         // the previous adapt round's copies land first: with a non-blocking query, whether a swapped-in expert
         // ran on the GPU or the CPU (they round differently) would depend on the copy's timing
-        basalt::core::decode_gaps().mark(17);
+        qwada::core::decode_gaps().mark(17);
         // an adaptive round's swaps land before the second window after it (a fixed window, so reproducible),
         // applied beside the draft before it (apply_thr) when their copies are done; what that moved to the
         // peer lands one window later
         if (apply_thr.joinable()) apply_thr.join();
         if (copy_live && copy_done) {   // the RAM copies are done: their bookkeeping, between windows
-            basalt::core::decode_events().tag(1u << 3);
+            qwada::core::decode_events().tag(1u << 3);
             runtime_.src.commit_exchanges();
             copy_live = false;
         }
         ++adapt_age;
         if (adapt_age >= 2 && !(applied_early && adapt_age == 2)) {
-            if (!runtime_.pending.empty()) basalt::core::decode_events().tag(1u << 1);
+            if (!runtime_.pending.empty()) qwada::core::decode_events().tag(1u << 1);
             runtime_.apply_pending(true);
         }
         // the elastic KV: the next window's cells backed before it runs (between windows, rare)
-        if (runtime_.kv_floor > 0 && p + T + 64 > basalt::core::session_kv_cells(*runtime_.rsp)) {
+        if (runtime_.kv_floor > 0 && p + T + 64 > qwada::core::session_kv_cells(*runtime_.rsp)) {
             if (adapt_thr.joinable()) adapt_thr.join();
             if (copy_live) { runtime_.src.commit_exchanges(); copy_live = false; }   // as at the request's end
             if (!runtime_.kv_fit(*runtime_.rsp, p + runtime_.kKvGrowCells, runtime_.err, true, p + runtime_.kKvWindowCells)) {
@@ -217,7 +217,7 @@ inline int QfnRequest::before_window(int T, int64_t) {
                 return 2;
             }
         }
-        basalt::core::decode_gaps().mark(18);
+        qwada::core::decode_gaps().mark(18);
     return 0;
 }
 
@@ -226,27 +226,27 @@ inline void QfnRequest::spawn_adapt(bool early) {
             if (runtime_.adapt_fast) {   // a round, or the next step of the one in flight, beside the draft
                 if (!do_adapt && runtime_.xq_stage == 0) return;
                 if (do_adapt) adapt_age = 0;
-                basalt::core::decode_events().tag(1u << 0);
-                basalt::core::decode_events().tag(1u << (6 + runtime_.xq_stage));
+                qwada::core::decode_events().tag(1u << 0);
+                qwada::core::decode_events().tag(1u << (6 + runtime_.xq_stage));
                 adapt_early = early;
                 adapt_thr.run([&, early] {
                     auto ms = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
                     const auto ta = Clock::now();
-                    basalt::core::decode_events().stamp(8);
+                    qwada::core::decode_events().stamp(8);
                     std::vector<QfnRuntime::Swap> ranked;
                     const bool pre = early && runtime_.xq_stage == 0;
                     if (pre) runtime_.rank_swaps(ranked, runtime_.xq_across);
                     const double ms_pre = ms(ta);
-                    basalt::core::SpinWait spin;
+                    qwada::core::SpinWait spin;
                     while (early && adapt_go.load(std::memory_order_acquire) == 0) spin();
                     if (early && adapt_go.load(std::memory_order_acquire) != 1) return;
                     const auto tb = Clock::now();
                     adapt_ok = runtime_.xq_stage != 0 ? runtime_.xq_advance(false) : runtime_.xq_round(pre ? &ranked : nullptr);
-                    basalt::core::decode_events().stamp(6);
+                    qwada::core::decode_events().stamp(6);
                     std::string perr;
-                    if (adapt_ok && !runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
-                    basalt::core::decode_events().stamp(7);
-                    basalt::core::decode_gaps().hms[20] += ms_pre + ms(tb);
+                    if (adapt_ok && !runtime_.ver.dm_presync(perr)) qwada::log::warn("qwada serve", "%s", perr.c_str());
+                    qwada::core::decode_events().stamp(7);
+                    qwada::core::decode_gaps().hms[20] += ms_pre + ms(tb);
                 });
                 return;
             }
@@ -257,9 +257,9 @@ inline void QfnRequest::spawn_adapt(bool early) {
                 adapt_ok = runtime_.adapt();
                 if (adapt_ok) {   // the evictions' residency, uploaded beside the draft
                     std::string perr;
-                    if (!runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                    if (!runtime_.ver.dm_presync(perr)) qwada::log::warn("qwada serve", "%s", perr.c_str());
                 }
-                basalt::core::decode_gaps().hms[20] += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                qwada::core::decode_gaps().hms[20] += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             });
         }
 
@@ -295,12 +295,12 @@ inline void QfnRequest::tier_after_commit() {
                     copy_live = true;
                     copy_done = false;
                 }
-                basalt::core::decode_events().tag(1u << 2);
+                qwada::core::decode_events().tag(1u << 2);
                 apply_thr.run([&, boundary, copies] {
                     if (boundary) {
                         runtime_.apply_pending(true, false);
                         std::string perr;
-                        if (!runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                        if (!runtime_.ver.dm_presync(perr)) qwada::log::warn("qwada serve", "%s", perr.c_str());
                     }
                     if (copies) copy_done = !runtime_.src.exchanges_staged() || runtime_.src.copy_exchanges(8ull << 20);
                 });
@@ -316,9 +316,9 @@ inline void QfnRequest::tier_finish() {
 inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         const std::function<int(int32_t*)> guess = [&](int32_t* wb) -> int {
             n_chain = runtime_.mtp.draft_more(n_chain, drafts.data(), dprob.data());   // made beside this window's stage 0
-            if (n_chain <= T || !basalt::core::draft_keep(dprob.data(), T - 1, kPairTheta)) return 0;
+            if (n_chain <= T || !qwada::core::draft_keep(dprob.data(), T - 1, kPairTheta)) return 0;
             int tb = 1;
-            while (tb < runtime_.S_mtp && T - 1 + tb < n_chain && basalt::core::draft_keep(dprob.data() + T, tb - 1, cum_adapt.th()))
+            while (tb < runtime_.S_mtp && T - 1 + tb < n_chain && qwada::core::draft_keep(dprob.data() + T, tb - 1, cum_adapt.th()))
                 ++tb;
             if (tb < 2) return 0;
             wb[0] = drafts[(size_t) T - 1];
@@ -398,7 +398,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
             }
         }
         if (runtime_.logit_hash)   // the accepted rows' logits, per position (equality of the batch rows with these)
-            for (int t = 0; t <= a; ++t) basalt::log::raw("LH -1 %lld %016llx\n", (long long) (p + t), (unsigned long long) runtime_.row_hash(t));
+            for (int t = 0; t <= a; ++t) qwada::log::raw("LH -1 %lld %016llx\n", (long long) (p + t), (unsigned long long) runtime_.row_hash(t));
         if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
         if (tk_log != nullptr && tk_valid && !from_sfx && ppl == nullptr && req_temperature > 0.0) {
             std::vector<float> lg((size_t) runtime_.n_vocab);
@@ -414,7 +414,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
                 // top_k, top_p, then temperature over the survivors: the sampler chain without penalties
                 std::vector<int> ord((size_t) runtime_.n_vocab);
                 for (int i = 0; i < runtime_.n_vocab; ++i) ord[(size_t) i] = i;
-                const int K = basalt::kernels::sampler_list_len(req_top_k, (int) runtime_.n_vocab);
+                const int K = qwada::kernels::sampler_list_len(req_top_k, (int) runtime_.n_vocab);
                 std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int x, int y) {
                     return lg[(size_t) x] > lg[(size_t) y] || (lg[(size_t) x] == lg[(size_t) y] && x < y);
                 });
@@ -448,7 +448,7 @@ inline void QfnRequest::note_draft_probs(bool from_sfx) {
 
 template <class After>
 inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, bool hold, bool will_draft, After& after_launch) {
-    basalt::core::decode_gaps().mark(5);
+    qwada::core::decode_gaps().mark(5);
     if (!from_sfx && e0 == 0) cum_adapt.observe(dprob.data(), T - 1, a);
     runtime_.mtp.set_cum_th(cum_adapt.th());
     bool drafted = true;
@@ -488,7 +488,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             runtime_.mtp.set_cum_th(pair_hint ? cum_adapt.th() * kPairChainScale : cum_adapt.th());
             runtime_.mtp.set_host_th(cum_adapt.th());
             if (const int32_t* top = cv->top_ids())
-                runtime_.mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
+                runtime_.mtp.note_candidates(top, (a + 1) * qwada::core::Verifier::kTopIds);
             drafted = runtime_.mtp.draft_from(cv->final_R_all(), T, outv.data(), p, a, drafts.data(), runtime_.err, dprob.data(), &n_chain);
             runtime_.mtp.set_launch_hook(nullptr);
             if (drafted && runtime_.pipe_on) {   // the next window's first stage starts after the chain's kernels
@@ -508,7 +508,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
 
 inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0,
                                       Clock::time_point tw1, Clock::time_point tw2) {
-    basalt::core::decode_events().stamp(0);
+    qwada::core::decode_events().stamp(0);
         {
             const Clock::time_point tw3 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -531,4 +531,4 @@ void QfnRequest::decode_end() {
 
 Flow QfnRequest::decode() { return decode_loop(*this); }
 
-}  // namespace basalt::models::qwen4exp::serve
+}  // namespace qwada::models::qwen4exp::serve

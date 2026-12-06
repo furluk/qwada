@@ -13,12 +13,12 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 ## How settings are given
 
 ```sh
-bin/basalt serve --config basalt_config.json [options]
-bin/basalt serve MODEL.basalt [--python PY] [options]
+bin/qwada serve --config qwada_config.json [options]
+bin/qwada serve MODEL.basalt [--python PY] [options]
 ```
 
 - **Server options** (the Python server): model, address, port, slots, vision, logging. `--name value` on the command line.
-- **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
+- **Engine flags** (`bin/qwada --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
   on in order and asks the engine which it accepts.
 
 A config file is one JSON object. `models` lists the models; `engine` applies to every model that takes it; `server` is shared:
@@ -85,7 +85,7 @@ Command line `--name`; the Where column says which config block takes it.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `gpu` | entry, `basalt`, `basalt-bench`, `basalt-probe` | `"0"`, `"0,1"`, `"auto"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card. `auto` takes every Ada (sm_89) or Ampere (sm_86) card and makes the fastest main. [GPUs](gpus.md) |
+| `gpu` | entry, `qwada`, `qwada-bench`, `qwada-probe` | `"0"`, `"0,1"`, `"auto"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card. `auto` takes every Ada (sm_89) or Ampere (sm_86) card and makes the fastest main. [GPUs](gpus.md) |
 | `exclusive-cuda` | engine | switch | off | Windows only. CUDA programs that start while the engine runs do not see its GPUs (not those in WSL2 or containers): the NVIDIA driver's global "CUDA - GPUs" setting, set after the engine starts CUDA and put back when it ends ([running](../running.md#other-programs-on-the-gpu---exclusive-cuda)). |
 | `peer-reserve-mib` | engine | MiB | 600 | VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
@@ -145,7 +145,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `suffix-draft` | engine | tokens | 3 (`0` = MTP only) | Flash-Next only. Prompt lookup: fill a window from an earlier repeat of at least N tokens. |
 | `mtp-max-t` | engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
 | `mtp-window` | engine | cells | 32768 (`0` = all) | Flash-Next only. The drafter attends to the last N cells. |
-| `draft-threshold-scale` | engine | number, 0 or more | 1.75 | Flash-Next only. A window keeps drafts while their joint chance of acceptance reaches 0.35 times this (times 0.5 when the GPUs hold every expert, rising to 1.5 as more expert bytes stay in RAM). Higher verifies fewer drafts, which pays when the CPU reads experts from slow RAM; `0` fills every window. The start line `draft threshold` shows the result; [basalt-probe](../probe.md#suggested-values) measures other values. |
+| `draft-threshold-scale` | engine | number, 0 or more | 1.75 | Flash-Next only. A window keeps drafts while their joint chance of acceptance reaches 0.35 times this (times 0.5 when the GPUs hold every expert, rising to 1.5 as more expert bytes stay in RAM). Higher verifies fewer drafts, which pays when the CPU reads experts from slow RAM; `0` fills every window. The start line `draft threshold` shows the result; [qwada-probe](../probe.md#suggested-values) measures other values. |
 | `relaxed-drafting` | engine (`[P]`) | `true` or 0 to 1 | off | Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting) |
 | `route-tail-skip` | engine (`[R]`) | `true` or 1 to 9 | off | Flash-Next only. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
 | `route-prior` | engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next only. **Changes output.** Adds LAMBDA to held experts' router logits. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |

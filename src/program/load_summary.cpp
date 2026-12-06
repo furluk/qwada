@@ -1,13 +1,13 @@
 // src/program/load_summary.cpp - see load_summary.hpp.
-#include "basalt/program/load_summary.hpp"
+#include "qwada/program/load_summary.hpp"
 
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
 
-namespace basalt::program {
+namespace qwada::program {
 
 namespace {
 const char* const kClear = "\r\x1b[2K";
@@ -74,9 +74,9 @@ std::string LoadSummary::redraw(double now) {
 }
 
 std::string LoadSummary::feed(const std::string& raw, double now) {
-    static const std::string tag = "basalt load: ";
-    basalt::log::Parsed p;
-    if (basalt::log::parse(raw, p) && p.level == basalt::log::Level::error) {
+    static const std::string tag = "qwada load: ";
+    qwada::log::Parsed p;
+    if (qwada::log::parse(raw, p) && p.level == qwada::log::Level::error) {
         const std::string pre = drawn_ ? kClear : "";
         drawn_ = false;
         last_out_ = now;
@@ -166,4 +166,4 @@ std::string LoadSummary::finish(double now, bool ready) {
     return out;
 }
 
-}  // namespace basalt::program
+}  // namespace qwada::program

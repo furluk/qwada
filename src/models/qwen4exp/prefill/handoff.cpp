@@ -1,12 +1,12 @@
 #include "run.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
-#include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/core/peer_experts.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/core/peer_experts.hpp"
 #include <string>
 #include <future>
 
-namespace basalt::prefill {
+namespace qwada::prefill {
 using namespace detail;
 
 int Prefill::Run::Chunk::finish() {
@@ -57,4 +57,4 @@ int Prefill::Run::Chunk::finish() {
     return 0;
 }
 
-}  // namespace basalt::prefill
+}  // namespace qwada::prefill

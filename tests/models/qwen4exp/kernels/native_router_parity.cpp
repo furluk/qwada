@@ -3,8 +3,8 @@
 // with ties to the lower index, renormalized with the 2^-14 clamp) and against the generic top-k kernel; then both
 // kernels timed.
 //   native_router_parity [iters]
-#include "basalt/models/qwen4exp/kernels/native_router.hpp"
-#include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "qwada/models/qwen4exp/kernels/native_router.hpp"
+#include "qwada/models/qwen4exp/kernels/router_top10.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,7 @@
 #include <random>
 #include <vector>
 
-namespace k = basalt::kernels;
+namespace k = qwada::kernels;
 
 namespace {
 void ck(cudaError_t e, const char* w) {

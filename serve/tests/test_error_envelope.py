@@ -76,7 +76,7 @@ class Envelope(unittest.TestCase):
 
     # ------------------------------------------------------------------------------------------- what the fix is
     def test_an_anthropic_error_carries_the_envelope_its_api_documents(self):
-        for path, status, body in self.dialects(lambda p: {"model": "basalt", "messages": 5, "max_tokens": 8}):
+        for path, status, body in self.dialects(lambda p: {"model": "qwada", "messages": 5, "max_tokens": 8}):
             with self.subTest(path=path):
                 self.assertEqual(status, 400)
                 if path == "/v1/messages":
@@ -85,19 +85,19 @@ class Envelope(unittest.TestCase):
 
     def test_no_answer_names_no_type(self):
         """`error.type` is required in both dialects, and the 404s and the 415 used to omit it entirely."""
-        cases = [("/v1/chat/completions", {"model": "basalt", "messages": 5}),
-                 ("/v1/messages", {"model": "basalt", "messages": 5, "anthropic_version": "2023-06-01"}),
-                 ("/v1/responses", {"model": "basalt", "input": 5})]
+        cases = [("/v1/chat/completions", {"model": "qwada", "messages": 5}),
+                 ("/v1/messages", {"model": "qwada", "messages": 5, "anthropic_version": "2023-06-01"}),
+                 ("/v1/responses", {"model": "qwada", "input": 5})]
         for path, payload in cases:
             with self.subTest(path=path, case="400"):
                 _, body = self.body(path, payload)
                 self.assertTrue(body["error"].get("type"), body)
         for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
             with self.subTest(path=path, case="401"):
-                _, body = self.body(path, {"model": "basalt", "messages": [{"role": "user", "content": "x"}]}, key=None)
+                _, body = self.body(path, {"model": "qwada", "messages": [{"role": "user", "content": "x"}]}, key=None)
                 self.assertEqual(body["error"]["type"], "authentication_error", body)
             with self.subTest(path=path, case="415"):
-                _, body = self.body(path, {"model": "basalt", "messages": []}, ctype="text/plain")
+                _, body = self.body(path, {"model": "qwada", "messages": []}, ctype="text/plain")
                 self.assertTrue(body["error"].get("type"), body)
         with self.subTest(case="404 unknown path"):
             for path in ("/nope", "/v1/nope", "/api/nope"):
@@ -110,14 +110,14 @@ class Envelope(unittest.TestCase):
         Refusing.err = EngineStarting("the model is loading")
         for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
             with self.subTest(path=path):
-                _, late = self.body(path, {"model": "basalt", "messages": [{"role": "user", "content": "x"}], "max_tokens": 8})
-                _, early = self.body(path, {"model": "basalt", "messages": []}, key=None)
+                _, late = self.body(path, {"model": "qwada", "messages": [{"role": "user", "content": "x"}], "max_tokens": 8})
+                _, early = self.body(path, {"model": "qwada", "messages": []}, key=None)
                 self.assertEqual(late.get("type"), early.get("type"), "one API, one envelope")
                 self.assertIn("message", late["error"])
                 self.assertIn("message", early["error"])
 
     def test_the_responses_api_keeps_its_documented_fields(self):
-        for path, status, body in self.dialects(lambda p: {"model": "basalt", "messages": 5, "input": "x"}):
+        for path, status, body in self.dialects(lambda p: {"model": "qwada", "messages": 5, "input": "x"}):
             with self.subTest(path=path):
                 if path != "/v1/responses":
                     continue
@@ -137,7 +137,7 @@ class Envelope(unittest.TestCase):
     def test_a_type_the_server_named_by_hand_wins(self):
         """`model_busy` is this server's own name for a refused control; the envelope fills gaps, it does not rename."""
         Refusing.err = ModelBusy("requests are active")
-        _, body = self.body("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "x"}],
+        _, body = self.body("/v1/chat/completions", {"model": "qwada", "messages": [{"role": "user", "content": "x"}],
                              "max_tokens": 8})
         self.assertIn(body["error"].get("type"), ("model_busy", "server_error"), body)   # 409 or its 503 twin
 

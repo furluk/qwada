@@ -1,15 +1,15 @@
-# 为 Adamant 贡献代码
+# 为 QwAda 贡献代码
 
 [English](CONTRIBUTING.md)
 
-Adamant 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 Ampere（sm_86）纳入范围。Ada 支持仍在开发中；继承来的 Blackwell 实现不能证明 Ada 上的正确性或性能。下面的[一致性、质量与基准测试规则](#每项变更必须包含的内容)规定了一项变更需要什么，[Ada 平台的执行与验证](docs/zh/precision/ada.md)记录了尚待测量的路径。
+QwAda 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 Ampere（sm_86）纳入范围。Ada 支持仍在开发中；继承来的 Blackwell 实现不能证明 Ada 上的正确性或性能。下面的[一致性、质量与基准测试规则](#每项变更必须包含的内容)规定了一项变更需要什么，[Ada 平台的执行与验证](docs/zh/precision/ada.md)记录了尚待测量的路径。
 
 ## 适用范围
 
 - **只支持 Ada（sm_89）和 Ampere（sm_86）上的 CUDA。** 不支持 ROCm/HIP、AMD、Intel/SYCL/oneAPI、Apple/Metal，也没有仅 CPU 的主路径（驻留在 RAM 中的 CPU 专家和 `--vision cpu` 仍受支持）。其他 NVIDIA 架构不在范围内。每个受支持的架构运行各自经过验证的路径；Ada 与 Ampere 如何共享代码，在评审 Ampere 工作时再定。不支持的指令必须换成针对该架构、经过验证的实现，而不是藏在可启动的空 kernel 或 trap stub 后面。除非明确批准了范围变更，否则保持模型格式覆盖面。
 - **Linux 和 Windows x64 都受支持；在 Linux 上测试。** CI 在每个 pull request 上编译并对 Windows 做 CPU 测试。Windows 使用与 Linux 相同的 GPU 角色（主卡加专家层）运行，不作性能声明，Windows 的限制见 `docs/platforms.md`。变更不得移除平台接缝（`src/platform/`、CMake `if(WIN32)`）。仅影响 Windows 的问题打 `windows` 标签。官方基准数字以维护者的 Linux 运行为准。
-- **引擎代码与平台无关。** 在 `src/platform/` 和 `include/basalt/platform/` 之外，不得出现 `_WIN32`、`_MSC_VER`、`__linux__`、`<windows.h>`、`<sys/mman.h>`、`<unistd.h>` 或裸 OS 调用（mmap、madvise、pread、pthread/affinity、fork/exec/pipe、dlopen、读 /proc 或 /sys）。要调用平台层；缺少接缝时就在平台层里补上，Linux 和 Windows 各一个实现体，Linux 实现体就是你本来会写的那段代码，并在 `tests/platform/` 里加一个在两个平台上都运行的测试。路径一律 UTF-8，并经过平台的文件调用。`tools/check_platform_boundary.sh` 会强制执行这条规则。
-- **引擎日志行带有自己的级别。** 写到 stderr 的一行要经过 `include/basalt/log.hpp`（`basalt::log::info`、`warn` 或 `error`），输出格式为 `basalt <area>: [warning: |error: ]<text>`；服务器和终端只从这个标记读取级别，绝不从文字内容猜。warning 表示回退或功能丧失，error 表示失败或拒绝，其余都是 info。引擎代码在任何其他地方提及 stderr 时，`tools/check_stderr_logging.sh` 会报错。
+- **引擎代码与平台无关。** 在 `src/platform/` 和 `include/qwada/platform/` 之外，不得出现 `_WIN32`、`_MSC_VER`、`__linux__`、`<windows.h>`、`<sys/mman.h>`、`<unistd.h>` 或裸 OS 调用（mmap、madvise、pread、pthread/affinity、fork/exec/pipe、dlopen、读 /proc 或 /sys）。要调用平台层；缺少接缝时就在平台层里补上，Linux 和 Windows 各一个实现体，Linux 实现体就是你本来会写的那段代码，并在 `tests/platform/` 里加一个在两个平台上都运行的测试。路径一律 UTF-8，并经过平台的文件调用。`tools/check_platform_boundary.sh` 会强制执行这条规则。
+- **引擎日志行带有自己的级别。** 写到 stderr 的一行要经过 `include/qwada/log.hpp`（`qwada::log::info`、`warn` 或 `error`），输出格式为 `qwada <area>: [warning: |error: ]<text>`；服务器和终端只从这个标记读取级别，绝不从文字内容猜。warning 表示回退或功能丧失，error 表示失败或拒绝，其余都是 info。引擎代码在任何其他地方提及 stderr 时，`tools/check_stderr_logging.sh` 会报错。
 - **不向仓库添加 `.bat` 或 PowerShell 脚本。** 在 shell 里调用工具链自带脚本（比如 `vcvarsall.bat`）的成文构建配方不算脚本。
 - **只保留一条快路径。** 不做逐用户的调优标志，也不在运行时选择替代 kernel。胜出的变更取代旧路径；没胜出的就不合并。A/B 与诊断标志默认关闭，也不作为设置写进文档。面向用户的设置仅限于模型、上下文、多 GPU 和服务选项。
 - **不设垫片，不留死代码。** 被移除或改名的标志、选项、字段或代码路径就是彻底消失：不留别名、不留回退、不写"已废弃"提示。正常的未知标志报错已经覆盖了这种情况。没人使用的代码在自己的 commit 里删除。
@@ -27,8 +27,8 @@ Adamant 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 
 
 ## 每项变更必须包含的内容
 
-1. **一致性测试（parity test）**：每个新增或改动的 kernel 都要有：随机输入加上真实模型几何，对照 (a) 它所替换的当前 Basalt kernel 和 (b) 该运算的纯 CPU 参考实现（先反量化，再以双精度累加）比较。报告相对两者的最大绝对误差和相对误差。要求按位保持不变的 kernel，必须与当前 kernel 的冻结输出哈希一致。一个 token 的输出不得取决于 batch/窗口宽度或该 token 在其中的位置；测试必须检查这一点。
-2. **一份 profile。** 给出 kernel 的 microbench 行：每次调用的 µs 和达到的 GB/s（或 TFLOP/s），相对于它必须搬运的字节数或 FLOPs。给出 `basalt-bench` 的端到端数字：每个 decode 窗口的毫秒数和 passes/s，而不只是 tok/s——draft 的运气会让 tok/s 波动。
+1. **一致性测试（parity test）**：每个新增或改动的 kernel 都要有：随机输入加上真实模型几何，对照 (a) 它所替换的当前 QwAda kernel 和 (b) 该运算的纯 CPU 参考实现（先反量化，再以双精度累加）比较。报告相对两者的最大绝对误差和相对误差。要求按位保持不变的 kernel，必须与当前 kernel 的冻结输出哈希一致。一个 token 的输出不得取决于 batch/窗口宽度或该 token 在其中的位置；测试必须检查这一点。
+2. **一份 profile。** 给出 kernel 的 microbench 行：每次调用的 µs 和达到的 GB/s（或 TFLOP/s），相对于它必须搬运的字节数或 FLOPs。给出 `qwada-bench` 的端到端数字：每个 decode 窗口的毫秒数和 passes/s，而不只是 tok/s——draft 的运气会让 tok/s 波动。
 3. **一次质量检查：**
    - 输出按位一致：给出相对上一个构建的贪心（greedy）一致性检查。要固定专家层（pin），因为 GPU 模块大小的变化会改变自动确定的专家层规模，从而改变舍入。
    - 改变了数值行为（新的归约顺序、精度、量化）：通过 decode 路径运行对照 BF16 参考的困惑度/KLD 关卡（[docs/zh/precision/quality.md](docs/zh/precision/quality.md#bf16-参考基准)）。把 PPL、平均 KLD 和 top-1 一致率与上一个构建的数字并列报告。大的改动需要完整的 100-chunk 运行，而不是只用 20-chunk 的快速关卡。涵盖该变更的 `docs/precision/` 页面要在同一个变更里更新，其中引用的数字要换成新的。
@@ -37,7 +37,7 @@ Adamant 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 
    - A/B 比较要在同一个会话内交替运行两个构建（ABBA），两次的专家层都要固定在相同位置。不同会话里取的数字会漂移，不具可比性。
    - 数字必须是真实引擎的冷启动首次运行，且是真实用户会用的放置方式。只有在专家溢出到 SSD 时才存在的收益不算官方数字。
    - 声称某处已经无法更快，要给出对照实测硬件上限的逐步分解。
-   - 保持 `basalt-bench` 定义的预热和 fixture 顺序。
+   - 保持 `qwada-bench` 定义的预热和 fixture 顺序。
 
 ## 代码风格
 
@@ -53,14 +53,14 @@ Adamant 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 
 - 移植或改编的工作要把原作者保留为 `Co-Authored-By` 行。
 - 绝不 amend 或 force-push 共享分支；要加新 commit。
 - 仓库里不放笔记、草稿文件或生成的报告。
-- 文档：单个文件不超过 300 行；更长的主题拆成一个文件夹里的多个文件；文档保持简短、无状态、不重复。网页 UI 文案使用正确的大小写（"Adamant"），且不使用长破折号。
+- 文档：单个文件不超过 300 行；更长的主题拆成一个文件夹里的多个文件；文档保持简短、无状态、不重复。网页 UI 文案使用正确的大小写（"QwAda"），且不使用长破折号。
 - 文档是双语文档：每个英文文档都有一个简体中文对应文件（`docs/` 镜像到 `docs/zh/`，另有 `README.zh-CN.md`、`CONTRIBUTING.zh-CN.md`），在顶部互相链接。一对文件要在同一个 commit 里一起改。完整规则见 `AGENTS.md`。
-- PR 描述要列出：改了什么、一致性测试结果、microbench 和 `basalt-bench` 的前后对比（注明功耗限制），以及质量检查结果。
+- PR 描述要列出：改了什么、一致性测试结果、microbench 和 `qwada-bench` 的前后对比（注明功耗限制），以及质量检查结果。
 
 ## 其他贡献方式
 
 - 不能贡献代码？把你硬件上的 benchmark 运行加进社区表格（细节见[社区实测](docs/zh/community.md)）：
-  1. 运行 `basalt-bench --community --model PACK --submitter YourName`。它会把这一行加进 `docs/community/benchmarks.json`（[构建](docs/zh/building.md)）。
+  1. 运行 `qwada-bench --community --model PACK --submitter YourName`。它会把这一行加进 `docs/community/benchmarks.json`（[构建](docs/zh/building.md)）。
   2. 检查这一行。手动修改后，用 `python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json` 格式化并校验。
   3. 提交它。
   4. 开一个 pull request；`pages` 工作流会运行同样的检查。
@@ -71,4 +71,4 @@ Adamant 的目标是在 NVIDIA Ada GPU 上运行 Qwen3.8-Flash-Next，并接受 
 
 ## 许可证
 
-Basalt 采用 MIT 许可证，基于 Strata（MIT，Copyright (c) 2026 Niko1221 and the Strata contributors）。贡献代码即表示你同意你的贡献按相同条款授权。见 `LICENSE` 和 `THIRD_PARTY_LICENSES`。
+QwAda 采用 MIT 许可证，基于 Strata（MIT，Copyright (c) 2026 Niko1221 and the Strata contributors）。贡献代码即表示你同意你的贡献按相同条款授权。见 `LICENSE` 和 `THIRD_PARTY_LICENSES`。

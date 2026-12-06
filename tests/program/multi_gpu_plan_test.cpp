@@ -1,16 +1,16 @@
 // tests/program/multi_gpu_plan_test.cpp - what the cards do together, over fake card tables: the prices, the pick, the
 // single-card cases (no choice, no other card touched).
-#include "basalt/program/gpu_select.hpp"
-#include "basalt/program/multi_gpu_plan.hpp"
+#include "qwada/program/gpu_select.hpp"
+#include "qwada/program/multi_gpu_plan.hpp"
 
-#include "basalt/platform/process.hpp"
+#include "qwada/platform/process.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
-using namespace basalt::program;
+using namespace qwada::program;
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \

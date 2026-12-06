@@ -8,9 +8,9 @@ metadata with the default sampling. It carries nothing that is engine policy: no
 the command line) and no expert profile (the engine's own).
 
 - **Layout:** a 64 KiB header (magic `BASALTMF`, version 2, up to 511 named sections with offset, size and SHA-256), then sections aligned
-  to 2 MiB. Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).
+  to 2 MiB. Authoritative: [model_format.hpp](../include/qwada/core/model_format.hpp).
 - **Versions:** the engine reads version 2 only. Version 1 files convert with
-  [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
+  [tools/migrations/qwada_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
   [file format changes](basalt-file-changelog.md).
 
 ## Build a pack from a GGUF
@@ -34,7 +34,7 @@ and is refused as cut short otherwise; the shards of a split model are still che
 
 - `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.
 - `engram`: the Engram table alone (IQ4_NL rows of 144 bytes), 2 MiB aligned.
-- `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
+- `vision/mmproj`: present only when built with `--mmproj`; the engine and `qwada-vision --model FILE.basalt` read it in place.
 
 ## Qwen4-35B-A3B pack
 

@@ -35,7 +35,7 @@ _decodes = threading.Semaphore(4)               # reads run outside the request 
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str]) -> dict:
-    """The engine's choice for the gpu setting (`basalt --gpu-plan`) for a model with its flags: the cards, main first, as
+    """The engine's choice for the gpu setting (`qwada --gpu-plan`) for a model with its flags: the cards, main first, as
     "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", plus the lines to print once. The engine parses the flags
     by the model's own rules first and loads nothing. ValueError with the engine's reason."""
     text = gpu_text(value)
@@ -67,14 +67,14 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
 
 
 class Vision:
-    """The resident `basalt-vision` encoder: `ENC <image> <out>` lines in, embeddings out, cached by image hash."""
+    """The resident `qwada-vision` encoder: `ENC <image> <out>` lines in, embeddings out, cached by image hash."""
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
         if cfg.get("max_tokens") is not None:
             args += ["--max-tokens", str(cfg["max_tokens"])]
-        self.dir = Path(tempfile.mkdtemp(prefix="basalt-vision-"))
+        self.dir = Path(tempfile.mkdtemp(prefix="qwada-vision-"))
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
@@ -328,7 +328,7 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict):
-        self.dir = Path(tempfile.mkdtemp(prefix="basalt-vision-"))
+        self.dir = Path(tempfile.mkdtemp(prefix="qwada-vision-"))
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0

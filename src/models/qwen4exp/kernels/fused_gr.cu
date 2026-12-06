@@ -1,8 +1,8 @@
-// src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
-#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+// src/models/qwen4exp/kernels/fused_gr.cu - see include/qwada/models/qwen4exp/kernels/fused_gr.hpp.
+#include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
+#include "qwada/kernels/bf16_bits.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
@@ -15,11 +15,11 @@
 #include <random>
 #include <string>
 #include <vector>
-#include "basalt/log.hpp"
+#include "qwada/log.hpp"
 
-#include "basalt/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
-namespace basalt::kernels {
+namespace qwada::kernels {
 using models::qwen4exp::kA3b;
 using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kFlash;
@@ -59,4 +59,4 @@ void fused_gr_check() {
     else q4_flash::fused_gr_check();
 }
 
-}  // namespace basalt::kernels
+}  // namespace qwada::kernels

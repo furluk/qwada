@@ -61,17 +61,17 @@ class BodyShape(unittest.TestCase):
         # a number where a message's content belongs was joined as if it were a list of parts: TypeError, no answer
         for bad in (5, 5.5, True):
             with self.subTest(content=bad):
-                message = self.assert_bad_request({"model": "basalt", "messages": [{"role": "user", "content": bad}]})
+                message = self.assert_bad_request({"model": "qwada", "messages": [{"role": "user", "content": bad}]})
                 self.assertIn("content", message)
 
     def test_a_tool_result_numbered_away_is_a_400(self):
-        self.assert_bad_request({"model": "basalt", "messages": [
+        self.assert_bad_request({"model": "qwada", "messages": [
             {"role": "assistant", "content": None, "tool_calls": [
                 {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "c1", "content": 7}]})
 
     def test_an_anthropic_text_block_of_the_wrong_type_is_a_400(self):
-        self.assert_bad_request({"model": "basalt", "max_tokens": 16,
+        self.assert_bad_request({"model": "qwada", "max_tokens": 16,
                                  "messages": [{"role": "user", "content": [{"type": "text", "text": 5}]}]},
                                 path="/v1/messages")
 
@@ -80,7 +80,7 @@ class BodyShape(unittest.TestCase):
         real = handler_module.openai_to_messages
         try:
             handler_module.openai_to_messages = lambda req: (_ for _ in ()).throw(TypeError("a shape no one listed"))
-            message = self.assert_bad_request({"model": "basalt", "messages": [{"role": "user", "content": "hi"}]})
+            message = self.assert_bad_request({"model": "qwada", "messages": [{"role": "user", "content": "hi"}]})
         finally:
             handler_module.openai_to_messages = real
         self.assertIn("TypeError", message)

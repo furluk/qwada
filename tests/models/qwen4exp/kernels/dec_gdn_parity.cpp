@@ -18,14 +18,14 @@
 //
 // --bench: the reference and the three modes timed as CUDA graphs over enough layers' distinct weights that the L2
 // holds none of them, per stage and whole, in microseconds per layer and GB/s over the bytes each must move.
-#include "basalt/models/qwen4exp/shape.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_gdn.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
-#include "basalt/cuda_target.hpp"
+#include "qwada/cuda_target.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,7 +38,7 @@
 #include <string>
 #include <vector>
 
-using namespace basalt::kernels;
+using namespace qwada::kernels;
 
 namespace {
 
@@ -768,7 +768,7 @@ int main(int argc, char** argv) {
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
-    if (!basalt::cuda_target::supports(p.major, p.minor)) { std::printf("dec_gdn_parity: needs compute capability 8.9 or 8.6 (got %d.%d)\n", p.major, p.minor); return 77; }
+    if (!qwada::cuda_target::supports(p.major, p.minor)) { std::printf("dec_gdn_parity: needs compute capability 8.9 or 8.6 (got %d.%d)\n", p.major, p.minor); return 77; }
     std::printf("%s: %d SMs, L2 %d MB, smem/block opt-in %zu KB\n", p.name, p.multiProcessorCount, p.l2CacheSize >> 20,
                 p.sharedMemPerBlockOptin >> 10);
     cudaStream_t s;
@@ -778,14 +778,14 @@ int main(int argc, char** argv) {
     CK(cudaEventCreateWithFlags(&g_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&g_join, cudaEventDisableTiming));
     bool ok = true;
-    for (int i = 0; i < basalt::models::qwen4exp::kShapeCount && mode != "--bench-only"; ++i) {
-        basalt::models::qwen4exp::active_shape_index_ref() = i;
-        const auto& sh = basalt::models::qwen4exp::active_shape();
+    for (int i = 0; i < qwada::models::qwen4exp::kShapeCount && mode != "--bench-only"; ++i) {
+        qwada::models::qwen4exp::active_shape_index_ref() = i;
+        const auto& sh = qwada::models::qwen4exp::active_shape();
         N = sh.embd; HV = sh.gdn_v; C = sh.conv(); ZV = sh.value();
         std::printf("-- hidden %d, %d value heads\n", N, HV);
         ok = ok && parity_gdnf(s) && parity_seg(s) && parity_ple_hist(s);
     }
-    basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kFlashShape;
+    qwada::models::qwen4exp::active_shape_index_ref() = qwada::models::qwen4exp::kFlashShape;
     N = 2560; HV = 48; C = 2 * HK * S + HV * S; ZV = HV * S;
     if (mode != "--bench-only") std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
     if (ok && (mode == "--bench" || mode == "--bench-only")) { bench_seg(s); bench(s); }

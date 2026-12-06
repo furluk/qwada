@@ -1,10 +1,10 @@
 // tests/program/probe_derive_test.cpp - the worker pick, the balance share and the suggestion lines.
-#include "basalt/program/probe_derive.hpp"
+#include "qwada/program/probe_derive.hpp"
 
 #include <cmath>
 #include <cstdio>
 
-using namespace basalt::program;
+using namespace qwada::program;
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \

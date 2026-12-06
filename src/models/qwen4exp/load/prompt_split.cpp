@@ -1,7 +1,7 @@
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
-namespace basalt::models::qwen4exp::generate {
+namespace qwada::models::qwen4exp::generate {
 
 int split_plan(Context& context) {
     auto& o = *context.o;
@@ -27,12 +27,12 @@ int split_plan(Context& context) {
         if (off == nullptr) {
             std::vector<double> bw;
             for (int dev : o.peer_devices) bw.push_back((size_t) dev < chosen_cards.size() ? chosen_cards[(size_t) dev].mem_gbps : 0);
-            for (size_t j : basalt::program::prompt_split_order(bw)) {
+            for (size_t j : qwada::program::prompt_split_order(bw)) {
                 auto st = std::make_unique<PromptStage>();
                 st->dev = o.peer_devices[j];
                 st->tier_at = j;
                 st->mem_gbps = bw[j];
-                const basalt::core::OnDevice on(st->dev);
+                const qwada::core::OnDevice on(st->dev);
                 st->link_gbps = probe_pcie_h2d_gbps();
                 if (st->link_gbps <= 0) off = "a link probe failed";
                 pstages.push_back(std::move(st));
@@ -45,11 +45,11 @@ int split_plan(Context& context) {
             split_host_gbps = probe_h2d_together_gbps(devs);
             if (split_host_gbps <= 0) off = "a link probe failed";
             else
-                basalt::log::info("basalt generate", "prompt split: %.1f GB/s host->device with %zu cards copying at once",
+                qwada::log::info("qwada generate", "prompt split: %.1f GB/s host->device with %zu cards copying at once",
                                   split_host_gbps, devs.size());
         }
         if (off != nullptr) {
-            basalt::log::info("basalt generate", "prompt split: off (%s)", off);
+            qwada::log::info("qwada generate", "prompt split: off (%s)", off);
             split_want = false;
             pstages.clear();
         }
@@ -60,18 +60,18 @@ int split_plan(Context& context) {
     if (o.serve && !pstages.empty()) {
         std::vector<uint64_t> pool_l, nat_l;
         uint64_t pool_sh = 0, nat_sh = 0;
-        bool ok = basalt::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
-                  basalt::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
+        bool ok = qwada::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
+                  qwada::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
         uint64_t widest = pool_sh + nat_sh;
         for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l];
         const int64_t rows = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
-            ok = basalt::core::host_plan((size_t) widest) && basalt::core::host_plan(256u << 20);
-            for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) rows * (size_t) (g.hc * g.n_embd) * sizeof(float));
-            for (int b = 0; ok && b < 2 * basalt::core::StagedCopy::kBufs; ++b) ok = basalt::core::host_plan(8u << 20);
+            ok = qwada::core::host_plan((size_t) widest) && qwada::core::host_plan(256u << 20);
+            for (int b = 0; ok && b < 2; ++b) ok = qwada::core::host_plan((size_t) rows * (size_t) (g.hc * g.n_embd) * sizeof(float));
+            for (int b = 0; ok && b < 2 * qwada::core::StagedCopy::kBufs; ++b) ok = qwada::core::host_plan(8u << 20);
         }
         if (!ok) {
-            basalt::log::info("basalt generate", "prompt split: off (RAM for its buffers)");
+            qwada::log::info("qwada generate", "prompt split: off (RAM for its buffers)");
             err.clear();
             split_want = false;
             pstages.clear();
@@ -109,7 +109,7 @@ int prompt_split(Context& context) {
 
     // the split reads the experts its cards lack from the RAM copy: without one it is off
     if (split_want && !src.complement_ready()) {
-        basalt::log::info("basalt generate", "prompt split: off (no RAM copy of the experts)");
+        qwada::log::info("qwada generate", "prompt split: off (no RAM copy of the experts)");
         split_want = false;
         pstages.clear();
     }
@@ -128,31 +128,31 @@ int prompt_split(Context& context) {
     constexpr int64_t kSplitRefCells = 131072;   // the longest prompt the start prices the split for
     // the main card with a loan for chunks of `chunk`: every expert of a layer not in its slots below the loan streams
     auto split_main_side = [&](int64_t chunk) {
-        basalt::program::PsCard c;
+        qwada::program::PsCard c;
         c.mem_gbps = chosen_cards.empty() ? 0 : chosen_cards[0].mem_gbps;
         c.link_gbps = main_link_gbps;
         c.stream_bytes.assign((size_t) g.n_layers, 0.0);
-        const int64_t first = xcache.slots() - serve_loans::cache_slots_for(xcache, basalt::prefill::Prefill::bytes_needed(g, ss, chunk));
+        const int64_t first = xcache.slots() - serve_loans::cache_slots_for(xcache, qwada::prefill::Prefill::bytes_needed(g, ss, chunk));
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const int32_t r = host_res.empty() ? -1 : host_res[(size_t) (l * g.n_expert + e)];
-                if (r < 0 || r >= first) c.stream_bytes[(size_t) l] += (double) basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                if (r < 0 || r >= first) c.stream_bytes[(size_t) l] += (double) qwada::kernels::cpu::expert_layout().blob_bytes(l);
             }
         return c;
     };
     // a tier card with `region` bytes of its last slots lent to its stage: what its layers do not hold streams to it
     auto split_peer_side = [&](const PromptStage& st, uint64_t region) {
-        basalt::program::PsCard c;
+        qwada::program::PsCard c;
         c.mem_gbps = st.mem_gbps;
         c.link_gbps = st.link_gbps;
         c.stream_bytes.assign((size_t) g.n_layers, 0.0);
-        const basalt::core::ExpertCache& pc = st.tier->cache();
+        const qwada::core::ExpertCache& pc = st.tier->cache();
         const int64_t first = pc.slots() - serve_loans::cache_slots_for(pc, region);
         const std::vector<int32_t>& r = st.tier->residency();
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const int32_t sl = r[(size_t) (l * g.n_expert + e)];
-                if (sl < 0 || sl >= first) c.stream_bytes[(size_t) l] += (double) basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                if (sl < 0 || sl >= first) c.stream_bytes[(size_t) l] += (double) qwada::kernels::cpu::expert_layout().blob_bytes(l);
             }
         return c;
     };
@@ -189,7 +189,7 @@ int prompt_split(Context& context) {
             sp0.why = why;
             return sp0;
         }
-        basalt::program::PsPart part;
+        qwada::program::PsPart part;
         part.cell0 = a0;
         part.tier_chunks = serve_loans::chunk_list(n_tok, chunk, head);
         part.split_chunks = serve_loans::chunk_list(n_tok, schunk, shead);
@@ -199,7 +199,7 @@ int prompt_split(Context& context) {
         // the draft layer's rows before the kept chunk come back in the hand-off buffers: the last two chunks handed on
         // in place, earlier ones past `chunk` rows in either buffer (see read_split)
         const int64_t kept_rows =
-            basalt::program::prompt_split_draft_room(part.split_chunks, schunk, std::max(split_hand_rows, schunk));
+            qwada::program::prompt_split_draft_room(part.split_chunks, schunk, std::max(split_hand_rows, schunk));
         if (part.draft_rows > kept_rows) {
             if (draft_window >= INT64_MAX / 4)
                 std::snprintf(why, sizeof why, "the draft layer attends to every cell");
@@ -213,17 +213,17 @@ int prompt_split(Context& context) {
         sp0.chunk = schunk;
         sp0.head = shead;
         part.host_gbps = split_host_gbps;
-        std::vector<basalt::program::PsCard> peers;
+        std::vector<qwada::program::PsCard> peers;
         for (const auto& st : pstages) {
-            const uint64_t region = st->image_bytes + basalt::core::prompt_session_bytes(g, b0 + 64, st->lo, st->hi) +
-                                    basalt::prefill::Prefill::bytes_needed(g, ss, schunk);
-            basalt::program::PsCard c = split_peer_side(*st, region);
+            const uint64_t region = st->image_bytes + qwada::core::prompt_session_bytes(g, b0 + 64, st->lo, st->hi) +
+                                    qwada::prefill::Prefill::bytes_needed(g, ss, schunk);
+            qwada::program::PsCard c = split_peer_side(*st, region);
             c.setup_ms = st->link_gbps > 0 ? (double) st->image_bytes / (0.85 * st->link_gbps * 1e9) * 1000.0 + 10.0 : 0.0;
             c.layer_lo = (int) st->lo;
             c.layer_hi = (int) st->hi;
             peers.push_back(std::move(c));
         }
-        sp0.price = basalt::program::price_prompt_split(split_main_side(chunk), split_main_side(schunk), peers, part,
+        sp0.price = qwada::program::price_prompt_split(split_main_side(chunk), split_main_side(schunk), peers, part,
                                                         max_stages, (int) g.n_layers);
         return sp0;
     };
@@ -238,7 +238,7 @@ int prompt_split(Context& context) {
         return t;
     };
     // the price of every stage count past two, for the log: " (2 stages 9850 ms, 3 stages 8710 ms)"; empty on two cards
-    auto split_stages_text = [&](const basalt::program::PsPrice& pr) {
+    auto split_stages_text = [&](const qwada::program::PsPrice& pr) {
         std::string t;
         for (size_t s = 2; pr.stage_ms.size() > 3 && s < pr.stage_ms.size(); ++s)
             if (pr.stage_ms[s] > 0) {
@@ -254,8 +254,8 @@ int prompt_split(Context& context) {
     if (split_want && peer.valid() && !pstages.empty()) {
         std::vector<uint64_t> pool_l, nat_l;
         uint64_t pool_sh = 0, nat_sh = 0;
-        bool ok = basalt::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
-                  basalt::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
+        bool ok = qwada::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
+                  qwada::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
         auto image_from = [&](int64_t lb) {
             uint64_t b = pool_sh + nat_sh;
             for (int64_t l = lb; l < g.n_layers; ++l) b += pool_l[(size_t) l] + nat_l[(size_t) l];
@@ -272,24 +272,24 @@ int prompt_split(Context& context) {
         const engine_local::SplitPricing ref = ok && split_cap >= 2 && split_cap < all ? split_price(0, longest, longest, split_cap) : ref_all;
         for (auto& st : pstages) st->lo = st->hi = 0, st->image_bytes = 0;
         if (!ok) {
-            basalt::log::info("basalt generate", "prompt split: off (its weights' sizes: %s)", err.c_str());
+            qwada::log::info("qwada generate", "prompt split: off (its weights' sizes: %s)", err.c_str());
             err.clear();
         } else if (ref.chunk <= 0) {
-            basalt::log::info("basalt generate", "prompt split: off (a %lld-token context is too short for it)",
+            qwada::log::info("qwada generate", "prompt split: off (a %lld-token context is too short for it)",
                               (long long) o.max_context);
         } else if (split_cap < 2) {
-            basalt::log::info("basalt generate", "prompt split: off on %zu unlike cards until measured there (a %lld-token "
+            qwada::log::info("qwada generate", "prompt split: off on %zu unlike cards until measured there (a %lld-token "
                                  "prompt: %.0f ms on CUDA0, %.0f ms with %s%s)",
                               pstages.size() + 1, (long long) longest, ref_all.price.tier_ms, ref_all.price.split_ms,
                               split_layers_text(ref_all.price.stages, ref_all.price.cuts).c_str(),
                               split_stages_text(ref_all.price).c_str());
         } else if (!ref.price.split) {
-            basalt::log::info("basalt generate", "prompt split: off (a %lld-token prompt: %.0f ms on CUDA0, %.0f ms across%s)",
+            qwada::log::info("qwada generate", "prompt split: off (a %lld-token prompt: %.0f ms on CUDA0, %.0f ms across%s)",
                               (long long) longest, ref.price.tier_ms, ref.price.split_ms, split_stages_text(ref.price).c_str());
         } else {
             // each card's window, and the stages that have one (a prefix of the join order)
             const std::vector<std::pair<int, int>> win =
-                basalt::program::prompt_split_windows(ref.price, pstages.size(), 3, (int) g.n_layers);
+                qwada::program::prompt_split_windows(ref.price, pstages.size(), 3, (int) g.n_layers);
             size_t used = 0;
             while (used < pstages.size() && win[used].second > win[used].first) ++used;
             pstages.resize(used);
@@ -302,16 +302,16 @@ int prompt_split(Context& context) {
                 uint64_t native = 0;
                 st.skip = skip_base;
                 add_foreign(st.lo, st.hi, st.skip);
-                basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
-                ok = basalt::core::WeightTable::pool_bytes(pack_files, st.pool, err, &st.skip) &&
-                     basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, native, err);
-                basalt::core::NativeDense::set_layer_range(-1, -1);
+                qwada::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
+                ok = qwada::core::WeightTable::pool_bytes(pack_files, st.pool, err, &st.skip) &&
+                     qwada::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, native, err);
+                qwada::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
-                st.image_bytes = st.arena_bytes + basalt::core::NativeDense::slab_bytes(native);
+                st.image_bytes = st.arena_bytes + qwada::core::NativeDense::slab_bytes(native);
                 images += st.image_bytes;
             }
             if (!ok) {
-                basalt::log::info("basalt generate", "prompt split: off (its weights' sizes)");
+                qwada::log::info("qwada generate", "prompt split: off (its weights' sizes)");
                 err.clear();
             } else {
                 // its pinned RAM (the weights' images, the two hand-off buffers of each card that hands chunks on, the
@@ -320,10 +320,10 @@ int prompt_split(Context& context) {
                 const uint64_t need = images + (uint64_t) pstages.size() * (256ull << 20) +
                                       2ull * (uint64_t) pstages.size() * (uint64_t) read_cap() * (uint64_t) (g.hc * g.n_embd) *
                                           sizeof(float);
-                const uint64_t keep = basalt::platform::ram_reserve();
-                const uint64_t avail = basalt::platform::available_memory() + basalt::core::host_plan_bytes();
+                const uint64_t keep = qwada::platform::ram_reserve();
+                const uint64_t avail = qwada::platform::available_memory() + qwada::core::host_plan_bytes();
                 if (avail < need + keep) {
-                    basalt::log::info("basalt generate", "prompt split: off (RAM: %.1f GiB free, it takes %.1f GiB beside "
+                    qwada::log::info("qwada generate", "prompt split: off (RAM: %.1f GiB free, it takes %.1f GiB beside "
                                          "%.1f GiB kept)", (double) avail / 1073741824.0, (double) need / 1073741824.0,
                                       (double) keep / 1073741824.0);
                 } else {
@@ -337,30 +337,30 @@ int prompt_split(Context& context) {
     // RAM, and the slots get their experts back: the tiers are as without the split
     for (size_t j = 0; j < pstages.size(); ++j) {
         PromptStage& st = *pstages[j];
-        const basalt::core::OnDevice on(st.dev);
-        const basalt::core::ExpertCache& pc = st.tier->cache();
+        const qwada::core::OnDevice on(st.dev);
+        const qwada::core::ExpertCache& pc = st.tier->cache();
         uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
         uint8_t* w_at = (uint8_t*) ((uintptr_t) (base + pc.bytes() - st.image_bytes) & ~(uintptr_t) 255);
         const int64_t k = serve_loans::cache_slots_for(pc, (uint64_t) (base + pc.bytes() - w_at));
         bool ok = k > 0 && k < pc.slots() / 2 && st.tier->lend((int32_t) (pc.slots() - k), st.lent, err) &&
                   st.wt.load(pack_files, w_at, st.pool, err, &st.skip, false);
         if (ok) {
-            basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
+            qwada::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
             ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + st.arena_bytes,
                                st.image_bytes - st.arena_bytes);
-            basalt::core::NativeDense::set_layer_range(-1, -1);
+            qwada::core::NativeDense::set_layer_range(-1, -1);
         }
         ok = ok && cudaDeviceSynchronize() == cudaSuccess &&   // (the uploads ran on their own streams)
-             basalt::core::host_alloc((void**) &st.image, st.image_bytes, cudaHostAllocPortable) == cudaSuccess &&
+             qwada::core::host_alloc((void**) &st.image, st.image_bytes, cudaHostAllocPortable) == cudaSuccess &&
              cudaMemcpy(st.image, w_at, st.image_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
         std::string ge;
         if (!(st.tier->give_back(st.lent, ge) && st.tier->give_back_wait(st.lent, ge))) {
-            basalt::log::error("basalt generate", "prompt split: refilling the tier: %s", ge.c_str());
+            qwada::log::error("qwada generate", "prompt split: refilling the tier: %s", ge.c_str());
             return 1;
         }
         if (!ok) {
             (void) cudaGetLastError();
-            basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's weights: %s)", st.dev,
+            qwada::log::warn("qwada generate", "prompt split: off (CUDA%d's weights: %s)", st.dev,
                               err.empty() ? "no memory" : err.c_str());
             err.clear();
             for (auto& x : pstages)

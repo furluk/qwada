@@ -1,22 +1,22 @@
 #include "common.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "qwada/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/kernels/wait_abort.hpp"
-#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
-#include "basalt/log.hpp"
+#include "qwada/core/load_progress.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/core/on_device.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/kernels/cpu/pool.hpp"
+#include "qwada/models/qwen4exp/geometry.hpp"
+#include "qwada/kernels/pdl.hpp"
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa.hpp"
+#include "qwada/kernels/sampler.hpp"
+#include "qwada/core/progress.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "qwada/kernels/wait_abort.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
+#include "qwada/log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,11 +26,11 @@
 #include <vector>
 #include <immintrin.h>
 
-namespace basalt::core {
+namespace qwada::core {
 using namespace verify_detail;
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
@@ -94,7 +94,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
@@ -241,7 +241,7 @@ bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
 }
 
 int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     if (ar_on()) return 1;   // the graph plans every layer on the device
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -296,7 +296,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             // with the L3 shares the warm-up ends with the ring: the host's plan, activations and jobs read it from RAM,
             // and the warm-up's reads would slow them
             if (dm_->warm != nullptr && warm_pool_->domains() > 1) warm_pool_->idle_stop();
-            const basalt::kernels::DmRing& R = dm_->h_ring[k];
+            const qwada::kernels::DmRing& R = dm_->h_ring[k];
             sink_.ext_kind = R.kind;
             if (pool != nullptr)
                 pool(user, dm_->h_x + (size_t) k * dm_->x_stride, R.ids, n, ss.k, h_ymiss_, l);
@@ -375,9 +375,9 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
 
 // The window's results are garbage when one of its bounded device waits timed out (wait_abort.hpp).
 bool Verifier::window_intact(std::string& err) {
-    const unsigned long long code = basalt::kernels::wait_abort_code();
+    const unsigned long long code = qwada::kernels::wait_abort_code();
     if (code == 0) return true;
-    err = "verify: a device wait timed out (" + basalt::kernels::wait_abort_text(code) + "); the window is discarded; restart the engine";
+    err = "verify: a device wait timed out (" + qwada::kernels::wait_abort_text(code) + "); the window is discarded; restart the engine";
     return false;
 }
 
@@ -429,7 +429,7 @@ bool Verifier::ar_plan_intact(std::string& err) {
 
 // The window's end: the GPU's finish, the profile, and on the last stage the head's picks.
 bool Verifier::run_end(int32_t* out, std::string& err) {
-    using namespace basalt::kernels;
+    using namespace qwada::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     DecodeGaps& gm = decode_gaps();
@@ -447,7 +447,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
-    if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
+    if (hs_two_ && head_screened_ && qwada::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;
     }
@@ -461,8 +461,8 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         cudaMemcpy(w.data(), dm_->wstat, w.size() * 8, cudaMemcpyDeviceToHost);
         cudaMemset(dm_->wstat, 0, w.size() * 8);
         const double nw = (double) dm_->wstat_windows;
-        basalt::log::raw("basalt verify: dm_wait over %lld windows (avg T %.2f):\n%s", (long long) dm_->wstat_windows,
-                     dm_->wstat_t / nw, basalt::kernels::dec_moe_stats_text(w.data(), nw).c_str());
+        qwada::log::raw("qwada verify: dm_wait over %lld windows (avg T %.2f):\n%s", (long long) dm_->wstat_windows,
+                     dm_->wstat_t / nw, qwada::kernels::dec_moe_stats_text(w.data(), nw).c_str());
         dm_->wstat_windows = 0;
         dm_->wstat_t = 0;
     }
@@ -537,4 +537,4 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-}  // namespace basalt::core
+}  // namespace qwada::core

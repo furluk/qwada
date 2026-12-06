@@ -1,9 +1,9 @@
 // tests/program/image_loan_test.cpp - the room an image encode may borrow and the elastic KV give-back order.
-#include "basalt/program/image_loan.hpp"
+#include "qwada/program/image_loan.hpp"
 
 #include <cstdio>
 
-using namespace basalt::program;
+using namespace qwada::program;
 
 static int g_fail = 0;
 #define CHECK(c)                                                                         \

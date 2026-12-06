@@ -1,5 +1,5 @@
-// src/platform/cpu.cpp - see include/basalt/platform/cpu.hpp.
-#include "basalt/platform/cpu.hpp"
+// src/platform/cpu.cpp - see include/qwada/platform/cpu.hpp.
+#include "qwada/platform/cpu.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -11,7 +11,7 @@
 #include <utility>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "qwada/platform/win.hpp"
 #else
 #include <pthread.h>
 #include <sched.h>
@@ -19,7 +19,7 @@
 #include "affinity_linux.hpp"
 #endif
 
-namespace basalt::platform {
+namespace qwada::platform {
 
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
@@ -370,4 +370,4 @@ bool pin_current_thread(int) { return false; }
 
 #endif
 
-}  // namespace basalt::platform
+}  // namespace qwada::platform

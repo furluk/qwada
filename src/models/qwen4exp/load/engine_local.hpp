@@ -1,8 +1,8 @@
-// basalt/program/engine_local.hpp - program-level helpers and shapes used by more than one translation unit.
+// qwada/program/engine_local.hpp - program-level helpers and shapes used by more than one translation unit.
 // Private to src/program: nothing here is part of the engine's public surface.
 #pragma once
 
-#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/shared_names.hpp"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -19,22 +19,22 @@
 
 #include <cuda_runtime.h>
 
-#include "basalt/core/expert_cache.hpp"
-#include "basalt/core/job_runner.hpp"
-#include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/models/qwen4exp/decode/native_dense.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/models/qwen4exp/decode/session.hpp"
-#include "basalt/core/staged_copy.hpp"
-#include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/core/weights.hpp"
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/core/expert_cache.hpp"
+#include "qwada/core/job_runner.hpp"
+#include "qwada/models/qwen4exp/decode/expert_dispatch.hpp"
+#include "qwada/models/qwen4exp/decode/native_head.hpp"
+#include "qwada/platform/compiler.hpp"
+#include "qwada/models/qwen4exp/decode/native_dense.hpp"
+#include "qwada/core/peer_experts.hpp"
+#include "qwada/models/qwen4exp/decode/session.hpp"
+#include "qwada/core/staged_copy.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/core/weights.hpp"
+#include "qwada/models/qwen4exp/prefill/prefill.hpp"
 
-#include "basalt/program/multi_gpu_plan.hpp"   // PsPrice
+#include "qwada/program/multi_gpu_plan.hpp"   // PsPrice
 
-namespace basalt::models::qwen4exp::engine_local {
+namespace qwada::models::qwen4exp::engine_local {
 
 // Spare RAM places for a saturated adaptation round.
 inline constexpr int kSatBoost = 4;
@@ -42,7 +42,7 @@ inline constexpr int kSatBoost = 4;
 /// One candidate split price: the plan's cost, the prompt chunk and the head chunk it was measured with, and when the
 /// part is not priced (chunk 0) why not.
 struct SplitPricing {
-    basalt::program::PsPrice price;
+    qwada::program::PsPrice price;
     int64_t chunk = 0, head = 0;
     std::string why;
 };
@@ -59,10 +59,10 @@ int64_t biggest_chunk(int64_t ceiling, Ok&& ok) {
     return best;
 }
 
-using basalt::core::JobRunner;
+using qwada::core::JobRunner;
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
-    basalt::core::ExpertDispatch d;
+    qwada::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
     /// The routing trace: written once per layer from the calling thread, so it needs no lock.
@@ -75,32 +75,32 @@ struct SplitDrive {
     Drive* base = nullptr;
     int n = 0;                                    ///< stages
     int64_t end[kMax] = {};                       ///< stage i runs the layers from end[i - 1] (0) below end[i]
-    basalt::core::GpuPlanSink* plan[kMax] = {};
+    qwada::core::GpuPlanSink* plan[kMax] = {};
     const uint8_t* cache_base[kMax] = {};
     const uint64_t* cache_slot_off[kMax] = {};
     int pcie_num[kMax] = {};
 };
 struct SlotDelete {
     bool own = true;
-    void operator()(basalt::core::SessionState* p) const { if (own) delete p; }
+    void operator()(qwada::core::SessionState* p) const { if (own) delete p; }
 };
-using SlotSession = std::unique_ptr<basalt::core::SessionState, SlotDelete>;
+using SlotSession = std::unique_ptr<qwada::core::SessionState, SlotDelete>;
 
 struct GpuStage {
     int dev = 0;
     int64_t lb = 0, le = 0;
     double pcie_frac = 0.0;
-    basalt::core::WeightTable wt;
-    basalt::core::NativeDense dense;
-    basalt::core::NativeHead head;
-    basalt::core::SessionState ss;
+    qwada::core::WeightTable wt;
+    qwada::core::NativeDense dense;
+    qwada::core::NativeHead head;
+    qwada::core::SessionState ss;
     cudaStream_t stream = nullptr;
-    basalt::core::ExpertCache cache;
+    qwada::core::ExpertCache cache;
     std::vector<std::pair<int32_t, int32_t>> profile;   ///< its layers' share of the profile, hottest first
     int32_t* d_res = nullptr;                            ///< the residency table on its device
-    basalt::core::Verifier ver;
-    basalt::core::Verifier ver_b;                        ///< the second chain's verifier (pipelined windows)
-    basalt::prefill::Prefill sp;
+    qwada::core::Verifier ver;
+    qwada::core::Verifier ver_b;                        ///< the second chain's verifier (pipelined windows)
+    qwada::prefill::Prefill sp;
     cudaStream_t adapt_stream = nullptr;
     cudaEvent_t adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
@@ -114,20 +114,20 @@ struct GpuStage {
 struct PromptStage {
     int dev = -1;
     size_t tier_at = 0;                   ///< its tier among the expert tiers (0: the first)
-    basalt::core::PeerExperts* tier = nullptr;
+    qwada::core::PeerExperts* tier = nullptr;
     double mem_gbps = 0, link_gbps = 0;   ///< its card's memory bandwidth and probed host->device link
     int64_t lo = 0, hi = 0;               ///< its weights cover layers [lo, hi); a read runs a range inside them
     int64_t l0 = 0, l1 = 0;               ///< the layers of the read in progress
     std::set<std::string> skip;           ///< the tensors outside its layers
     uint64_t pool = 0;                    ///< its arena's bytes
-    basalt::core::WeightTable wt;         ///< its rows point into the lent slots, where the image is copied
-    basalt::core::NativeDense dense;      ///< its native projections' rows (in the image) and their scratch
+    qwada::core::WeightTable wt;         ///< its rows point into the lent slots, where the image is copied
+    qwada::core::NativeDense dense;      ///< its native projections' rows (in the image) and their scratch
     uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena then the native blocks
     uint64_t arena_bytes = 0, image_bytes = 0;
-    basalt::core::SessionState ss;        ///< carved per prompt in the lent slots
-    basalt::prefill::Prefill sp;
+    qwada::core::SessionState ss;        ///< carved per prompt in the lent slots
+    qwada::prefill::Prefill sp;
     cudaStream_t stream = nullptr;
-    basalt::core::StagedCopy state_in, state_back;   ///< its layers' state from the main session and back to it
+    qwada::core::StagedCopy state_in, state_back;   ///< its layers' state from the main session and back to it
     std::vector<int32_t> res;             ///< its layers' experts in the tier's slots (n_layers x n_expert, -1 elsewhere)
     std::vector<std::pair<int32_t, int32_t>> lent;
     int64_t lent_slots = 0;
@@ -145,4 +145,4 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
 // Shares the hottest profile pairs between the main and peer expert tiers.
 size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, size_t& at, size_t& fill);
 
-}  // namespace basalt::models::qwen4exp::engine_local
+}  // namespace qwada::models::qwen4exp::engine_local

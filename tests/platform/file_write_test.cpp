@@ -2,9 +2,9 @@
 // read back, list with sizes and write times, replace by rename, touch, remove, nested directories and free space, on a
 // directory with a non-ASCII name (the bytes must reach the OS as UTF-8 on both platforms); where files have modes, the
 // new directories and files are owner-only and an existing directory keeps its mode. CPU only.
-#include "basalt/platform/direct_file.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/system.hpp"
+#include "qwada/platform/direct_file.hpp"
+#include "qwada/platform/file.hpp"
+#include "qwada/platform/system.hpp"
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
@@ -32,7 +32,7 @@ int mode_of(const std::string& path) {
 }
 #endif
 
-const basalt::platform::DirFile* find(const std::vector<basalt::platform::DirFile>& files, const std::string& name) {
+const qwada::platform::DirFile* find(const std::vector<qwada::platform::DirFile>& files, const std::string& name) {
     for (const auto& f : files)
         if (f.name == name) return &f;
     return nullptr;
@@ -40,8 +40,8 @@ const basalt::platform::DirFile* find(const std::vector<basalt::platform::DirFil
 }  // namespace
 
 int main() {
-    using namespace basalt::platform;
-    const std::string dir = temp_dir() + "/basalt-file-write-" + std::to_string((long long) process_id()) +
+    using namespace qwada::platform;
+    const std::string dir = temp_dir() + "/qwada-file-write-" + std::to_string((long long) process_id()) +
                             "/\xc3\xa9-\xe6\x97\xa5";   // é-日 under a fresh parent
 #if !defined(_WIN32)
     ::umask(022);

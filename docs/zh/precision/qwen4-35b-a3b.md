@@ -5,7 +5,7 @@
 Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。指南：[Qwen4-35B-A3B](../models/qwen4-35b-a3b.md)。
 
 它以自己的宽度运行 Flash-Next 的 kernel：每个阶段的舍入与 [Flash-Next](qwen38-flash-next.md#各阶段的舍入) 相同，
-本页只说明不同之处。在 Adamant 上测量（RTX 4090，450 W）。几何：隐藏宽度 2048，4 条超连接流，40 层（30 层 GDN，10 层 QSA），
+本页只说明不同之处。在 QwAda 上测量（RTX 4090，450 W）。几何：隐藏宽度 2048，4 条超连接流，40 层（30 层 GDN，10 层 QSA），
 256 个专家，top-8。
 
 ## 质量
@@ -16,7 +16,7 @@ Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。�
 | 相同的 UD-IQ4_XS 权重 | PPL | 平均 KLD | top-1 一致 |
 |---|---|---|---|
 | llama.cpp（`llama-perplexity --kl-divergence`） | 7.5792 | 0.0666 | 89.84% |
-| Adamant pack | 7.5865 | 0.0637 | 89.91% |
+| QwAda pack | 7.5865 | 0.0637 | 89.91% |
 
 prefill 与长上下文检查尚未完成。
 

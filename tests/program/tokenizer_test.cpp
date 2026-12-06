@@ -9,12 +9,12 @@
 #include <sstream>
 #include <string>
 
-#include "basalt/program/tokenizer.hpp"
+#include "qwada/program/tokenizer.hpp"
 #include "unicode_flags.hpp"
 
-namespace basalt::models::qwen4exp::tokenizer { void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends); }
+namespace qwada::models::qwen4exp::tokenizer { void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends); }
 
-using basalt::program::Tokenizer;
+using qwada::program::Tokenizer;
 
 namespace {
 
@@ -64,7 +64,7 @@ void synthetic() {
     merges = "b c\na b\nab c\na a\naa a";   // ranks: bc 0, ab 1, abc 2, aa 3, aaa 4
     Tokenizer t;
     std::string err;
-    t.set_pretokenize(basalt::models::qwen4exp::tokenizer::pretok_qwen35);
+    t.set_pretokenize(qwada::models::qwen4exp::tokenizer::pretok_qwen35);
     CHECK(t.load(vocab, merges, types, err));
     std::vector<int32_t> ids;
     CHECK(t.encode("abc", false, {}, ids, err));
@@ -101,7 +101,7 @@ void synthetic() {
     CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
     // ignore_merges: a piece that is an entry is that token (abc, which the merges build as a, bc); others still merge
     Tokenizer whole;
-    whole.set_pretokenize(basalt::models::qwen4exp::tokenizer::pretok_qwen35);
+    whole.set_pretokenize(qwada::models::qwen4exp::tokenizer::pretok_qwen35);
     whole.set_ignore_merges(true);
     CHECK(whole.load(vocab, merges, types, err));
     CHECK(whole.encode("abc", false, {}, ids, err));
@@ -118,7 +118,7 @@ int parity(const std::string& dir, const std::string& golden) {
     Tokenizer t;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
-    t.set_pretokenize(basalt::models::qwen4exp::tokenizer::pretok_qwen35);
+    t.set_pretokenize(qwada::models::qwen4exp::tokenizer::pretok_qwen35);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;

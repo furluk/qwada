@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      "fit-max-tokens": true
+    }
+  ]
+}

@@ -35,105 +35,76 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 
 ## Quick start
 
-On Windows, run the build commands from an x64 Developer Command Prompt for Visual Studio.
+### Get QwAda
 
-```sh
-git clone <repository-url> qwada && cd qwada
+Extract a [release archive](https://github.com/furluk/qwada/releases), open its top directory, and skip to [Install Python dependencies](#install-python-dependencies). For runtime requirements, see [release archives](docs/platforms.md#release-archives).
+
+To build from source, run these commands from a shell on Linux or an x64 Developer Command Prompt for Visual Studio on Windows.
+
+```
+git clone https://github.com/furluk/qwada.git
+cd qwada
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
-pip install -r requirements.txt huggingface_hub
+cmake --build build -j
 ```
 
-The build targets sm_89 by default and also builds for sm_86; `-DCMAKE_CUDA_ARCHITECTURES`
-accepts `86`, `89` or `86;89`, and anything else is refused. The toolchain and test invocations
-used for the results below are in [Ada execution and validation](docs/precision/ada.md), which
-also lists what is still open on Ampere.
+The executables go in `bin/`. The source build targets Ada (`sm_89`) by default. To target Ampere, add `-DCMAKE_CUDA_ARCHITECTURES=86` to the configure command. To target both, add `-DCMAKE_CUDA_ARCHITECTURES="86;89"`. [Ada and Ampere validation](docs/precision/ada.md)
 
-**Flash-Next benchmark pack.** Download the ready-to-run UD-IQ4_XS `.basalt` file.
+### Install Python dependencies
+
+From the repository or extracted archive directory, create and activate a virtual environment.
+
+**Linux**
 
 ```sh
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ4_XS.basalt --local-dir models
+python3 -m venv .venv
+. .venv/bin/activate
 ```
 
-**Qwen4 benchmark pack.** Download the UD-IQ4_XS shards and BF16 vision projector, fetch the checkpoint tensors and
-MTP drafter, then build the `.basalt` pack. See [model file](docs/model-file.md#qwen4-35b-a3b-pack).
+**Windows (Command Prompt)**
+
+```bat
+py -3 -m venv .venv
+.venv\Scripts\activate.bat
+```
+
+Install the requirements in the active environment. They include the Hugging Face CLI (`hf`).
 
 ```sh
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" "mmproj-BF16.gguf" --local-dir models/qwen4-gguf
+python -m pip install -r requirements.txt
+```
+
+### Build the Qwen4 model pack
+
+Download the UD-IQ4_XS GGUF shards and BF16 vision projector. Fetch the BF16 tensors and MTP drafter, then build the `.basalt` pack. Allow disk space for both the downloads and the output pack. [Model file guide](docs/model-file.md#qwen4-35b-a3b-pack)
+
+```
+hf download unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf mmproj-BF16.gguf --local-dir models/qwen4-gguf
 python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out models/qwen4-form
 python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out models/qwen4-mtp
-python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-    --mmproj models/qwen4-gguf/mmproj-BF16.gguf --form-source models/qwen4-form --mtp-source models/qwen4-mtp \
-    --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
+python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mmproj models/qwen4-gguf/mmproj-BF16.gguf --form-source models/qwen4-form --mtp-source models/qwen4-mtp --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
 ```
 
-Save the maintainer's single-GPU Windows configuration below as `qwada_config.json` in the repository root.
-Keep the entries for the packs you downloaded or built. Model paths are relative to the config file.
-On Linux, omit `vram-reserve-mib` and `exclusive-cuda` to use the platform defaults.
+### Start the server
 
-```json
-{
-  "version": 2,
-  "models": [
-    {
-      "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt",
-      "alias": "qwen3.8-flash-next",
-      "gpu": "0",
-      "vision": "dynamic",
-      "kv": "int8",
-      "max-context": 262144,
-      "fit-max-tokens": true
-    },
-    {
-      "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt",
-      "alias": "qwen4-35b-a3b",
-      "gpu": "0",
-      "vision": "dynamic",
-      "kv": "int8",
-      "max-context": 1048576,
-      "fit-max-tokens": true
-    }
-  ],
-  "engine": {
-    "vram-reserve-mib": -550,
-    "exclusive-cuda": true,
-    "prefill": "auto",
-    "conversation-cache-mib": 8192,
-    "conversation-cache-slots": 4,
-    "resident-experts": true,
-    "prefill-cpu-share": 0.45,
-    "pool-workers": 16,
-    "pool-affinity": "auto",
-    "adapt-every": 1,
-    "adapt-swaps": 160,
-    "adapt-decay": 0.85
-  },
-  "server": {
-    "allowed-host": ["host.docker.internal:8080"]
-  }
-}
-```
+Both configurations use Qwen4-35B-A3B on GPU 0 and resolve the model path relative to the configuration file.
 
-This configuration is a starting point. Getting the fastest prefill and decode speeds requires experimenting with the `engine` settings for your hardware, model, and workload.
+- **Standard** uses the default 8,192-token context and platform memory settings. To enable images, add `"vision": "dynamic"` to the model entry. [qwada_config.json](qwada_config.json)
+- **Tuned** uses the maintainer's dedicated RTX 4090 configuration for Windows, with a 1,048,576-token context, dynamic vision, and int8 KV. It uses negative VRAM reserve and `exclusive-cuda`, which changes a global NVIDIA driver setting. [example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [Memory and GPU sharing](docs/running.md#memory-floors)
 
-The server listens on `127.0.0.1:8080` by default. The optional `server.allowed-host` entry accepts the HTTP
-`Host` header used by a Docker container that reaches QwAda on the host as `host.docker.internal:8080`.
-The container needs network access to the server's listening address. For clients using localhost, you can omit the
-whole `server` block.
-
-Choose one of these commands to start the server.
+**Linux**
 
 ```sh
-bin/qwada serve --config qwada_config.json
-bin/qwada serve --config qwada_config.json --model qwen4-35b-a3b
-bin/qwada serve --config qwada_config.json --lazy
+./bin/qwada serve --config qwada_config.json
 ```
 
-- `--config FILE` reads the model list and settings. By default, QwAda loads the first model in the list, Flash Next here.
-- `--model NAME` with `--config` chooses which configured model to preload. Use its alias, such as `qwen4-35b-a3b`.
-  When you run without a config file, `--model` takes a `.basalt` file path.
-- `--lazy` starts the API with all models unloaded. The first inference request picks which model to load, even if you
-  also supplied `--model`. QwAda still validates any startup model name you supply.
+**Windows (Command Prompt)**
+
+```bat
+bin\qwada.exe serve --config qwada_config.json
+```
+
+To use the tuned Windows configuration, pass `--config example_tuned_qwada_config.json`. Tune it for your GPU, model, and workload. The server binds to `127.0.0.1:8080` by default. The tuned file's optional `server.allowed-host` entry accepts the `host.docker.internal:8080` Host header from Docker clients that can reach the listening address.
 
 The web UI and both APIs share port `8080` by default.
 
@@ -143,10 +114,7 @@ The web UI and both APIs share port `8080` by default.
 | OpenAI-compatible API | `http://127.0.0.1:8080/v1` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` |
 | Anthropic-compatible API | `http://127.0.0.1:8080` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 
-With multiple models configured, each inference request must name a model in its `model` field. For example, send
-`"model": "qwen3.8-flash-next"` or `"model": "qwen4-35b-a3b"`. `GET /v1/models` lists the aliases and their load status.
-QwAda keeps one model loaded at a time. A request for another model waits for active requests to finish, then for QwAda to
-unload the current model and load the requested one. The server keeps running through the switch.
+Use `"model": "qwen4-35b-a3b"` in API requests. `GET /v1/models` lists the configured aliases and their load status.
 [Configuration reference](docs/configuration/index.md) · [Models and the router](docs/configuration/models.md)
 
 ## Measured on Ada
@@ -162,7 +130,7 @@ the monitors, leaving the RTX 4090's full usable VRAM available for inference.
 - `Qwen3.8-FN-UD-IQ4_XS.basalt` was built from Unsloth's four UD-IQ4_XS GGUF shards. [Qwen3.8-Flash-Next UD-IQ4_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ4_XS)
 - `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` was built from Unsloth's UD-IQ4_XS GGUF and BF16 vision projector, with BF16 tensors and the MTP drafter from Qwen's original checkpoint. [Qwen4-35B-A3B UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) · [Vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) · [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
-Both methods used the `engine` section of `qwada_config.json`:
+Both methods used the engine settings in `example_tuned_qwada_config.json`.
 
 ```text
 --vram-reserve-mib -550 --exclusive-cuda --prefill auto

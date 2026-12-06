@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      "vision": "dynamic",
+      "kv": "int8",
+      "max-context": 1048576,
+      "fit-max-tokens": true
+    }
+  ],
+  "engine": {
+    "vram-reserve-mib": -550,
+    "exclusive-cuda": true,
+    "prefill": "auto",
+    "conversation-cache-mib": 8192,
+    "conversation-cache-slots": 4,
+    "resident-experts": true,
+    "prefill-cpu-share": 0.45,
+    "pool-workers": 16,
+    "pool-affinity": "auto",
+    "adapt-every": 1,
+    "adapt-swaps": 160,
+    "adapt-decay": 0.85
+  },
+  "server": {
+    "allowed-host": ["host.docker.internal:8080"]
+  }
+}

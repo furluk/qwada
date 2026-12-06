@@ -33,101 +33,76 @@ QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推�
 
 ## 快速开始
 
-在 Windows 上，请从 Visual Studio 的 x64 开发人员命令提示符运行构建命令。
+### 获取 QwAda
 
-```sh
-git clone <repository-url> qwada && cd qwada
+解压[发布归档](https://github.com/furluk/qwada/releases)，进入解压后的顶层目录，直接从[安装 Python 依赖](#安装-python-依赖)开始。运行要求见[发布归档](docs/zh/platforms.md#发布归档)。
+
+若从源码构建，请在 Linux 的 shell 中运行以下命令。Windows 上请使用 Visual Studio 的 x64 开发人员命令提示符。
+
+```
+git clone https://github.com/furluk/qwada.git
+cd qwada
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j                  # bin/qwada, bin/qwada-bench, bin/qwada-probe, bin/qwada-vision
-pip install -r requirements.txt huggingface_hub
+cmake --build build -j
 ```
 
-构建默认面向 sm_89，也支持 sm_86；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
+可执行文件输出到 `bin/`。源码构建默认面向 Ada（`sm_89`）。若要面向 Ampere，请在配置命令中加上 `-DCMAKE_CUDA_ARCHITECTURES=86`。若要同时构建两种架构，请加上 `-DCMAKE_CUDA_ARCHITECTURES="86;89"`。[Ada 和 Ampere 的验证情况](docs/zh/precision/ada.md)
 
-**Flash-Next 测试模型包。** 下载可直接使用的 UD-IQ4_XS `.basalt` 文件。
+### 安装 Python 依赖
+
+在仓库或解压后的归档顶层目录创建并激活虚拟环境。
+
+**Linux**
 
 ```sh
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ4_XS.basalt --local-dir models
+python3 -m venv .venv
+. .venv/bin/activate
 ```
 
-**Qwen4 测试模型包。** 下载 UD-IQ4_XS 分片和 BF16 视觉投影器，获取检查点张量及 MTP 草稿模型，再构建 `.basalt` 模型包。
-详见[模型文件](docs/zh/model-file.md#qwen4-35b-a3b-pack)。
+**Windows（命令提示符）**
+
+```bat
+py -3 -m venv .venv
+.venv\Scripts\activate.bat
+```
+
+在已激活的虚拟环境中安装依赖，其中包括 Hugging Face 命令行工具（`hf`）。
 
 ```sh
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" "mmproj-BF16.gguf" --local-dir models/qwen4-gguf
+python -m pip install -r requirements.txt
+```
+
+### 构建 Qwen4 模型包
+
+下载 UD-IQ4_XS GGUF 分片和 BF16 视觉投影器。获取 BF16 张量及 MTP 草稿模型，然后构建 `.basalt` 模型包。请为下载文件和输出模型包留出磁盘空间。[模型文件指南](docs/zh/model-file.md#qwen4-35b-a3b-pack)
+
+```
+hf download unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf mmproj-BF16.gguf --local-dir models/qwen4-gguf
 python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part form --out models/qwen4-form
 python tools/convert/mtp_fetch.py fetch --model qwen4-35b-a3b --part mtp --out models/qwen4-mtp
-python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-    --mmproj models/qwen4-gguf/mmproj-BF16.gguf --form-source models/qwen4-form --mtp-source models/qwen4-mtp \
-    --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
+python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mmproj models/qwen4-gguf/mmproj-BF16.gguf --form-source models/qwen4-form --mtp-source models/qwen4-mtp --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
 ```
 
-将下面维护者使用的 Windows 单 GPU 配置保存到仓库根目录，文件名为 `qwada_config.json`。
-保留已下载或构建的模型包对应的条目。模型路径相对于配置文件。
-在 Linux 上，可以省略 `vram-reserve-mib` 和 `exclusive-cuda`，以使用平台默认值。
+### 启动服务器
 
-```json
-{
-  "version": 2,
-  "models": [
-    {
-      "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt",
-      "alias": "qwen3.8-flash-next",
-      "gpu": "0",
-      "vision": "dynamic",
-      "kv": "int8",
-      "max-context": 262144,
-      "fit-max-tokens": true
-    },
-    {
-      "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt",
-      "alias": "qwen4-35b-a3b",
-      "gpu": "0",
-      "vision": "dynamic",
-      "kv": "int8",
-      "max-context": 1048576,
-      "fit-max-tokens": true
-    }
-  ],
-  "engine": {
-    "vram-reserve-mib": -550,
-    "exclusive-cuda": true,
-    "prefill": "auto",
-    "conversation-cache-mib": 8192,
-    "conversation-cache-slots": 4,
-    "resident-experts": true,
-    "prefill-cpu-share": 0.45,
-    "pool-workers": 16,
-    "pool-affinity": "auto",
-    "adapt-every": 1,
-    "adapt-swaps": 160,
-    "adapt-decay": 0.85
-  },
-  "server": {
-    "allowed-host": ["host.docker.internal:8080"]
-  }
-}
-```
+两份配置都在 GPU 0 上运行 Qwen4-35B-A3B，模型路径相对于配置文件。
 
-这份配置可作为起点。要获得最快的预填充和解码速度，需要根据硬件、模型和工作负载尝试调整 `engine` 设置。
+- **标准配置**使用默认的 8,192 token 上下文和平台内存设置。要启用图像输入，请在模型条目中添加 `"vision": "dynamic"`。[qwada_config.json](qwada_config.json)
+- **调优配置**用于维护者运行 Windows 的专用 RTX 4090，设有 1,048,576 token 上下文、动态视觉和 int8 KV。它采用负值显存预留，并启用会修改 NVIDIA 驱动全局设置的 `exclusive-cuda`。[example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [内存与 GPU 共享](docs/zh/running.md#内存下限)
 
-服务器默认监听 `127.0.0.1:8080`。可选的 `server.allowed-host` 条目用于接受 Docker 容器通过
-`host.docker.internal:8080` 访问宿主机上的 QwAda 时发送的 HTTP `Host` 请求头。
-容器需要能够通过网络访问服务器的监听地址。客户端通过 localhost 访问时，可以省略整个 `server` 配置块。
-
-选择以下任意一条命令启动服务器。
+**Linux**
 
 ```sh
-bin/qwada serve --config qwada_config.json
-bin/qwada serve --config qwada_config.json --model qwen4-35b-a3b
-bin/qwada serve --config qwada_config.json --lazy
+./bin/qwada serve --config qwada_config.json
 ```
 
-- `--config FILE` 读取模型列表和设置。默认加载列表中的第一个模型，此处为 Flash Next。
-- `--model NAME` 与 `--config` 一起使用时，指定启动时预加载的模型。请使用模型别名，例如 `qwen4-35b-a3b`。
-  直接通过命令行启动时，`--model` 接受 `.basalt` 文件路径。
-- `--lazy` 启动 API 时保持所有模型未加载。即使同时传入 `--model`，也由第一条推理请求决定加载哪个模型。
-  QwAda 仍会校验传入的启动模型名称。
+**Windows（命令提示符）**
+
+```bat
+bin\qwada.exe serve --config qwada_config.json
+```
+
+要使用 Windows 调优配置，请传入 `--config example_tuned_qwada_config.json`，并按 GPU、模型和工作负载调整。服务器默认绑定 `127.0.0.1:8080`。能访问监听地址的 Docker 客户端若发送 `host.docker.internal:8080` 作为 Host 请求头，调优配置中的可选 `server.allowed-host` 条目会接受该请求头。
 
 网页界面和两种 API 默认共用 `8080` 端口。
 
@@ -137,10 +112,8 @@ bin/qwada serve --config qwada_config.json --lazy
 | OpenAI 兼容 API | `http://127.0.0.1:8080/v1` | `POST /v1/chat/completions`、`POST /v1/responses`、`GET /v1/models` |
 | Anthropic 兼容 API | `http://127.0.0.1:8080` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 
-配置了多个模型时，每条推理请求都必须在 `model` 字段中指定模型，例如 `"model": "qwen3.8-flash-next"`
-或 `"model": "qwen4-35b-a3b"`。`GET /v1/models` 会列出模型别名及其加载状态。
-QwAda 同一时间只加载一个模型。请求另一个模型时，QwAda 会等待正在执行的请求完成，然后卸载当前模型并加载目标模型。
-切换期间服务器会继续运行。[配置参考](docs/zh/configuration/index.md) · [模型与路由](docs/zh/configuration/models.md)
+在 API 请求中使用 `"model": "qwen4-35b-a3b"`。`GET /v1/models` 会列出已配置的模型别名及其加载状态。
+[配置参考](docs/zh/configuration/index.md) · [模型与路由](docs/zh/configuration/models.md)
 
 ## Ada 上的实测
 
@@ -154,7 +127,7 @@ QwAda 同一时间只加载一个模型。请求另一个模型时，QwAda 会�
 - `Qwen3.8-FN-UD-IQ4_XS.basalt` 由 Unsloth 的四个 UD-IQ4_XS GGUF 分片构建。[Qwen3.8-Flash-Next UD-IQ4_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ4_XS)
 - `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` 由 Unsloth 的 UD-IQ4_XS GGUF 和 BF16 视觉投影器构建，并使用了 Qwen 原始检查点中的 BF16 张量及 MTP 草稿模型。[Qwen4-35B-A3B UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) · [视觉投影器](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) · [Qwen 检查点](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
-两种测试方法均使用 `qwada_config.json` 的 `engine` 部分：
+两种测试方法均使用 `example_tuned_qwada_config.json` 中的引擎设置。
 
 ```text
 --vram-reserve-mib -550 --exclusive-cuda --prefill auto

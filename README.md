@@ -69,6 +69,29 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 
 ## Measured on Ada
 
+### Long-context prefill and decode
+
+Windows x64 Release development runs on one RTX 4090 at a **450 W** power limit, with a Ryzen 9 3950X and
+128 GB of DDR4 RAM. The local packs were `Qwen3.8-FN-UD-IQ4_XS.basalt` and `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt`.
+
+| Model | Context limit | Prompt tokens | Prefill (s) | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next | 256K | 261,888 | 34.96 | 7,492 | 35.4 |
+| Qwen4-35B-A3B | 256K | 261,888 | 18.50 | 14,160 | 195.2 |
+| Qwen4-35B-A3B | 512K | 524,032 | 40.15 | 13,053 | 140.4 |
+| Qwen4-35B-A3B | 1M | 1,048,320 | 91.95 | 11,401 | 80.0 |
+
+Each row is one timed request. After loading the pack, the engine warmed up on a 16,384-token prompt and generated 32 tokens.
+The GPU's SM clock rose from 210 MHz during loading to 2,730 MHz before each timed request. The timed prompt repeated the
+body of the model's `prefill.ids` fixture and was followed by 128 greedy decode tokens with end-of-sequence stopping disabled.
+The rates use the engine's prefill and decode timers, excluding model loading and warm-up.
+
+Settings were int8 KV with elastic growth, `--ple-io ram`, automatic expert cache sizing, and
+`--spec 0 --prompt-cache 0 --adapt-swaps 0`. The engine logged model-file expert reads during prefill for
+Flash-Next at 256K and Qwen4 at 512K and 1M.
+
+### Earlier development runs
+
 Development measurements, not the maintainer's headline runs: one RTX 4090 at a
 **450 W** power limit, the GSQ-RCO IQ3_S pack converted with `tools/convert`,
 int8 KV, expert cache auto — all experts held in 17.4 GiB of VRAM and 29.4 GiB of

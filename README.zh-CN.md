@@ -60,21 +60,40 @@ bin/qwada serve --config qwada_config.json
 开发性测试使用 Windows x64 Release 构建，测试机配备一块功耗限制为 **450 W** 的 RTX 4090、Ryzen 9 3950X 和
 128 GB DDR4 内存。使用的本地模型包为 `Qwen3.8-FN-UD-IQ4_XS.basalt` 和 `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt`。
 
-| 模型 | 上下文上限 | 提示词 token 数 | 预填充（秒） | 预填充（token/秒） | 解码（token/秒） |
-|---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next | 256K | 261,888 | 34.96 | 7,492 | 35.4 |
-| Qwen4-35B-A3B | 256K | 261,888 | 18.50 | 14,160 | 195.2 |
-| Qwen4-35B-A3B | 512K | 524,032 | 40.15 | 13,053 | 140.4 |
-| Qwen4-35B-A3B | 1M | 1,048,320 | 91.95 | 11,401 | 80.0 |
+两种测试方法均使用 `qwada_config.json` 的 `engine` 部分：
 
-每行对应一次计时请求。加载模型包后，引擎先用 16,384 个 token 的提示词预热，再生成 32 个 token。
-每次计时请求开始前，GPU 的 SM 时钟均从加载期间的 210 MHz 升至 2,730 MHz。计时提示词通过重复该模型的
-`prefill.ids` 测试样本正文构成，随后贪心解码 128 个 token，并关闭遇到序列结束符时的停止行为。
+```text
+--vram-reserve-mib -550 --exclusive-cuda --prefill auto
+--conversation-cache-mib 8192 --conversation-cache-slots 4 --resident-experts
+--prefill-cpu-share 0.45 --pool-workers 16 --pool-affinity auto
+--adapt-every 1 --adapt-swaps 160 --adapt-decay 0.85
+```
+
+两种方法均额外使用 `--gpu 0 --kv int8 --spec 8 --ple-io ram --prompt-cache 0`，启用弹性 KV 和自动专家缓存容量。
+每行是在同一个已加载模型的进程中测得的三次平均值，测试期间启用专家缓存自适应。
 速率根据引擎的预填充和解码计时计算，模型加载和预热时间不计入。
 
-测试设置为可弹性扩展的 int8 KV、`--ple-io ram`、自动调整专家缓存容量，以及
-`--spec 0 --prompt-cache 0 --adapt-swaps 0`。引擎记录显示，Flash-Next 在 256K 以及 Qwen4 在 512K 和 1M
-预填充期间从模型文件读取了专家数据。
+**引擎直接计时。** 每个会话先用 16,384 个 token 的提示词预热，再生成 32 个 token。首次计时请求前，GPU 的 SM 时钟
+达到 2,730–2,745 MHz。计时提示词通过重复该模型的 `prefill.ids` 测试样本正文构成，随后贪心解码 128 个 token，
+并通过 `--eos-ids 2147483647` 关闭遇到序列结束符时的停止行为。
+
+| 模型 | 上下文上限 | 提示词 token 数 | 预填充（秒） | 预填充（token/秒） | 长提示词后解码（token/秒） |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next | 256K | 261,888 | 34.26 | 7,646 | 158.3 |
+| Qwen4-35B-A3B | 256K | 261,888 | 18.53 | 14,131 | 279.4 |
+| Qwen4-35B-A3B | 512K | 524,032 | 39.62 | 13,230 | 238.2 |
+| Qwen4-35B-A3B | 1M | 1,048,320 | 89.06 | 11,782 | 150.3 |
+
+**内置 `qwada-bench`。** 使用 `-t conv,struct,prose -r 4 --seed 1`，第一轮用于 GPU 预热，取第 2–4 轮的平均值。
+按表格顺序，`-p` 分别设为 `257722`、`257711`、`515714` 和 `1031719`，以匹配上表的实际长提示词长度。
+解码列测量各上下文上限下 `conv`、`struct` 和 `prose` 测试样本各自的独立提示词。
+
+| 模型 | 上下文上限 | 预填充（token/秒） | Conv 解码（token/秒） | Struct 解码（token/秒） | Prose 解码（token/秒） |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next | 256K | 7,512 | 109.0 | 203.6 | 114.0 |
+| Qwen4-35B-A3B | 256K | 14,073 | 323.8 | 472.0 | 292.5 |
+| Qwen4-35B-A3B | 512K | 13,148 | 295.1 | 429.6 | 259.0 |
+| Qwen4-35B-A3B | 1M | 11,750 | 292.9 | 432.4 | 259.4 |
 
 ### 早期开发实测
 

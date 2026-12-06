@@ -61,27 +61,77 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
     --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
 ```
 
-Save the following as `qwada_config.json`. Keep the entries for the packs you obtained. Both entries use GPU `0`, and
-the server loads one model at a time. See [models and the router](docs/configuration/models.md).
+Save the maintainer's single-GPU Windows configuration below as `qwada_config.json` in the repository root.
+Keep the entries for the packs you downloaded or built. Model paths are relative to the config file.
+On Linux, omit `vram-reserve-mib` and `exclusive-cuda` to use the platform defaults.
 
 ```json
 {
   "version": 2,
   "models": [
-    { "alias": "Qwen3.8-Flash-Next", "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt", "gpu": "0", "kv": "int8", "max-context": 262144 },
-    { "alias": "Qwen4-35B-A3B", "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt", "gpu": "0", "kv": "int8", "max-context": 1048576 }
+    {
+      "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt",
+      "alias": "qwen3.8-flash-next",
+      "gpu": "0",
+      "vision": "dynamic",
+      "kv": "int8",
+      "max-context": 262144,
+      "fit-max-tokens": true
+    },
+    {
+      "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      "vision": "dynamic",
+      "kv": "int8",
+      "max-context": 1048576,
+      "fit-max-tokens": true
+    }
   ],
-  "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true, "ple-io": "ram" },
-  "server": { "port": 8080 }
+  "engine": {
+    "vram-reserve-mib": -550,
+    "exclusive-cuda": true,
+    "prefill": "auto",
+    "conversation-cache-mib": 8192,
+    "conversation-cache-slots": 4,
+    "resident-experts": true,
+    "prefill-cpu-share": 0.45,
+    "pool-workers": 16,
+    "pool-affinity": "auto",
+    "adapt-every": 1,
+    "adapt-swaps": 160,
+    "adapt-decay": 0.85
+  },
+  "server": {
+    "allowed-host": ["host.docker.internal:8080"]
+  }
 }
 ```
 
+The server listens on `127.0.0.1:8080` by default. The optional `server.allowed-host` entry accepts the HTTP
+`Host` header used by a Docker container that reaches QwAda on the host as `host.docker.internal:8080`.
+The container needs network access to the server's listening address. For clients using localhost, you can omit the
+whole `server` block.
+
+Choose one of these commands to start the server.
+
 ```sh
 bin/qwada serve --config qwada_config.json
+bin/qwada serve --config qwada_config.json --model qwen4-35b-a3b
+bin/qwada serve --config qwada_config.json --lazy
 ```
 
-The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). More examples:
-[example configurations](docs/configuration/examples.md).
+- `--config FILE` reads the model list and settings. By default, QwAda loads the first model in the list, Flash Next here.
+- `--model NAME` with `--config` chooses which configured model to preload. Use its alias, such as `qwen4-35b-a3b`.
+  When you run without a config file, `--model` takes a `.basalt` file path.
+- `--lazy` starts the API with all models unloaded. The first inference request picks which model to load, even if you
+  also supplied `--model`. QwAda still validates any startup model name you supply.
+
+With multiple models configured, each inference request must name a model in its `model` field. For example, send
+`"model": "qwen3.8-flash-next"` or `"model": "qwen4-35b-a3b"`. `GET /v1/models` lists the aliases and their load status.
+QwAda keeps one model loaded at a time. A request for another model waits for active requests to finish, then for QwAda to
+unload the current model and load the requested one. The server keeps running through the switch.
+[Configuration reference](docs/configuration/index.md) · [Models and the router](docs/configuration/models.md)
 
 ## Measured on Ada
 

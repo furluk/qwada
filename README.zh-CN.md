@@ -49,27 +49,75 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
     --out models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt
 ```
 
-将以下示例保存为 `qwada_config.json`，保留已经获取的模型包对应的条目。两个条目都使用 GPU `0`，服务器每次加载一个模型。
-详见[模型与路由](docs/zh/configuration/models.md)。
+将下面维护者使用的 Windows 单 GPU 配置保存到仓库根目录，文件名为 `qwada_config.json`。
+保留已下载或构建的模型包对应的条目。模型路径相对于配置文件。
+在 Linux 上，可以省略 `vram-reserve-mib` 和 `exclusive-cuda`，以使用平台默认值。
 
 ```json
 {
   "version": 2,
   "models": [
-    { "alias": "Qwen3.8-Flash-Next", "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt", "gpu": "0", "kv": "int8", "max-context": 262144 },
-    { "alias": "Qwen4-35B-A3B", "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt", "gpu": "0", "kv": "int8", "max-context": 1048576 }
+    {
+      "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt",
+      "alias": "qwen3.8-flash-next",
+      "gpu": "0",
+      "vision": "dynamic",
+      "kv": "int8",
+      "max-context": 262144,
+      "fit-max-tokens": true
+    },
+    {
+      "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      "vision": "dynamic",
+      "kv": "int8",
+      "max-context": 1048576,
+      "fit-max-tokens": true
+    }
   ],
-  "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true, "ple-io": "ram" },
-  "server": { "port": 8080 }
+  "engine": {
+    "vram-reserve-mib": -550,
+    "exclusive-cuda": true,
+    "prefill": "auto",
+    "conversation-cache-mib": 8192,
+    "conversation-cache-slots": 4,
+    "resident-experts": true,
+    "prefill-cpu-share": 0.45,
+    "pool-workers": 16,
+    "pool-affinity": "auto",
+    "adapt-every": 1,
+    "adapt-swaps": 160,
+    "adapt-decay": 0.85
+  },
+  "server": {
+    "allowed-host": ["host.docker.internal:8080"]
+  }
 }
 ```
 
+服务器默认监听 `127.0.0.1:8080`。可选的 `server.allowed-host` 条目用于接受 Docker 容器通过
+`host.docker.internal:8080` 访问宿主机上的 QwAda 时发送的 HTTP `Host` 请求头。
+容器需要能够通过网络访问服务器的监听地址。客户端通过 localhost 访问时，可以省略整个 `server` 配置块。
+
+选择以下任意一条命令启动服务器。
+
 ```sh
 bin/qwada serve --config qwada_config.json
+bin/qwada serve --config qwada_config.json --model qwen4-35b-a3b
+bin/qwada serve --config qwada_config.json --lazy
 ```
 
-服务器默认监听 127.0.0.1。每一项设置：[配置](docs/zh/configuration/index.md)。更多示例：
-[示例配置](docs/zh/configuration/examples.md)。
+- `--config FILE` 读取模型列表和设置。默认加载列表中的第一个模型，此处为 Flash Next。
+- `--model NAME` 与 `--config` 一起使用时，指定启动时预加载的模型。请使用模型别名，例如 `qwen4-35b-a3b`。
+  直接通过命令行启动时，`--model` 接受 `.basalt` 文件路径。
+- `--lazy` 启动 API 时保持所有模型未加载。即使同时传入 `--model`，也由第一条推理请求决定加载哪个模型。
+  QwAda 仍会校验传入的启动模型名称。
+
+配置了多个模型时，每条推理请求都必须在 `model` 字段中指定模型，例如 `"model": "qwen3.8-flash-next"`
+或 `"model": "qwen4-35b-a3b"`。`GET /v1/models` 会列出模型别名及其加载状态。
+QwAda 同一时间只加载一个模型。请求另一个模型时，QwAda 会等待正在执行的请求完成，然后卸载当前模型并加载目标模型。
+切换期间服务器会继续运行。[配置参考](docs/zh/configuration/index.md) · [模型与路由](docs/zh/configuration/models.md)
 
 ## Ada 上的实测
 

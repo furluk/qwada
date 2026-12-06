@@ -30,5 +30,7 @@ drafter 来自 checkpoint：专家为 Q2_0，draft head 覆盖 106,056 个 token
 
 ## 图像
 
+QwAda 尚未实现 Qwen4-35B-A3B 的视频输入。
+
 编码器是 Flash-Next 的，输出宽 2048，两个模型的图像处理器也相同。默认每张图像占 64 到 4096 个图像 token；
 `--vision-max-tokens` 可提高上限（处理器自身的上限是 16,384）。

@@ -32,5 +32,7 @@ exactly plain decoding's. `--spec` and `--draft-threshold-scale` work as for Fla
 
 ## Images
 
+QwAda has not implemented video input for Qwen4-35B-A3B.
+
 The encoder is Flash-Next's with a 2048-wide output, and both models' image processors are the same. An image takes 64 to 4096
 image tokens by default; `--vision-max-tokens` raises the limit (the processor's own is 16,384).

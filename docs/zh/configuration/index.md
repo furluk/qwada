@@ -172,6 +172,8 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 
 ## 视觉
 
+这些设置适用于静态图像。目前尚未实现视频输入。
+
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |
 | `vision` | 条目 | `off`、`dynamic`、`cpu`、GPU 编号 | `off` | 图像输入。给 GPU 编号会在那张卡上跑 sidecar（占用其专家缓存约 2.2 GiB）。`cpu` 很慢。需要带 vision projector 的模型。每张图 32 MiB、64 百万像素。[运行](../running.md#视觉--vision) |

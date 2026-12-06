@@ -206,6 +206,7 @@ context limit.
 | Context | default 8,192; `--max-context` sets it | the same |
 | Drafting | MTP drafter in the pack, on; `--spec` default 8 | the same |
 | Images | yes | yes |
+| Video input | not implemented | not implemented |
 | Guide | [guide](docs/models/qwen38-flash-next.md) | [guide](docs/models/qwen4-35b-a3b.md) |
 | Precision | [precision](docs/precision/qwen38-flash-next.md) | [precision](docs/precision/qwen4-35b-a3b.md) |
 

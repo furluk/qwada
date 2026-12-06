@@ -197,6 +197,7 @@ QwAda 同一时间只加载一个模型。请求另一个模型时，QwAda 会�
 | Context | 默认 8,192；`--max-context` 可设置 | 相同 |
 | Drafting | pack 内置的 MTP drafter，开启；`--spec` 默认 8 | 相同 |
 | Images | 支持 | 支持 |
+| 视频输入 | 尚未实现 | 尚未实现 |
 | 指南 | [指南](docs/zh/models/qwen38-flash-next.md) | [指南](docs/zh/models/qwen4-35b-a3b.md) |
 | 精度 | [精度](docs/zh/precision/qwen38-flash-next.md) | [精度](docs/zh/precision/qwen4-35b-a3b.md) |
 

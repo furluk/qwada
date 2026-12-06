@@ -175,6 +175,8 @@ With exact verification, drafting checks proposals against the target model. Kee
 
 ## Vision
 
+These settings apply to still images. Video input is not implemented.
+
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `vision` | entry | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (about 2.2 GiB of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |

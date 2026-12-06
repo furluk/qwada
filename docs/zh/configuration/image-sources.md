@@ -2,6 +2,8 @@
 
 [English](../../configuration/image-sources.md)
 
+这些来源可用于提交静态图像。目前尚未实现视频输入。
+
 请求用 `data:` URL、`http(s)` URL、`file:` URL 或路径指定图像。服务器读取什么取决于请求是否来自本机。
 
 | 来源 | 来自本机 | 来自其他地方 |

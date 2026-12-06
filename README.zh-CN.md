@@ -1,8 +1,14 @@
-# Adamant
+# QwAda
 
 [English](README.md)
 
-Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 **Qwen3.8-Flash-Next** 混合专家模型的本地推理引擎，其本身基于 Strata。Adamant 面向 NVIDIA Ada Lovelace（RTX 40 系列，sm_89）与 Ampere（RTX 30 系列，sm_86）GPU；Ampere 移植可构建，但尚未经过验证。
+QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推理引擎。它新增了对 **Qwen4-35B-A3B** 的支持，并针对 Ada Lovelace GPU 优化了推理。
+QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [Basalt](https://github.com/jesdga95/basalt)，
+而 Basalt 源自 [Strata](https://github.com/Niko1221/Strata)。QwAda 也支持 **Qwen3.8-Flash-Next**。
+
+开发和优化主要基于维护者的电脑，配置为 **NVIDIA GeForce RTX 4090**、**AMD Ryzen 9 3950X** 和 **128 GB DDR4 内存**。
+维护者能接触到的其他硬件有限，用于测试的时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
+详见[贡献指南](CONTRIBUTING.zh-CN.md#其他贡献方式)。
 
 > **状态：早期开发阶段。** Ada 移植可以构建，并在一块 RTX 4090 上通过其 Linux 测试套件，但数值质量和整体性能仍是未关闭的关口——见 [Ada 平台的执行与验证](docs/zh/precision/ada.md)。下面的性能数字是在一块卡上的开发性测试，不是维护者的官方基准数字。可能出现故障；标志、默认值和 pack 布局仍可能变化。保留 Linux 和 Windows 平台支持是一项移植要求。
 
@@ -10,8 +16,6 @@ Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 
 一台工作站就能运行大型 MoE 模型，对外提供 OpenAI 和 Anthropic 兼容的 API。
 
 <p align="center"><img src="docs/img/frontend.gif" alt="回复流式输出中的网页 UI" width="720"></p>
-
-**需要帮助：** 有多余算力可以借出来做测试？见[贡献指南](CONTRIBUTING.zh-CN.md#其他贡献方式)。
 
 ## 环境要求
 
@@ -22,7 +26,7 @@ Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 
 ## 快速开始
 
 ```sh
-git clone <adamant remote> && cd adamant
+git clone <repository-url> qwada && cd qwada
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
 pip install -r requirements.txt
@@ -31,7 +35,7 @@ hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --l
 
 构建默认面向 sm_89，也支持 sm_86；`-DCMAKE_CUDA_ARCHITECTURES` 接受 `86`、`89` 或 `86;89`，其他值会被拒绝。下面结果所使用的工具链和测试调用方式记录在 [Ada 平台的执行与验证](docs/zh/precision/ada.md) 中，该页同时列出 Ampere 上仍未完成的工作。
 
-二进制和文件格式的名称保持为 `basalt` 和 `.basalt`：这些 pack 仍然是 Basalt 读取的同一批文件，一个改名的分支会破坏所有现有模型。Adamant 是项目名，不是新格式。
+当前构建使用 `basalt` 命令名称，并读取 `.basalt` 模型包。
 
 把你的设置写进 `basalt_config.json`：`models` 列表列出多个 pack，每一项自己的 `gpu` 和 `kv` 优先于顶层的 `engine` 块（[模型与路由](docs/zh/configuration/models.md)）：
 
@@ -87,8 +91,6 @@ bin/basalt serve --config basalt_config.json
 
 ## 致谢
 
-- [Basalt](https://github.com/jesdga95/basalt)：Adamant 从中 fork 出来的项目（MIT）。
-- [Strata](https://github.com/Niko1221/Strata)：Basalt 从中 fork 出来的项目（MIT）。
 - [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)：模型本身。pack 依据 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) 发布，而非 Basalt 的 MIT 许可证。
 - [unsloth](https://huggingface.co/unsloth)：pack 构建所基于的 UD 和 Q8_0 GGUF。
 - IST Austria DAS Lab：GSQ-RCO 量化；请引用 [GSQ](https://arxiv.org/abs/2604.18556) 和 [RCO](https://arxiv.org/abs/2605.00649)。

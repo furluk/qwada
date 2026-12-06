@@ -1,12 +1,16 @@
-# Adamant
+# QwAda
 
 [简体中文](README.zh-CN.md)
 
-Adamant is a fork of
-[Basalt](https://github.com/jesdga95/basalt), the local inference engine for the
-**Qwen3.8-Flash-Next** mixture-of-experts model, itself based on Strata. It targets NVIDIA Ada
-Lovelace (RTX 40-series, sm_89) and Ampere (RTX 30-series, sm_86) GPUs; the Ampere port builds
-but is not yet validated.
+QwAda is a local inference engine for running Qwen mixture-of-experts models on one workstation.
+It adds support for **Qwen4-35B-A3B** and optimizes inference on Ada Lovelace GPUs. QwAda forks
+[Adamant](https://github.com/nixcat-dev/adamant), which forks [Basalt](https://github.com/jesdga95/basalt),
+which in turn forks [Strata](https://github.com/Niko1221/Strata). It also supports **Qwen3.8-Flash-Next**.
+
+Development and optimization focus on the maintainer's PC with an **NVIDIA GeForce RTX 4090**,
+an **AMD Ryzen 9 3950X**, and **128 GB of DDR4 RAM**. The maintainer has limited access to other
+hardware and limited time to test it. Build reports, correctness checks, benchmarks, and patches
+from other systems are welcome. See the [contribution guide](CONTRIBUTING.md#other-ways-to-help).
 
 > **Status: early development.** The Ada port builds and passes its Linux test
 > suite on an RTX 4090, but numerical quality and headline performance are still
@@ -21,8 +25,6 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 
 <p align="center"><img src="docs/img/frontend.gif" alt="The web UI while a reply streams" width="720"></p>
 
-**Help wanted:** have some spare compute to lend for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
-
 ## Requirements
 
 - Linux x86-64 with AVX2 (AVX-512 is used when present), or Windows 10 1903+ x64 ([platforms](docs/platforms.md)).
@@ -34,7 +36,7 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 ## Quick start
 
 ```sh
-git clone <adamant remote> && cd adamant
+git clone <repository-url> qwada && cd qwada
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
 pip install -r requirements.txt
@@ -46,9 +48,7 @@ accepts `86`, `89` or `86;89`, and anything else is refused. The toolchain and t
 used for the results below are in [Ada execution and validation](docs/precision/ada.md), which
 also lists what is still open on Ampere.
 
-The binary and file-format names stay `basalt` and `.basalt`: the packs are the
-same files Basalt reads, so a fork that renamed them would break every existing
-model. Adamant is the project name, not a new format.
+The current build uses `basalt` command names and reads `.basalt` model packs.
 
 Put your settings in `basalt_config.json`: the `models` list names the packs, and each entry's own `gpu` and `kv` win over the
 top-level `engine` block ([models and the router](docs/configuration/models.md)):
@@ -117,8 +117,6 @@ quant the measurements above used, and the recommended starting point on a
 
 ## Credits
 
-- [Basalt](https://github.com/jesdga95/basalt): the project Adamant forks (MIT).
-- [Strata](https://github.com/Niko1221/Strata): the project Basalt forks (MIT).
 - [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next): the model. The packs are under the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE), not Basalt's MIT license.
 - [unsloth](https://huggingface.co/unsloth): the UD and Q8_0 GGUFs the packs are built from.
 - IST Austria DAS Lab: the GSQ-RCO quants; please cite [GSQ](https://arxiv.org/abs/2604.18556) and [RCO](https://arxiv.org/abs/2605.00649).

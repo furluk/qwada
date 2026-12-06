@@ -19,7 +19,10 @@ QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推�
 放不进 VRAM 的专家驻留在系统 RAM 中，并且可以可选地使用第二块 GPU 作为对等专家层。
 一台工作站就能运行大型 MoE 模型，对外提供 OpenAI 和 Anthropic 兼容的 API。
 
-![一只鹈鹕骑自行车的 SVG 动画](assets/pelican-bicycle.svg)
+<picture>
+  <source media="(prefers-reduced-motion: no-preference)" srcset="assets/pelican-bicycle.svg">
+  <img src="assets/pelican-bicycle-still.svg" alt="一只鹈鹕骑自行车">
+</picture>
 
 > 这只鹈鹕使用 [Open WebUI](https://github.com/open-webui/open-webui) 创作，只用了一条提示词（“Please create an animated SVG of a pelican riding a bicycle.”），通过 QwAda 调用 Qwen4-35B-A3B UD-IQ4_XS，推理强度设为 `xhigh`。
 > Open WebUI 可以访问 [Open Terminal](https://github.com/open-webui/open-terminal)。

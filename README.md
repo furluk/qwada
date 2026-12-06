@@ -21,7 +21,10 @@ from other systems are welcome. See the [contribution guide](CONTRIBUTING.md#oth
 Experts that do not fit in VRAM live in system RAM, and optionally on a second GPU used as a peer expert tier.
 A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compatible API.
 
-![Animated SVG of a pelican riding a bicycle](assets/pelican-bicycle.svg)
+<picture>
+  <source media="(prefers-reduced-motion: no-preference)" srcset="assets/pelican-bicycle.svg">
+  <img src="assets/pelican-bicycle-still.svg" alt="A pelican riding a bicycle">
+</picture>
 
 > This pelican was created with [Open WebUI](https://github.com/open-webui/open-webui) using a single prompt ("Please create an animated SVG of a pelican riding a bicycle.") with Qwen4-35B-A3B UD-IQ4_XS through QwAda with reasoning set to `xhigh`.
 > Open WebUI had access to [Open Terminal](https://github.com/open-webui/open-terminal).

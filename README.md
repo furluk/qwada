@@ -114,6 +114,8 @@ On Linux, omit `vram-reserve-mib` and `exclusive-cuda` to use the platform defau
 }
 ```
 
+This configuration is a starting point. Getting the fastest prefill and decode speeds requires experimenting with the `engine` settings for your hardware, model, and workload.
+
 The server listens on `127.0.0.1:8080` by default. The optional `server.allowed-host` entry accepts the HTTP
 `Host` header used by a Docker container that reaches QwAda on the host as `host.docker.internal:8080`.
 The container needs network access to the server's listening address. For clients using localhost, you can omit the

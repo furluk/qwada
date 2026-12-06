@@ -109,6 +109,8 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
 }
 ```
 
+这份配置可作为起点。要获得最快的预填充和解码速度，需要根据硬件、模型和工作负载尝试调整 `engine` 设置。
+
 服务器默认监听 `127.0.0.1:8080`。可选的 `server.allowed-host` 条目用于接受 Docker 容器通过
 `host.docker.internal:8080` 访问宿主机上的 QwAda 时发送的 HTTP `Host` 请求头。
 容器需要能够通过网络访问服务器的监听地址。客户端通过 localhost 访问时，可以省略整个 `server` 配置块。

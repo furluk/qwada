@@ -23,8 +23,6 @@ from other systems are welcome. See the [contribution guide](CONTRIBUTING.md#oth
 Experts that do not fit in VRAM live in system RAM, and optionally on a second GPU used as a peer expert tier.
 A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compatible API.
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The web UI while a reply streams" width="720"></p>
-
 ## Requirements
 
 - Linux x86-64 with AVX2 (AVX-512 is used when present), or Windows 10 1903+ x64 ([platforms](docs/platforms.md)).

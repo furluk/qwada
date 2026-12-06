@@ -5,6 +5,9 @@
 QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推理引擎。
 它支持 **Qwen4-35B-A3B** 和 **Qwen3.8-Flash-Next**，并针对 Ada Lovelace GPU 优化了推理。
 
+我从 Adamant 创建了这个分支，希望提升自己那台较老工作站上的推理性能。Adamant 源自 Basalt，Basalt 则源自 Strata。
+[Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
+
 开发和优化主要基于维护者的电脑，配置为 **NVIDIA GeForce RTX 4090**、**AMD Ryzen 9 3950X** 和 **128 GB DDR4 内存**。
 维护者没有其他硬件可供测试，测试时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
 详见[贡献指南](CONTRIBUTING.zh-CN.md#其他贡献方式)。
@@ -196,7 +199,6 @@ bin\qwada.exe serve --config qwada_config.json
 
 衷心感谢 Qwen、Strata、Adamant、Basalt 和 Unsloth 的开发者。感谢你们出色的工作，也感谢你们以允许他人继续开发和使用的许可分享成果，让 QwAda 这样的项目成为可能。
 
-- QwAda 源自 [Adamant](https://github.com/nixcat-dev/adamant)，Adamant 源自 [Basalt](https://github.com/jesdga95/basalt)，Basalt 源自 [Strata](https://github.com/Niko1221/Strata)。
 - 两个模型均由 Qwen 团队发布。[Qwen3.8-Flash-Next（Qwen Community License 1.0）](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B（Apache 2.0）](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
 - Unsloth 发布了测试模型包所用的 UD-IQ4_XS GGUF。[Unsloth 的 Hugging Face 页面](https://huggingface.co/unsloth)
 - [ggml 和 llama.cpp](https://github.com/ggml-org/llama.cpp)：被提取到 `src/` 中的量化格式与 kernel（MIT，见 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)）。

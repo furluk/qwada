@@ -5,6 +5,9 @@
 QwAda is a local inference engine for running Qwen mixture-of-experts models on one workstation.
 It runs **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** and optimizes inference on Ada Lovelace GPUs.
 
+I forked Adamant to improve inference performance on my older workstation. Adamant is a fork of Basalt, which is a fork of Strata.
+[Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
+
 Development and optimization focus on the maintainer's PC with an **NVIDIA GeForce RTX 4090**,
 an **AMD Ryzen 9 3950X**, and **128 GB of DDR4 RAM**. The maintainer has no access to other
 hardware for testing and has limited time. Build reports, correctness checks, benchmarks, and patches
@@ -204,7 +207,6 @@ I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chi
 Thank you to the developers of Qwen, Strata, Adamant, Basalt, and Unsloth for your incredible work and for sharing it under
 licenses that let projects like QwAda build on it.
 
-- QwAda forks [Adamant](https://github.com/nixcat-dev/adamant), which forks [Basalt](https://github.com/jesdga95/basalt), which in turn forks [Strata](https://github.com/Niko1221/Strata).
 - The Qwen team released both models. [Qwen3.8-Flash-Next (Qwen Community License 1.0)](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B (Apache 2.0)](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
 - Unsloth published the UD-IQ4_XS GGUFs used for the benchmark packs. [Unsloth on Hugging Face](https://huggingface.co/unsloth)
 - [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp): quantization formats and kernels extracted into `src/` (MIT, see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).

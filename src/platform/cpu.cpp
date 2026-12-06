@@ -16,6 +16,8 @@
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#include <filesystem>
+#include <map>
 #include "affinity_linux.hpp"
 #endif
 
@@ -210,33 +212,42 @@ bool pin_current_thread(int cpu) {
 #else
 // --------------------------------------------------------------------------------------------- Linux
 
+namespace {
+
+namespace fs = std::filesystem;
+constexpr char kCpuRoot[] = "/sys/devices/system/cpu";
+
+long read_number(const fs::path& path) {
+    long n;
+    return std::ifstream(path) >> n ? n : -1;
+}
+
+std::pair<long, long> physical_core(const fs::path& cpu) {
+    const auto topology = cpu / "topology";
+    // The first entry of the OS's ordered sibling list identifies the core even when that CPU is outside our mask.
+    const long first = read_number(topology / "core_cpus_list");
+    if (first >= 0) return {-1, first};
+    const long package = read_number(topology / "physical_package_id");
+    return {package, package >= 0 ? read_number(topology / "core_id") : -1};
+}
+
+long l3_cache(const fs::path& cpu) {
+    std::error_code error;
+    for (fs::directory_iterator it(cpu / "cache", error), end; !error && it != end; it.increment(error)) {
+        const auto& path = it->path();
+        if (!path.filename().native().starts_with("index") || read_number(path / "level") != 3) continue;
+        std::string type;
+        std::ifstream(path / "type") >> type;
+        // The first CPU in the shared list identifies the cache across all its allowed cores.
+        if (type == "Unified" || type == "Data") return read_number(path / "shared_cpu_list");
+    }
+    return -1;
+}
+
+}  // namespace
+
 CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     CpuTopology topo;
-    // The logical CPUs this process may run on, ONE PER PHYSICAL CORE: SMT siblings share a core's load/store
-    // bandwidth, so a worker on each would put two workers on one core.  sysfs names each CPU's (package, core); the
-    // first allowed CPU of each pair is kept, so a taskset that leaves out the first sibling still gets its core.
-    // Without sysfs every allowed CPU counts.
-    auto topo_read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-    auto cap_read = [](int cpu) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-
     std::vector<int> allowed;
     std::vector<unsigned long> allowed_mask;
     if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
@@ -245,33 +256,24 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
 
     struct CoreLinux {
         int cpu = -1;
-        long pkg = -1;
-        long core = -1;
         long cap = -1;
         bool is_sibling = false;
     };
     std::vector<CoreLinux> all_cpus;
-    std::vector<std::pair<long, long>> seen_phys;
+    std::set<std::pair<long, long>> seen_phys;
     long max_cap = 0, min_cap = 1000000;
 
     for (int cpu : allowed) {
         CoreLinux cl;
         cl.cpu = cpu;
-        cl.pkg = topo_read(cpu, "physical_package_id");
-        cl.core = topo_read(cpu, "core_id");
-        cl.cap = cap_read(cpu);
+        const auto path = fs::path(kCpuRoot) / ("cpu" + std::to_string(cpu));
+        cl.cap = read_number(path / "cpu_capacity");
         if (cl.cap > 0) {
             max_cap = (std::max)(max_cap, cl.cap);
             min_cap = (std::min)(min_cap, cl.cap);
         }
-        if (cl.pkg >= 0 && cl.core >= 0) {
-            const std::pair<long, long> key{cl.pkg, cl.core};
-            if (std::find(seen_phys.begin(), seen_phys.end(), key) != seen_phys.end()) {
-                cl.is_sibling = true;
-            } else {
-                seen_phys.push_back(key);
-            }
-        }
+        const auto key = physical_core(path);
+        if (key.second >= 0) cl.is_sibling = !seen_phys.insert(key).second;
         all_cpus.push_back(cl);
     }
 
@@ -364,9 +366,38 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<L3Domain> l3_domains() { return {}; }
+std::vector<L3Domain> detail::linux_l3_domains(const fs::path& cpu_root, const std::vector<int>& allowed) {
+    std::map<long, std::map<std::pair<long, long>, std::vector<int>>> caches;
+    for (int cpu : allowed) {
+        const auto path = cpu_root / ("cpu" + std::to_string(cpu));
+        const long cache = l3_cache(path);
+        const auto core = physical_core(path);
+        if (cache < 0 || core.second < 0) return {};
+        caches[cache][core].push_back(cpu);
+    }
+    std::vector<L3Domain> domains;
+    for (auto& [cache, cores] : caches) {
+        L3Domain domain;
+        for (auto& [core, cpus] : cores) domain.cores.push_back(std::move(cpus));
+        domains.push_back(std::move(domain));
+    }
+    return domains;
+}
 
-bool pin_current_thread(int) { return false; }
+std::vector<L3Domain> l3_domains() {
+    std::vector<unsigned long> mask;
+    std::vector<int> allowed;
+    if (detail::get_thread_affinity(mask, &allowed) != 0) return {};
+    return detail::linux_l3_domains(kCpuRoot, allowed);
+}
+
+bool pin_current_thread(int cpu) {
+    if (cpu < 0) return false;
+    detail::LinuxCpuSet target(std::max(size_t(CPU_SETSIZE), size_t(cpu) + 1));
+    if (!target.set) return false;
+    CPU_SET_S(cpu, target.bytes, target.set);
+    return pthread_setaffinity_np(pthread_self(), target.bytes, target.set) == 0;
+}
 
 #endif
 

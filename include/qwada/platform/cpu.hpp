@@ -35,10 +35,10 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity = CpuAffin
 struct L3Domain {
     std::vector<std::vector<int>> cores;
 };
-/// The machine's L3 caches in the order the OS lists them; empty where the platform does not report them (Linux).
+/// L3 caches and their CPUs as reported by the OS; empty when cache topology is unavailable.
 std::vector<L3Domain> l3_domains();
 
-/// Runs the calling thread on processor `cpu` alone; false when the OS refuses (on Linux: always).
+/// Runs the calling thread on processor `cpu` alone; false when the OS refuses.
 bool pin_current_thread(int cpu);
 
 /// What the machine's processor is called and how many physical cores it has, for a benchmark row. `name` is the

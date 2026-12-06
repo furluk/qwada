@@ -1,20 +1,25 @@
 #pragma once
 
+#include "qwada/platform/cpu.hpp"
+
 #include <pthread.h>
 #include <sched.h>
 
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace qwada::platform::detail {
+
+std::vector<L3Domain> linux_l3_domains(const std::filesystem::path& cpu_root, const std::vector<int>& allowed);
 
 // CPU_ALLOC and the sized macros also handle kernels whose CPU mask exceeds CPU_SETSIZE.
 // Keep the native mask opaque: copy its bytes for storage and use CPU_*_S to inspect it.
 class LinuxCpuSet {
 public:
-    explicit LinuxCpuSet(int cpus) : bytes(CPU_ALLOC_SIZE(cpus)), set(CPU_ALLOC(cpus)) {
+    explicit LinuxCpuSet(size_t cpus) : bytes(CPU_ALLOC_SIZE(cpus)), set(CPU_ALLOC(cpus)) {
         if (set) CPU_ZERO_S(bytes, set);
     }
     ~LinuxCpuSet() { CPU_FREE(set); }

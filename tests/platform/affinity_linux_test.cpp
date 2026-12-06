@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,6 +23,8 @@
 #include <unistd.h>
 
 namespace cpu = qwada::kernels::cpu;
+namespace platform = qwada::platform;
+namespace fs = std::filesystem;
 
 class DynamicCpuSet {
 public:
@@ -131,7 +135,66 @@ static bool topology_respects_current_mask() {
             return false;
         }
     }
-    return true;
+    const auto domains = platform::l3_domains();
+    if (domains.empty()) return true;  // virtual CPUs can omit cache topology
+    std::vector<int> logical, physical;
+    for (const auto& domain : domains) {
+        for (const auto& core : domain.cores) {
+            logical.insert(logical.end(), core.begin(), core.end());
+            physical.push_back(core.front());
+        }
+    }
+    auto expected = topology.worker_cores;
+    std::sort(logical.begin(), logical.end());
+    std::sort(physical.begin(), physical.end());
+    std::sort(expected.begin(), expected.end());
+    if (logical == allowed && physical == expected) return true;
+    std::fprintf(stderr, "affinity test: L3 domains do not match the allowed CPUs and physical cores\n");
+    return false;
+}
+
+static bool synthetic_l3_domains() {
+    auto temp = (fs::temp_directory_path() / "qwada-affinity-XXXXXX").string();
+    if (!mkdtemp(temp.data())) return false;
+    const fs::path root(temp);
+    std::vector<int> allowed;
+    for (int core = 0; core < 16; ++core) {
+        const int first = core / 4 * 4;
+        const auto range = [](int start) { return std::to_string(start) + "-" + std::to_string(start + 3); };
+        for (int id : {core, core + 64}) {
+            const auto path = root / ("cpu" + std::to_string(id));
+            const auto cache = path / "cache" / "index7";
+            fs::create_directories(cache);
+            fs::create_directory(path / "topology");
+            std::ofstream(cache / "level") << "3\n";
+            std::ofstream(cache / "type") << "Unified\n";
+            std::ofstream(cache / "shared_cpu_list") << range(first) << ',' << range(first + 64) << '\n';
+            std::ofstream(path / "topology" / "core_cpus_list") << core << ',' << core + 64 << '\n';
+            allowed.push_back(id);
+        }
+    }
+    std::sort(allowed.begin(), allowed.end());
+    const auto full = platform::detail::linux_l3_domains(root, allowed);
+    const auto sparse = platform::detail::linux_l3_domains(root, {0, 5, 64, 65, 69, 74, 79});
+    const auto single = platform::detail::linux_l3_domains(root, {74});
+    const auto missing = platform::detail::linux_l3_domains(root, {0, 100});
+    fs::remove_all(root);
+
+    bool full_matches = full.size() == 4;
+    for (size_t domain = 0; full_matches && domain < full.size(); ++domain) {
+        std::vector<std::vector<int>> expected;
+        for (int core = (int) domain * 4; core < (int) domain * 4 + 4; ++core) expected.push_back({core, core + 64});
+        full_matches = full[domain].cores == expected;
+    }
+    const bool sparse_matches = sparse.size() == 4 &&
+        sparse[0].cores == std::vector<std::vector<int>>{{0, 64}, {65}} &&
+        sparse[1].cores == std::vector<std::vector<int>>{{5, 69}} &&
+        sparse[2].cores == std::vector<std::vector<int>>{{74}} &&
+        sparse[3].cores == std::vector<std::vector<int>>{{79}};
+    if (full_matches && sparse_matches && single.size() == 1 &&
+        single[0].cores == std::vector<std::vector<int>>{{74}} && missing.empty()) return true;
+    std::fprintf(stderr, "affinity test: unexpected L3 domains for the synthetic CPU layout\n");
+    return false;
 }
 
 // The fast-class count against the OS's own numbers: one capacity per PHYSICAL core (a sibling shares its core's), the
@@ -154,9 +217,10 @@ static bool topology_core_classes() {
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(id);
         const long capacity = read(base + "/cpu_capacity");
         if (capacity <= 0) continue;   // this CPU publishes no capacity: nothing to compare against
-        const long pkg = read(base + "/topology/physical_package_id");
-        const long core = read(base + "/topology/core_id");
-        if (pkg >= 0 && core >= 0) {
+        const long sibling = read(base + "/topology/core_cpus_list");
+        const long pkg = sibling < 0 ? read(base + "/topology/physical_package_id") : -1;
+        const long core = sibling < 0 ? read(base + "/topology/core_id") : sibling;
+        if ((sibling >= 0 || pkg >= 0) && core >= 0) {
             const std::pair<long, long> key{pkg, core};
             if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
             seen.push_back(key);
@@ -239,8 +303,20 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    {
+        const auto domains = platform::l3_domains().size();
+        const auto topology = cpu::detect_cpu_topology(false);
+        const auto expected = !topology.is_hybrid && domains >= 2 && domains <= cpu::ExpertPool::kMaxDomains ? domains : 1;
+        cpu::ExpertPool split(3, cpu::PoolAffinity::All, true);
+        if ((size_t) split.domains() != expected) return 1;
+        std::printf("live cache domains: %zu reported, %d used\n", domains, split.domains());
+    }
 
-    const bool ok = topology_under_masks(allowed, require_high) && topology_core_classes();
+    const bool pins = !platform::pin_current_thread(-1) && platform::pin_current_thread(allowed.front()) &&
+                      expect_affinity({allowed.front()}, "pin first CPU") && platform::pin_current_thread(allowed.back()) &&
+                      expect_affinity({allowed.back()}, "repin to last CPU");
+    const bool ok = pins && original.restore() && topology_under_masks(allowed, require_high) &&
+                    topology_core_classes() && synthetic_l3_domains();
     const bool restored = original.restore() && expect_affinity(allowed, "final original affinity cleanup");
     if (!ok || !restored) return 1;
 

@@ -119,14 +119,6 @@ bin/qwada serve --config qwada_config.json
 | Qwen4-35B-A3B | 512K | 13,148 | 295.1 | 429.6 | 259.0 |
 | Qwen4-35B-A3B | 1M | 11,750 | 292.9 | 432.4 | 259.4 |
 
-### 早期开发实测
-
-开发性测试，不是维护者的官方基准：一块功耗限制设为 **450 W** 的 RTX 4090，用 `tools/convert` 转换的 GSQ-RCO IQ3_S pack，int8 KV，expert cache auto——全部专家驻留在 17.4 GiB VRAM 和 29.4 GiB 页锁定 RAM 中，均不读自 SSD。
-
-一项跨三个 fixture、两种提示词长度的 QwAda 对 Strata 实测开发对比记录在[对比报告](docs/zh/benchmarks/strata-comparison.md)中。
-
-`qwada-bench` fixtures，MTP drafter 关 → 开：conv 115 → 190、struct 116 → 372、prose 116 → 169 tok/s（draft 接受率 69%、94%、60%）。这一差距来自不同内容的 drafting 接受率，而不是引擎速度。没有启用任何降低精度的选项（`--route-tail-skip`、`--route-prior`、`--relaxed-drafting` 均为关闭）。
-
 ## 模型
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
@@ -140,7 +132,7 @@ bin/qwada serve --config qwada_config.json
 
 所有模型对比：[模型](docs/zh/models/index.md)。
 
-在 Ada 上，NVFP4 pack 经由整数 MMQ 路径运行，而不是原生 FP4 张量指令，因此其数值与 Blackwell 上的运行不同；IQ3_S、Q4_K 和 Q5_K 格式使用相同的 kernel。`Qwen3.8-FN-GSQ-RCO-IQ3_S` 是上述测量所用的量化，也是 24 GB 显卡的推荐起点。可以从 GGUF 在本地构建 pack，包括 drafter（[模型文件](docs/zh/model-file.md)、[Ada 上的精度](docs/zh/precision/ada.md)）。
+在 Ada 上，NVFP4 模型包经由整数 MMQ 路径运行，数值结果与 Blackwell 上的原生 FP4 张量指令不同。IQ3_S、Q4_K 和 Q5_K 格式使用相同的内核。可以在本地从 GGUF 构建包含 MTP 草稿模型的模型包。（[模型文件](docs/zh/model-file.md)、[Ada 上的精度](docs/zh/precision/ada.md)）
 
 ## 文档
 

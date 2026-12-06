@@ -134,21 +134,6 @@ context limit.
 | Qwen4-35B-A3B | 512K | 13,148 | 295.1 | 429.6 | 259.0 |
 | Qwen4-35B-A3B | 1M | 11,750 | 292.9 | 432.4 | 259.4 |
 
-### Earlier development runs
-
-Development measurements, not the maintainer's headline runs: one RTX 4090 at a
-**450 W** power limit, the GSQ-RCO IQ3_S pack converted with `tools/convert`,
-int8 KV, expert cache auto — all experts held in 17.4 GiB of VRAM and 29.4 GiB of
-page-locked RAM, none read from the SSD.
-
-A measured Adamant-versus-Strata development comparison across three fixtures
-and two prompt lengths is documented in [the comparison report](docs/benchmarks/strata-comparison.md).
-
-`qwada-bench` fixtures, MTP drafter off → on: conv 115 → 190, struct 116 → 372,
-prose 116 → 169 tok/s (draft acceptance 69%, 94%, 60%). The spread is drafting
-acceptance per content, not engine speed. No accuracy-reducing option is enabled
-(`--route-tail-skip`, `--route-prior`, `--relaxed-drafting` are off).
-
 ## Models
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
@@ -162,11 +147,9 @@ acceptance per content, not engine speed. No accuracy-reducing option is enabled
 
 All models compared: [models](docs/models/index.md).
 
-On Ada the NVFP4 packs run through the integer MMQ path rather than native FP4
-tensor instructions, so their numerics differ from a Blackwell run; the IQ3_S,
-Q4_K and Q5_K formats use the same kernels. `Qwen3.8-FN-GSQ-RCO-IQ3_S` is the
-quant the measurements above used, and the recommended starting point on a
-24 GB card. A pack can be built locally from a GGUF, drafter included
+On Ada the NVFP4 packs run through the integer MMQ path, which gives different
+numerics from Blackwell's native FP4 tensor instructions. The IQ3_S, Q4_K and
+Q5_K formats use the same kernels. A pack can be built locally from a GGUF, drafter included
 ([model file](docs/model-file.md), [precision on Ada](docs/precision/ada.md)).
 
 ## Documentation

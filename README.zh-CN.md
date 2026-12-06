@@ -172,9 +172,9 @@ bin\qwada.exe serve --config qwada_config.json
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
 |---|---|---|
 | 测试模型包 | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` |
-| Context | 默认 8,192；`--max-context` 可设置 | 相同 |
-| Drafting | pack 内置的 MTP drafter，开启；`--spec` 默认 8 | 相同 |
-| Images | 支持 | 支持 |
+| 上下文长度 | 默认为 8,192 个 token，可用 `--max-context` 设置 | 相同 |
+| 草稿生成 | 默认启用模型包内置的 MTP 草稿模型，`--spec` 默认为 8 | 相同 |
+| 图像输入 | 支持 | 支持 |
 | 视频输入 | 尚未实现 | 尚未实现 |
 | 指南 | [指南](docs/zh/models/qwen38-flash-next.md) | [指南](docs/zh/models/qwen4-35b-a3b.md) |
 | 精度 | [精度](docs/zh/precision/qwen38-flash-next.md) | [精度](docs/zh/precision/qwen4-35b-a3b.md) |

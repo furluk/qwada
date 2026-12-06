@@ -16,6 +16,12 @@ QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推�
 放不进 VRAM 的专家驻留在系统 RAM 中，并且可以可选地使用第二块 GPU 作为对等专家层。
 一台工作站就能运行大型 MoE 模型，对外提供 OpenAI 和 Anthropic 兼容的 API。
 
+![一只鹈鹕骑自行车的 SVG 动画](assets/pelican-bicycle.svg)
+
+> Open WebUI 可访问 Open Terminal，并通过 QwAda 调用 Qwen4-35B-A3B，推理强度设为 `xhigh`。
+> 提示词是“Please create an animated SVG of a pelican riding a bicycle.”
+> 在维护者的 Windows 11 工作站上，RTX 4090 的功耗限制为 **450 W**，观察到的解码速度为 **292 至 403 token/s**。
+
 ## 环境要求
 
 - 支持 AVX2、FMA 和 F16C 的 x86-64 CPU。具备所需的 AVX-512 扩展时，引擎会使用相应的内核。
@@ -125,14 +131,6 @@ bin/qwada serve --config qwada_config.json --lazy
 或 `"model": "qwen4-35b-a3b"`。`GET /v1/models` 会列出模型别名及其加载状态。
 QwAda 同一时间只加载一个模型。请求另一个模型时，QwAda 会等待正在执行的请求完成，然后卸载当前模型并加载目标模型。
 切换期间服务器会继续运行。[配置参考](docs/zh/configuration/index.md) · [模型与路由](docs/zh/configuration/models.md)
-
-## 骑自行车的鹈鹕
-
-Open WebUI 可访问 Open Terminal，并通过 QwAda 调用 Qwen4-35B-A3B，在维护者的 Windows 11 工作站上生成了这张 SVG。RTX 4090 的功耗限制设为 **450 W**，观察到的解码速度为 **292 至 403 token/s**。
-
-> Please create an animated SVG of a pelican riding a bicycle.
-
-![一只鹈鹕骑自行车的 SVG 动画](assets/pelican-bicycle.svg)
 
 ## Ada 上的实测
 

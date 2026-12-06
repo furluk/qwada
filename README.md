@@ -18,6 +18,12 @@ from other systems are welcome. See the [contribution guide](CONTRIBUTING.md#oth
 Experts that do not fit in VRAM live in system RAM, and optionally on a second GPU used as a peer expert tier.
 A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compatible API.
 
+![Animated SVG of a pelican riding a bicycle](assets/pelican-bicycle.svg)
+
+> Open WebUI had access to Open Terminal and used Qwen4-35B-A3B through QwAda with reasoning set to `xhigh`.
+> The prompt was “Please create an animated SVG of a pelican riding a bicycle.”
+> The observed decode rate ranged from **292 to 403 tokens/s** on the maintainer's Windows 11 workstation with an RTX 4090 at a **450 W** power limit.
+
 ## Requirements
 
 - An x86-64 CPU with AVX2, FMA, and F16C. The engine uses AVX-512 kernels where the required extensions are available.
@@ -132,14 +138,6 @@ With multiple models configured, each inference request must name a model in its
 QwAda keeps one model loaded at a time. A request for another model waits for active requests to finish, then for QwAda to
 unload the current model and load the requested one. The server keeps running through the switch.
 [Configuration reference](docs/configuration/index.md) · [Models and the router](docs/configuration/models.md)
-
-## A pelican riding a bicycle
-
-Open WebUI, with access to Open Terminal, used Qwen4-35B-A3B through QwAda to create this SVG on the maintainer's Windows 11 workstation. The observed decode rate ranged from **292 to 403 tokens/s** on the RTX 4090, configured with a **450 W** power limit.
-
-> Please create an animated SVG of a pelican riding a bicycle.
-
-![Animated SVG of a pelican riding a bicycle](assets/pelican-bicycle.svg)
 
 ## Measured on Ada
 

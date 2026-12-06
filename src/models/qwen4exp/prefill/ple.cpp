@@ -32,7 +32,8 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     return ss.ple.table->gather_rows(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
 }
 
-// the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
+// the chunk's rows onto the device on their own stream once the previous chunk's layer 1 has read the buffer (the
+// compute stream waits for them in ple_layer), and the next chunk's gather started
 bool Prefill::Run::Chunk::ple_land() {
     if (!ple_pending) return true;
     ple_pending = false;
@@ -41,12 +42,14 @@ bool Prefill::Run::Chunk::ple_land() {
         err = ple_next_err;
         return false;
     }
-    if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs) !=
+    if (cudaStreamWaitEvent(m.ple_s, m.ple_free, 0) != cudaSuccess ||
+        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.ple_s) !=
             cudaSuccess ||
-        cudaEventRecord(m.ple_copied[ple_buf], m.cs) != cudaSuccess) {
+        cudaEventRecord(m.ple_copied[ple_buf], m.ple_s) != cudaSuccess) {
         err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    ple_up = ple_buf;
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
         if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
@@ -85,6 +88,20 @@ bool Prefill::Run::Chunk::ple_land() {
 }
 
 bool Prefill::Run::Chunk::ple_layer(int64_t l) {
+    if (l != 1 || !ple_on) return true;
+    if (ple_up < 0 || cudaStreamWaitEvent(m.cs, m.ple_copied[ple_up], 0) != cudaSuccess) {
+        err = "prefill: the PLE rows were not uploaded";
+        return false;
+    }
+    if (!ple_read(l)) return false;
+    if (cudaEventRecord(m.ple_free, m.cs) != cudaSuccess) {   // the next chunk's upload may overwrite ple_emb after this
+        err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool Prefill::Run::Chunk::ple_read(int64_t l) {
     if (l == 1 && ple_on && ple_batch) {
         // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
         // projections as GEMMs (a token at a time they re-read the whole BF16 key per token), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)

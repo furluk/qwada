@@ -33,6 +33,7 @@ void Prefill::release() {
     if (impl_->warm.fut.valid()) impl_->warm.fut.wait();
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->ple_s) cudaStreamSynchronize(impl_->ple_s);
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
@@ -43,6 +44,8 @@ void Prefill::release() {
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
     }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    if (impl_->ple_s) cudaStreamDestroy(impl_->ple_s);
+    if (impl_->ple_free) cudaEventDestroy(impl_->ple_free);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     for (float* p : {impl_->cpu_x, impl_->cpu_rows})
         if (p) cudaFreeHost(p);
@@ -133,6 +136,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
         m.ple_rows[b].resize(T * basalt::kernels::PLE_N_HEADS);
+    }
+    if (stage_lb_ <= 1 && 1 < stage_le_) {
+        if (!m.ple_s && cudaStreamCreateWithFlags(&m.ple_s, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        if (!m.ple_free && cudaEventCreateWithFlags(&m.ple_free, cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
     if (m.guess_host == nullptr) {   // the routing guess of a chunk below stream_all_min(), outside the loan
         const int64_t rows = std::min<int64_t>(chunk, stream_all_min() - 1) * K;

@@ -9,6 +9,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
+#include <chrono>
 #include <future>
 
 namespace basalt::prefill {
@@ -76,6 +77,8 @@ bool Prefill::Run::Chunk::inputs() {
         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
             return run.ple_gather(c0, b, run.ple_next_err);
         });
+    else if (ple_on && ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready && !ple_land())
+        return false;   // gathered during the previous chunk: the upload runs beside layer 0
     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
     // ---- the QSA step records of every position in the chunk
     for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);

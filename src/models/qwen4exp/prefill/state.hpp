@@ -116,6 +116,8 @@ struct Prefill::Impl {
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
+    cudaStream_t ple_s = nullptr;            // the uploads, beside the compute stream
+    cudaEvent_t ple_free = nullptr;          // on the compute stream: layer 1 has read ple_emb
     std::vector<uint32_t> ple_rows[2];
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)

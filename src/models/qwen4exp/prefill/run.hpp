@@ -30,6 +30,8 @@ struct Prefill::Run {
     struct Chunk;
     Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err)
         : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
+    // a PLE upload that no layer waited for (a run that ended early) is done before the buffers change hands
+    ~Run() { if (m.ple_s) cudaStreamSynchronize(m.ple_s); }
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
@@ -77,6 +79,7 @@ struct Prefill::Run::Chunk {
     bool inputs();
     bool ple_land();
     bool ple_layer(int64_t l);
+    bool ple_read(int64_t l);
     bool start_stream();
     bool layer(int64_t l);
     bool gdn(const core::LayerView& v);
@@ -122,6 +125,7 @@ struct Prefill::Run::Chunk {
     int64_t c0;
     const int64_t T, p0;
     bool ple_pending = ple_on;
+    int ple_up = -1;   // the host buffer whose upload holds this chunk's rows
     int64_t qsa_index = 0, gdn_index = 0;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's

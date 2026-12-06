@@ -129,6 +129,14 @@ bin/qwada serve --config qwada_config.json --lazy
 - `--lazy` 启动 API 时保持所有模型未加载。即使同时传入 `--model`，也由第一条推理请求决定加载哪个模型。
   QwAda 仍会校验传入的启动模型名称。
 
+网页界面和两种 API 默认共用 `8080` 端口。
+
+| 接口 | 地址或客户端基础 URL | 端点 |
+| --- | --- | --- |
+| 网页界面 | [http://127.0.0.1:8080/](http://127.0.0.1:8080/) | 聊天和服务器统计信息 |
+| OpenAI 兼容 API | `http://127.0.0.1:8080/v1` | `POST /v1/chat/completions`、`POST /v1/responses`、`GET /v1/models` |
+| Anthropic 兼容 API | `http://127.0.0.1:8080` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
+
 配置了多个模型时，每条推理请求都必须在 `model` 字段中指定模型，例如 `"model": "qwen3.8-flash-next"`
 或 `"model": "qwen4-35b-a3b"`。`GET /v1/models` 会列出模型别名及其加载状态。
 QwAda 同一时间只加载一个模型。请求另一个模型时，QwAda 会等待正在执行的请求完成，然后卸载当前模型并加载目标模型。

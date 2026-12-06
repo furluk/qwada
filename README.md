@@ -135,6 +135,14 @@ bin/qwada serve --config qwada_config.json --lazy
 - `--lazy` starts the API with all models unloaded. The first inference request picks which model to load, even if you
   also supplied `--model`. QwAda still validates any startup model name you supply.
 
+The web UI and both APIs share port `8080` by default.
+
+| Interface | Address or client base URL | Endpoints |
+| --- | --- | --- |
+| Web UI | [http://127.0.0.1:8080/](http://127.0.0.1:8080/) | Chat and server stats |
+| OpenAI-compatible API | `http://127.0.0.1:8080/v1` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` |
+| Anthropic-compatible API | `http://127.0.0.1:8080` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
+
 With multiple models configured, each inference request must name a model in its `model` field. For example, send
 `"model": "qwen3.8-flash-next"` or `"model": "qwen4-35b-a3b"`. `GET /v1/models` lists the aliases and their load status.
 QwAda keeps one model loaded at a time. A request for another model waits for active requests to finish, then for QwAda to

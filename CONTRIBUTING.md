@@ -2,12 +2,12 @@
 
 [简体中文](CONTRIBUTING.zh-CN.md)
 
-QwAda targets Qwen3.8-Flash-Next on NVIDIA Ada GPUs, with Ampere (sm_86) accepted in scope. Ada support is under development; the inherited Blackwell implementation is not evidence of Ada correctness or performance. The [parity, quality and benchmark rules](#what-every-change-must-include) below define what a change needs, and [Ada execution and validation](docs/precision/ada.md) records the paths still to be measured.
+QwAda runs Qwen4-35B-A3B and Qwen3.8-Flash-Next. Development focuses on NVIDIA Ada Lovelace (`sm_89`), and Ampere (`sm_86`) is also in scope. Apply the validation rules below to changes to the engine. [Ada execution and validation](docs/precision/ada.md)
 
 ## Scope
 
 - **CUDA on Ada (sm_89) and Ampere (sm_86) only.** No ROCm/HIP, AMD, Intel/SYCL/oneAPI, Apple/Metal, or CPU-only main path (CPU experts held in RAM and `--vision cpu` remain supported). Other NVIDIA architectures are out of scope. Each supported architecture runs validated paths of its own; how Ada and Ampere share code is settled when the Ampere work is reviewed. Unsupported instructions must be replaced with validated implementations for that architecture, not hidden behind launchable empty kernels or trap stubs. Preserve model-format coverage unless a scope change is explicitly approved.
-- **Linux and Windows x64 are both supported; Linux is where we test.** CI compiles and CPU-tests Windows on every pull request. Windows runs with the same GPU roles as Linux (main card plus expert tiers), with no performance claims, and the Windows limitations are in `docs/platforms.md`. Changes must not remove the platform seams (`src/platform/`, CMake `if(WIN32)`). Windows-only issues get a `windows` label. Headline benchmark numbers stay with the maintainer's Linux runs.
+- **Linux and Windows x86-64 are build targets.** CI is configured to build and run CPU tests on both. The maintainer's end-to-end tests and development benchmarks use Windows 11 and an RTX 4090. Selected Linux CPU tests have run in WSL2. Keep the platform implementations in `src/platform/` and the CMake `if(WIN32)` branches. Use the `windows` label for Windows-only issues. [Platform guide](docs/platforms.md)
 - **Engine code is platform-neutral.** Outside `src/platform/` and `include/qwada/platform/` there is no `_WIN32`, `_MSC_VER`, `__linux__`, `<windows.h>`, `<sys/mman.h>`, `<unistd.h>` or raw OS call (mmap, madvise, pread, pthread/affinity, fork/exec/pipe, dlopen, /proc or /sys reads). Call the platform layer; when a seam is missing, add it there with a Linux body and a Windows body, the Linux body being the code you would have written anyway, and a test in `tests/platform/` that runs on both. Paths are UTF-8 and go through the platform file calls. `tools/check_platform_boundary.sh` enforces this.
 - **Engine log lines carry their level.** A line to stderr goes through `include/qwada/log.hpp` (`qwada::log::info`, `warn` or `error`), which writes `qwada <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else.
 - **No `.bat` or PowerShell scripts** are added to the tree. A documented build recipe that calls the toolchain's own scripts (`vcvarsall.bat`, say) from a shell is not one.
@@ -27,15 +27,18 @@ QwAda targets Qwen3.8-Flash-Next on NVIDIA Ada GPUs, with Ampere (sm_86) accepte
 
 ## What every change must include
 
+Verify the behavior affected by the change. For documentation edits, check the affected commands and links and update the matching translation. Changes to engine execution use the checks below as applicable.
+
 1. **A parity test** for every new or changed kernel: random inputs plus the real model geometry, compared against (a) the current QwAda kernel it replaces and (b) the plain CPU reference for that operation (dequantize, then accumulate in double precision). Report the max absolute and relative error against both. A kernel meant to be bitwise-neutral must match the frozen output hashes of the current kernels. The output for a token must not depend on the batch/window width or the token's position in it; the test must check that.
 2. **A profile.** Give a microbench line for the kernel: µs per call and achieved GB/s (or TFLOP/s) against the bytes or FLOPs it must move. Give an end-to-end number from `qwada-bench`: ms per decode window and passes/s, not only tok/s, which drafting luck moves.
 3. **A quality check:**
    - Bitwise-identical output: show the greedy-identity check against the previous build. Pin the expert tiers, since changes in GPU module size move the auto-sized tiers and change rounding.
    - Changed numerics (new reduction order, precision, quantization): run the perplexity/KLD gate against the BF16 reference ([docs/precision/quality.md](docs/precision/quality.md#the-bf16-reference)) through the decode path. Report PPL, mean KLD and top-1 agreement next to the previous build's. Large changes need the full 100-chunk run, not just the 20-chunk quick gate. The `docs/precision/` page that covers the change is updated in the same change, with fresh numbers where it quotes them.
 4. **Benchmark hygiene:**
+   - Headline benchmark results come from the maintainer's own runs. Label agent-run A/B tests as development results.
    - Every performance number states the enforced GPU power limit, and A/B runs match it.
    - A/B comparisons alternate the two builds in the same session (ABBA), with the expert tiers pinned to the same placement in both. Numbers taken in different sessions drift and aren't comparable.
-   - Numbers are cold first runs of the real engine, at a placement real users get. A gain that only exists with experts spilled to the SSD is not a headline.
+   - Run the real engine with a representative expert placement. Headline and community results use cold first runs with experts off the SSD. For development comparisons, state the warm-up, repetition count, and which runs you measured.
    - A claim that something can't get faster comes with a per-step breakdown against the measured hardware limit.
    - Keep warm-up and fixture order as `qwada-bench` defines them.
 
@@ -55,7 +58,7 @@ QwAda targets Qwen3.8-Flash-Next on NVIDIA Ada GPUs, with Ampere (sm_86) accepte
 - No notes, scratch files or generated reports in the repo.
 - Docs: no file over 300 lines; split a longer topic into a folder of files; keep docs short, stateless and free of duplication. Web UI text uses proper casing ("QwAda") and no em dashes.
 - Docs are bilingual: every English doc file has a Simplified Chinese counterpart (`docs/` mirrored under `docs/zh/`, `README.zh-CN.md`, `CONTRIBUTING.zh-CN.md`), cross-linked at the top. Change both files of a pair in the same commit. See `AGENTS.md` for the full rule.
-- A PR description lists: what changed, the parity results, the microbench and `qwada-bench` before/after (with the power limit), and the quality-check result.
+- Describe what changed and how you verified it. For engine changes, include the applicable parity and quality results and before-and-after measurements from the microbenchmark and `qwada-bench`. Include the GPU power limit with benchmark results.
 
 ## Other ways to help
 
@@ -64,10 +67,8 @@ QwAda targets Qwen3.8-Flash-Next on NVIDIA Ada GPUs, with Ampere (sm_86) accepte
   2. Review the row. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json`.
   3. Commit it.
   4. Open a pull request; the `pages` workflow runs the same check.
-  5. Once merged, the row appears on the runs page.
-- Ada (sm_89) and Ampere (sm_86) machines with spare GPU time help validate the port; multi-card systems also cover peer expert execution.
-- A few hours of remote access to a machine speeds up development.
-- Or sponsor the project through GitHub Sponsors (the repository's Sponsor button): it pays for tokens for agentic development and for time on different hardware to test on.
+  5. Where GitHub Pages is enabled, the workflow publishes merged rows to the runs page.
+- Build and inference reports from native Linux, other Windows setups, and other Ada or Ampere GPUs help extend test coverage. Include your OS, CPU, GPU, NVIDIA driver, CUDA version, model pack, command, and relevant logs. Tests on multi-GPU systems help cover peer expert execution.
 
 ## License
 

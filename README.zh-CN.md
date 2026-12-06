@@ -58,7 +58,12 @@ bin/qwada serve --config qwada_config.json
 ### 长上下文预填充与解码
 
 开发性测试使用 Windows x64 Release 构建，测试机配备一块功耗限制为 **450 W** 的 RTX 4090、Ryzen 9 3950X 和
-128 GB DDR4 内存。使用的本地模型包为 `Qwen3.8-FN-UD-IQ4_XS.basalt` 和 `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt`。
+128 GB DDR4 内存。RTX 4090 专用于推理，关闭了 ECC。显示器由另一块小型 GPU 驱动，RTX 4090 的全部可用显存均留给推理。
+
+**本地测试模型包的 Hugging Face 来源**
+
+- `Qwen3.8-FN-UD-IQ4_XS.basalt` 由 Unsloth 的四个 UD-IQ4_XS GGUF 分片构建。[Qwen3.8-Flash-Next UD-IQ4_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ4_XS)
+- `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` 由 Unsloth 的 UD-IQ4_XS GGUF 和 BF16 视觉投影器构建，并使用了 Qwen 原始检查点中的 BF16 张量及 MTP 草稿模型。[Qwen4-35B-A3B UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) · [视觉投影器](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) · [Qwen 检查点](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
 两种测试方法均使用 `qwada_config.json` 的 `engine` 部分：
 

@@ -126,6 +126,14 @@ bin/qwada serve --config qwada_config.json --lazy
 QwAda 同一时间只加载一个模型。请求另一个模型时，QwAda 会等待正在执行的请求完成，然后卸载当前模型并加载目标模型。
 切换期间服务器会继续运行。[配置参考](docs/zh/configuration/index.md) · [模型与路由](docs/zh/configuration/models.md)
 
+## 骑自行车的鹈鹕
+
+Open WebUI 可访问 Open Terminal，并通过 QwAda 调用 Qwen4-35B-A3B，在维护者的 Windows 11 工作站上生成了这张 SVG。RTX 4090 的功耗限制设为 **450 W**，观察到的解码速度为 **292 至 403 token/s**。
+
+> Please create an animated SVG of a pelican riding a bicycle.
+
+![一只鹈鹕骑自行车的 SVG 动画](assets/pelican-bicycle.svg)
+
 ## Ada 上的实测
 
 ### 长上下文预填充与解码

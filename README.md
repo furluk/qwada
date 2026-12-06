@@ -24,6 +24,7 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 ![Animated SVG of a pelican riding a bicycle](assets/pelican-bicycle.svg)
 
 > This pelican was created with [Open WebUI](https://github.com/open-webui/open-webui) using a single prompt ("Please create an animated SVG of a pelican riding a bicycle.") with Qwen4-35B-A3B UD-IQ4_XS through QwAda with reasoning set to `xhigh`.
+> Open WebUI had access to [Open Terminal](https://github.com/open-webui/open-terminal).
 > The observed decode rate ranged from **292 to 403 tokens/s** on the maintainer's Windows 11 workstation with an RTX 4090 at a **450 W** power limit.
 
 ## Requirements

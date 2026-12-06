@@ -202,6 +202,9 @@ Q5_K formats use the same kernels. A pack can be built locally from a GGUF, draf
 
 ## Documentation
 
+Parts of the Simplified Chinese documentation were inherited from Adamant and have been updated with AI assistance.
+I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chinese text. I'm sorry for any errors or awkward wording.
+
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [diagnostics](docs/configuration/diagnostics.md), [qwada-probe](docs/probe.md), [platforms](docs/platforms.md).
@@ -212,6 +215,9 @@ Q5_K formats use the same kernels. A pack can be built locally from a GGUF, draf
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 
 ## Credits
+
+Thank you to the developers of Qwen, Strata, Adamant, Basalt, and Unsloth for your incredible work and for sharing it under
+licenses that let projects like QwAda build on it.
 
 - QwAda forks [Adamant](https://github.com/nixcat-dev/adamant), which forks [Basalt](https://github.com/jesdga95/basalt), which in turn forks [Strata](https://github.com/Niko1221/Strata).
 - The Qwen team released both models. [Qwen3.8-Flash-Next (Qwen Community License 1.0)](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B (Apache 2.0)](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)

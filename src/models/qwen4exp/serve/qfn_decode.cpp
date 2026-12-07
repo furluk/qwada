@@ -451,13 +451,16 @@ template <class After>
 inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, bool hold, bool will_draft, After& after_launch) {
     qwada::core::decode_gaps().mark(5);
     if (auto* draft = runtime_.dflash2) {
+        const int previous = dflash_count;
         dflash_count = 0;
         if (!draft->commit_verify(p, kept_rows, runtime_.err)) return false;
         after_launch();
         const int64_t next = p + kept_rows;
         const int64_t room = runtime_.o.max_context - next - 1;
         if (will_draft && ppl == nullptr && room > 0 && draft->ready(next)) {
-            dflash_count = (int) std::min<int64_t>(runtime_.S - 1, room);
+            const int limit = (int) std::min<int64_t>(runtime_.S - 1, room);
+            // a lookup window's drafts are not the block drafter's, so they leave the width alone
+            dflash_count = from_sfx && previous > 0 ? previous : qwada::core::block_draft_count(previous, a, limit);
             return draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err);
         }
         return draft->wait(runtime_.err);

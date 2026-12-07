@@ -36,7 +36,7 @@ To use DFlash2, download `config.json` and `model.safetensors` from the RadixArk
 qwada serve PACK --dflash2 /path/to/checkpoint
 ```
 
-DFlash2 uses one target stage and one request at a time. `--spec` sets the verification width from 2 to 8, defaulting to 5.
+DFlash2 uses one target stage and one request at a time. `--spec` caps the verification width from 2 to 8, defaulting to 5, and each window's width follows the last one: one row past the last accepted draft, one more when every draft landed.
 The draft has a 2,048-token BF16 KV window and uses the target's embedding and output head. The target keeps its configured `--kv` format.
 
 ## Images

@@ -10,6 +10,7 @@
 //      again once those tokens show its drafts would have held, and agreement up to the end of the committed tokens
 //      is not a miss;
 //   7. a new request starts the lookup rates again from their priors and keeps the measured costs.
+#include "qwada/core/draft_cum.hpp"
 #include "qwada/spec/draft_policy.hpp"
 
 #include <cstdio>
@@ -79,6 +80,16 @@ int main() {
         const double c8 = p.cost_ms(8);
         p.new_request();
         check(p.lookup_rate(4) == 0.75 && p.cost_ms(8) == c8, "a new request: rates from the priors, costs kept");
+    }
+    {
+        // the block drafter's width follows the last window
+        using qwada::core::block_draft_count;
+        check(block_draft_count(0, 0, 4) == 4, "the first window drafts the full width");
+        check(block_draft_count(4, 4, 4) == 4, "every draft landed: still capped by the request's width");
+        check(block_draft_count(3, 3, 5) == 4, "every draft landed: one row wider");
+        check(block_draft_count(4, 2, 5) == 3, "two of four landed: one row past the second");
+        check(block_draft_count(4, 0, 5) == 2, "nothing landed: the narrowest window");
+        check(block_draft_count(2, 0, 1) == 1, "a limit below the floor is the width");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

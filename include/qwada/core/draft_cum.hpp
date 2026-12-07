@@ -33,6 +33,19 @@ DRAFT_CUM_HD inline bool draft_keep(const float* probs, int j, float th) {
     return c >= th;
 }
 
+/// A block drafter's width: the rows it proposes in one window, all at once and independently.
+///
+/// The next width follows the last window: one row past the last accepted draft, since the rows that just held are
+/// the ones likely to hold again, and one more when every draft landed.  A request that has not drafted yet starts
+/// at kBlockDraftStart.  The width only shapes the window: acceptance and outputs stay exact.
+constexpr int kBlockDraftStart = 4;
+constexpr int kBlockDraftMin = 2;
+inline int block_draft_count(int previous, int accepted, int limit) {
+    const int want = previous <= 0 ? kBlockDraftStart : accepted == previous ? previous + 1 : accepted + 1;
+    const int lo = limit < kBlockDraftMin ? limit : kBlockDraftMin;
+    return want < lo ? lo : want > limit ? limit : want;
+}
+
 /// The rule's base threshold: what a request starts from and the device graph's default.
 constexpr float kDraftCumBase0 = 0.35f;
 

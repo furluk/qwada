@@ -144,19 +144,32 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
-__launch_bounds__(QUANT_THREADS, 1)
-__global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
-                                           Q81Block* __restrict__ y, int n_in) {
-    pdl_wait();
-    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
-    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
+__device__ __forceinline__ void store_q8_1(float xi, Q81Block* y, int i) {
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+template <class T, bool SwiGlu = false>
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_quantize_q8_1_kernel(const T* __restrict__ x, Q81Block* __restrict__ y,
+                                           int n_total, int width) {
+    pdl_wait();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_total) return;
+    if constexpr (SwiGlu) {
+        const int j = i / width * (2 * width) + i % width;
+        const float gate = f32_from_bf16(x[j]);
+        const float value = gate / (1 + expf(-gate)) * f32_from_bf16(x[j + width]);
+        store_q8_1(f32_from_bf16(bf16_from_f32(value)), y, i);
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        store_q8_1(f32_from_bf16(x[i]), y, i);
+    } else {
+        store_q8_1(x[i], y, i);
+    }
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
@@ -574,11 +587,17 @@ __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
 
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
-template<bool SmallK>
+template<class T>
+__device__ __forceinline__ T mmvq_result(float value) {
+    if constexpr (std::is_same_v<T, uint16_t>) return bf16_from_f32(value);
+    else return value;
+}
+
+template<bool SmallK, class T>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) {
+                                        T* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -611,7 +630,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 #pragma unroll
         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = mmvq_result<T>(tmp[i]);
     }
 }
 
@@ -1143,13 +1162,13 @@ struct SmallTraits {
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // the upstream layout is not the default
 
-template<typename F, int NCOLS, int NW, int ROWS, bool PAIR = false>
+template<typename F, int NCOLS, int NW, int ROWS, bool PAIR = false, class T = float>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out,
+                                         T* __restrict__ y, int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2,
-                                         float* __restrict__ y2) {
+                                         T* __restrict__ y2) {
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     int block = int(blockIdx.x);
@@ -1196,7 +1215,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 #pragma unroll
             for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
             tmp[j][i] = warp_sum(tmp[j][i]);
-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = mmvq_result<T>(tmp[j][i]);
         }
     }
 }
@@ -1298,14 +1317,14 @@ bool launch_q6_k_staged(const void* weights, const void* x_q8_1, float* y, int n
     return true;
 }
 
-template<typename F, int NCOLS>
-void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+template<typename F, int NCOLS, class T>
+void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y,
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, T>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y,
                    n_in, n_out, nullptr, nullptr);
         return;
     }
@@ -1316,16 +1335,16 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (n_in / F::DIV < F::BPI) {
         constexpr int ROWS = 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS>, dim3(blocks), threads, 0, s, w, x, y,
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, T>, dim3(blocks), threads, 0, s, w, x, y,
                    n_in, n_out, nullptr, nullptr);
     } else {
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1>, dim3(unsigned(n_out)), threads, 0, s, w, x, y,
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, T>, dim3(unsigned(n_out)), threads, 0, s, w, x, y,
                    n_in, n_out, nullptr, nullptr);
     }
 }
 
-template<typename F>
-void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+template<typename F, class T>
+void launch_multi(const void* weights, const void* x_q8_1, T* y, int n_in, int n_out, int ncols,
                   void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
@@ -1737,7 +1756,8 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
-void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+template <class T, bool SwiGlu = false>
+static void quantize_q8_1(const T* x, void* x_q8_1, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
@@ -1746,9 +1766,21 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
-    launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
-               static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_pdl(native_quantize_q8_1_kernel<T, SwiGlu>, dim3(blocks), dim3(QUANT_THREADS), 0,
+               static_cast<cudaStream_t>(stream), x, static_cast<Q81Block*>(x_q8_1), n_total, n_in);
     launch_check();
+}
+
+void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+    quantize_q8_1(x, x_q8_1, n_in, ncols, stream);
+}
+
+void native_quantize_q8_1_bf16(const uint16_t* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+    quantize_q8_1(x, x_q8_1, n_in, ncols, stream);
+}
+
+void native_swiglu_quantize_q8_1_bf16(const uint16_t* gate_up, void* x_q8_1, int width, int ncols, void* stream) {
+    quantize_q8_1<uint16_t, true>(gate_up, x_q8_1, width, ncols, stream);
 }
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
@@ -1903,7 +1935,8 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     launch_check();
 }
 
-void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
+template <class T>
+static void q4_k_mmvq(const void* weights, const void* x_q8_1, T* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -1922,11 +1955,21 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q4_k_mmvq_kernel<true, T><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q4_k_mmvq_kernel<false, T><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
+}
+
+void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                      int ncols, void* stream) {
+    q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+void native_q4_k_mmvq_bf16(const void* weights, const void* x_q8_1, uint16_t* y, int n_in, int n_out,
+                          int ncols, void* stream) {
+    q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,

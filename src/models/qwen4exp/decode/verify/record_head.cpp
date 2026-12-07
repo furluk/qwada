@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 #include "qwada/models/qwen4exp/decode/native_head.hpp"
 #include "qwada/core/on_device.hpp"
@@ -64,6 +65,7 @@ bool Verifier::WindowRecorder::head() {
                 }
             }
         }
+        if (v_.dflash2_ && v_.dflash2_->uses_mtp()) v_.dflash2_->tap_verify(g.n_layers, v_.head_mixed_, T, cs);
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);

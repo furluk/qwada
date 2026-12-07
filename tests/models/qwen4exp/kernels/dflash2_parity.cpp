@@ -1,12 +1,16 @@
-#include "../../../../src/models/qwen4exp/decode/dflash2_kernels.hpp"
+#include "dflash2_reference.hpp"
+#include "qwada/ggml/ggml.h"
 #include "qwada/kernels/bf16_bits.hpp"
 #include "qwada/kernels/elementwise.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/kernels/sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -32,15 +36,15 @@ template <class T> struct Buffer {
 };
 
 template <class Launch>
-void measure(const char* label, size_t bytes, const Launch& launch) {
+void measure(const char* label, size_t bytes, const Launch& launch, cudaStream_t stream = nullptr) {
     cudaEvent_t start, end;
     check(cudaEventCreate(&start));
     check(cudaEventCreate(&end));
     launch();
-    check(cudaEventRecord(start));
+    check(cudaEventRecord(start, stream));
     constexpr int repeats = 30;
     for (int i = 0; i < repeats; ++i) launch();
-    check(cudaEventRecord(end));
+    check(cudaEventRecord(end, stream));
     check(cudaEventSynchronize(end));
     float ms;
     check(cudaEventElapsedTime(&ms, start, end));
@@ -111,10 +115,11 @@ void pointwise(Check& c) {
     c.ok &= result.cpu == batched;
 
     for (const bool post : {false, true}) {
-        auto launch = [&] { conv(input.gpu, delta.gpu, base.gpu, result.gpu, post, result.gpu, nullptr); };
-        measure(post ? "convolution + residual" : "convolution", 2 * (2 * B * H + B * conv_coeffs + 2 * H), launch);
+        auto launch = [&](int rows) { conv(input.gpu, delta.gpu, base.gpu, result.gpu, rows, post, result.gpu, nullptr); };
+        measure(post ? "convolution + residual" : "convolution", 2 * (2 * B * H + B * conv_coeffs + 2 * H),
+                [&] { launch(B); });
         if (post) { result.cpu = input.cpu; result.upload(); }
-        launch();
+        launch(B);
         for (int i = 0; i < B * H; ++i) {
             const int row = i / H, col = i % H;
             const int d = row * conv_coeffs + (post ? 2 * conv_groups : 0) + col / 16;
@@ -124,11 +129,20 @@ void pointwise(Check& c) {
             expected[i] = post ? value(input, i) + round_bf(sum) : sum;
         }
         c.compare(post ? "convolution + residual" : "convolution", result, expected);
+        const auto full = result.cpu;
+        for (int rows = 2; rows < B; ++rows) {
+            result.cpu = input.cpu;
+            result.upload();
+            launch(rows);
+            result.download();
+            c.ok &= std::equal(result.cpu.begin(), result.cpu.begin() + rows * H, full.begin());
+            c.ok &= std::equal(result.cpu.begin() + rows * H, result.cpu.end(), input.cpu.begin() + rows * H);
+        }
     }
 
     BF gate(B * 2 * ff), activated(B * ff);
     c.fill(gate);
-    measure("SwiGLU", B * 3 * ff * 2, [&] { swiglu(gate.gpu, activated.gpu, nullptr); });
+    measure("SwiGLU", B * 3 * ff * 2, [&] { swiglu(gate.gpu, activated.gpu, B, nullptr); });
     expected.resize(B * ff);
     for (int i = 0; i < B * ff; ++i) {
         const int offset = (i / ff) * 2 * ff + i % ff;
@@ -136,22 +150,36 @@ void pointwise(Check& c) {
         expected[i] = x * value(gate, offset + ff) / (1 + std::exp(-x));
     }
     c.compare("SwiGLU", activated, expected);
+    const auto full = activated.cpu;
+    for (int rows = 2; rows < B; ++rows) {
+        activated.cpu.assign(B * ff, 0);
+        activated.upload();
+        swiglu(gate.gpu, activated.gpu, rows, nullptr);
+        activated.download();
+        c.ok &= std::equal(activated.cpu.begin(), activated.cpu.begin() + rows * ff, full.begin());
+        c.ok &= std::all_of(activated.cpu.begin() + rows * ff, activated.cpu.end(), [](uint16_t x) { return x == 0; });
+    }
 }
 
 void rotary_attention(Check& c) {
     BF src(B * (H + 2 * kv)), q(B * H), k(B * kv), v(B * kv), wq(dim), wk(dim);
     BF ck(W * kv), cv(W * kv), answer(B * H);
     Buffer<float> partial(B * heads * tiles * (dim + 2));
+    Buffer<float> mma_partial(attention_workspace(dim, W));
     c.fill(src); c.fill(wq); c.fill(wk); c.fill(ck); c.fill(cv);
-    for (const int pos : {0, W + 193}) {
+    for (const int pos : {0, 62, W + 193}) {
         I64 device_pos(1);
         device_pos.cpu[0] = pos;
         device_pos.upload();
         auto rotary = [&] { qkv(src.gpu, wq.gpu, wk.gpu, q.gpu, k.gpu, v.gpu, B, pos, nullptr); };
         auto rotary_dev = [&] { qkv_dev(src.gpu, wq.gpu, wk.gpu, q.gpu, k.gpu, v.gpu, B, device_pos.gpu, nullptr); };
         auto attend = [&] { attention(q.gpu, k.gpu, v.gpu, ck.gpu, cv.gpu, pos, partial.gpu, answer.gpu, nullptr); };
-        auto attend_dev = [&] { attention_dev(q.gpu, k.gpu, v.gpu, ck.gpu, cv.gpu, device_pos.gpu, partial.gpu,
-                                             answer.gpu, nullptr); };
+        auto attend_dev = [&](int rows) { attention_dev(q.gpu, k.gpu, v.gpu, ck.gpu, cv.gpu, rows, device_pos.gpu,
+                                                        partial.gpu, answer.gpu, nullptr); };
+        auto attend_mma = [&](int rows) {
+            attention_mma(q.gpu, k.gpu, v.gpu, ck.gpu, cv.gpu, rows, dim, device_pos.gpu, W, false,
+                          mma_partial.gpu, answer.gpu, nullptr);
+        };
         if (pos > 0) {
             measure("QKV RMS norm + RoPE", 4 * B * (H + 2 * kv), rotary);
             measure("QKV RoPE, device pos", 4 * B * (H + 2 * kv), rotary_dev);
@@ -199,7 +227,8 @@ void rotary_attention(Check& c) {
 
         if (pos > 0) {
             measure("sliding attention", 4ull * W * kv + 4 * B * H, attend);
-            measure("sliding attention, fixed tiles + device pos", 4ull * W * kv + 4 * B * H, attend_dev);
+            measure("sliding attention, eight rows", 4ull * W * kv + 4 * B * H, [&] { attend_dev(B); });
+            measure("sliding attention, four rows", 4ull * W * kv + 4 * 4 * H, [&] { attend_dev(4); });
         }
         attend();
         for (int r = 0; r < B; ++r) for (int h = 0; h < heads; ++h) {
@@ -219,8 +248,29 @@ void rotary_attention(Check& c) {
             for (int j = 0; j < dim; ++j) expected[output + j] /= sum;
         }
         c.compare("sliding attention", answer, expected, 0.003);
-        attend_dev();
+        const auto full = answer.cpu;
+        attend_dev(B);
         c.compare("sliding attention (fixed tiles, device pos)", answer, expected, 0.003);
+        c.ok &= answer.cpu == full;
+        for (int rows = 2; rows < B; ++rows) {
+            answer.cpu.assign(B * H, 0);
+            answer.upload();
+            attend_dev(rows);
+            answer.download();
+            c.ok &= std::equal(answer.cpu.begin(), answer.cpu.begin() + rows * H, full.begin());
+            c.ok &= std::all_of(answer.cpu.begin() + rows * H, answer.cpu.end(), [](uint16_t x) { return x == 0; });
+        }
+        const size_t bytes = 4ull * std::min(pos, W) * kv + 4 * B * H;
+        measure("DFlash2 tensor attention, eight rows", bytes, [&] { attend_mma(B); });
+        c.compare("DFlash2 tensor attention against CPU", answer, expected, 0.003);
+        std::transform(full.begin(), full.end(), expected.begin(), f32_from_bf16);
+        c.compare("DFlash2 tensor attention against original GPU", answer, expected, 0.003);
+        const auto tensor = answer.cpu;
+        for (int rows = 1; rows < B; ++rows) {
+            attend_mma(rows);
+            answer.download();
+            c.ok &= std::equal(answer.cpu.begin(), answer.cpu.begin() + rows * H, tensor.begin());
+        }
     }
 }
 
@@ -266,8 +316,64 @@ void selector(Check& c) {
     std::printf("selector: %s\n", c.ok ? "matches CPU" : "parity failure");
 }
 
+void candidates(Check& c) {
+    using namespace qwada::kernels;
+    constexpr int count = B - 1;
+    Buffer<float> logits(count * vocab);
+    I32 baseline(count * top_k), sorted(count * top_k), picks(count);
+    Buffer<uint8_t> scratch(top_logit_scratch_bytes(count, vocab));
+    Buffer<unsigned> counters(count);
+    counters.upload();
+    std::uniform_int_distribution<int> score(-2048, 2048);
+    for (auto& x : logits.cpu) x = (float) score(c.rng);
+    logits.upload();
+
+    std::vector<int> expected(count * top_k), ids(vocab);
+    for (int row = 0; row < count; ++row) {
+        std::iota(ids.begin(), ids.end(), 0);
+        const float* x = logits.cpu.data() + row * vocab;
+        std::partial_sort(ids.begin(), ids.begin() + top_k, ids.end(),
+                          [&](int a, int b) { return x[a] == x[b] ? a < b : x[a] > x[b]; });
+        std::copy_n(ids.begin(), top_k, expected.begin() + row * top_k);
+    }
+
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    SamplerParams p;
+    p.top_p = 1;
+    p.top_k = p.n_top = top_k;
+    p.top_ids = baseline.gpu;
+    for (int rows = count; rows >= 1; --rows) {
+        for (const bool fast : {false, true}) {
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            if (fast) top_logit_ids(logits.gpu, rows, vocab, top_k, sorted.gpu, scratch.gpu, counters.gpu, stream);
+            else sample_tokens(logits.gpu, rows, vocab, nullptr, 0, p, picks.gpu, stream);
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            check(cudaStreamEndCapture(stream, &graph));
+            check(cudaGraphInstantiate(&exec, graph, 0));
+            auto launch = [&] { check(cudaGraphLaunch(exec, stream)); };
+            if (rows == count || rows == 3) {
+                std::printf("top-%d, %d rows: ", top_k, rows);
+                measure(fast ? "parallel sort" : "captured sampler", (size_t) rows * vocab * sizeof(float), launch,
+                        stream);
+            } else {
+                launch();
+                launch();
+                check(cudaStreamSynchronize(stream));
+            }
+            auto& output = fast ? sorted : baseline;
+            output.download();
+            c.ok &= std::equal(output.cpu.begin(), output.cpu.begin() + rows * top_k, expected.begin());
+            check(cudaGraphExecDestroy(exec));
+            check(cudaGraphDestroy(graph));
+        }
+    }
+    check(cudaStreamDestroy(stream));
+}
+
 void projection(Check& c) {
-    constexpr int rows = 8, n = 256, in = 128;
+    constexpr int rows = 2 * B + 1, n = 256, in = 128;
     BF weight(n * in), x(rows * in), y(rows * n);
     c.fill(weight); c.fill(x);
     project(weight.gpu, x.gpu, y.gpu, rows, n, in, nullptr);
@@ -280,30 +386,390 @@ void projection(Check& c) {
         }
     }
     c.compare("skinny projection", y, expected, 0.03);
+    const auto full = y.cpu;
+    for (int r = 0; r < rows; ++r)
+        project(weight.gpu, x.gpu + r * in, y.gpu + r * n, 1, n, in, nullptr);
+    y.download();
+    c.ok &= y.cpu == full;
 
     auto benchmark = [&](const char* label, int n, int in) {
-        BF weight_big((size_t) n * in), x_big(rows * in), y_big(rows * n);
+        BF weight_big((size_t) n * in), x_big(B * in), y_big(B * n);
         c.fill(weight_big); c.fill(x_big);
-        measure(label, 2 * ((size_t) n * in + rows * in + rows * n), [&] {
-            project(weight_big.gpu, x_big.gpu, y_big.gpu, rows, n, in, nullptr);
+        measure(label, 2 * ((size_t) n * in + B * in + B * n), [&] {
+            project(weight_big.gpu, x_big.gpu, y_big.gpu, B, n, in, nullptr);
         });
+        y_big.download();
+        const auto full = y_big.cpu;
+        double max_abs = 0, max_rel = 0;
+        for (int r = 0; r < B; ++r) for (int j : {0, 1, n / 2, n - 1}) {
+            double sum = 0;
+            for (int k = 0; k < in; ++k) sum += value(weight_big, (size_t) j * in + k) * value(x_big, r * in + k);
+            const double error = std::fabs(value(y_big, r * n + j) - sum);
+            max_abs = std::max(max_abs, error);
+            max_rel = std::max(max_rel, error / std::max(1e-4, std::fabs(sum)));
+            c.ok &= error <= 0.0001 + 0.004 * std::fabs(sum);
+        }
+        std::printf("%s (sampled channels): max abs %.7g, max relative %.7g (floor 1e-4)\n", label, max_abs, max_rel);
+        for (int prefix = 1; prefix < B; ++prefix) {
+            project(weight_big.gpu, x_big.gpu, y_big.gpu, prefix, n, in, nullptr);
+            y_big.download();
+            c.ok &= std::equal(y_big.cpu.begin(), y_big.cpu.begin() + prefix * n, full.begin());
+        }
     };
     benchmark("skinny projection, gate_up geometry", 2 * ff, H);
     benchmark("skinny projection, down geometry", H, ff);
     benchmark("skinny projection, qkv geometry", H + 2 * kv, H);
     benchmark("skinny projection, out geometry", H, H);
     benchmark("skinny projection, conv geometry", conv_coeffs, H);
+    benchmark("skinny projection, context geometry", H, taps * H);
+}
+
+void quantized_projection(Check& c, const char* name, int out, int in) {
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_K, in);
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_Q4_K);
+    BF weight((size_t) out * in), input(B * in), output(B * out), baseline(B * out);
+    Buffer<uint8_t> packed(row_bytes * out), q8(qwada::kernels::native_q8_1_bytes(in, B));
+    Buffer<float> staging(B * std::max(out, in));
+    c.fill(weight);
+    c.fill(input);
+    std::vector<float> row(in);
+    for (int j = 0; j < out; ++j) {
+        for (int k = 0; k < in; ++k) row[k] = f32_from_bf16(weight.cpu[(size_t) j * in + k]);
+        traits->from_float_ref(row.data(), packed.cpu.data() + (size_t) j * row_bytes, in);
+    }
+    packed.upload();
+
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    auto launch = [&](const uint16_t* src, uint16_t* dst, int rows) {
+        project_q4_k(packed.gpu, src, dst, rows, out, in, q8.gpu, stream);
+    };
+    const size_t bytes = row_bytes * out + 2ull * B * (in + out);
+    auto reference = [&](int rows) {
+        widen(input.gpu, staging.gpu, rows * in, stream);
+        qwada::kernels::native_quantize_q8_1(staging.gpu, q8.gpu, in, rows, stream);
+        qwada::kernels::native_q4_k_mmvq(packed.gpu, q8.gpu, staging.gpu, in, out, rows, stream);
+        qwada::kernels::f32_to_bf16_bulk(staging.gpu, baseline.gpu, rows * out, stream);
+    };
+    measure("Original Q4_K projection", bytes, [&] { reference(B); }, stream);
+    measure(name, bytes, [&] { launch(input.gpu, output.gpu, B); }, stream);
+    output.download();
+    baseline.download();
+    c.ok &= output.cpu == baseline.cpu;
+    project(weight.gpu, input.gpu, baseline.gpu, B, out, in, stream);
+    check(cudaStreamSynchronize(stream));
+    baseline.download();
+
+    const auto full = output.cpu;
+    double abs_bf16 = 0, rel_bf16 = 0, abs_cpu = 0, rel_cpu = 0, square = 0, signal = 0;
+    for (size_t i = 0; i < full.size(); ++i) {
+        const double got = value(output, i), ref = value(baseline, i);
+        const double error = std::fabs(got - ref);
+        abs_bf16 = std::max(abs_bf16, error);
+        rel_bf16 = std::max(rel_bf16, error / std::max(1e-4, std::fabs(ref)));
+        c.ok &= std::isfinite(got);
+    }
+    for (int j : {0, 1, out / 8, out / 4, out / 2, out - 2, out - 1}) {
+        traits->to_float(packed.cpu.data() + (size_t) j * row_bytes, row.data(), in);
+        for (int r = 0; r < B; ++r) {
+            double ref = 0;
+            for (int k = 0; k < in; ++k) ref += row[k] * value(input, r * in + k);
+            const double error = std::fabs(value(output, r * out + j) - ref);
+            abs_cpu = std::max(abs_cpu, error);
+            rel_cpu = std::max(rel_cpu, error / std::max(1e-4, std::fabs(ref)));
+            square += error * error;
+            signal += ref * ref;
+        }
+    }
+    const double nrms = std::sqrt(square / signal);
+    c.ok &= nrms <= 0.02;
+    std::printf("%s against BF16: max abs %.7g, max rel %.7g (floor 1e-4)\n", name, abs_bf16, rel_bf16);
+    std::printf("%s against CPU (sampled channels): max abs %.7g, max rel %.7g (floor 1e-4), NRMS %.7g\n",
+                name, abs_cpu, rel_cpu, nrms);
+    for (int rows = 1; rows < B; ++rows) {
+        reference(rows);
+        launch(input.gpu, output.gpu, rows);
+        check(cudaStreamSynchronize(stream));
+        output.download();
+        baseline.download();
+        c.ok &= std::equal(output.cpu.begin(), output.cpu.begin() + rows * out, baseline.cpu.begin());
+        c.ok &= std::equal(output.cpu.begin(), output.cpu.begin() + rows * out, full.begin());
+    }
+    for (int r = 0; r < B; ++r) launch(input.gpu + r * in, output.gpu + r * out, 1);
+    check(cudaStreamSynchronize(stream));
+    output.download();
+    c.ok &= output.cpu == full;
+    check(cudaStreamDestroy(stream));
+}
+
+void dmtp_parity(Check& c) {
+    constexpr int width = dmtp_q + 2 * dmtp_kv;
+    constexpr int position = W + 19, cap = position + B;
+    BF x(B * width), wq(dmtp_dim), wk(dmtp_dim);
+    BF queries(B * dmtp_q), keys(B * dmtp_kv), values(B * dmtp_kv);
+    I64 pos(1);
+    c.fill(x); c.fill(wq); c.fill(wk);
+    pos.cpu[0] = position;
+    pos.upload();
+    measure("DMTP Q/K norm and RoPE", (size_t) 4 * B * width, [&] {
+        dmtp_qkv(x.gpu, wq.gpu, wk.gpu, queries.gpu, keys.gpu, values.gpu, pos.gpu, nullptr);
+    });
+    std::vector<double> expected_q(queries.cpu.size()), expected_k(keys.cpu.size());
+    for (int row = 0; row < B; ++row) {
+        for (int h = 0; h < heads + kv_heads; ++h) {
+            const bool is_q = h < heads;
+            const size_t start = row * width + h * dmtp_dim;
+            const BF& weight = is_q ? wq : wk;
+            std::array<double, dmtp_dim> v{};
+            double ss = 0;
+            for (int j = 0; j < dmtp_dim; ++j) {
+                const double p = value(x, start + j);
+                ss += p * p;
+            }
+            for (int j = 0; j < dmtp_dim; ++j)
+                v[j] = round_bf(value(x, start + j) * (1 + value(weight, j)) / std::sqrt(ss / dmtp_dim + 1e-6));
+            for (int j = 0; j < 32; ++j) {
+                const double angle = (position + row) * std::pow(10000000.0, -j / 32.0);
+                const double a = v[j], b = v[j + 32];
+                v[j] = a * std::cos(angle) - b * std::sin(angle);
+                v[j + 32] = b * std::cos(angle) + a * std::sin(angle);
+            }
+            auto& expected = is_q ? expected_q : expected_k;
+            const int offset = is_q ? row * dmtp_q + h * dmtp_dim : row * dmtp_kv + (h - heads) * dmtp_dim;
+            for (int j = 0; j < dmtp_dim; ++j) expected[offset + j] = round_bf(v[j]);
+        }
+    }
+    c.compare("DMTP queries against CPU", queries, expected_q, 0.016);
+    c.compare("DMTP keys against CPU", keys, expected_k, 0.016);
+    values.download();
+    for (int r = 0; r < B; ++r)
+        for (int j = 0; j < dmtp_kv; ++j)
+            c.ok &= values.cpu[r * dmtp_kv + j] == x.cpu[r * width + dmtp_q + dmtp_kv + j];
+    const auto q_before = queries.cpu;
+    const auto k_before = keys.cpu;
+    // Shift the position by one to check that the same token's Q/K at the same position is independent of its row.
+    pos.cpu[0] = position - 1;
+    pos.upload();
+    check(cudaMemcpy(x.gpu + width, x.gpu, width * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
+    dmtp_qkv(x.gpu, wq.gpu, wk.gpu, queries.gpu, keys.gpu, values.gpu, pos.gpu, nullptr);
+    queries.download(); keys.download();
+    c.ok &= std::equal(q_before.begin(), q_before.begin() + dmtp_q, queries.cpu.begin() + dmtp_q);
+    c.ok &= std::equal(k_before.begin(), k_before.begin() + dmtp_kv, keys.cpu.begin() + dmtp_kv);
+
+    BF context_input(B * 2 * dmtp_kv), ring_k(W * dmtp_kv), ring_v(W * dmtp_kv);
+    check(cudaMemcpy2D(context_input.gpu, 2 * dmtp_kv * sizeof(uint16_t), x.gpu + dmtp_q,
+                       width * sizeof(uint16_t), 2 * dmtp_kv * sizeof(uint16_t), B, cudaMemcpyDeviceToDevice));
+    constexpr int wrap = W - B / 2;
+    pos.cpu[0] = wrap;
+    pos.upload();
+    dmtp_qkv(x.gpu, wq.gpu, wk.gpu, queries.gpu, keys.gpu, values.gpu, pos.gpu, nullptr);
+    measure("DMTP context KV append", (size_t) 8 * B * dmtp_kv, [&] {
+        dmtp_context_kv(context_input.gpu, wk.gpu, ring_k.gpu, ring_v.gpu, B, wrap, W, nullptr);
+    });
+    keys.download(); values.download(); ring_k.download(); ring_v.download();
+    for (int r = 0; r < B; ++r) {
+        const int cell = (wrap + r) % W;
+        c.ok &= std::equal(keys.cpu.begin() + r * dmtp_kv, keys.cpu.begin() + (r + 1) * dmtp_kv,
+                           ring_k.cpu.begin() + cell * dmtp_kv);
+        c.ok &= std::equal(values.cpu.begin() + r * dmtp_kv, values.cpu.begin() + (r + 1) * dmtp_kv,
+                           ring_v.cpu.begin() + cell * dmtp_kv);
+    }
+
+    pos.cpu[0] = position;
+    pos.upload();
+    c.fill(queries); c.fill(keys); c.fill(values);
+    BF ck((size_t) cap * dmtp_kv), cv(ck.cpu.size()), output(B * dmtp_q);
+    c.fill(ck); c.fill(cv);
+    Buffer<float> partial(B * heads * ((cap + B + tile_keys - 1) / tile_keys) * (dmtp_dim + 2));
+    Buffer<float> mma_partial(attention_workspace(dmtp_dim, cap));
+    for (bool full : {false, true}) {
+        const int window = full ? position : W;
+        measure(full ? "DMTP full attention" : "DMTP sliding attention",
+                (size_t) 4 * (window + B) * dmtp_kv + 4 * B * dmtp_q, [&] {
+            dmtp_attention(queries.gpu, keys.gpu, values.gpu, ck.gpu, cv.gpu, pos.gpu, cap, full,
+                           partial.gpu, output.gpu, nullptr);
+        });
+        output.download();
+        const auto original = output.cpu;
+        measure(full ? "DMTP tensor full attention" : "DMTP tensor sliding attention",
+                (size_t) 4 * (window + B) * dmtp_kv + 4 * B * dmtp_q, [&] {
+            attention_mma(queries.gpu, keys.gpu, values.gpu, ck.gpu, cv.gpu, B, dmtp_dim, pos.gpu, cap, full,
+                          mma_partial.gpu, output.gpu, nullptr);
+        });
+        std::vector<double> old(original.size());
+        std::transform(original.begin(), original.end(), old.begin(), f32_from_bf16);
+        c.compare("DMTP tensor attention against original GPU", output, old, 0.0005);
+        double max_abs = 0, max_rel = 0, max_abs_old = 0;
+        for (int r = 0; r < B; ++r) {
+            const int context = full ? position : W - r;
+            for (const int h : {0, 7, 8, 15}) {
+                const size_t kh = (h / (heads / kv_heads)) * dmtp_dim;
+                const size_t qh = (r * heads + h) * dmtp_dim;
+                std::vector<double> scores(context + B);
+                auto offset = [&](int i) {
+                    const int cell = position - context + i;
+                    if (i >= context) return (size_t) (i - context) * dmtp_kv + kh;
+                    return (size_t) (full ? cell : cell % W) * dmtp_kv + kh;
+                };
+                for (int i = 0; i < context + B; ++i) {
+                    const BF& key = i < context ? ck : keys;
+                    double dot = 0;
+                    for (int j = 0; j < dmtp_dim; ++j) dot += value(queries, qh + j) * value(key, offset(i) + j);
+                    scores[i] = std::exp(dot / std::sqrt(dmtp_dim));
+                }
+                const double den = std::accumulate(scores.begin(), scores.end(), 0.0);
+                for (int j = 0; j < dmtp_dim; j += 23) {
+                    double sum = 0;
+                    for (int i = 0; i < context + B; ++i)
+                        sum += scores[i] * value(i < context ? cv : values, offset(i) + j);
+                    const double expected = round_bf(sum / den);
+                    const double error = std::abs(value(output, qh + j) - expected);
+                    max_abs = std::max(error, max_abs);
+                    max_rel = std::max(error / std::max(1e-4, std::abs(expected)), max_rel);
+                    max_abs_old = std::max(std::abs(f32_from_bf16(original[qh + j]) - expected), max_abs_old);
+                    c.ok &= error <= 0.0005;
+                }
+            }
+        }
+        std::printf("DMTP %s attention against CPU: max abs %.7g, max rel %.7g (original GPU max abs %.7g)\n",
+                    full ? "full" : "sliding", max_abs, max_rel, max_abs_old);
+    }
+
+    BF gate(B * dmtp_q);
+    c.fill(gate);
+    std::vector<double> expected(output.cpu.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        expected[i] = round_bf(value(queries, i) * round_bf(1 / (1 + std::exp(-value(gate, i)))));
+    measure("DMTP attention gate", 6 * output.cpu.size(), [&] { dmtp_gate(output.gpu, gate.gpu, nullptr); });
+    check(cudaMemcpy(output.gpu, queries.gpu, output.cpu.size() * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
+    dmtp_gate(output.gpu, gate.gpu, nullptr);
+    c.compare("DMTP attention gate against CPU", output, expected, 0.004);
+
+    BF embedding(H), delta(H);
+    c.fill(embedding); c.fill(delta);
+    expected.resize(H);
+    for (int i = 0; i < H; ++i) expected[i] = round_bf(value(embedding, i) + value(delta, i));
+    measure("DMTP T1 residual add", 6 * H, [&] { dmtp_add_condition(embedding.gpu, delta.gpu, nullptr); });
+    embedding.upload();
+    dmtp_add_condition(embedding.gpu, delta.gpu, nullptr);
+    c.compare("DMTP T1 residual add against CPU", embedding, expected, 0);
+
+    Buffer<float> clipped(H);
+    constexpr float limit = 0.2f;
+    measure("DMTP clipped BF16 to FP32", 6 * H, [&] {
+        dmtp_widen_clip(embedding.gpu, clipped.gpu, H, limit, nullptr);
+    });
+    clipped.download();
+    for (int i = 0; i < H; ++i) c.ok &= clipped.cpu[i] == std::clamp((float) expected[i], -limit, limit);
+}
+
+void fused_quantization(Check& c) {
+    for (const int width : {ff, dmtp_ff}) {
+        BF gate(B * 2 * width), activated(B * width);
+        Buffer<float> wide(B * width);
+        const size_t bytes = qwada::kernels::native_q8_1_bytes(width, B);
+        Buffer<uint8_t> original(bytes), fused(bytes);
+        cudaStream_t s;
+        check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        c.fill(gate);
+        auto quantize = [&] {
+            widen(activated.gpu, wide.gpu, B * width, s);
+            qwada::kernels::native_quantize_q8_1(wide.gpu, original.gpu, width, B, s);
+        };
+        swiglu(gate.gpu, activated.gpu, B, s, width);
+        measure("BF16 to Q8_1, original", bytes + 2ull * B * width, quantize, s);
+        measure("BF16 to Q8_1, fused", bytes + 2ull * B * width, [&] {
+            qwada::kernels::native_quantize_q8_1_bf16(activated.gpu, fused.gpu, width, B, s);
+        }, s);
+        original.download(); fused.download();
+        c.ok &= original.cpu == fused.cpu;
+        measure("SwiGLU to Q8_1, original", bytes + 4ull * B * width, [&] {
+            swiglu(gate.gpu, activated.gpu, B, s, width);
+            quantize();
+        }, s);
+        measure("SwiGLU to Q8_1, fused", bytes + 4ull * B * width, [&] {
+            qwada::kernels::native_swiglu_quantize_q8_1_bf16(gate.gpu, fused.gpu, width, B, s);
+        }, s);
+        fused.download();
+        c.ok &= original.cpu == fused.cpu;
+        check(cudaStreamDestroy(s));
+    }
+}
+
+void fused_dmtp_inputs(Check& c) {
+    BF emb(B * H), conditioned(B * H), condition(H), coeff(B * conv_coeffs), filter(4 * H), convolved(B * H);
+    Buffer<float> plain(B * H), original(B * hc * H), fused(B * hc * H);
+    cudaStream_t s;
+    check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    c.fill(emb); c.fill(condition); c.fill(coeff); c.fill(filter);
+    measure("DMTP condition and stack, original", (size_t) B * H * (2 + 4 * hc), [&] {
+        check(cudaMemcpyAsync(conditioned.gpu, emb.gpu, B * H * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s));
+        dmtp_add_condition(conditioned.gpu + H, condition.gpu, s);
+        widen(conditioned.gpu, plain.gpu, B * H, s);
+        for (int row = 0; row < B; ++row)
+            for (int branch = 0; branch < hc; ++branch)
+                check(cudaMemcpyAsync(original.gpu + (row * hc + branch) * H, plain.gpu + row * H,
+                                      H * sizeof(float), cudaMemcpyDeviceToDevice, s));
+    }, s);
+    measure("DMTP condition and stack, fused", (size_t) B * H * (2 + 4 * hc), [&] {
+        dmtp_condition_stack(emb.gpu, condition.gpu, fused.gpu, s);
+    }, s);
+    original.download(); fused.download();
+    c.ok &= original.cpu == fused.cpu;
+    for (int i = 0; i < B * hc * H; ++i) {
+        const int col = i % H, row = i / (hc * H);
+        const double expected = value(emb, row * H + col) + (row == 1 ? value(condition, col) : 0.0);
+        c.ok &= fused.cpu[i] == round_bf(expected);
+    }
+    for (const float clip : {0.0f, 0.2f}) {
+        const size_t bytes = 6ull * B * H + 2ull * (4 * H + B * conv_coeffs);
+        measure("DMTP convolution writeback, original", bytes, [&] {
+            conv(emb.gpu, coeff.gpu, filter.gpu, convolved.gpu, B, true, nullptr, s);
+            if (clip > 0) dmtp_widen_clip(convolved.gpu, original.gpu, B * H, clip, s);
+            else widen(convolved.gpu, original.gpu, B * H, s);
+        }, s);
+        measure("DMTP convolution writeback, fused", bytes, [&] {
+            conv_post_f32(emb.gpu, coeff.gpu, filter.gpu, fused.gpu, B, clip, s);
+        }, s);
+        original.download(); fused.download();
+        c.ok &= std::equal(original.cpu.begin(), original.cpu.begin() + B * H, fused.cpu.begin());
+        double max_abs = 0, max_rel = 0;
+        for (int i = 0; i < B * H; ++i) {
+            const int row = i / H, col = i % H, coeff0 = row * conv_coeffs + 2 * conv_groups + col / 16;
+            double expected = (value(filter, 2 * H + col) + value(coeff, coeff0)) * value(emb, i);
+            if (row > 0) expected += (value(filter, 3 * H + col) + value(coeff, coeff0 + conv_groups)) * value(emb, i - H);
+            expected = round_bf(expected);
+            if (clip > 0) expected = std::clamp(expected, -(double) clip, (double) clip);
+            const double error = std::abs(fused.cpu[i] - expected);
+            max_abs = std::max(max_abs, error);
+            max_rel = std::max(max_rel, error / std::max(1e-4, std::abs(expected)));
+            c.ok &= error <= 0.008;
+        }
+        std::printf("DMTP convolution writeback against CPU: max abs %.7g, max rel %.7g\n", max_abs, max_rel);
+    }
+    check(cudaStreamDestroy(s));
 }
 
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     Check c;
     pointwise(c);
     projection(c);
+    quantized_projection(c, "Q4_K projection, gate_up geometry", 2 * ff, H);
+    quantized_projection(c, "Q4_K projection, down geometry", H, ff);
+    quantized_projection(c, "DMTP Q4_K context projection", H, taps * H);
+    quantized_projection(c, "DMTP Q4_K attention QKV", dmtp_q + 2 * dmtp_kv, H);
+    quantized_projection(c, "DMTP Q4_K FFN gate/up", 2 * dmtp_ff, H);
+    quantized_projection(c, "DMTP Q4_K FFN down", H, dmtp_ff);
     rotary_attention(c);
     selector(c);
+    candidates(c);
+    dmtp_parity(c);
+    fused_quantization(c);
+    fused_dmtp_inputs(c);
     return c.ok ? 0 : 1;
 }

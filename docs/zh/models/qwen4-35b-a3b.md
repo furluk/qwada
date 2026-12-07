@@ -40,6 +40,16 @@ DFlash2 使用一个目标模型阶段，每次处理一个请求。`--spec` 将
 含草稿的验证窗口也受回复和上下文剩余长度的限制。
 草稿模型使用 2,048 个 token 的 BF16 KV 窗口，并共享目标模型的嵌入和输出头。目标模型沿用 `--kv` 设定的格式。
 
+要试用 DMTP 文本解码，请将其 `config.json` 和 `model.safetensors` 下载到单独的目录，并通过 `--dflash2` 指定该目录。
+目标模型包须包含原生 MTP。MTP 提议第一个 token，DMTP 检查点再并行提议最多六个 token。
+[Piggy12 Qwen4-35B-A3B DMTP](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)
+
+```sh
+qwada serve PACK --dflash2 /path/to/dmtp-checkpoint --spec 8
+```
+
+DMTP 加载时将大投影矩阵量化为 Q4_K。缓存恢复后若草稿缺少完整前缀，或请求包含图片，引擎每个窗口只使用一个原生 MTP 提议。
+
 ## 图像
 
 QwAda 尚未实现 Qwen4-35B-A3B 的视频输入。

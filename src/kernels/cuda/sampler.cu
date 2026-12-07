@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 #include "qwada/log.hpp"
 
@@ -1136,9 +1137,14 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
 #pragma unroll
         for (int i = 0; i < kSortWarps; ++i) w[i] = wl[i][lane];
         const Cand r = warp_merge_tree(w);
+        if (out == nullptr) {
+            if (lane < k) p.top_ids[(size_t) t * k + lane] = r.id < n_vocab ? r.id : 0;
+            return;
+        }
         ts.x[lane] = r.v;
         ts.id[lane] = r.id < n_vocab ? r.id : 0;
     }
+    if (out == nullptr) return;
     tail_pair_sync();
     sampled_tail_pair(ts, k, p, t, out, query, nq, qprob);
 }
@@ -1643,6 +1649,26 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream) {
     sample_tokens_probe(logits, n_tokens, n_vocab, history, history_len, p, out, nullptr, 0, nullptr, stream);
+}
+
+size_t top_logit_scratch_bytes(int n_tokens, int n_vocab) {
+    if (n_tokens < 1 || n_tokens > kSplitMaxRows || n_vocab < 1 || n_vocab > kSplitMaxBlocks * kSortBlockSpan)
+        throw std::invalid_argument("top_logit_ids: unsupported row or vocabulary count");
+    const int blocks = (n_vocab + kSortBlockSpan - 1) / kSortBlockSpan;
+    return (size_t) n_tokens * blocks * kSortSpan * sizeof(int2);
+}
+
+void top_logit_ids(const float* logits, int n_tokens, int n_vocab, int k, int* ids,
+                   void* scratch, unsigned* counters, void* stream) {
+    top_logit_scratch_bytes(n_tokens, n_vocab);
+    if (k < 1 || k > kSortSpan || k > n_vocab) throw std::invalid_argument("top_logit_ids: unsupported k");
+    const int blocks = (n_vocab + kSortBlockSpan - 1) / kSortBlockSpan;
+    SamplerParams p;
+    p.top_ids = ids;
+    sampler_sort_kernel<<<dim3(blocks, n_tokens), kSortWarps * 32, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, nullptr, 0, p, k, blocks, static_cast<int2*>(scratch), counters, nullptr, nullptr, 0, nullptr);
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
 namespace {

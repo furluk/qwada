@@ -50,6 +50,12 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// Sorted top-k token IDs, breaking ties by lower ID. Device pointers and capturable on a non-default stream.
+// Reserve scratch for the maximum row count and zero that many device counters before the first launch.
+size_t top_logit_scratch_bytes(int n_tokens, int n_vocab);
+void top_logit_ids(const float* logits, int n_tokens, int n_vocab, int k, int* ids,
+                   void* scratch, unsigned* counters, void* stream);
+
 // sample_tokens, and on the sampled path also qprob[t] (t < n_query) = the probability of token query[t] under row
 // t's final distribution (the chain's survivors after temperature; 0 outside them).  The picks are sample_tokens'
 // own.  On the greedy path qprob is not written.  `query` and `qprob` are device (or mapped) pointers.

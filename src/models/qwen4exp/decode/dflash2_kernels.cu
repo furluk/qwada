@@ -1,6 +1,8 @@
 #include "dflash2_kernels.hpp"
 
-#include <algorithm>
+#include "qwada/kernels/elementwise.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -25,7 +27,7 @@ __global__ void widen_kernel(const Bf16* x, float* out, int count) {
     if (i < count) out[i] = float(x[i]);
 }
 
-__global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out) {
+__global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out, bool centered) {
     __shared__ float sums[8];
     const int row = blockIdx.x, t = threadIdx.x;
     x += row * H;
@@ -42,11 +44,12 @@ __global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out) {
     for (int w = 0; w < 8; ++w) sum += sums[w];
     const float inv = rsqrtf(sum / H + 1e-6f);
     for (int col = t; col < H; col += 256)
-        out[col] = __float2bfloat16_rn(float(x[col]) * inv * float(weight[col]));
+        out[col] = __float2bfloat16_rn(float(x[col]) * inv * (centered ? 1.0f + float(weight[col]) : float(weight[col])));
 }
 
-template <bool Post>
-__global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, Bf16* out, Bf16* residual) {
+template <bool Post, bool FloatOutput = false>
+__global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, Bf16* out, Bf16* residual,
+                            float* wide = nullptr, float limit = 0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = i / H, col = i % H;
     const int group = col / 16;
@@ -55,118 +58,54 @@ __global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, 
     float value = (float(filter[0]) + float(coef[0])) * float(x[i]);
     if (row > 0) value = fmaf(float(filter[H]) + float(coef[conv_groups]), float(x[i - H]), value);
     const Bf16 rounded = __float2bfloat16_rn(value);
-    if constexpr (Post) residual[i] = __float2bfloat16_rn(float(residual[i]) + float(rounded));
+    if constexpr (FloatOutput) {
+        const float f = rounded;
+        wide[i] = limit > 0 ? fminf(limit, fmaxf(-limit, f)) : f;
+    } else if constexpr (Post) {
+        if (residual) residual[i] = __float2bfloat16_rn(float(residual[i]) + float(rounded));
+        else out[i] = rounded;
+    }
     else out[i] = rounded;
 }
 
-__global__ void swiglu_kernel(const Bf16* x, Bf16* out) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int offset = (i / ff) * (2 * ff) + i % ff;
-    const float gate = x[offset];
-    out[i] = __float2bfloat16_rn(gate / (1 + expf(-gate)) * float(x[offset + ff]));
-}
-
-template <bool Context, bool FromDevice>
+template <bool Context, bool FromDevice, int D = dim, int R = D>
 __global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
-                          Bf16* v, int64_t pos_value, const int64_t* pos_device) {
+                          Bf16* v, int64_t pos_value, const int64_t* pos_device, int capacity) {
     const int64_t pos = FromDevice ? *pos_device : pos_value;
     // One warp handles a head; each lane holds both rotary pairs.
     const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
     const bool query = !Context && head < heads;
     const int hi = query ? head : head - (Context ? 0 : heads);
-    const Bf16* src = x + row * (Context ? 2 * kv : H + 2 * kv) + head * dim;
+    constexpr int Q = D * heads, KV = D * kv_heads;
+    const Bf16* src = x + row * (Context ? 2 * KV : Q + 2 * KV) + head * D;
     const Bf16* norm_weight = query ? wq : wk;
-    float data[4];
+    float data[D / 32];
     float square = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < D / 32; ++i) {
         data[i] = src[lane + i * 32];
         square += data[i] * data[i];
     }
-    const float inv = rsqrtf(sum_warp(square) / dim + 1e-6f);
-    for (int i = 0; i < 4; ++i)
-        data[i] = float(__float2bfloat16_rn(data[i] * inv * float(norm_weight[lane + i * 32])));
+    const float inv = rsqrtf(sum_warp(square) / D + 1e-6f);
+    for (int i = 0; i < D / 32; ++i) {
+        const float weight = norm_weight[lane + i * 32];
+        data[i] = float(__float2bfloat16_rn(data[i] * inv * (D == dim ? weight : 1.0f + weight)));
+    }
     const int64_t position = pos + row;
-    const int out_row = Context ? (int) (position % W) : row;
-    Bf16* dst = query ? q + row * H + hi * dim : k + out_row * kv + hi * dim;
-    for (int i = 0; i < 2; ++i) {
+    const int out_row = Context ? (int) (position % (D == dim ? W : capacity)) : row;
+    Bf16* dst = query ? q + row * Q + hi * D : k + out_row * KV + hi * D;
+    for (int i = 0; i < R / 64; ++i) {
         const int col = lane + i * 32;
         float sin, cos;
-        sincosf((float) position * expf(-logf(10000000.0f) * col / (dim / 2)), &sin, &cos);
-        dst[col] = __float2bfloat16_rn(data[i] * cos - data[i + 2] * sin);
-        dst[col + dim / 2] = __float2bfloat16_rn(data[i + 2] * cos + data[i] * sin);
+        sincosf((float) position * expf(-logf(10000000.0f) * col / (R / 2)), &sin, &cos);
+        dst[col] = __float2bfloat16_rn(data[i] * cos - data[i + R / 64] * sin);
+        dst[col + R / 2] = __float2bfloat16_rn(data[i + R / 64] * cos + data[i] * sin);
     }
+    for (int i = R / 32; i < D / 32; ++i) dst[lane + 32 * i] = __float2bfloat16_rn(data[i]);
     if (!query) {
-        const Bf16* values = src + kv;
-        Bf16* vd = v + out_row * kv + hi * dim;
-        for (int i = 0; i < 4; ++i) vd[lane + 32 * i] = values[lane + 32 * i];
+        const Bf16* values = src + KV;
+        Bf16* vd = v + out_row * KV + hi * D;
+        for (int i = 0; i < D / 32; ++i) vd[lane + 32 * i] = values[lane + 32 * i];
     }
-}
-
-__device__ const Bf16* attention_row(const Bf16* draft, const Bf16* context, int64_t pos, int64_t at, int head) {
-    return at < pos ? context + (at % W) * kv + head * dim : draft + (at - pos) * kv + head * dim;
-}
-
-template <bool FromDevice>
-__global__ void attention_tiles(const Bf16* q, const Bf16* k, const Bf16* v, const Bf16* context_k,
-                                const Bf16* context_v, int64_t pos_value, const int64_t* pos_device, float* partial) {
-    __shared__ float scores[tile_keys];
-    __shared__ float reduce[4];
-    const int64_t pos = FromDevice ? *pos_device : pos_value;
-    const int item = blockIdx.x, row = item / heads, head = item % heads;
-    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
-    const int kh = head / (heads / kv_heads);
-    const int64_t end = pos + row;
-    const int64_t first = max(int64_t{0}, pos - W + 1);
-    const int64_t start = first + blockIdx.y * tile_keys;
-    const int64_t left = max(int64_t{0}, end - W + 1);
-    const Bf16* query = q + item * dim;
-    for (int j = warp; j < tile_keys; j += 4) {
-        const int64_t at = start + j;
-        float dot = 0;
-        if (at >= left && at <= end) {
-            const Bf16* key = attention_row(k, context_k, pos, at, kh);
-            for (int c = lane; c < dim; c += 32) dot = fmaf(float(query[c]), float(key[c]), dot);
-        }
-        dot = sum_warp(dot);
-        if (!lane) scores[j] = at >= left && at <= end ? dot * 0.08838834765f : -CUDART_INF_F;
-    }
-    __syncthreads();
-    float mx = scores[t];
-    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
-    if (!lane) reduce[warp] = mx;
-    __syncthreads();
-    mx = fmaxf(fmaxf(reduce[0], reduce[1]), fmaxf(reduce[2], reduce[3]));
-    __syncthreads();
-    const float p = mx == -CUDART_INF_F ? 0 : expf(scores[t] - mx);
-    scores[t] = p;
-    const float sum = sum_warp(p);
-    if (!lane) reduce[warp] = sum;
-    __syncthreads();
-    float value = 0;
-    for (int j = 0; j < tile_keys && start + j <= end; ++j)
-        if (scores[j] != 0) value = fmaf(scores[j], float(attention_row(v, context_v, pos, start + j, kh)[t]), value);
-    float* out = partial + (item * gridDim.y + blockIdx.y) * (dim + 2);
-    out[t] = value;
-    if (!t) { out[dim] = mx; out[dim + 1] = reduce[0] + reduce[1] + reduce[2] + reduce[3]; }
-}
-
-__global__ void attention_join(const float* partial, Bf16* out, int splits) {
-    const int item = blockIdx.x, col = threadIdx.x;
-    __shared__ float weights[tiles], denom;
-    const float* base = partial + item * splits * (dim + 2);
-    if (!col) {
-        float mx = -CUDART_INF_F, sum = 0;
-        for (int t = 0; t < splits; ++t) mx = fmaxf(mx, base[t * (dim + 2) + dim]);
-        for (int t = 0; t < splits; ++t) {
-            weights[t] = expf(base[t * (dim + 2) + dim] - mx);
-            sum += weights[t] * base[t * (dim + 2) + dim + 1];
-        }
-        denom = sum;
-    }
-    __syncthreads();
-    float value = 0;
-    for (int t = 0; t < splits; ++t) value = fmaf(weights[t], base[t * (dim + 2) + col], value);
-    out[item * dim + col] = __float2bfloat16_rn(value / denom);
 }
 
 template <bool FromDevice>
@@ -210,6 +149,10 @@ __device__ void unpack_bf16(uint4 packed, float* out) {
 // One warp per output channel; lanes split K in eight-element chunks to hide load latency.
 __global__ void project_kernel(const Bf16* __restrict__ w, const Bf16* __restrict__ x, Bf16* __restrict__ y,
                                int rows, int n, int in) {
+    const int first = blockIdx.y * B;
+    rows = min(rows - first, B);
+    x += (size_t) first * in;
+    y += (size_t) first * n;
     const int lane = threadIdx.x & 31;
     const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (j >= n) return;
@@ -238,7 +181,13 @@ Bf16* bf(uint16_t* x) { return reinterpret_cast<Bf16*>(x); }
 }  // namespace
 
 void project(const uint16_t* w, const uint16_t* x, uint16_t* y, int rows, int n, int in, cudaStream_t s) {
-    project_kernel<<<(n + 7) / 8, 256, 0, s>>>(bf(w), bf(x), bf(y), rows, n, in);
+    project_kernel<<<dim3((n + 7) / 8, (rows + B - 1) / B), 256, 0, s>>>(bf(w), bf(x), bf(y), rows, n, in);
+}
+
+void project_q4_k(const uint8_t* w, const uint16_t* x, uint16_t* y, int rows, int n, int in,
+                  uint8_t* scratch_q8, cudaStream_t s) {
+    kernels::native_quantize_q8_1_bf16(x, scratch_q8, in, rows, s);
+    kernels::native_q4_k_mmvq_bf16(w, scratch_q8, y, in, n, rows, s);
 }
 
 void capture(const float* rows, uint16_t* out, int count, int slot, cudaStream_t s) {
@@ -247,29 +196,20 @@ void capture(const float* rows, uint16_t* out, int count, int slot, cudaStream_t
 void widen(const uint16_t* src, float* dst, int count, cudaStream_t s) {
     widen_kernel<<<(count + 255) / 256, 256, 0, s>>>(bf(src), dst, count);
 }
-void norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, cudaStream_t s) {
-    norm_kernel<<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out));
+void norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, cudaStream_t s, bool centered) {
+    norm_kernel<<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered);
 }
 void conv(const uint16_t* x, const uint16_t* delta, const uint16_t* base, uint16_t* out,
-          bool post, uint16_t* residual, cudaStream_t s) {
-    if (post) conv_kernel<true><<<B * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), nullptr, bf(residual));
-    else conv_kernel<false><<<B * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), nullptr);
-}
-void swiglu(const uint16_t* x, uint16_t* out, cudaStream_t s) {
-    swiglu_kernel<<<B * ff / 256, 256, 0, s>>>(bf(x), bf(out));
+          int rows, bool post, uint16_t* residual, cudaStream_t s) {
+    if (post) conv_kernel<true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), bf(residual));
+    else conv_kernel<false><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), nullptr);
 }
 void qkv(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
          int rows, int64_t pos, cudaStream_t s) {
     if (q) qkv_kernel<false, false><<<dim3(rows, heads + kv_heads), 32, 0, s>>>(
-        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), pos, nullptr);
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), pos, nullptr, W);
     else qkv_kernel<true, false><<<dim3(rows, kv_heads), 32, 0, s>>>(
-        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr);
-}
-void attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* ck,
-               const uint16_t* cv, int64_t pos, float* tmp, uint16_t* out, cudaStream_t s) {
-    const int splits = ((int) std::min<int64_t>(pos, W - 1) + B + tile_keys - 1) / tile_keys;
-    attention_tiles<false><<<dim3(B * heads, splits), dim, 0, s>>>(bf(q), bf(k), bf(v), bf(ck), bf(cv), pos, nullptr, tmp);
-    attention_join<<<B * heads, dim, 0, s>>>(tmp, bf(out), splits);
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, W);
 }
 void select(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
             const uint16_t* succ, int anchor, int count, int* out, cudaStream_t s) {
@@ -278,17 +218,49 @@ void select(const float* logits, const int* ids, const uint16_t* x, const uint16
 void qkv_dev(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
              int rows, const int64_t* pos, cudaStream_t s) {
     if (q) qkv_kernel<false, true><<<dim3(rows, heads + kv_heads), 32, 0, s>>>(
-        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos);
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, W);
     else qkv_kernel<true, true><<<dim3(rows, kv_heads), 32, 0, s>>>(
-        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), 0, pos);
-}
-void attention_dev(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* ck,
-                   const uint16_t* cv, const int64_t* pos, float* tmp, uint16_t* out, cudaStream_t s) {
-    attention_tiles<true><<<dim3(B * heads, tiles), dim, 0, s>>>(bf(q), bf(k), bf(v), bf(ck), bf(cv), 0, pos, tmp);
-    attention_join<<<B * heads, dim, 0, s>>>(tmp, bf(out), tiles);
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), 0, pos, W);
 }
 void select_dev(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
                 const uint16_t* succ, const int32_t* anchor, int count, int* out, cudaStream_t s) {
     select_kernel<true><<<1, top_k * 32, 0, s>>>(logits, ids, bf(x), bf(pred), bf(succ), 0, anchor, count, out);
+}
+
+void conv_post_f32(const uint16_t* x, const uint16_t* delta, const uint16_t* base, float* out,
+                   int rows, float clip, cudaStream_t s) {
+    conv_kernel<true, true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), nullptr, nullptr, out, clip);
+}
+
+void dmtp_context_kv(const uint16_t* x, const uint16_t* wk, uint16_t* k, uint16_t* v,
+                     int rows, int64_t pos, int capacity, cudaStream_t s) {
+    qkv_kernel<true, false, dmtp_dim, 64><<<dim3(rows, kv_heads), 32, 0, s>>>(
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, capacity);
+}
+void dmtp_qkv(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k,
+              uint16_t* v, const int64_t* pos, cudaStream_t s) {
+    qkv_kernel<false, true, dmtp_dim, 64><<<dim3(B, heads + kv_heads), 32, 0, s>>>(
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, W);
+}
+namespace {
+__global__ void dmtp_gate_kernel(Bf16* x, const Bf16* gate) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    x[i] = __float2bfloat16_rn(float(x[i]) * float(__float2bfloat16_rn(1 / (1 + expf(-float(gate[i]))))));
+}
+__global__ void dmtp_stack_kernel(const Bf16* x, const Bf16* delta, float* stack) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    float value = x[row * H + col];
+    if (row == 1) value = float(__float2bfloat16_rn(value + float(delta[col])));
+#pragma unroll
+    for (int c = 0; c < hc; ++c) stack[(row * hc + c) * H + col] = value;
+}
+
+}
+void dmtp_gate(uint16_t* x, const uint16_t* gate, cudaStream_t s) {
+    dmtp_gate_kernel<<<B * dmtp_q / 256, 256, 0, s>>>(bf(x), bf(gate));
+}
+void dmtp_condition_stack(const uint16_t* embedding, const uint16_t* delta, float* stack, cudaStream_t s) {
+    dmtp_stack_kernel<<<dim3(H / 256, B), 256, 0, s>>>(bf(embedding), bf(delta), stack);
 }
 }  // namespace qwada::core::dflash2

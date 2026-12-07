@@ -4,6 +4,7 @@
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/sampler.hpp"
 #include "qwada/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -27,29 +28,47 @@ void DFlash2::State::init(const NativeHead& native) {
         throw std::runtime_error("the target must provide its native token embedding and output head");
     head = &native;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    prefill_features = allocate<uint16_t>(W * H * taps);
+    const size_t attention_elements = attention_workspace(dmtp ? dmtp_dim : dim, dmtp ? std::max(dmtp->cap, W) : W);
+    // Graph replay starts after prefill releases its feature buffer.
+    attn_partial = allocate<float>(std::max(attention_elements, (size_t) W * H * taps / 2));
+    prefill_features = reinterpret_cast<uint16_t*>(attn_partial);
     verify_features = allocate<uint16_t>(B * H * taps);
     context = allocate<uint16_t>(W * H);
-    context_kv = allocate<uint16_t>(W * 2 * kv);
+    context_kv = allocate<uint16_t>(W * 2 * (dmtp ? dmtp_kv : kv));
     residual = allocate<uint16_t>(B * H);
     normalized = allocate<uint16_t>(B * H);
     convolved = allocate<uint16_t>(B * H);
     delta = allocate<uint16_t>(B * conv_coeffs);
-    qkv_rows = allocate<uint16_t>(B * (H + 2 * kv));
-    q = allocate<uint16_t>(B * H);
-    k = allocate<uint16_t>(B * kv);
-    v = allocate<uint16_t>(B * kv);
-    attn = allocate<uint16_t>(B * H);
+    const int q_width = dmtp ? dmtp_q : H;
+    const int kv_width = dmtp ? dmtp_kv : kv;
+    qkv_rows = allocate<uint16_t>(B * (q_width + 2 * kv_width));
+    q = allocate<uint16_t>(B * q_width);
+    k = allocate<uint16_t>(B * kv_width);
+    v = allocate<uint16_t>(B * kv_width);
+    attn = allocate<uint16_t>(B * q_width);
     out = allocate<uint16_t>(B * H);
     gate_up = allocate<uint16_t>(B * 2 * ff);
-    activated = allocate<uint16_t>(B * ff);
     selector_rows = allocate<uint16_t>((B - 1) * rank);
     x_f32 = allocate<float>(B * H);
-    attn_partial = allocate<float>(B * heads * tiles * (dim + 2));
+    if (dmtp) {
+        dmtp->stack = allocate<float>(B * hc * H);
+        dmtp->mix = allocate<float>(B * H);
+        dmtp->block_out = allocate<float>(B * H);
+        dmtp->inj = allocate<float>(2 * B * hc);
+        dmtp->lo = allocate<float>(B * rank);
+        dmtp->rs = allocate<float>(B * hc);
+        dmtp->xn = allocate<float>(B * hc * H);
+        dmtp->first_head = allocate<float>(H);
+        dmtp->gate = allocate<uint16_t>(B * dmtp_q);
+        dmtp->condition = allocate<uint16_t>(H);
+    }
     logits = allocate<float>((B - 1) * vocab);
-    head_q8 = allocate<uint8_t>(kernels::native_q8_1_bytes(H, B - 1));
+    x_q8 = allocate<uint8_t>(kernels::native_q8_1_bytes(dmtp ? taps * H : ff, B));
     block_ids = allocate<int32_t>(B);
     candidate_ids = allocate<int32_t>((B - 1) * top_k);
+    candidate_scratch = allocate<uint8_t>(kernels::top_logit_scratch_bytes(B - 1, vocab));
+    candidate_counters = allocate<unsigned>(B - 1);
+    check(cudaMemsetAsync(candidate_counters, 0, (B - 1) * sizeof(unsigned), stream));
     selected = allocate<int32_t>(B - 1);
     pos_dev = allocate<int64_t>(1);
     anchor_dev = allocate<int32_t>(1);
@@ -66,22 +85,41 @@ void DFlash2::State::project(const uint16_t* x, const uint16_t* w, uint16_t* y, 
 
 void DFlash2::State::append(const uint16_t* features, int64_t pos, int rows, cudaStream_t s) {
     if (rows == 0) return;
-    project(features, fc, context, rows, H, taps * H, s);
-    norm(context, hidden_norm, context, rows, s);
-    for (const auto& layer : layers) {
-        project(context, layer.qkv + H * H, context_kv, rows, 2 * kv, H, s);
-        dflash2::qkv(context_kv, nullptr, layer.k_norm, nullptr, layer.context_k, layer.context_v, rows, pos, s);
+    if (dmtp) {
+        for (int r = 0; r < rows; r += B) {
+            const int n = std::min(B, rows - r);
+            project_q4_k(dmtp->fc, features + (size_t) r * taps * H, context, n, H, taps * H, x_q8, s);
+            norm(context, hidden_norm, context, n, s, true);
+            kernels::native_quantize_q8_1_bf16(context, x_q8, H, n, s);
+            for (int i = 0; i < taps; ++i) {
+                const auto& layer = layers[i];
+                kernels::native_q4_k_mmvq_bf16(dmtp->layers[i].kv, x_q8, context_kv, H, 2 * dmtp_kv, n, s);
+                dmtp_context_kv(context_kv, layer.k_norm, layer.context_k, layer.context_v, n,
+                                 pos + r, i == taps - 1 ? dmtp->cap : W, s);
+            }
+        }
+    } else {
+        project(features, fc, context, rows, H, taps * H, s);
+        norm(context, hidden_norm, context, rows, s);
+        for (const auto& layer : layers) {
+            project(context, layer.qkv + H * H, context_kv, rows, 2 * kv, H, s);
+            dflash2::qkv(context_kv, nullptr, layer.k_norm, nullptr, layer.context_k, layer.context_v, rows, pos, s);
+        }
     }
     check(cudaGetLastError());
     if (end != pos) start = pos;
     end = pos + rows;
-    start = std::max(start, end - W);
+    if (!dmtp) start = std::max(start, end - W);
 }
 
 void DFlash2::State::stage_params(int32_t anchor, int64_t pos) {
     std::array<int32_t, B> ids;
     ids.fill(mask);
     ids[0] = anchor;
+    if (dmtp) {
+        ids[1] = host_drafts[0];
+        for (int i = 2; i < B; ++i) ids[i] = dmtp_mask + i - 1;
+    }
     std::copy(ids.begin(), ids.end(), host_ids);
     *host_pos = pos;
     *host_anchor = anchor;
@@ -97,41 +135,104 @@ void copy_params(int64_t* pos_dev, int32_t* anchor_dev, int32_t* block_ids,
 }
 
 void DFlash2::State::record_block_forward(int count) {
-    native_embed()->gather_dev(block_ids, B, x_f32, stream);
-    kernels::f32_to_bf16_bulk(x_f32, residual, B * H, stream);
+    if (dmtp) {
+        record_dmtp(count);
+        return;
+    }
+    // Causal attention and convolutions only read the anchor and earlier rows.
+    const int rows = count + 1;
+    native_embed()->gather_dev(block_ids, rows, x_f32, stream);
+    kernels::f32_to_bf16_bulk(x_f32, residual, rows * H, stream);
     for (const auto& layer : layers) {
         auto apply_conv = [&](const Conv& weights, const uint16_t* input_norm) {
-            norm(residual, input_norm, normalized, B, stream);
-            project(normalized, weights.projection, delta, B, conv_coeffs, H, stream);
-            conv(normalized, delta, weights.base, convolved, false, nullptr, stream);
+            norm(residual, input_norm, normalized, rows, stream);
+            project(normalized, weights.projection, delta, rows, conv_coeffs, H, stream);
+            conv(normalized, delta, weights.base, convolved, rows, false, nullptr, stream);
         };
         apply_conv(layer.attn_conv, layer.input_norm);
-        project(convolved, layer.qkv, qkv_rows, B, H + 2 * kv, H, stream);
-        qkv_dev(qkv_rows, layer.q_norm, layer.k_norm, q, k, v, B, pos_dev, stream);
-        attention_dev(q, k, v, layer.context_k, layer.context_v, pos_dev, attn_partial, attn, stream);
-        project(attn, layer.out, out, B, H, H, stream);
-        conv(out, delta, layer.attn_conv.base, nullptr, true, residual, stream);
+        project(convolved, layer.qkv, qkv_rows, rows, H + 2 * kv, H, stream);
+        qkv_dev(qkv_rows, layer.q_norm, layer.k_norm, q, k, v, rows, pos_dev, stream);
+        attention_mma(q, k, v, layer.context_k, layer.context_v, rows, dim, pos_dev, W, false, attn_partial, attn, stream);
+        project(attn, layer.out, out, rows, H, H, stream);
+        conv(out, delta, layer.attn_conv.base, nullptr, rows, true, residual, stream);
 
         apply_conv(layer.mlp_conv, layer.post_attn_norm);
-        project(convolved, layer.gate_up, gate_up, B, 2 * ff, H, stream);
-        swiglu(gate_up, activated, stream);
-        project(activated, layer.down, out, B, H, ff, stream);
-        conv(out, delta, layer.mlp_conv.base, nullptr, true, residual, stream);
+        project_q4_k(layer.gate_up, convolved, gate_up, rows, 2 * ff, H, x_q8, stream);
+        kernels::native_swiglu_quantize_q8_1_bf16(gate_up, x_q8, ff, rows, stream);
+        kernels::native_q4_k_mmvq_bf16(layer.down, x_q8, out, ff, H, rows, stream);
+        conv(out, delta, layer.mlp_conv.base, nullptr, rows, true, residual, stream);
     }
     norm(residual + H, final_norm, normalized, count, stream);
-    widen(normalized, x_f32, count * H, stream);
-    kernels::native_quantize_q8_1(x_f32, head_q8, H, count, stream);
-    if (head->planes()) kernels::q80p_mmvq(head->weights(), head_q8, logits, H, vocab, count, stream);
-    else kernels::native_mmvq(head->type(), head->weights(), head_q8, logits, H, vocab, count, stream);
-    kernels::SamplerParams params;
-    params.top_k = top_k;
-    params.top_p = 1;
-    params.n_top = top_k;
-    params.top_ids = candidate_ids;
-    kernels::sample_tokens(logits, count, vocab, nullptr, 0, params, selected, stream);
-    project(normalized, selector, selector_rows, count, rank, H, stream);
-    select_dev(logits, candidate_ids, selector_rows, predecessor, successor, anchor_dev, count, selected, stream);
+    record_selector(normalized, anchor_dev, count);
+}
+
+void DFlash2::State::record_selector(const uint16_t* states, const int32_t* first_id, int count) {
+    kernels::native_quantize_q8_1_bf16(states, x_q8, H, count, stream);
+    if (head->planes()) kernels::q80p_mmvq(head->weights(), x_q8, logits, H, vocab, count, stream);
+    else kernels::native_mmvq(head->type(), head->weights(), x_q8, logits, H, vocab, count, stream);
+    kernels::top_logit_ids(logits, count, vocab, top_k, candidate_ids, candidate_scratch, candidate_counters, stream);
+    project(states, selector, selector_rows, count, rank, H, stream);
+    select_dev(logits, candidate_ids, selector_rows, predecessor, successor, first_id, count, selected, stream);
     check(cudaGetLastError());
+}
+
+void DFlash2::State::record_dmtp(int count) {
+    // The draft always attends to all eight query rows, even when fewer proposals are scored.
+    using kernels::FusedGrArgs;
+    auto read = [&](const Hc& w, const float* previous_injection, float* inject, int rows) {
+        std::array<FusedGrArgs, B> args{};
+        for (int r = 0; r < rows; ++r) {
+            auto& a = args[r];
+            a.R = a.R_out = dmtp->stack + r * hc * H;
+            a.apply = previous_injection != nullptr;
+            a.bo_prev = dmtp->block_out + r * H;
+            if (a.apply) a.inj_prev = previous_injection + r * hc;
+            a.w_norm = w.norm; a.w_down = w.down; a.w_up = w.up; a.w_inject = w.inject;
+            a.lo = dmtp->lo + r * rank; a.rs = dmtp->rs + r * hc;
+            a.inject_out = inject + r * hc;
+            a.mixed = dmtp->mix + r * H;
+        }
+        kernels::fused_gr_read_multi(args.data(), rows, dmtp->xn, stream);
+        kernels::f32_to_bf16_bulk(dmtp->mix, normalized, rows * H, stream);
+    };
+    auto q4 = [&](const uint8_t* weight, const uint16_t* x, uint16_t* y, int n, int in) {
+        project_q4_k(weight, x, y, B, n, in, x_q8, stream);
+    };
+    native_embed()->gather_dev(block_ids, B, x_f32, stream);
+    kernels::f32_to_bf16_bulk(x_f32, residual, B * H, stream);
+    kernels::f32_to_bf16_bulk(dmtp->first_head, dmtp->condition, H, stream);
+    norm(dmtp->condition, dmtp->condition_norm, dmtp->condition, 1, stream);
+    project(dmtp->condition, dmtp->condition_down, dmtp->gate, 1, rank, H, stream);
+    project(dmtp->gate, dmtp->condition_up, dmtp->condition, 1, H, rank, stream);
+    dmtp_condition_stack(residual, dmtp->condition, dmtp->stack, stream);
+    float* const attn_inj = dmtp->inj;
+    float* const mlp_inj = dmtp->inj + B * hc;
+    for (int i = 0; i < taps; ++i) {
+        const auto& layer = layers[i];
+        const auto& dl = dmtp->layers[i];
+        read(dl.attn_hc, i > 0 ? mlp_inj : nullptr, attn_inj, B);
+        q4(dl.attn_conv, normalized, delta, conv_coeffs, H);
+        conv(normalized, delta, layer.attn_conv.base, convolved, B, false, nullptr, stream);
+        kernels::native_quantize_q8_1_bf16(convolved, x_q8, H, B, stream);
+        kernels::native_q4_k_mmvq_bf16(dl.qkv, x_q8, qkv_rows, H, dmtp_q + 2 * dmtp_kv, B, stream);
+        dmtp_qkv(qkv_rows, layer.q_norm, layer.k_norm, q, k, v, pos_dev, stream);
+        attention_mma(q, k, v, layer.context_k, layer.context_v, B, dmtp_dim, pos_dev, dmtp->cap,
+                       i == taps - 1, attn_partial, attn, stream);
+        kernels::native_q4_k_mmvq_bf16(dl.gate, x_q8, dmtp->gate, H, dmtp_q, B, stream);
+        dmtp_gate(attn, dmtp->gate, stream);
+        q4(dl.out, attn, out, H, dmtp_q);
+        conv_post_f32(out, delta, layer.attn_conv.base, dmtp->block_out, B, 0, stream);
+
+        read(dl.mlp_hc, attn_inj, mlp_inj, B);
+        q4(dl.mlp_conv, normalized, delta, conv_coeffs, H);
+        conv(normalized, delta, layer.mlp_conv.base, convolved, B, false, nullptr, stream);
+        q4(layer.gate_up, convolved, gate_up, 2 * dmtp_ff, H);
+        kernels::native_swiglu_quantize_q8_1_bf16(gate_up, x_q8, dmtp_ff, B, stream);
+        kernels::native_q4_k_mmvq_bf16(layer.down, x_q8, out, dmtp_ff, H, B, stream);
+        conv_post_f32(out, delta, layer.mlp_conv.base, dmtp->block_out, B, 1000.0f, stream);
+    }
+    read(dmtp->final_hc, mlp_inj, attn_inj, count);
+    record_selector(normalized + H, block_ids + 1, count - 1);
 }
 
 void DFlash2::State::capture(int count) {
@@ -142,7 +243,9 @@ void DFlash2::State::capture(int count) {
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     copy_params(pos_dev, anchor_dev, block_ids, host_pos, host_anchor, host_ids, stream);
     record_block_forward(count);
-    check(cudaMemcpyAsync(host_drafts, selected, (size_t) count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    const int prefix = dmtp ? 1 : 0;
+    check(cudaMemcpyAsync(host_drafts + prefix, selected, (size_t) (count - prefix) * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, stream));
     cudaGraph_t graph = nullptr;
     check(cudaStreamEndCapture(stream, &graph));
     check(cudaGraphInstantiate(&graphs[count], graph, 0));
@@ -160,8 +263,9 @@ void DFlash2::State::block_forward(int32_t anchor, int64_t pos, int count, int32
 }
 
 void DFlash2::reset() { state_->start = 0; state_->end = -1; }
+bool DFlash2::uses_mtp() const { return state_->dmtp != nullptr; }
 bool DFlash2::ready(int64_t next) const {
-    return state_->end == next && state_->start <= std::max<int64_t>(0, next - W + 1);
+    return state_->end == next && state_->start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
 }
 bool DFlash2::wait(std::string& err) {
     const cudaError_t status = cudaStreamSynchronize(state_->stream);
@@ -171,15 +275,15 @@ bool DFlash2::wait(std::string& err) {
 }
 
 namespace {
-int capture_slot(int64_t layer) {
-    const auto& layers = DFlash2::capture_layers;
+int capture_slot(int64_t layer, bool dmtp) {
+    const auto& layers = dmtp ? dmtp_capture_layers : DFlash2::capture_layers;
     const auto it = std::find(layers.begin(), layers.end(), layer);
     return it == layers.end() ? -1 : (int) (it - layers.begin());
 }
 }
 
 bool DFlash2::tap_prefill(int64_t layer, const uint16_t* rows, int count, void* s, std::string& err) {
-    const int slot = capture_slot(layer);
+    const int slot = capture_slot(layer, uses_mtp());
     if (slot < 0 || count == 0) return true;
     const auto status = cudaMemcpy2DAsync(state_->prefill_features + slot * H, taps * H * 2,
                                           rows, H * 2, H * 2, count, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
@@ -188,7 +292,7 @@ bool DFlash2::tap_prefill(int64_t layer, const uint16_t* rows, int count, void* 
     return false;
 }
 void DFlash2::tap_verify(int64_t layer, const float* rows, int count, void* s) {
-    const int slot = capture_slot(layer);
+    const int slot = capture_slot(layer, uses_mtp());
     if (slot >= 0) capture(rows, state_->verify_features, count, slot, (cudaStream_t) s);
 }
 bool DFlash2::commit_prefill(int64_t pos, int rows, void* s, std::string& err) {
@@ -209,9 +313,17 @@ bool DFlash2::commit_verify(int64_t pos, int rows, std::string& err) {
         return false;
     }
 }
-bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, std::string& err) {
+bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, std::string& err,
+                      const float* mtp_hidden) {
     try {
         if (count < 1 || count >= block) throw std::runtime_error("DFlash2 draft count out of range");
+        if (state_->dmtp) {
+            if (count == 1) return wait(err);
+            if (!mtp_hidden) throw std::runtime_error("DMTP requires the MTP head input");
+            state_->host_drafts[0] = drafts[0];
+            check(cudaMemcpyAsync(state_->dmtp->first_head, mtp_hidden, H * sizeof(float), cudaMemcpyDeviceToDevice,
+                                  state_->stream));
+        }
         state_->stage_params(anchor, pos);
         if (!state_->graphs[count]) state_->capture(count);
         check(cudaGraphLaunch(state_->graphs[count], state_->stream));

@@ -22,7 +22,9 @@ public:
     DFlash2(const DFlash2&) = delete;
     DFlash2& operator=(const DFlash2&) = delete;
 
-    bool load(const std::string& directory, const NativeHead& head, int64_t vocab, std::string& err);
+    static bool uses_mtp(const std::string& directory);
+    bool load(const std::string& directory, const NativeHead& head, int64_t vocab, int context_cap, std::string& err);
+    bool uses_mtp() const;
     void reset();
     bool ready(int64_t next) const;
     bool wait(std::string& err);
@@ -31,7 +33,8 @@ public:
     void tap_verify(int64_t layer, const float* rows, int count, void* stream);
     bool commit_prefill(int64_t pos, int rows, void* stream, std::string& err);
     bool commit_verify(int64_t pos, int rows, std::string& err);
-    bool propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, std::string& err);
+    bool propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, std::string& err,
+                 const float* mtp_hidden = nullptr);
 
 private:
     struct State;

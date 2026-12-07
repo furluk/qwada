@@ -55,20 +55,53 @@ Without `--form-source` the converter refuses the GGUF's quantized hyper-connect
 The target verifier decides which proposals to keep. Greedy output matched `--spec 0` on the bring-up prompts. In FP16 KV
 replays with the UD-IQ4_XS pack, both MTP and DFlash2 matched one-token decode on the structured and 16K fixtures, while the
 conversation and prose fixtures diverged. Different verification widths can change target rounding.
-
 The DFlash2 serving policy can use one-token verification during rejection streaks. Each retained row still updates the draft
 KV so recovery probes use the current context. With INT8 target KV, the greedy conversation fixture can diverge when changes to
-the policy alters verification widths.
+the policy or the draft weights alter verification widths.
 
 DFlash2 captures the attention hyper-connection's mixed rows at the inputs to layers 20, 24, 28, 32 and 36 (zero-based).
-The drafter uses BF16 weights, intermediate rows and KV, with FP32 accumulation. It re-ranks the target head's 16 highest-scoring
-candidates at each draft position. Every proposal must match the target verifier's pick. Committing a window adds only the
-retained rows to the draft KV, and restoring a target snapshot rebuilds draft context from subsequent target rows.
-The whole draft window is replayed from one captured CUDA graph per draft count: the position and anchor are device scalars
-and the sliding attention uses a fixed tile count, so launching the graph does not change any arithmetic.
-The draft projections use a warp-per-output-channel kernel that accumulates in FP32 and rounds once to BF16, so its
-reduction order differs from a library GEMM.
+The drafter keeps its intermediate rows and KV in BF16. At load time it packs the FFN gate, up and down weights from the BF16
+checkpoint into Q4_K before sizing the GPU expert cache. These projections use Q8_1 inputs, FP32 accumulation and BF16 output.
+It re-ranks the target head's 16 highest-scoring candidates at each draft position. Every proposal must match the target
+verifier's pick. Committing a window adds only the retained rows to the draft KV, and restoring a target snapshot rebuilds
+draft context from subsequent target rows.
+The draft window is replayed from one captured CUDA graph per draft count. Each graph runs the anchor and the requested
+proposal rows. Causal attention and convolutions give the same prefix as the full block. The position and anchor are device
+scalars, and sliding attention uses a fixed tile count. The graph sorts the head logits in parallel to get the top 16 IDs,
+breaking ties by lower token ID.
+The BF16 draft projections use a warp-per-output-channel kernel that accumulates in FP32 and rounds once to BF16, so its
+reduction order differs from a library GEMM. Longer prompt projections tile the rows into groups of up to eight.
 
 With UD-IQ4_XS weights and INT8 target KV, the 100-chunk teacher-forced decode gate against the BF16 reference produced identical
-per-row results with MTP and DFlash2 on an RTX 4090 at 450 W. PPL was 7.59926 (BF16 reference 7.52568), mean KLD was 0.064408
-and top-1 agreement was 89.92%.
+per-row results with MTP, BF16 DFlash2 and Q4_K FFN DFlash2 on an RTX 4090 at 450 W. PPL was 7.59926 (BF16 reference 7.52568),
+mean KLD was 0.064408 and top-1 agreement was 89.92%. The greedy conversation fixture first diverged from BF16 DFlash2 at
+token 212 with the same INT8 target KV.
+
+## DMTP
+
+DMTP uses the first native MTP proposal and its head input. A rank-256 linear residual conditions the second draft input row.
+The draft attends over all eight query rows. The first four layers use a 2,048-token left window and the last reads the whole
+committed prefix. The text path uses the first 64 dimensions of each 256-dimensional Q/K head for NeoX rotary encoding.
+The target feature taps use the attention mixes at layers 1, 11, 21 and 31 (zero-based) and the final head mix.
+
+The target feature, attention, convolution-coefficient and FFN projections use Q4_K weights, Q8_1 inputs, FP32 accumulation
+and BF16 output. The residual conditioner, selector and hyper-connection projections retain BF16 weights. The hyper-connections
+use QwAda's FP32 activation path. K and V are BF16. Packed draft weights occupy about 433 MiB, down from about 684 MiB in BF16,
+before KV, scratch buffers and native MTP state.
+
+On the RTX 4090 at 450 W, with UD-IQ4_XS weights and INT8 target KV, DMTP matched DFlash2 byte for byte across the 100-chunk
+teacher-forced gate. PPL was 7.59926 (BF16 reference 7.52568), mean KLD was 0.064408 and top-1 agreement was 89.92%.
+
+## Draft kernels
+
+DFlash2 and DMTP stage shared keys and values for a pair of query rows and use BF16 tensor cores with FP32 accumulation.
+Softmax uses FP32, with each probability split into two BF16 terms for the value product. Tile results merge in FP32
+and round to BF16. The tile layout and reduction order can change draft logits.
+
+Q4_K projections convert BF16 inputs directly to Q8_1 and round their outputs to BF16 in the projection kernel.
+The fused SwiGLU conversion keeps the BF16 rounding before quantization. DMTP shares the quantized activations across
+its query/key/value and attention-gate projections, and across the five sets of context key and value projections.
+
+With UD-IQ4_XS weights and INT8 target KV on the RTX 4090 at 450 W, both optimized drafters matched their previous
+per-row results across the 100-chunk teacher-forced gate. PPL was 7.59926 (BF16 reference 7.52568), mean KLD was
+0.064408 and top-1 agreement was 89.92%.

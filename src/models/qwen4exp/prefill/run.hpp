@@ -36,7 +36,11 @@ struct Prefill::Run {
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
-    int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
+    int64_t chunk_len(int64_t at) {
+        const int64_t cap = at == 0 && head > 0 ? head : m.T;
+        const int64_t rows = std::min(cap, n - at);
+        return owner.dflash2_ && owner.dflash2_->uses_mtp() ? std::min<int64_t>(rows, core::DFlash2::window) : rows;
+    }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
     Prefill& owner;
@@ -125,7 +129,8 @@ struct Prefill::Run::Chunk {
     decltype(Run::owner)& owner = run.owner;
     int64_t c0;
     const int64_t T, p0;
-    const int64_t draft_offset = std::clamp(n - core::DFlash2::window - c0, int64_t{0}, T);
+    const int64_t draft_offset = owner.dflash2_ && owner.dflash2_->uses_mtp()
+        ? 0 : std::clamp(n - core::DFlash2::window - c0, int64_t{0}, T);
     bool ple_pending = ple_on;
     int ple_up = -1;   // the host buffer whose upload holds this chunk's rows
     int64_t qsa_index = 0, gdn_index = 0;

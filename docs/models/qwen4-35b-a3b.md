@@ -42,6 +42,17 @@ cap it at three proposals. After three consecutive full rejections it probes wit
 single-token decode and one-proposal probes until a probe lands. Drafted windows also fit the remaining reply and context.
 The draft has a 2,048-token BF16 KV window and uses the target's embedding and output head. The target keeps its configured `--kv` format.
 
+To try DMTP for text, download its `config.json` and `model.safetensors` into a separate directory and pass that directory to
+`--dflash2`. Use a target pack containing native MTP. MTP proposes the first token, and the DMTP checkpoint proposes up to six
+more in parallel. [Piggy12 Qwen4-35B-A3B DMTP](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)
+
+```sh
+qwada serve PACK --dflash2 /path/to/dmtp-checkpoint --spec 8
+```
+
+DMTP quantizes its large projections to Q4_K when it loads. If the draft lacks the full prefix after a cache restore, or the
+request contains images, the engine uses one native MTP proposal per window.
+
 ## Images
 
 QwAda has not implemented video input for Qwen4-35B-A3B.

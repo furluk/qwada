@@ -21,10 +21,28 @@ struct DFlash2::State {
         uint16_t* base;
         uint16_t* projection;
     };
+    struct Hc {
+        float* norm;
+        uint16_t *down, *up, *inject;
+    };
+    struct DmtpLayer {
+        Hc attn_hc, mlp_hc;
+        const uint8_t *qkv, *kv, *out, *gate, *attn_conv, *mlp_conv;
+    };
+    struct Dmtp {
+        int cap;
+        const uint8_t* fc;
+        std::array<DmtpLayer, dflash2::taps> layers{};
+        Hc final_hc{};
+        uint16_t *condition_norm, *condition_down, *condition_up;
+        float *stack, *mix, *block_out, *inj, *lo, *rs, *xn, *first_head;
+        uint16_t *gate, *condition;
+    };
     struct Layer {
         Conv attn_conv, mlp_conv;
         uint16_t *input_norm, *post_attn_norm, *q_norm, *k_norm;
-        uint16_t *qkv, *out, *gate_up, *down;
+        uint16_t *qkv, *out;
+        uint8_t *gate_up, *down;
         uint16_t *context_k, *context_v;
     };
     ~State();
@@ -49,6 +67,8 @@ struct DFlash2::State {
     void block_forward(int32_t anchor, int64_t pos, int count, int32_t* drafts);
     void stage_params(int32_t anchor, int64_t pos);
     void record_block_forward(int count);
+    void record_dmtp(int count);
+    void record_selector(const uint16_t* rows, const int32_t* first_id, int count);
     void capture(int count);
 
     const NativeHead* head = nullptr;
@@ -56,12 +76,15 @@ struct DFlash2::State {
     cudaStream_t stream = nullptr;
     int64_t start = 0, end = -1;
     std::array<Layer, dflash2::taps> layers{};
+    std::unique_ptr<Dmtp> dmtp;
     uint16_t *fc, *hidden_norm, *final_norm, *selector, *predecessor, *successor;
     uint16_t *prefill_features, *verify_features, *context, *context_kv;
     uint16_t *residual, *normalized, *convolved, *delta, *qkv_rows, *q, *k, *v, *attn;
-    uint16_t *gate_up, *activated, *out, *selector_rows;
+    uint16_t *gate_up, *out, *selector_rows;
     float *x_f32, *attn_partial, *logits;
-    uint8_t* head_q8;
+    uint8_t* x_q8;
+    uint8_t* candidate_scratch;
+    unsigned* candidate_counters;
     int32_t *block_ids, *candidate_ids, *selected;
     int64_t *pos_dev = nullptr, *host_pos = nullptr;
     int32_t *anchor_dev = nullptr, *host_anchor = nullptr;

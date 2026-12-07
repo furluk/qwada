@@ -5,6 +5,7 @@
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/core/peer_experts.hpp"
 #include "qwada/core/diag.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
 #include <string>
 
@@ -69,6 +70,19 @@ bool Prefill::Run::Chunk::execute() {
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
         if (!layer(l)) return false;
+    }
+    if (owner.dflash2_ && owner.dflash2_->uses_mtp()) {
+        const auto* wn = m.wt->find("output_hc_norm.weight");
+        const auto* wd = m.wt->find("output_hc_down.weight");
+        const auto* wu = m.wt->find("output_hc_up.weight");
+        if (!wn || !wd || !wu) { err = "prefill: an output_hc_* weight is missing"; return false; }
+        const auto* norm = (const float*) wn->data;
+        gr_norm_rs(m.R, norm, EPS, m.grs, m.xn16, T, m.cs);
+        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, "output_hc_down.weight", err)) return false;
+        gr_silu(m.lo, m.lo16, T, m.cs);
+        up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, norm,
+               nullptr, m.mixed_bf, nullptr, T, m.cs);
+        if (!owner.dflash2_->tap_prefill(LE, m.mixed_bf, (int) T, m.cs, err)) return false;
     }
     return !owner.dflash2_ || T == draft_offset ||
            owner.dflash2_->commit_prefill(p0 + draft_offset, (int) (T - draft_offset), m.cs, err);

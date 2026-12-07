@@ -947,8 +947,9 @@ target_link_libraries(ple_inputs_parity PRIVATE model_qwen4exp_prefill model_qwe
 qwada_gpu_test(NAME ple_inputs_parity COMMAND ple_inputs_parity)
 set_tests_properties(ple_inputs_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
 
-add_executable(dflash2_parity tests/models/qwen4exp/kernels/dflash2_parity.cpp)
-target_link_libraries(dflash2_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+add_executable(dflash2_parity tests/models/qwen4exp/kernels/dflash2_parity.cpp
+                            tests/models/qwen4exp/kernels/dflash2_reference.cu)
+target_link_libraries(dflash2_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
 qwada_gpu_test(NAME dflash2_parity COMMAND dflash2_parity)
 set_tests_properties(dflash2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
 add_executable(q5k_head_parity tests/models/qwen4exp/kernels/q5k_head_parity.cpp)

@@ -461,10 +461,23 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
         after_launch();
         const int64_t next = p + kept_rows;
         const int64_t room = std::min<int64_t>(runtime_.o.max_context - next, max_new - produced_n) - 1;
-        if (will_draft && ppl == nullptr && room > 0 && draft->ready(next)) {
-            const int limit = (int) std::min<int64_t>(runtime_.S - 1, room);
-            dflash_count = dflash_policy.next(previous, a, limit, from_sfx);
-            if (dflash_count > 0) return draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err);
+        const int limit = will_draft && ppl == nullptr ? (int) std::clamp<int64_t>(room, 0, runtime_.S - 1) : 0;
+        const float* hidden = nullptr;
+        if (draft->uses_mtp()) {
+            if (limit > 0) {
+                const float* rows = cv->final_R_all();
+                if (!runtime_.mtp.draft_from(rows, kept_rows, outv.data(), p, kept_rows - 1, drafts.data(), runtime_.err))
+                    return false;
+                hidden = runtime_.mtp.first_head_input();
+                dflash_count = 1;
+            } else if (!runtime_.mtp.prefill(cv->final_R_all(), outv.data(), kept_rows, p, runtime_.err)) {
+                return false;
+            }
+        }
+        if (limit > 0 && draft->ready(next) && (!draft->uses_mtp() || runtime_.req_imgs.empty())) {
+            const int count = dflash_policy.next(previous, a, limit, from_sfx);
+            dflash_count = std::max(dflash_count, count);
+            if (dflash_count > 0) return draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err, hidden);
         }
         return draft->wait(runtime_.err);
     }

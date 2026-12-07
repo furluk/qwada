@@ -28,7 +28,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
-        if (o.dflash2.empty() && !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
+        const bool dmtp = qwada::core::DFlash2::uses_mtp(o.dflash2);
+        if ((o.dflash2.empty() || dmtp) && !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty())
+            o.mtp = o.model;
+        if (dmtp && o.mtp.empty()) return fatal_start_error("DMTP requires native MTP weights");
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one.
         // A release keeps data/ beside bin/, a source build reads the tree it came from
         uint64_t prof_bytes = 0;

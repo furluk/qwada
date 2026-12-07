@@ -25,8 +25,17 @@ GPU 可容纳的专家数量取决于模型包、上下文和可用显存。n-gr
 
 ## Drafting
 
-drafter 来自 checkpoint：专家为 Q2_0，draft head 覆盖 106,056 个 token 的 draft 词表。输出与普通解码完全相同。`--spec` 与
-`--draft-threshold-scale` 的作用与 Flash-Next 相同。
+模型包自带的 MTP 草稿模型来自检查点。它的专家使用 Q2_0，草稿输出头覆盖 106,056 个 token。
+`--spec` 与 `--draft-threshold-scale` 的作用与 Flash-Next 相同。
+
+要使用 DFlash2，请将 RadixArk 检查点的 `config.json` 和 `model.safetensors` 下载到同一目录，并将该目录传给服务器。[RadixArk Qwen4-35B-A3B-DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+
+```sh
+qwada serve PACK --dflash2 /path/to/checkpoint
+```
+
+DFlash2 使用一个目标模型阶段，每次处理一个请求。`--spec` 将验证窗口宽度设为 2 到 8，默认为 5。
+草稿模型使用 2,048 个 token 的 BF16 KV 窗口，并共享目标模型的嵌入和输出头。目标模型沿用 `--kv` 设定的格式。
 
 ## 图像
 

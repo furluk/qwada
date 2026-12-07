@@ -47,6 +47,8 @@ namespace qwada::kernels { struct DmMixLayer; }
 
 namespace qwada::core {
 
+class DFlash2;
+
 class NativeHead;
 class PeerExperts;
 struct DecMoe;
@@ -381,6 +383,7 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    void set_dflash2(DFlash2* draft) { dflash2_ = draft; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -401,6 +404,7 @@ public:
     std::string profile_report();
 
 private:
+    DFlash2* dflash2_ = nullptr;
     struct WindowRecorder;
     bool main_high_ = false;
     PeerExperts* peer_ = nullptr;

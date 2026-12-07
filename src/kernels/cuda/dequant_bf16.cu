@@ -32,6 +32,20 @@ struct H16 { uint16_t v; };
 __device__ __forceinline__ void put(H16* o, int i, float v) { o[i].v = __half_as_ushort(__float2half_rn(v)); }
 __device__ __forceinline__ void put(float* o, int i, float v) { o[i] = v; }
 
+template <bool WriteF16>
+struct PleInputs {
+    uint16_t* bf16;
+    uint16_t* f16;
+};
+
+template <bool WriteF16>
+__device__ __forceinline__ void put(PleInputs<WriteF16> out, int i, float value) {
+    // Match the prefill conversion's rounding.
+    const uint32_t bits = __float_as_uint(value);
+    out.bf16[i] = (uint16_t) ((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    if constexpr (WriteF16) out.f16[i] = __half_as_ushort(__float2half_rn(value));
+}
+
 __constant__ int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
@@ -40,9 +54,13 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
 }
 
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
-template <int TYPE, typename T>
-__device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, T* out) {
-    if constexpr (TYPE == 42) {                                   // Q2_0: 64 per block of 18 B
+template <int TYPE, typename Out>
+__device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, Out out) {
+    if constexpr (TYPE == 30) {                                   // BF16
+        const auto* b = reinterpret_cast<const uint16_t*>(row_blocks) + gi_in_row * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) put(out, j, __uint_as_float((uint32_t) b[j] << 16));
+    } else if constexpr (TYPE == 42) {                            // Q2_0: 64 per block of 18 B
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
         const int e0 = (gi_in_row % 2) * 32;
@@ -166,6 +184,30 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
     }
 }
 
+__device__ __forceinline__ void store_ple_group(uint16_t* dst, const uint16_t* src) {
+    auto* out = reinterpret_cast<uint4*>(dst);
+    const auto* in = reinterpret_cast<const uint4*>(src);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = in[i];
+}
+
+template <int Type, int Bytes, bool WriteF16>
+__device__ __forceinline__ void unpack_ple_group(const uint8_t* block, uint16_t* bf16, uint16_t* f16, int64_t group) {
+    const size_t at = (size_t) group * 32;
+    alignas(16) uint16_t bf16_group[32];
+    alignas(16) uint16_t f16_group[32];
+    group32<Type>(block + group * Bytes, 0, PleInputs<WriteF16>{bf16_group, f16_group});
+    store_ple_group(bf16 + at, bf16_group);
+    if constexpr (WriteF16) store_ple_group(f16 + at, f16_group);
+}
+
+template <int Type, int Bytes, bool WriteF16>
+__global__ void unpack_ple_inputs_kernel(const uint8_t* __restrict__ blocks, int64_t groups,
+                                         uint16_t* __restrict__ bf16, uint16_t* __restrict__ f16) {
+    const int64_t group = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (group < groups) unpack_ple_group<Type, Bytes, WriteF16>(blocks, bf16, f16, group);
+}
+
 // One thread per 32-value group.  VEC: the group's outputs are collected in registers and written as 16-byte stores
 // (the destination is 16-byte aligned and a group is 32 values), instead of 32 scalar stores.
 template <int TYPE, typename T, bool VEC>
@@ -274,6 +316,32 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
         return;
     }
     launch<float>(ggml_type, blocks, row0, rows, cols, out, stream);
+}
+
+void unpack_ple_inputs(int type, const void* blocks, int64_t count, uint16_t* bf16, uint16_t* f16, void* stream) {
+    constexpr int threads = 128;
+    const int64_t groups = count / 32;
+    const unsigned grid = (unsigned) ((groups + threads - 1) / threads);
+    const auto launch = [&]<int Type, int Bytes>() {
+        const auto* packed = static_cast<const uint8_t*>(blocks);
+        const auto st = (cudaStream_t) stream;
+        if (f16 != nullptr) unpack_ple_inputs_kernel<Type, Bytes, true><<<grid, threads, 0, st>>>(packed, groups, bf16, f16);
+        else unpack_ple_inputs_kernel<Type, Bytes, false><<<grid, threads, 0, st>>>(packed, groups, bf16, f16);
+    };
+    switch (type) {
+        case 6: launch.operator()<6, 22>(); break;
+        case 8: launch.operator()<8, 34>(); break;
+        case 20: launch.operator()<20, 18>(); break;
+        case 30: launch.operator()<30, 64>(); break;
+        default:
+            qwada::log::error("qwada", "PLE input unpack: unsupported type %d", type);
+            std::exit(1);
+    }
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) {
+        qwada::log::error("qwada", "PLE input unpack: %s", cudaGetErrorString(status));
+        std::exit(1);
+    }
 }
 
 }  // namespace qwada::kernels

@@ -71,9 +71,10 @@ public:
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         return qwen4exp::parse_flag(name, args, static_cast<Options&>(o), code);
     }
-    // the pack's drafter runs in windows of 8 unless --spec says otherwise (resolve_model_options)
+    // The verifier width follows the active drafter unless explicitly set.
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        if (!static_cast<const Options&>(o).dflash2.empty()) return kDFlash2VerifyDefault;
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;

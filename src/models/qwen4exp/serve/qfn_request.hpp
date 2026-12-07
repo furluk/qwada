@@ -63,7 +63,10 @@ public:
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx);
     void stamp_before_commit() { qwada::core::decode_events().stamp(9); }
-    bool commit(int keep, std::string& e, int phase) { return cv->commit(keep, e, phase); }
+    bool commit(int keep, std::string& e, int phase) {
+        if (phase == 2) kept_rows = keep;
+        return cv->commit(keep, e, phase);
+    }
     void on_token(int32_t tok) { if (runtime_.o.suffix_draft > 0) runtime_.sfx->append(tok); }
     void count_round() { ++runtime_.rounds; pcie_balance_round(); }
     void pcie_balance_round();
@@ -140,6 +143,7 @@ private:
     HeldWindow held{};
     std::vector<int32_t> win_b{};
     int n_chain{};
+    int dflash_count{}, kept_rows{};
     double full_ema{};
     bool pair_hint{};
     bool pair_req{};

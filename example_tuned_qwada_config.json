@@ -2,6 +2,15 @@
   "version": 2,
   "models": [
     {
+      "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt",
+      "alias": "qwen3.8-flash-next",
+      "gpu": "0",
+      "vision": "dynamic",
+      "kv": "int8",
+      "max-context": 262144,
+      "fit-max-tokens": true
+    },
+    {
       "model": "models/Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt",
       "alias": "qwen4-35b-a3b",
       "gpu": "0",

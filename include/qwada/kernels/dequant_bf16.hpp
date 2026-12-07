@@ -24,4 +24,7 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 /// The same into FP32 (tests and small tensors).
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream);
 
+/// Contiguous PLE blocks to aligned BF16 rows and, when requested, aligned FP16 rows in the same pass.
+void unpack_ple_inputs(int ggml_type, const void* blocks, int64_t count, uint16_t* bf16, uint16_t* f16, void* stream);
+
 }  // namespace qwada::kernels

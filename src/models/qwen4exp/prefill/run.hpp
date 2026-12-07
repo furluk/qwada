@@ -4,6 +4,7 @@
 #include "layout.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "qwada/core/progress.hpp"
 #include "qwada/core/on_device.hpp"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
@@ -124,6 +125,7 @@ struct Prefill::Run::Chunk {
     decltype(Run::owner)& owner = run.owner;
     int64_t c0;
     const int64_t T, p0;
+    const int64_t draft_offset = std::clamp(n - core::DFlash2::window - c0, int64_t{0}, T);
     bool ple_pending = ple_on;
     int ple_up = -1;   // the host buffer whose upload holds this chunk's rows
     int64_t qsa_index = 0, gdn_index = 0;

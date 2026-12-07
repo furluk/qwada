@@ -133,7 +133,7 @@ void bf16_dequant_row(const uint8_t* row, float* out160, int hd) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q8_0, BF16 };
+enum class PleFormat { Q5_0 = 6, Q8_0 = 8, IQ4_NL = 20, BF16 = 30 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
@@ -175,6 +175,25 @@ struct PleTable::Impl {
         case PleFormat::BF16: bf16_dequant_row(row, out160, hd); break;
         default: iq4nl_dequant_row(row, out160, hd); break;
         }
+    }
+
+    template <typename WriteRow>
+    void gather_mapped(const uint32_t* ids, size_t n, WriteRow write_row) {
+        auto slice = [&](size_t a, size_t b) {
+            uint64_t got = 0;
+            for (size_t i = a; i < b; ++i) {
+                const bool valid = data != nullptr && ids[i] < n_rows;
+                write_row(i, valid ? data + (size_t) ids[i] * rb : nullptr);
+                got += valid;
+            }
+            bytes_read += got * rb;
+        };
+        constexpr size_t kRowsPerThread = 1u << 15, kThreads = 8;
+        const size_t parts = std::min(kThreads, std::max<size_t>(1, n / kRowsPerThread));
+        std::vector<std::thread> helpers;
+        for (size_t p = 1; p < parts; ++p) helpers.emplace_back(slice, n * p / parts, n * (p + 1) / parts);
+        slice(0, n / parts);
+        for (auto& h : helpers) h.join();
     }
 };
 
@@ -426,6 +445,8 @@ const char* PleTable::format() const {
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->hd; }
+int PleTable::ggml_type() const { return static_cast<int>(impl_->fmt); }
+size_t PleTable::packed_bytes(size_t n_tokens) const { return n_tokens * PLE_N_HEADS * impl_->rb; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
@@ -484,37 +505,39 @@ bool PleTable::collect(float* out2560, std::string& err) {
 
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    Impl& t = *impl_;
     if (impl_->mode == PleIo::Direct) {
-        // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
-        std::vector<uint8_t> raw(n * impl_->rb);
-        const auto ticket = impl_->reader.issue(rows, n, raw.data());
-        if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * impl_->hd);
-        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        std::vector<uint8_t> raw(packed_bytes(n_tokens));
+        if (!gather_packed_rows(rows, n_tokens, raw.data(), err)) return false;
+        for (size_t i = 0; i < n; ++i) t.decode(raw.data() + i * t.rb, out + i * t.hd);
         return true;
     }
-    // a prompt chunk's rows in slices on several threads: each row is decoded on its own, so the slicing changes
-    // nothing in the output
-    const Impl& t = *impl_;
-    auto slice = [&t, rows, out](size_t a, size_t b) {
-        uint64_t got = 0;
-        for (size_t i = a; i < b; ++i) {
-            float* o = out + i * (size_t) t.hd;
-            if (t.data == nullptr || rows[i] >= t.n_rows) {
-                std::memset(o, 0, (size_t) t.hd * sizeof(float));
-                continue;
-            }
-            t.decode(t.data + (size_t) rows[i] * t.rb, o);
-            ++got;
-        }
-        t.bytes_read += got * t.rb;
-    };
-    constexpr size_t kRowsPerThread = 1u << 15, kThreads = 8;
-    const size_t parts = std::min(kThreads, std::max<size_t>(1, n / kRowsPerThread));
-    std::vector<std::thread> helpers;
-    for (size_t p = 1; p < parts; ++p) helpers.emplace_back(slice, n * p / parts, n * (p + 1) / parts);
-    slice(0, n / parts);
-    for (std::thread& h : helpers) h.join();
+    t.gather_mapped(rows, n, [&](size_t i, const uint8_t* src) {
+        float* dst = out + i * t.hd;
+        if (src != nullptr) t.decode(src, dst);
+        else std::memset(dst, 0, (size_t) t.hd * sizeof(float));
+    });
+    return true;
+}
+
+bool PleTable::gather_packed_rows(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err) {
+    Impl& t = *impl_;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (t.mode == PleIo::Direct) {
+        if (!t.reader.collect(t.reader.issue(rows, n, out), err)) return false;
+        t.bytes_read += packed_bytes(n_tokens);
+        return true;
+    }
+    // Match the mapped reader's positive zero for rows outside the table.
+    uint8_t zero[PLE_ROW_BYTES_MAX] = {};
+    if (t.fmt == PleFormat::IQ4_NL || t.fmt == PleFormat::Q5_0) {
+        const bool iq4 = t.fmt == PleFormat::IQ4_NL;
+        for (size_t b = 0; b < t.rb; b += iq4 ? 18 : 22)
+            std::memset(zero + b + 2, iq4 ? 0x88 : 0xff, iq4 ? 16 : 4);
+    }
+    t.gather_mapped(rows, n, [&](size_t i, const uint8_t* src) {
+        std::memcpy(out + i * t.rb, src != nullptr ? src : zero, t.rb);
+    });
     return true;
 }
 

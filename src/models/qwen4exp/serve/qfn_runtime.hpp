@@ -2,6 +2,7 @@
 #pragma once
 
 #include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "../../../program/serve/state.hpp"
 #include "../load/engine_local.hpp"
 #include "qwada/program/expert_spill.hpp"
@@ -68,6 +69,7 @@ struct Context {
     std::optional<qwada::program::grammar::PackVocab>& grammar_vocab;
     qwada::core::NativeHead& native_head;
     qwada::core::NativeHead& mtp_head;
+    qwada::core::DFlash2* dflash2;
     qwada::core::FileExpertSource& src;
     qwada::core::ExpertSource*& srcp;
     qwada::core::ExpertCache& xcache;

@@ -28,7 +28,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
-        if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
+        if (o.dflash2.empty() && !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one.
         // A release keeps data/ beside bin/, a source build reads the tree it came from
         uint64_t prof_bytes = 0;
@@ -86,7 +86,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the prompt-time layer split over the expert tier cards (PromptStage), and the most stages it may use, the main
     // card's included: every card on two cards or on three or more alike ones, none on three or more unlike cards
     // until measured on such a set.  With --batch a read splits only while no slot decodes.
-    bool split_want = o.serve && o.peer_device >= 1;
+    bool split_want = o.serve && o.peer_device >= 1 && o.dflash2.empty();
     bool split_alike = true;
     for (size_t i = 1; i < chosen_cards.size(); ++i)
         split_alike = split_alike && qwada::program::cards_alike(chosen_cards[0], chosen_cards[i]);
@@ -194,6 +194,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     qwada::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     qwada::core::qsa_set_kv_resident(o.kv_resident);
+    if (!o.dflash2.empty()) {
+        if (!o.serve || multi_gpu || o.batch > 0 || o.spec < 2 || o.spec > qwada::core::DFlash2::block)
+            return fatal_start_error("--dflash2 requires serve, one target stage, no batch, and --spec 2 through 8");
+        o.suffix_draft = 0;
+    }
     const bool no_spec = cli::normalize_speculation_options(o);
     qwada::core::layer_set_shared_early(true);
     {

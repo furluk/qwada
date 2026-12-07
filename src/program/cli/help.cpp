@@ -50,6 +50,7 @@ void usage() {
                  "  --gpu-plan           print the --gpu choice as one JSON line and exit (no model needed)\n"
                  "  --exclusive-cuda     Windows: CUDA programs started while the engine runs do not see its GPUs, except\n"
                  "                       in WSL2 or containers (the driver's CUDA - GPUs setting, put back at the end)\n"
+                 "  --dflash2 DIR        Qwen4-35B-A3B DFlash2 checkpoint directory (serve, single target stage)\n"
                  "  --mtp-window N       the drafter attends to the last N cells (default 32768; 0 = every cell)\n"
                  "  --stop-eos           stop when the model emits an end-of-turn token\n"
                  "  --eos-ids LIST       the end-of-turn token ids for --stop-eos (default the pack's); implies it\n"

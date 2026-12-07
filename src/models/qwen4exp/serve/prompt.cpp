@@ -38,6 +38,7 @@ int QfnRuntime::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fai
     }
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
+    sp.set_dflash2(dflash2);
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
     return 0;
@@ -266,9 +267,9 @@ bool QfnRequest::park_read(int64_t q, int ys, std::string& ye, int64_t chunk) {
 }
 
 int QfnRuntime::init_prompt() {
-    if ((!no_spec && (o.spec < 2 || o.mtp.empty())) || o.prefill_chunk <= 0 ||
+    if ((!no_spec && (o.spec < 2 || (!mtp_on && !dflash2))) || o.prefill_chunk <= 0 ||
         (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
-        qwada::log::error("qwada serve", "needs --spec T (0 for none; T >= 2 also needs the model's draft layer) "
+        qwada::log::error("qwada serve", "needs --spec T (0 for none; T >= 2 also needs a drafter) "
                              "and --prefill CHUNK (and a fillable "
                              "--expert-cache; the graphed hit path additionally needs an expert profile)");
         return 2;

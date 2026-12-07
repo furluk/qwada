@@ -2,6 +2,7 @@
 
 #include "qwada/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 
 namespace qwada::models::qwen4exp::generate {
 
@@ -71,6 +72,7 @@ struct Context {
     uint64_t* slot_kv_cuda0 = nullptr;
     bool* slot0_is_solo = nullptr;
     qwada::core::MtpDrafter* mtp = nullptr;
+    qwada::core::DFlash2* dflash2 = nullptr;
     const bool* mtp_on = nullptr;
     const qwada::core::QsaState *const* mtp_kv = nullptr;
     const int64_t* n_vocab = nullptr;

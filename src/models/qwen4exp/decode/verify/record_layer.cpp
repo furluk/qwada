@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "record.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "expert_plan.hpp"
 #include "qwada/core/load_progress.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
@@ -151,6 +152,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             gr_read_group(0, pending, v_.inj2_, v_.inj_);
         }
     }
+    if (v_.dflash2_) v_.dflash2_->tap_verify(l, v_.mixed_, n, cs);
     stamp(l, 1);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);

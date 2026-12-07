@@ -158,6 +158,7 @@ void QfnRequest::decode_stats_begin() {
 }
 
 inline int QfnRequest::draft_window() {
+    if (runtime_.dflash2) return dflash_count + 1;
     int T = 1;
         if (held.on) T = held.T;
         else
@@ -441,7 +442,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
 }
 
 inline void QfnRequest::note_draft_probs(bool from_sfx) {
-    wprob_n = std::min(runtime_.S_mtp, 16);
+    wprob_n = runtime_.dflash2 ? 0 : std::min(runtime_.S_mtp, 16);
     if (draft_log != nullptr)
         for (int i = 0; i < wprob_n; ++i) wprob[i] = first_window || from_sfx ? -1.0f : dprob[(size_t) i];
 }
@@ -449,6 +450,18 @@ inline void QfnRequest::note_draft_probs(bool from_sfx) {
 template <class After>
 inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, bool hold, bool will_draft, After& after_launch) {
     qwada::core::decode_gaps().mark(5);
+    if (auto* draft = runtime_.dflash2) {
+        dflash_count = 0;
+        if (!draft->commit_verify(p, kept_rows, runtime_.err)) return false;
+        after_launch();
+        const int64_t next = p + kept_rows;
+        const int64_t room = runtime_.o.max_context - next - 1;
+        if (will_draft && ppl == nullptr && room > 0 && draft->ready(next)) {
+            dflash_count = (int) std::min<int64_t>(runtime_.S - 1, room);
+            return draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err);
+        }
+        return draft->wait(runtime_.err);
+    }
     if (!from_sfx && e0 == 0) cum_adapt.observe(dprob.data(), T - 1, a);
     runtime_.mtp.set_cum_th(cum_adapt.th());
     bool drafted = true;

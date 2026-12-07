@@ -27,8 +27,17 @@ as `<think></think>`. `--chat-template` renders a Jinja template instead. Reason
 
 ## Drafting
 
-The drafter comes from the checkpoint: its experts as Q2_0, its draft head over a draft vocabulary of 106,056 tokens. Output is
-exactly plain decoding's. `--spec` and `--draft-threshold-scale` work as for Flash-Next.
+The bundled MTP drafter comes from the checkpoint. Its experts use Q2_0, and its draft head covers 106,056 tokens.
+`--spec` and `--draft-threshold-scale` work as for Flash-Next.
+
+To use DFlash2, download `config.json` and `model.safetensors` from the RadixArk checkpoint into one directory and pass it to the server. [RadixArk Qwen4-35B-A3B-DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+
+```sh
+qwada serve PACK --dflash2 /path/to/checkpoint
+```
+
+DFlash2 uses one target stage and one request at a time. `--spec` sets the verification width from 2 to 8, defaulting to 5.
+The draft has a 2,048-token BF16 KV window and uses the target's embedding and output head. The target keeps its configured `--kv` format.
 
 ## Images
 

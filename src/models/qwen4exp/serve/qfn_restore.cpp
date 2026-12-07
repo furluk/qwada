@@ -33,7 +33,7 @@ bool QfnRequest::restore_begin() {
     if (!runtime_.ver.wait_commit(runtime_.err)) {
         return false;
     }
-    return true;
+    return !runtime_.dflash2 || runtime_.dflash2->wait(runtime_.err);
 }
 
 void QfnRequest::slot_draft_out() {
@@ -83,6 +83,7 @@ void QfnRequest::validate_incoming() {
         incoming.reset();
         runtime_.err.clear();
     }
+    if (runtime_.dflash2 && (!from_live || incoming || slot_source >= 0)) runtime_.dflash2->reset();
 }
 
 Flow QfnRequest::make_room() {

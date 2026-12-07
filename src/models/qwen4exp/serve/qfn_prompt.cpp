@@ -29,7 +29,7 @@ Flow QfnRequest::set_sampling() {
         return Flow::next;
     }
     // relaxed acceptance: sampled text requests without a logit_bias; never the quality gate
-    relax_on = req_relax > 0.0f && !req_sp.greedy && !req_bias_present && ppl == nullptr && gguard == nullptr;
+    relax_on = !runtime_.dflash2 && req_relax > 0.0f && !req_sp.greedy && !req_bias_present && ppl == nullptr && gguard == nullptr;
     runtime_.ver.set_draft_probe(relax_on);
     in_call = false;   // inside a tool call (its tags seen last in the prompt or the output): exact
     for (size_t i = ids.size(); i-- > 0;)

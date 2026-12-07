@@ -48,6 +48,7 @@ int dispatch(Context& context) {
     auto& grammar_vocab = *context.grammar_vocab;
     auto& native_head = *context.native_head;
     auto& mtp_head = *context.mtp_head;
+    auto* dflash2 = context.dflash2;
     auto& src = *context.src;
     auto& arena_src = *context.arena_src;
     auto& srcp = *context.srcp;
@@ -105,7 +106,7 @@ int dispatch(Context& context) {
         const double total = (double) (b_vram + b_peer + b_ram + b_top + b_file);
         if (total <= 0.0) return;
         qwada::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top) / (double) (g.n_layers * g.n_expert) / 1e6);
-        if (o.spec >= 2) {
+        if (mtp_on && o.spec >= 2) {
             const float th = qwada::core::draft_cum_base(), top = qwada::core::draft_cum_acc(1.0f);
             if (th > top)
                 qwada::log::warn("qwada mtp", "draft threshold %.2f is above the best draft's acceptance %.2f: no drafts "
@@ -175,6 +176,7 @@ int dispatch(Context& context) {
             .grammar_vocab = grammar_vocab,
             .native_head = native_head,
             .mtp_head = mtp_head,
+            .dflash2 = dflash2,
             .src = src,
             .srcp = srcp,
             .xcache = xcache,

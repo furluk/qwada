@@ -8,6 +8,7 @@
 #include "qwada/models/qwen4exp/prefill/gemm.hpp"
 #include "qwada/core/peer_experts.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/kernels/dequant_bf16.hpp"
 #include "qwada/log.hpp"
 #include <algorithm>
 #include <exception>
@@ -29,7 +30,10 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         pv[0] = pv[1];
         pv[1] = tok;
     }
-    return ss.ple.table->gather_rows(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
+    const auto* rows = m.ple_rows[buf].data();
+    if (ple_batch)
+        return ss.ple.table->gather_packed_rows(rows, (size_t) T, reinterpret_cast<uint8_t*>(m.ple_emb_host[buf]), e);
+    return ss.ple.table->gather_rows(rows, (size_t) T, m.ple_emb_host[buf], e);
 }
 
 // the chunk's rows onto the device on their own stream once the previous chunk's layer 1 has read the buffer (the
@@ -42,11 +46,21 @@ bool Prefill::Run::Chunk::ple_land() {
         err = ple_next_err;
         return false;
     }
-    if (cudaStreamWaitEvent(m.ple_s, m.ple_free, 0) != cudaSuccess ||
-        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.ple_s) !=
-            cudaSuccess ||
-        cudaEventRecord(m.ple_copied[ple_buf], m.ple_s) != cudaSuccess) {
-        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+    const auto& table = *ss.ple.table;
+    const bool unpack_bf16 = ple_batch && ss.ple.w.key_bf16 != nullptr && table.ggml_type() != 30;
+    const size_t count = (size_t) T * N;
+    auto* bf16 = reinterpret_cast<uint16_t*>(m.ple_emb);
+    // Both the packed rows and their BF16 output fit in the embedding buffer.
+    void* upload = unpack_bf16 ? static_cast<void*>(bf16 + count) : m.ple_emb;
+    const size_t bytes = ple_batch ? table.packed_bytes((size_t) T) : count * sizeof(float);
+    cudaError_t status = cudaStreamWaitEvent(m.ple_s, m.ple_free, 0);
+    if (status == cudaSuccess) status = cudaMemcpyAsync(upload, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, m.ple_s);
+    if (status == cudaSuccess) {
+        if (unpack_bf16) qwada::kernels::unpack_ple_inputs(table.ggml_type(), upload, count, bf16, nullptr, m.ple_s);
+        status = cudaEventRecord(m.ple_copied[ple_buf], m.ple_s);
+    }
+    if (status != cudaSuccess) {
+        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(status);
         return false;
     }
     ple_up = ple_buf;
@@ -107,6 +121,7 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
         // projections as GEMMs (a token at a time they re-read the whole BF16 key per token), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
         const auto tp = Clock::now();
         const qwada::kernels::PleWeights& pw = ss.ple.w;
+        const auto& table = *ss.ple.table;
         const int64_t HD = qwada::kernels::ple_hc_dim();
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
@@ -119,17 +134,17 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
             float* gated = carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
-            uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
-            const float* emb = m.ple_emb + s0 * N;
+            const uint16_t* bf16 = reinterpret_cast<const uint16_t*>(m.ple_emb) + s0 * N;
             if (pw.key_bf16 != nullptr) {
-                to_bf16(emb, e16, nb * N, m.cs);
-                m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
+                m.gemm.bf16(bf16, pw.key_bf16, key, nb, HD, N);
             } else {
-                to_f16(emb, e16, nb * N, m.cs);
-                m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                to_bf16(emb, e16, nb * N, m.cs);
+                const auto* packed = reinterpret_cast<const uint8_t*>(m.ple_emb) + table.packed_bytes((size_t) s0);
+                // Both mix buffers are dead until the attention half begins.
+                qwada::kernels::unpack_ple_inputs(table.ggml_type(), packed, nb * N, m.mixed_bf, m.mixed_h, m.cs);
+                m.gemm.native(m.mixed_h, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
+                bf16 = m.mixed_bf;
             }
-            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+            m.gemm.bf16(bf16, pw.value_bf16, val, nb, N, N);
             try {
                 qwada::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                           gate, (int) nb, m.cs);

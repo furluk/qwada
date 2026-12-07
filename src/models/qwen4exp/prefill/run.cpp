@@ -14,7 +14,9 @@ using namespace detail;
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     Run run(*this, tokens, n, pos0, err);
-    return run.execute();
+    const bool ok = run.execute();
+    if (!ok && dflash2_) cudaStreamSynchronize(run.cs);
+    return ok;
 }
 
 bool Prefill::Run::execute() {
@@ -68,7 +70,8 @@ bool Prefill::Run::Chunk::execute() {
     for (int64_t l = LB; l < LE; ++l) {
         if (!layer(l)) return false;
     }
-    return true;
+    return !owner.dflash2_ || T == draft_offset ||
+           owner.dflash2_->commit_prefill(p0 + draft_offset, (int) (T - draft_offset), m.cs, err);
 }
 
 }  // namespace qwada::prefill

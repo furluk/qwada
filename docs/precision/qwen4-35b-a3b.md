@@ -48,9 +48,23 @@ Without `--form-source` the converter refuses the GGUF's quantized hyper-connect
 
 - **Verify head:** exact. The 2-bit copy that screens Flash-Next's Q6_K head is built for 2560-wide rows only, so the approximate
   tail ([Flash-Next](qwen38-flash-next.md#two-stage-verify-head)) does not apply.
-- **Draft head:** the draft vocabulary's rows of the main head, scored exactly, again without the 2-bit copy.
+- **MTP head:** the draft vocabulary's rows of the main head, scored exactly, again without the 2-bit copy.
 
-## Drafting does not change output
+## Target verification
 
-The drafter proposes; verify decides. Greedy output on the bring-up prompts is the same token for token with drafting on and
-`--spec 0`.
+The target verifier decides which proposals to keep. Greedy output matched `--spec 0` on the bring-up prompts. In FP16 KV
+replays with the UD-IQ4_XS pack, both MTP and DFlash2 matched one-token decode on the structured and 16K fixtures, while the
+conversation and prose fixtures diverged. Different verification widths can change target rounding.
+
+DFlash2 captures the attention hyper-connection's mixed rows at the inputs to layers 20, 24, 28, 32 and 36 (zero-based).
+The drafter uses BF16 weights, intermediate rows and KV, with FP32 accumulation. It re-ranks the target head's 16 highest-scoring
+candidates at each draft position. Every proposal must match the target verifier's pick. Committing a window adds only the
+retained rows to the draft KV, and restoring a target snapshot rebuilds draft context from subsequent target rows.
+The whole draft window is replayed from one captured CUDA graph per draft count: the position and anchor are device scalars
+and the sliding attention uses a fixed tile count, so launching the graph does not change any arithmetic.
+The draft projections use a warp-per-output-channel kernel that accumulates in FP32 and rounds once to BF16, so its
+reduction order differs from a library GEMM.
+
+With UD-IQ4_XS weights and INT8 target KV, the 100-chunk teacher-forced decode gate against the BF16 reference produced identical
+per-row results with MTP and DFlash2 on an RTX 4090 at 450 W. PPL was 7.59926 (BF16 reference 7.52568), mean KLD was 0.064408
+and top-1 agreement was 89.92%.

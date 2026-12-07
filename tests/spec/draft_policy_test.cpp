@@ -82,14 +82,35 @@ int main() {
         check(p.lookup_rate(4) == 0.75 && p.cost_ms(8) == c8, "a new request: rates from the priors, costs kept");
     }
     {
-        // the block drafter's width follows the last window
-        using qwada::core::block_draft_count;
-        check(block_draft_count(0, 0, 4) == 4, "the first window drafts the full width");
-        check(block_draft_count(4, 4, 4) == 4, "every draft landed: still capped by the request's width");
-        check(block_draft_count(3, 3, 5) == 4, "every draft landed: one row wider");
-        check(block_draft_count(4, 2, 5) == 3, "two of four landed: one row past the second");
-        check(block_draft_count(4, 0, 5) == 2, "nothing landed: the narrowest window");
-        check(block_draft_count(2, 0, 1) == 1, "a limit below the floor is the width");
+        qwada::core::BlockDraftPolicy p;
+        check(p.next(0, 0, 4) == 4, "the first window drafts the full width");
+        check(p.next(4, 4, 4) == 4, "every draft landed: still capped by the request's width");
+        check(p.next(3, 3, 5) == 4, "every draft landed: one row wider");
+        check(p.next(4, 2, 5) == 3, "two of four landed: one row past the second");
+        check(p.next(3, 0, 5) == 2, "a rejection narrows the window to two drafts");
+        check(p.next(2, 0, 5) == 2, "a second rejection keeps the short window");
+        check(p.next(2, 4, 5, true) == 2, "a lookup win preserves the draft width");
+        check(p.next(2, 0, 5) == 1, "a third rejection probes with one draft");
+        check(p.next(1, 0, 5) == 1, "a fourth rejection still probes with one draft");
+        check(p.next(1, 0, 5) == 0, "five consecutive rejections pause drafting");
+        check(p.next(0, 0, 5) == 1, "drafting resumes after one plain decode window");
+        check(p.next(1, 0, 5) == 0, "a failed recovery probe pauses drafting again");
+        check(p.next(0, 0, 5) == 1, "another plain decode window is followed by a probe");
+        check(p.next(1, 1, 5) == 2, "a successful probe grows the window");
+        check(p.next(2, 0, 5) == 2, "a successful probe cleared the rejection streak");
+        check(p.next(4, 2, 1, true) == 1, "lookup respects the remaining verification room");
+    }
+    {
+        qwada::core::BlockDraftPolicy p;
+        int width = p.next(0, 0, 5);
+        for (int i = 0; i < 5; ++i) {
+            width = p.next(width, 0, 5);
+            width = p.next(width, width, 5);
+        }
+        check(width == 3 && p.next(width, width, 5) == 3, "isolated misses cap the window before a streak forms");
+        for (int i = 0; i < 16; ++i) width = p.next(width, width, 5);
+        check(width == 5, "wide windows recover as sustained acceptance ages out the misses");
+        check(p.next(5, 5, 1) == 1, "the remaining room caps a fully accepted window");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

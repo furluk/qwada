@@ -143,6 +143,7 @@ private:
     HeldWindow held{};
     std::vector<int32_t> win_b{};
     int n_chain{};
+    qwada::core::BlockDraftPolicy dflash_policy;
     int dflash_count{}, kept_rows{};
     double full_ema{};
     bool pair_hint{};

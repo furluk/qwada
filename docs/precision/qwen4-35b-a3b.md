@@ -56,6 +56,10 @@ The target verifier decides which proposals to keep. Greedy output matched `--sp
 replays with the UD-IQ4_XS pack, both MTP and DFlash2 matched one-token decode on the structured and 16K fixtures, while the
 conversation and prose fixtures diverged. Different verification widths can change target rounding.
 
+The DFlash2 serving policy can use one-token verification during rejection streaks. Each retained row still updates the draft
+KV so recovery probes use the current context. With INT8 target KV, the greedy conversation fixture can diverge when changes to
+the policy alters verification widths.
+
 DFlash2 captures the attention hyper-connection's mixed rows at the inputs to layers 20, 24, 28, 32 and 36 (zero-based).
 The drafter uses BF16 weights, intermediate rows and KV, with FP32 accumulation. It re-ranks the target head's 16 highest-scoring
 candidates at each draft position. Every proposal must match the target verifier's pick. Committing a window adds only the

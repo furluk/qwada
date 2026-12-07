@@ -168,8 +168,12 @@ inline int QfnRequest::draft_window() {
 
 inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         sfx_offer = 0;
-        if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on) {
-            const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
+        if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on &&
+            (!runtime_.dflash2 || dflash_count > 0)) {
+            const int limit = runtime_.dflash2
+                ? (int) std::min<int64_t>(runtime_.S - 1, std::min<int64_t>(max_new - produced_n, runtime_.o.max_context - p) - 1)
+                : runtime_.S - 1;
+            const int k = runtime_.sfx->propose(limit, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
             if (k > 0 && sbuf[0] == drafts[0]) {
                 const qwada::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
@@ -456,12 +460,11 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
         if (!draft->commit_verify(p, kept_rows, runtime_.err)) return false;
         after_launch();
         const int64_t next = p + kept_rows;
-        const int64_t room = runtime_.o.max_context - next - 1;
+        const int64_t room = std::min<int64_t>(runtime_.o.max_context - next, max_new - produced_n) - 1;
         if (will_draft && ppl == nullptr && room > 0 && draft->ready(next)) {
             const int limit = (int) std::min<int64_t>(runtime_.S - 1, room);
-            // a lookup window's drafts are not the block drafter's, so they leave the width alone
-            dflash_count = from_sfx && previous > 0 ? previous : qwada::core::block_draft_count(previous, a, limit);
-            return draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err);
+            dflash_count = dflash_policy.next(previous, a, limit, from_sfx);
+            if (dflash_count > 0) return draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err);
         }
         return draft->wait(runtime_.err);
     }

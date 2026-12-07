@@ -36,7 +36,10 @@ To use DFlash2, download `config.json` and `model.safetensors` from the RadixArk
 qwada serve PACK --dflash2 /path/to/checkpoint
 ```
 
-DFlash2 uses one target stage and one request at a time. `--spec` caps the verification width from 2 to 8, defaulting to 5, and each window's width follows the last one: one row past the last accepted draft, one more when every draft landed.
+DFlash2 uses one target stage and one request at a time. `--spec` sets the verification-width cap from 2 to 8, defaulting to 5.
+The next draft normally proposes one token beyond the accepted prefix. At least five first-proposal misses in the last 16 draft windows
+cap it at three proposals. After three consecutive full rejections it probes with one proposal. After five it alternates
+single-token decode and one-proposal probes until a probe lands. Drafted windows also fit the remaining reply and context.
 The draft has a 2,048-token BF16 KV window and uses the target's embedding and output head. The target keeps its configured `--kv` format.
 
 ## Images

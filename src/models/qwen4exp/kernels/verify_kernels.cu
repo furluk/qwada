@@ -824,6 +824,74 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     }
 }
 
+// One block over one row: sampler_greedy_kernel's argmax (the lowest index of the largest value above -inf, 0 when there
+// is none: the same pick for any order, so four loads in flight per thread), row_top_prob_kernel's probability (the same
+// thread strides, sum order, warp tree and serial finish: its bits, with the loads issued ahead), the subset map, and
+// with se.tok_dst the draft chain's step end.
+constexpr int kTop1Threads = 1024;
+__global__ void __launch_bounds__(kTop1Threads) draft_top1_kernel(const float* __restrict__ l, int n_vocab,
+                                                                  const int32_t* __restrict__ map,
+                                                                  int32_t* __restrict__ out_id,
+                                                                  float* __restrict__ out_prob, DraftStepEnd se) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float part[32];
+    __shared__ int pick;
+    constexpr int S = kTop1Threads;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    auto take = [](float x, int v, float& bv, int& best) { if (x > bv) { bv = x; best = v; } };
+    auto merge = [](float ov, int oi, float& bv, int& best) {
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    };
+    float bv = __int_as_float(0xff800000);
+    int best = n_vocab;
+    int v = tid;
+    for (; v + 3 * S < n_vocab; v += 4 * S) {
+        const float x0 = l[v], x1 = l[v + S], x2 = l[v + 2 * S], x3 = l[v + 3 * S];
+        take(x0, v, bv, best);
+        take(x1, v + S, bv, best);
+        take(x2, v + 2 * S, bv, best);
+        take(x3, v + 3 * S, bv, best);
+    }
+    for (; v < n_vocab; v += S) take(l[v], v, bv, best);
+    for (int off = 16; off > 0; off >>= 1)
+        merge(__shfl_down_sync(0xffffffffu, bv, off), __shfl_down_sync(0xffffffffu, best, off), bv, best);
+    if (lane == 0) { sv[warp] = bv; si[warp] = best; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = sv[lane];
+        best = si[lane];
+        for (int off = 16; off > 0; off >>= 1)
+            merge(__shfl_down_sync(0xffffffffu, bv, off), __shfl_down_sync(0xffffffffu, best, off), bv, best);
+        if (lane == 0) pick = best < n_vocab ? best : 0;
+    }
+    __syncthreads();
+    const int id = pick;
+    const float m = l[id];
+    float s = 0.0f;
+    int i = tid;
+    for (; i + 3 * S < n_vocab; i += 4 * S) {
+        const float y0 = l[i], y1 = l[i + S], y2 = l[i + 2 * S], y3 = l[i + 3 * S];
+        s += __expf(y0 - m);
+        s += __expf(y1 - m);
+        s += __expf(y2 - m);
+        s += __expf(y3 - m);
+    }
+    for (; i < n_vocab; i += S) s += __expf(l[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) part[warp] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < S / 32; ++w) tot += part[w];
+        const float p = 1.0f / tot;
+        const int32_t tok = map != nullptr ? map[id] : id;
+        *out_id = tok;
+        *out_prob = p;
+        if (se.tok_dst) draft_step_end(se, tok, p);
+    }
+}
+
 __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int32_t* __restrict__ steps) {
     const int i = threadIdx.x;
     if (i >= n) return;
@@ -879,6 +947,17 @@ void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
     row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
     check("row_top_prob");
+}
+
+void draft_top1(const float* logits, int n_vocab, const int32_t* map, int32_t* out_id, float* out_prob,
+                const DraftStepEnd* step_end, void* stream) {
+    const DraftStepEnd se = step_end ? *step_end : DraftStepEnd{};
+    if (n_vocab <= 0 || !draft_step_end_ok(se)) {
+        qwada::log::error("qwada", "draft_top1: bad arguments");
+        std::exit(1);
+    }
+    draft_top1_kernel<<<1, kTop1Threads, 0, (cudaStream_t) stream>>>(logits, n_vocab, map, out_id, out_prob, se);
+    check("draft_top1");
 }
 
 namespace {

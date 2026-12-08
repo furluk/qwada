@@ -371,6 +371,13 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                             cudaMemcpyDeviceToHost, cs);
         if (sample_greedy_top_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, cs))
             return true;
+        if (T == 1) {   // the pick, its probability, the map and the pending step end in one launch
+            qwada::kernels::DraftStepEnd se;
+            const qwada::kernels::DraftStepEnd* end = step_end_args(se, end_j_);
+            draft_top1(head_logits_, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, end, cs);
+            end_fused_ = end != nullptr;
+            return true;
+        }
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;

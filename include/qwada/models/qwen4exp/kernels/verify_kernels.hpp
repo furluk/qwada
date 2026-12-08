@@ -198,6 +198,11 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
 /// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
+/// One row of n_vocab logits in one launch: the greedy argmax (sample_tokens' pick), its probability (row_top_prob's
+/// bits), out_id[0] = the pick through `map` (map_ids; none: the pick itself) and out_prob[0] = its probability, then
+/// with `step_end` the draft chain's step end for them (draft_step_end.hpp).
+void draft_top1(const float* logits, int n_vocab, const int32_t* map, int32_t* out_id, float* out_prob,
+                const DraftStepEnd* step_end, void* stream);
 /// Row 0 of R, inj and mixed <- row *row_dev of each (rows R_stride, inj_stride, mixed_stride floats apart); nothing
 /// when that row is 0.  The draft round takes its draft row from the catch-up with it (MTP_REUSE_ROW).
 void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, float* mixed, int64_t mixed_stride,

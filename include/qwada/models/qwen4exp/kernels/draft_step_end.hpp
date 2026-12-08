@@ -1,5 +1,5 @@
 // include/qwada/models/qwen4exp/kernels/draft_step_end.hpp - the end of an MTP draft chain step, as the kernel that picks
-// the step's draft does it (mtp_step_end, or the proxy heads' final kernels).
+// the step's draft does it (mtp_step_end, draft_top1, or the proxy heads' final kernels).
 #pragma once
 
 #include <cstdint>

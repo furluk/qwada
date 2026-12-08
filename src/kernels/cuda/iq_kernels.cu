@@ -1621,7 +1621,9 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                 float s2[2];
                 row_dot_multi<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, nb, lane, s2, s_grid);
                 tail_scale<TG>(s2, sc);
-                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+#pragma unroll
+                for (int c = 0; c < 2; ++c)   // s2 by a constant index: by lane it is kept in local memory
+                    if (lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s2[c];
             } else {
                 int off[GRP_NC];
 #pragma unroll
@@ -1690,7 +1692,9 @@ __global__ void __launch_bounds__(256) native_gu_multi_sx_kernel(const unsigned 
                     float s2[2];
                     row_dot_multi<TG, 2, true, STAGE_GRID>(wr, sx, off2, 2, nb, lane, s2, s_grid);
                     tail_scale<TG>(s2, sc);
-                    if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+#pragma unroll
+                    for (int c = 0; c < 2; ++c)   // s2 by a constant index: by lane it is kept in local memory
+                        if (lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s2[c];
                 } else {
                     int off[GRP_NC];
 #pragma unroll
@@ -2316,7 +2320,9 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         float s2[2];
                         row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
                         tail_scale<TD>(s2, sc);
-                        if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+#pragma unroll
+                        for (int c = 0; c < 2; ++c)   // s2 by a constant index: by lane it is kept in local memory
+                            if (lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s2[c];
                     } else {
                         int off[GRP_NC];
 #pragma unroll

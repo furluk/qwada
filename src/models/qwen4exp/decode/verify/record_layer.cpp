@@ -181,6 +181,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         dec_moe_mix_wait(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), cs);
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
+    bool read_xq = false;  // and wrote the routed experts' q8_1 rows
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
@@ -209,6 +210,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     h.xq = v_.nat_xq_;
                     h.pub_ctr = v_.dm_->pub + 4 * (l - v_.lb_);
                     h.next_early = true;
+                } else if (!dm && qwada::kernels::cpu::expert_layout().native) {
+                    h.xq = v_.nat_xq_;   // the routed experts' q8_1 rows: quantize_q8_1_rows' bits
+                    read_xq = true;
                 }
                 if (sh_read) {
                     h.w_gate_sh = (const uint16_t*) w_gi->data;
@@ -359,7 +363,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
     }
-    if (dm) {}   // the route kernel wrote nat_xq_
+    if (dm || read_xq) {}   // the route kernel or the read wrote nat_xq_
     else if (qwada::kernels::cpu::expert_layout().native)
         quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
     else

@@ -1,8 +1,8 @@
 // tests/models/qwen4exp/kernels/q6k_head_parity.cpp - q6k_head_mmvq against native_mmvq (Q6_K, the exact layout), bitwise, on random
-// Q6_K rows and quantized random columns, 1..8 columns; then a microbench of both at the head's shape.  Last, the draft
-// head read through a row map (rows of the whole head) against the same rows gathered into a copy, bitwise: the 2-bit
-// copy, the two-stage argmax, the one-column head, and the copy's 2..8-column head against the row map one column at a
-// time.
+// Q6_K rows and quantized random columns, at both heads' widths (2560 and 2048) and the column counts each takes; then a
+// microbench of both at the head's shape.  Last, the draft head read through a row map (rows of the whole head) against
+// the same rows gathered into a copy, bitwise: the 2-bit copy, the two-stage argmax, the one-column head, and the copy's
+// 2..8-column head against the row map one column at a time.
 //   q6k_head_parity [rows] [iters]
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/qwen4exp/kernels/q5k_head.hpp"
@@ -65,11 +65,16 @@ int main(int argc, char** argv) {
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
+    // the same blocks as rows of either width, and the columns quantized at it
+    for (const int width : {n_in, 2048})
     for (int nc = 1; nc <= MT; ++nc) {
+        if (!k::q6k_head_supported(width, nc)) continue;
+        const size_t width_bytes = (size_t) rows * (width / 256) * blk;
+        k::native_quantize_q8_1(x, xq, width, MT, s);
         ck(cudaMemset(y0, 0xff, (size_t) MT * rows * 4), "m0");
         ck(cudaMemset(y1, 0xee, (size_t) MT * rows * 4), "m1");
-        k::native_mmvq(14, w, xq, y0, n_in, rows, nc, s);
-        k::q6k_head_mmvq(w, xq, y1, n_in, rows, nc, s);
+        k::native_mmvq(14, w, xq, y0, width, rows, nc, s);
+        k::q6k_head_mmvq(w, xq, y1, width, rows, nc, s);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<float> a((size_t) nc * rows), b((size_t) nc * rows);
         ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "a");
@@ -79,21 +84,23 @@ int main(int argc, char** argv) {
         float ms[2] = {0, 0};
         for (int rep = 0; rep < 2; ++rep) {
             cudaEventRecord(e0, s);
-            for (int it = 0; it < iters; ++it) k::native_mmvq(14, w, xq, y0, n_in, rows, nc, s);
+            for (int it = 0; it < iters; ++it) k::native_mmvq(14, w, xq, y0, width, rows, nc, s);
             cudaEventRecord(e1, s);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&ms[0], e0, e1);
             cudaEventRecord(e0, s);
-            for (int it = 0; it < iters; ++it) k::q6k_head_mmvq(w, xq, y1, n_in, rows, nc, s);
+            for (int it = 0; it < iters; ++it) k::q6k_head_mmvq(w, xq, y1, width, rows, nc, s);
             cudaEventRecord(e1, s);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&ms[1], e0, e1);
         }
         const double u0 = 1e3 * ms[0] / iters, u1 = 1e3 * ms[1] / iters;
-        std::printf("ncols %d: %s (%zu of %zu differ) | native_mmvq %7.1f us %6.0f GB/s | q6k_head %7.1f us %6.0f GB/s | %.2fx\n",
-                    nc, bad ? "FAIL" : "bitwise", bad, a.size(), u0, wbytes / u0 / 1e3, u1, wbytes / u1 / 1e3, u0 / u1);
+        std::printf("n_in %d, ncols %d: %s (%zu of %zu differ) | native_mmvq %7.1f us %6.0f GB/s | q6k_head %7.1f us %6.0f "
+                    "GB/s | %.2fx\n", width, nc, bad ? "FAIL" : "bitwise", bad, a.size(), u0, width_bytes / u0 / 1e3, u1,
+                    width_bytes / u1 / 1e3, u0 / u1);
         if (bad) fail = 1;
     }
+    k::native_quantize_q8_1(x, xq, n_in, MT, s);
     // the fused argmax + probability (one column) against the logits' argmax and row_top_prob's probability
     {
         void* scratch = nullptr;

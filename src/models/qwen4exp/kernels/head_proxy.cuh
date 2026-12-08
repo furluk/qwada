@@ -215,7 +215,12 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
             const int need = f.need, excl = incl - s;
             if (excl < need && incl >= need) {
                 int acc = excl, j = 0;
-                while (acc + b[j] < need) acc += b[j++];
+                bool more = true;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {   // b by a constant index: indexed by j it is kept in local memory
+                    if (more && acc + b[q] < need) { acc += b[q]; j = q + 1; }
+                    else more = false;
+                }
                 f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
                 f.need = need - acc;
             }

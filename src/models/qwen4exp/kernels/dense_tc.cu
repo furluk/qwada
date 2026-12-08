@@ -816,9 +816,11 @@ __device__ __forceinline__ void pair_terms_xr(float (&acc)[4], const uint8_t* ro
 
 // block blk of nblk (256 threads); smem: 128 + 4096 (DB: 8192) + 2048 (IQ3_S grid) + 2 slots of the larger tile.  XR:
 // the x fragments in registers (n_in <= 3072); DB: two warp-sum buffers, one barrier per tile less; LQ: Q3_K and Q2_0
-// tiles too (a build of their own, so the other formats' kernels stay as they were)
+// tiles too (a build of their own, so the other formats' kernels stay as they were).  m0 and m1 are the kernel's
+// __grid_constant__ parameters: a tile's matrix is a reference to one of them, which by value would copy both to local
+// memory.
 template<bool XR, bool DB, bool LQ>
-__device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* smem, PairMat m0, PairMat m1,
+__device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* smem, const PairMat& m0, const PairMat& m1,
                                                     const uint8_t* __restrict__ x, int n_in, int ncols) {
     constexpr int RB = (DB ? 2 : 1) * 8 * 16 * kMaxCols * 4;
     float* red0 = reinterpret_cast<float*>(smem + 128);   // [buffer][warp][row][column]
@@ -933,8 +935,9 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
 #endif
 
 template<bool XR, bool DB, bool LQ>
-__global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
-                                                            int n_in, int ncols) {
+__global__ void __launch_bounds__(256) dense_tc_pair_kernel(const __grid_constant__ PairMat m0,
+                                                            const __grid_constant__ PairMat m1,
+                                                            const uint8_t* __restrict__ x, int n_in, int ncols) {
 #if defined(__CUDA_ARCH__)
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_pair_block<XR, DB, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);

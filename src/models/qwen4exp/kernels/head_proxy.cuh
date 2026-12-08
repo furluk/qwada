@@ -5,6 +5,7 @@
 
 #include "qwada/kernels/dp4a.hpp"
 #include "qwada/kernels/pdl.hpp"
+#include "draft_step_end.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -234,10 +235,10 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
 // After pdl_wait, with f.cnt zeroed by thread 0: the best approximate score, then the rows within kDelta of it into
 // f.list in ascending row order; when more than kMaxCand qualify, the kMaxCand best by approximate score (the lower row
 // on a tie).  The list depends on the scores alone, never on the order threads arrive in.  Returns the number listed;
-// 0 when every row is masked (the pick is then written here).
+// 0 when every row is masked (the pick, and with se.tok_dst its step end, are then written here).
 __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __restrict__ map,
                                        const float2* __restrict__ cand, int* __restrict__ out_id,
-                                       float* __restrict__ out_prob) {
+                                       float* __restrict__ out_prob, const DraftStepEnd& se) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int nc = n_tiles * kPer;
     float m = __int_as_float(0xff800000);
@@ -250,7 +251,12 @@ __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __r
     for (int i = 1; i < 16; ++i) m = fmaxf(m, f.wmax[i]);
     const float ninf = __int_as_float(0xff800000);
     if (m == ninf) {   // every row is masked
-        if (tid == 0) { *out_id = map[0] < 0 ? 0 : map[0]; *out_prob = 1.0f; }
+        if (tid == 0) {
+            const int id = map[0] < 0 ? 0 : map[0];
+            *out_id = id;
+            *out_prob = 1.0f;
+            if (se.tok_dst) draft_step_end(se, id, 1.0f);
+        }
         return 0;
     }
     for (int i = tid; i < nc; i += 512) {
@@ -291,9 +297,10 @@ __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __r
 
 // Warp 0, after f.ex holds the n listed rows' exact scores: the largest exact score (the lowest row on a tie) is the
 // pick; its probability is the tiles' softmax sums with the rescored rows' approximate terms swapped for exact ones.
+// With se.tok_dst, the draft chain's step end for the pick (draft_step_end.hpp).
 __device__ __forceinline__ void pick(const Final& f, int n, int n_tiles, const int32_t* __restrict__ map,
                                      const float2* __restrict__ part, int* __restrict__ out_id,
-                                     float* __restrict__ out_prob) {
+                                     float* __restrict__ out_prob, const DraftStepEnd& se) {
     const int lane = threadIdx.x & 31;
     const float ninf = __int_as_float(0xff800000);
     float bv = ninf;
@@ -318,8 +325,11 @@ __device__ __forceinline__ void pick(const Final& f, int n, int n_tiles, const i
         float one = 0.0f;   // the pick's own term is exactly 1
         for (int c = 0; c < n; ++c) if (f.list[c] == bi) one = 1.0f;
         sum = fmaxf(sum, one);
-        *out_id = map[bi < 0x7fffffff ? bi : 0];
-        *out_prob = 1.0f / sum;
+        const int id = map[bi < 0x7fffffff ? bi : 0];
+        const float p = 1.0f / sum;
+        *out_id = id;
+        *out_prob = p;
+        if (se.tok_dst) draft_step_end(se, id, p);
     }
 }
 

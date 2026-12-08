@@ -344,7 +344,8 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
                                                               const int32_t* __restrict__ map,
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
-                                                              float* __restrict__ out_prob, int by_map) {
+                                                              float* __restrict__ out_prob, int by_map,
+                                                              DraftStepEnd se) {
     __shared__ __align__(16) int2 xe[XBLK * 8];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -357,7 +358,7 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
         xe[i] = make_int2(__ldg(reinterpret_cast<const int*>(blk->qs) + pos),
                           __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
     }
-    const int n = px::collect(f, n_tiles, map, cand, out_id, out_prob);
+    const int n = px::collect(f, n_tiles, map, cand, out_id, out_prob, se);
     if (n == 0) return;
     for (int c = warp; c < n; c += 16) {
         const int r = f.list[c];
@@ -366,7 +367,7 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
     }
     __syncthreads();
     if (warp != 0) return;
-    px::pick(f, n, n_tiles, map, part, out_id, out_prob);
+    px::pick(f, n, n_tiles, map, part, out_id, out_prob, se);
 }
 
 // ---- the verify head: a 2-bit copy of every row scored on the tensor cores, then exact rescoring near the top
@@ -747,9 +748,15 @@ void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, 
 }
 
 bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
-                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map) {
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map,
+                    const DraftStepEnd* step_end) {
     if (n_rows <= 0 || n_rows > n_cap || !proxy || !q6k_rows || !x_q8_1 || !map || !out_id || !out_prob || !scratch)
         return false;
+    const DraftStepEnd se = step_end ? *step_end : DraftStepEnd{};
+    if (!draft_step_end_ok(se)) {
+        qwada::log::error("qwada", "q6k_proxy_top1: bad step end");
+        std::exit(1);
+    }
     const int tiles = (int) px::tiles(n_rows);
     const uint4* wq = (const uint4*) proxy;
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap);
@@ -759,7 +766,7 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
                (const px::X81*) x_q8_1, n_rows, map, cand, part);
     launch_pdl(q6k_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const Q6KBlock*) q6k_rows,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
-               rows_by_map ? 1 : 0);
+               rows_by_map ? 1 : 0, se);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         qwada::log::error("qwada", "q6k_proxy_top1: %s", cudaGetErrorString(e));

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 
+#include "qwada/models/qwen4exp/kernels/draft_step_end.hpp"
 #include "qwada/models/qwen4exp/kernels/resident_tabs.hpp"
 
 namespace qwada::kernels {
@@ -213,12 +214,11 @@ bool mtp_draft_cond(unsigned long long h, const float* probs, const int32_t* row
 /// as copy_i32_from_mapped and copy_from_mapped.
 struct MtpStageSeg { int32_t* dst; const int32_t* src; int n; };
 void mtp_stage(const MtpStageSeg* segs, int n_segs, float* f_dst, const float* f_src, int64_t n_f, void* stream);
-/// The draft chain's step end in one launch: tok_dst[0] = ids[row] and out[j] = ids[row] (low word) with probs[row]'s
-/// float bits (high word), one 64-bit store, for row = *row_dev (the residual is not carried), then, with h non-null,
-/// mtp_draft_cond's handle *h for the same row, and hist[j] = probs[row] (device memory: the later steps' hist).  False
-/// (nothing launched) when h is non-null and the build has no conditional graph nodes.
-bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, int32_t* tok_dst, uint64_t* out, int j,
-                  const float* probs, const unsigned long long* h, const int32_t* th_bits, float* hist, void* stream);
+/// The draft chain's step end (draft_step_end.hpp) in one launch, for the token ids[row] and its probability probs[row],
+/// row = *row_dev (the residual is not carried).  False (nothing launched) when se.cond is set and the build has no
+/// conditional graph nodes.
+bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, const float* probs, const DraftStepEnd& se,
+                  void* stream);
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the

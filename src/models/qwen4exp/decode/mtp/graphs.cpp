@@ -73,6 +73,8 @@ bool MtpDrafter::record_round(int T, bool all_rows, std::string& err) {
         ok = record_forward(1, ra, cs_, err, true);
     }
     end_branches();
+    // the round's end stays its own launch after the join, so the first IF node follows one node: after two streams'
+    // ends it starts late beside the commit graph the host launches during the round
     if (ok) ok = step_end(0);
     if (ok && gstamp_ != nullptr) gpu_stamp(gstamp_, 1, cs_);
     return ok;
@@ -91,9 +93,12 @@ bool MtpDrafter::record_step(int j, bool copy_records, std::string& err) {
     chain_j_ = j;
     par_ = true;
     have_pre_ = pre_next_ = par_;   // every full row hands the next its hidden input
+    end_j_ = j;
     bool ok = record_forward(1, row, cs_, err);
     end_branches();
     if (ok) ok = step_end(j);
+    end_j_ = -1;
+    end_fused_ = false;
     if (ok && gstamp_ != nullptr) gpu_stamp(gstamp_, 1, cs_);
     return ok;
 }

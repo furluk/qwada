@@ -7,7 +7,7 @@
 #include "qwada/kernels/wait_abort.hpp"
 #include "qwada/kernels/dp4a.hpp"
 #include "qwada/kernels/pdl.hpp"
-#include "qwada/core/draft_cum.hpp"
+#include "draft_step_end.cuh"
 
 #include <cuda_runtime.h>
 
@@ -904,23 +904,6 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
     check("mtp_take_row");
 }
 
-namespace {
-constexpr int kDraftSteps = 16;   // chain steps the cumulative rule covers
-
-// The cumulative rule for chain step j: the same products, in the same order, as draft_keep on the host.  hist[0..j)
-// are device memory, loaded together before the products.
-__device__ __forceinline__ float draft_cum_dev(const float* hist, int j, float p) {
-    float h[kDraftSteps];
-#pragma unroll
-    for (int i = 0; i < kDraftSteps; ++i) h[i] = i < j ? hist[i] : 0.0f;
-    float c = 1.0f;
-#pragma unroll
-    for (int i = 0; i < kDraftSteps; ++i)
-        if (i < j) c = c * qwada::core::draft_cum_acc(h[i]);
-    return c * qwada::core::draft_cum_acc(p);
-}
-}  // namespace
-
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 namespace {
 __global__ void mtp_draft_cond_kernel(unsigned long long h, const float* __restrict__ probs,
@@ -934,7 +917,7 @@ __global__ void mtp_draft_cond_kernel(unsigned long long h, const float* __restr
 
 bool mtp_draft_cond(unsigned long long h, const float* probs, const int32_t* row, const int32_t* th_bits,
                     void* stream, const float* hist, int j) {
-    if (j < 0 || j >= kDraftSteps) {
+    if (j < 0 || j >= kDraftChainSteps) {
         qwada::log::error("qwada", "mtp_draft_cond: j out of range");
         std::exit(1);
     }
@@ -989,39 +972,22 @@ void mtp_stage(const MtpStageSeg* segs, int n_segs, float* f_dst, const float* f
 
 namespace {
 __global__ void mtp_step_end_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ row_dev,
-                                    int32_t* __restrict__ tok_dst, unsigned long long* out, int j, const float* probs,
-                                    unsigned long long h, bool cond, const int32_t* __restrict__ th_bits,
-                                    float* __restrict__ hist) {
+                                    const float* __restrict__ probs, DraftStepEnd se) {
     const int row = *row_dev;
-    const int32_t tok = ids[row];
-    const float p = probs[row];
-    *tok_dst = tok;
-    // token and probability in one 64-bit store, single-copy atomic: the host never sees the token without its
-    // probability, with no system fence
-    ((volatile unsigned long long*) out)[j] =
-        (unsigned long long) (uint32_t) tok | ((unsigned long long) __float_as_uint(p) << 32);
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-    if (cond) {
-        const float c = draft_cum_dev(hist, j, p);
-        const bool keep = c >= __int_as_float(*th_bits);
-        cudaGraphSetConditional((cudaGraphConditionalHandle) h, keep ? 1u : 0u);
-    }
-#endif
-    hist[j] = p;
+    draft_step_end(se, ids[row], probs[row]);
 }
 }  // namespace
 
-bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, int32_t* tok_dst, uint64_t* out, int j,
-                  const float* probs, const unsigned long long* h, const int32_t* th_bits, float* hist, void* stream) {
+bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, const float* probs, const DraftStepEnd& se,
+                  void* stream) {
 #if !(defined(CUDART_VERSION) && CUDART_VERSION >= 12040)
-    if (h != nullptr) return false;
+    if (se.cond) return false;
 #endif
-    if (j < 0 || j >= kDraftSteps) {
-        qwada::log::error("qwada", "mtp_step_end: j out of range");
+    if (se.tok_dst == nullptr || !draft_step_end_ok(se)) {
+        qwada::log::error("qwada", "mtp_step_end: bad step end");
         std::exit(1);
     }
-    mtp_step_end_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, row_dev, tok_dst, (unsigned long long*) out, j, probs,
-                                                            h ? *h : 0ull, h != nullptr, th_bits, hist);
+    mtp_step_end_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, row_dev, probs, se);
     check("mtp_step_end");
     return true;
 }

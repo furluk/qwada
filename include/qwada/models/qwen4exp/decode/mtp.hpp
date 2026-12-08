@@ -23,6 +23,7 @@
 #include "qwada/core/on_device.hpp"
 #include "qwada/models/qwen4exp/decode/session.hpp"
 #include "qwada/kernels/sampler.hpp"
+#include "qwada/models/qwen4exp/kernels/draft_step_end.hpp"
 
 #include <cuda_runtime.h>
 
@@ -245,6 +246,9 @@ private:
     bool par_ = false, pre_next_ = false, have_pre_ = false, fork_open_ = false;
     const unsigned long long* ctail_ = nullptr;   ///< the conditional handle the step being recorded ends with
     bool ctail_done_ = false;                     ///< that step's end already set it
+    int end_j_ = -1;            ///< the chain step whose end the forward being recorded may do in its head (-1: none)
+    bool end_fused_ = false;    ///< the head's pick kernel did it
+    const qwada::kernels::DraftStepEnd* step_end_args(qwada::kernels::DraftStepEnd& se, int j) const;
     bool step_end(int j);
     cudaStream_t cs3_ = nullptr;          ///< the weight prefetch stream of the round and chain graphs
     cudaEvent_t ev_pf_ = nullptr, ev_pfj_ = nullptr;

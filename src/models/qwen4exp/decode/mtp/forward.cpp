@@ -329,18 +329,25 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
         // The head, its argmax and the argmax's probability in one launch (the probability's sum in
-        // another order: last bits)
-        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
-            (head_->type() == 13
-                 ? qwada::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
-                                                   proxy_scratch_, cs)
-             : head_->type() == GGML_Q8_0
-                 ? qwada::kernels::q80_proxy_top1(proxy_, head_->weights(), xq_, (int) nv, n_tier1_, dvocab_, out_ids_,
-                                                   probs_, proxy_scratch_, cs, true)
-                 : qwada::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_, xq_,
-                                                   (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
-                                                   rows_mapped_)))
-            return true;
+        // another order: last bits), with the chain step's end when one is pending
+        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr) {
+            qwada::kernels::DraftStepEnd se;
+            const qwada::kernels::DraftStepEnd* end = step_end_args(se, end_j_);
+            const bool done =
+                head_->type() == 13
+                    ? qwada::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
+                                                      proxy_scratch_, cs, end)
+                : head_->type() == GGML_Q8_0
+                    ? qwada::kernels::q80_proxy_top1(proxy_, head_->weights(), xq_, (int) nv, n_tier1_, dvocab_,
+                                                      out_ids_, probs_, proxy_scratch_, cs, true, end)
+                    : qwada::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_,
+                                                      xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
+                                                      proxy_scratch_, cs, rows_mapped_, end);
+            if (done) {
+                end_fused_ = end != nullptr;
+                return true;
+            }
+        }
         if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))

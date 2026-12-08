@@ -217,6 +217,15 @@ int main(int argc, char** argv) {
         int miss_map = 0, miss_copy = 0, miss_cpu = 0, ties = 0;
         double max_rel = 0, sum_rel = 0, sum_bias = 0;
         int n_rel = 0;
+        // the draft chain's step end, done by the pick's kernel (by map, as the draft runs it): its token, slot word and
+        // hist[j] are the pick's
+        int32_t* d_tok = nullptr;
+        uint64_t* d_slot = nullptr;
+        float* d_hist = nullptr;
+        ck(cudaMalloc(&d_tok, 4), "tok");
+        ck(cudaMalloc(&d_slot, 16 * 8), "slot");
+        ck(cudaMalloc(&d_hist, 16 * 4), "hist");
+        int se_bad = 0;
         for (int tr = 0; tr < trials; ++tr) {
             for (auto& v : hxf) v = 0.8f * xs * nd(rng);
             const int gap = (int) (rng() % 5);   // runner-up 0..4 units behind
@@ -232,7 +241,12 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(x, hxf.data(), hxf.size() * 4, cudaMemcpyHostToDevice), "x up");
             k::native_quantize_q8_1(x, xq, n_in, 1, s);
             k::q80_mmvq_rows(wp, d_map, xq, y0, n_in, nsub, s);
-            if (!k::q80_proxy_top1(pb, wp, xq, nsub, nsub, d_map, d_id, d_p, scratch, s, true) ||
+            k::DraftStepEnd se;
+            se.tok_dst = d_tok;
+            se.out = d_slot;
+            se.hist = d_hist;
+            se.j = tr % 16;
+            if (!k::q80_proxy_top1(pb, wp, xq, nsub, nsub, d_map, d_id, d_p, scratch, s, true, &se) ||
                 !k::q80_proxy_top1(pa, wgp, xq, nsub, nsub, d_map, d_id + 1, d_p + 1, scratch, s)) {
                 std::printf("proxy refused\n");
                 fail = 1;
@@ -264,6 +278,18 @@ int main(int argc, char** argv) {
             float p[2];
             ck(cudaMemcpy(id, d_id, 8, cudaMemcpyDeviceToHost), "id");
             ck(cudaMemcpy(p, d_p, 8, cudaMemcpyDeviceToHost), "p");
+            {
+                int32_t tok;
+                uint64_t word;
+                float hj;
+                uint32_t pbits;
+                ck(cudaMemcpy(&tok, d_tok, 4, cudaMemcpyDeviceToHost), "tok");
+                ck(cudaMemcpy(&word, d_slot + se.j, 8, cudaMemcpyDeviceToHost), "slot");
+                ck(cudaMemcpy(&hj, d_hist + se.j, 4, cudaMemcpyDeviceToHost), "hist");
+                std::memcpy(&pbits, &p[0], 4);
+                se_bad += tok != id[0] || word != ((uint64_t) (uint32_t) id[0] | ((uint64_t) pbits << 32)) ||
+                          std::memcmp(&hj, &p[0], 4) != 0;
+            }
             miss_map += id[0] != map[(size_t) best];
             miss_copy += id[1] != map[(size_t) best];
             miss_cpu += cbest >= 0 && id[0] != map[(size_t) cbest];
@@ -279,10 +305,14 @@ int main(int argc, char** argv) {
         }
         std::printf("two-stage argmax, %d trials over %d rows: picks differing from the exact argmax: by map %d, copy "
                     "%d (by map == copy: %s); from the CPU reference's %d (near-ties %d); probability rel error to the "
-                    "exact softmax: mean %.4f, bias %+.4f, max %.4f\n",
+                    "exact softmax: mean %.4f, bias %+.4f, max %.4f; step end %s (%d)\n",
                     trials, nsub, miss_map, miss_copy % 1000, miss_copy >= 1000 ? "NO" : "yes", miss_cpu, ties,
-                    sum_rel / std::max(1, n_rel), sum_bias / std::max(1, n_rel), max_rel);
-        if (miss_map > trials / 100 || miss_copy >= 1000 || max_rel > 0.5) fail = 1;
+                    sum_rel / std::max(1, n_rel), sum_bias / std::max(1, n_rel), max_rel, se_bad ? "FAIL" : "the pick's",
+                    se_bad);
+        if (miss_map > trials / 100 || miss_copy >= 1000 || max_rel > 0.5 || se_bad) fail = 1;
+        cudaFree(d_tok);
+        cudaFree(d_slot);
+        cudaFree(d_hist);
         // 4. cold microbench at this shape: the two-stage argmax against the streamed head + mask + top-prob
         void* flush = nullptr;
         ck(cudaMalloc(&flush, 512u << 20), "flush");

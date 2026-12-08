@@ -29,12 +29,28 @@ void MtpDrafter::prefetch_end(cudaStream_t cs) {
     pf_open_ = false;
 }
 
-// The end of chain step j: its token and probability to the mapped slot and the next step's token, in one launch
-// that also sets the conditional handle this step ends with (the next step's input residual is the hidden input
-// already computed beside the head, so the residual is not carried).
+// The end of chain step j as a kernel takes it: null for j < 0 (no step end pending).
+const qwada::kernels::DraftStepEnd* MtpDrafter::step_end_args(qwada::kernels::DraftStepEnd& se, int j) const {
+    if (j < 0) return nullptr;
+    se.tok_dst = tok_;
+    se.out = m_out_;
+    se.hist = dprob_;
+    se.th_bits = row_ + 3;
+    se.j = j;
+    se.cond = ctail_ != nullptr;
+    se.cond_h = ctail_ ? *ctail_ : 0;
+    return &se;
+}
+
+// The end of chain step j: its token and probability to the mapped slot and the next step's token, with the
+// conditional handle this step ends with (the next step's input residual is the hidden input already computed beside
+// the head, so the residual is not carried).  Done by the head's pick kernel when it could, else one launch here.
 bool MtpDrafter::step_end(int j) {
     using namespace qwada::kernels;
-    if (!mtp_step_end(out_ids_, row_ + 1, tok_, m_out_, j, probs_, ctail_, row_ + 3, dprob_, cs_)) return false;
+    if (!end_fused_) {
+        DraftStepEnd se;
+        if (!mtp_step_end(out_ids_, row_ + 1, probs_, *step_end_args(se, j), cs_)) return false;
+    }
     ctail_done_ = ctail_ != nullptr;
     return true;
 }

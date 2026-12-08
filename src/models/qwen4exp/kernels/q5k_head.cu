@@ -475,7 +475,7 @@ __global__ void __launch_bounds__(512) q5k_proxy_final_kernel(const Q5KBlock* __
                                                               const int32_t* __restrict__ map,
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
-                                                              float* __restrict__ out_prob) {
+                                                              float* __restrict__ out_prob, DraftStepEnd se) {
     __shared__ __align__(16) int4 xe[80 * XS];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -490,7 +490,7 @@ __global__ void __launch_bounds__(512) q5k_proxy_final_kernel(const Q5KBlock* __
         const float d8 = __low2float(*reinterpret_cast<const half2*>(&dsb));
         xe[xslot(b) + pos] = make_int4(u0, u1, DP4A(0x01010101, u0, DP4A(0x01010101, u1, 0)), __float_as_int(d8));
     }
-    const int n = px::collect(f, n_tiles, map, cand, out_id, out_prob);
+    const int n = px::collect(f, n_tiles, map, cand, out_id, out_prob, se);
     if (n == 0) return;
     const XCol xc[1] = {XCol{xe}};
     for (int c = warp; c < n; c += 16) {
@@ -500,7 +500,7 @@ __global__ void __launch_bounds__(512) q5k_proxy_final_kernel(const Q5KBlock* __
     }
     __syncthreads();
     if (warp != 0) return;
-    px::pick(f, n, n_tiles, map, part, out_id, out_prob);
+    px::pick(f, n, n_tiles, map, part, out_id, out_prob, se);
 }
 
 }  // namespace
@@ -524,9 +524,15 @@ void q5k_proxy_pack(const void* q5k_rows, int64_t row0, int64_t n, void* proxy, 
 }
 
 bool q5k_proxy_top1(const void* proxy, const void* q5k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
-                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream) {
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
+                    const DraftStepEnd* step_end) {
     if (n_rows <= 0 || n_rows > n_cap || !proxy || !q5k_rows || !x_q8_1 || !map || !out_id || !out_prob || !scratch)
         return false;
+    const DraftStepEnd se = step_end ? *step_end : DraftStepEnd{};
+    if (!draft_step_end_ok(se)) {
+        qwada::log::error("qwada", "q5k_proxy_top1: bad step end");
+        std::exit(1);
+    }
     const int tiles = (int) px::tiles(n_rows);
     const uint4* wq = (const uint4*) proxy;
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap);
@@ -535,7 +541,7 @@ bool q5k_proxy_top1(const void* proxy, const void* q5k_rows, const void* x_q8_1,
     launch_pdl(px::score_kernel, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
                (const px::X81*) x_q8_1, n_rows, map, cand, part);
     launch_pdl(q5k_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const Q5KBlock*) q5k_rows,
-               (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob);
+               (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob, se);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         qwada::log::error("qwada", "q5k_proxy_top1: %s", cudaGetErrorString(e));

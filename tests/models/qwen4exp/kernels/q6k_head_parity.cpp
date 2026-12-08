@@ -290,6 +290,14 @@ int main(int argc, char** argv) {
         void* xq1 = nullptr;
         ck(cudaMalloc(&x1, (size_t) n_in * 4), "x1");
         ck(cudaMalloc(&xq1, k::native_q8_1_bytes(n_in, 1)), "xq1");
+        // the draft chain's step end, done by the pick's kernel: its token, slot word and hist[j] are the pick's
+        int32_t* d_tok = nullptr;
+        uint64_t* d_slot = nullptr;
+        float* d_hist = nullptr;
+        ck(cudaMalloc(&d_tok, 4), "tok");
+        ck(cudaMalloc(&d_slot, 16 * 8), "slot");
+        ck(cudaMalloc(&d_hist, 16 * 4), "hist");
+        int se_bad = 0;
         std::vector<float> dq;
         for (int tr = 0; tr < trials; ++tr) {
             // noise plus two planted rows (the pick and a runner-up a few units behind), as a head's logits have
@@ -307,7 +315,12 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(x1, xh.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice), "x1 up");
             k::native_quantize_q8_1(x1, xq1, n_in, 1, s);
             k::native_mmvq(14, w2, xq1, y0, n_in, rr, 1, s);
-            if (!k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s)) { std::printf("proxy refused\n"); fail = 1; break; }
+            k::DraftStepEnd se;
+            se.tok_dst = d_tok;
+            se.out = d_slot;
+            se.hist = d_hist;
+            se.j = tr % 16;
+            if (!k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s, false, &se)) { std::printf("proxy refused\n"); fail = 1; break; }
             ck(cudaStreamSynchronize(s), "sync");
             std::vector<float> a((size_t) rr);
             ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "a");
@@ -321,6 +334,18 @@ int main(int argc, char** argv) {
             float p;
             ck(cudaMemcpy(&id, d_id, 4, cudaMemcpyDeviceToHost), "id");
             ck(cudaMemcpy(&p, d_p, 4, cudaMemcpyDeviceToHost), "p");
+            {
+                int32_t tok;
+                uint64_t word;
+                float hj;
+                uint32_t pb;
+                ck(cudaMemcpy(&tok, d_tok, 4, cudaMemcpyDeviceToHost), "tok");
+                ck(cudaMemcpy(&word, d_slot + se.j, 8, cudaMemcpyDeviceToHost), "slot");
+                ck(cudaMemcpy(&hj, d_hist + se.j, 4, cudaMemcpyDeviceToHost), "hist");
+                std::memcpy(&pb, &p, 4);
+                se_bad += tok != id || word != ((uint64_t) (uint32_t) id | ((uint64_t) pb << 32)) ||
+                          std::memcmp(&hj, &p, 4) != 0;
+            }
             const bool hit = id == map[(size_t) best];
             miss += !hit;
             if (hit) {   // the probability of the same token
@@ -360,10 +385,14 @@ int main(int argc, char** argv) {
             t_pl = tot[2] / 40;
         }
         cudaFree(flush);
-        std::printf("proxy top1 rows %d: %d of %d picks differ from the exact argmax; probability rel diff max %.2e mean %.2e | "
-                    "cold: two-stage %.1f us, fused exact %.1f us, head + top-prob %.1f us\n",
-                    rr, miss, trials, max_p_rel, sum_p_rel / trials, 1e3 * t_px, 1e3 * t_ex, 1e3 * t_pl);
-        if (miss > trials / 50 || max_p_rel > 1.0) fail = 1;
+        std::printf("proxy top1 rows %d: %d of %d picks differ from the exact argmax; probability rel diff max %.2e mean %.2e; "
+                    "step end %s (%d) | cold: two-stage %.1f us, fused exact %.1f us, head + top-prob %.1f us\n",
+                    rr, miss, trials, max_p_rel, sum_p_rel / trials, se_bad ? "FAIL" : "the pick's", se_bad, 1e3 * t_px,
+                    1e3 * t_ex, 1e3 * t_pl);
+        if (miss > trials / 50 || max_p_rel > 1.0 || se_bad) fail = 1;
+        cudaFree(d_tok);
+        cudaFree(d_slot);
+        cudaFree(d_hist);
         // repeatability with more than 64 rows near the best: a zero input (every row scores 0: the pick is the lowest
         // listed row, its probability 1 / listed rows) and a narrow one (every row within the margin); each call must give
         // the same pick and probability bits.  Then the warm time per call of a planted input and of these two.

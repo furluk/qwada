@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "qwada/models/qwen4exp/kernels/draft_step_end.hpp"
+
 namespace qwada::kernels {
 
 /// The 2-bit copy (q5k_proxy_bytes(n_cap) bytes) packed from the head's rows (row r at r * 2720 bytes): copy rows
@@ -17,9 +19,10 @@ void q80_proxy_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, 
 /// q5k_proxy_top1 for Q8_0 rows: the approximate pass over the 2-bit copy, the near-best rows rescored exactly (the
 /// bits of native_q8_0_mmvq's one-column logits), the exact best is the pick.  `scratch`: q5k_proxy_scratch_bytes(n_cap).
 /// `rows_by_map`: q80_rows is the whole head and the copy's row r is its row map[r].
+/// `step_end`: the draft chain's step end for the pick (draft_step_end.hpp), done by the pick's own kernel.
 bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
-                    bool rows_by_map = false);
+                    bool rows_by_map = false, const DraftStepEnd* step_end = nullptr);
 
 /// One column: y[r] = row rows[r] of `weights` (Q8_0, n_in 2560) . x_q8_1, the bits of native_q8_0_mmvq on the
 /// gathered rows, the weights read cache-streaming.  A negative entry reads row 0 (its logit is masked afterwards).

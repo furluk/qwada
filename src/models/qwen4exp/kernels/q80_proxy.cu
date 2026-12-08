@@ -105,14 +105,15 @@ __global__ void __launch_bounds__(512) q80_proxy_final_kernel(const uint8_t* __r
                                                               const int32_t* __restrict__ map,
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
-                                                              float* __restrict__ out_prob, int by_map) {
+                                                              float* __restrict__ out_prob, int by_map,
+                                                              DraftStepEnd se) {
     __shared__ __align__(16) int4 xe[BPR * 4];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     pdl_wait();
     if (tid == 0) f.cnt = 0;
     load_xe(x, xe);
-    const int n = px::collect(f, n_tiles, map, cand, out_id, out_prob);
+    const int n = px::collect(f, n_tiles, map, cand, out_id, out_prob, se);
     if (n == 0) return;
     auto row_of = [&](int c) { const int r = f.list[c]; return w + (size_t) (by_map ? __ldg(map + r) : r) * RB; };
     q80p::Quarter cur[kNch], nxt[kNch];
@@ -126,7 +127,7 @@ __global__ void __launch_bounds__(512) q80_proxy_final_kernel(const uint8_t* __r
     }
     __syncthreads();
     if (warp != 0) return;
-    px::pick(f, n, n_tiles, map, part, out_id, out_prob);
+    px::pick(f, n, n_tiles, map, part, out_id, out_prob, se);
 }
 
 // ---- every row of a subset through a row map
@@ -170,9 +171,15 @@ void q80_proxy_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, 
 }
 
 bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
-                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map) {
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map,
+                    const DraftStepEnd* step_end) {
     if (n_rows <= 0 || n_rows > n_cap || !proxy || !q80_rows || !x_q8_1 || !map || !out_id || !out_prob || !scratch)
         return false;
+    const DraftStepEnd se = step_end ? *step_end : DraftStepEnd{};
+    if (!draft_step_end_ok(se)) {
+        qwada::log::error("qwada", "q80_proxy_top1: bad step end");
+        std::exit(1);
+    }
     const int tiles = (int) px::tiles(n_rows);
     const uint4* wq = (const uint4*) proxy;
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap);
@@ -182,7 +189,7 @@ bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1,
                (const px::X81*) x_q8_1, n_rows, map, cand, part);
     launch_pdl(q80_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const uint8_t*) q80_rows,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
-               rows_by_map ? 1 : 0);
+               rows_by_map ? 1 : 0, se);
     check("q80_proxy_top1");
     return true;
 }

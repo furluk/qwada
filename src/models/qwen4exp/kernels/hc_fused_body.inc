@@ -290,6 +290,27 @@ __device__ __forceinline__ float warp_max_ftz(float v) {
     return v;
 }
 
+// h ? a : b as a select of the two values: written as a choice between two elements of one array, it becomes one
+// element at an index chosen at run time, which puts the whole array in local memory
+__device__ __forceinline__ float pick(bool h, float a, float b) {
+    float r;
+    asm("{\n\t.reg .pred p;\n\tsetp.ne.u32 p, %3, 0;\n\tselp.f32 %0, %1, %2, p;\n\t}" : "=f"(r) : "f"(a), "f"(b), "r"((unsigned) h));
+    return r;
+}
+// One halving step of the 16-value xor tree at offset 2N: the lanes with that bit set keep values N..2N - 1 and send
+// 0..N - 1, the others the reverse; value j becomes the kept value plus the partner's (FTZ: a flush-to-zero add).  N is
+// a template argument so the loop has a constant count and unrolls, and v stays in registers.
+template <int N, bool FTZ>
+__device__ __forceinline__ void halve16(float (&v)[16], int lane) {
+    const bool h = (lane & (2 * N)) != 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const float keep = pick(h, v[j + N], v[j]), send = pick(h, v[j], v[j + N]);
+        const float got = __shfl_xor_sync(0xffffffffu, send, 2 * N);
+        v[j] = FTZ ? add_ftz(keep, got) : keep + got;
+    }
+}
+
 // fused_gr.cu's operations
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -301,15 +322,10 @@ __device__ __forceinline__ float warp_sum(float v) {
 // over exactly the pairs, in exactly the tree, of warp_sum (and a + b == b + a), so each total has warp_sum's bits;
 // lanes 2m and 2m + 1 end with value m.
 __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
-#pragma unroll
-    for (int o = 16, n = 8; o >= 2; o >>= 1, n >>= 1) {
-        const bool h = (lane & o) != 0;
-#pragma unroll
-        for (int j = 0; j < n; ++j) {
-            const float keep = h ? v[j + n] : v[j], send = h ? v[j] : v[j + n];
-            v[j] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-        }
-    }
+    halve16<8, false>(v, lane);
+    halve16<4, false>(v, lane);
+    halve16<2, false>(v, lane);
+    halve16<1, false>(v, lane);
     return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 1);
 }
 
@@ -734,15 +750,10 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
 
 // warp_sum16 with the flush-to-zero adds of a fast-math build (mmvf_warp_sum)
 __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
-#pragma unroll
-    for (int o = 16, n = 8; o >= 2; o >>= 1, n >>= 1) {
-        const bool h = (lane & o) != 0;
-#pragma unroll
-        for (int j = 0; j < n; ++j) {
-            const float keep = h ? v[j + n] : v[j], send = h ? v[j] : v[j + n];
-            v[j] = add_ftz(keep, __shfl_xor_sync(0xffffffffu, send, o));
-        }
-    }
+    halve16<8, true>(v, lane);
+    halve16<4, true>(v, lane);
+    halve16<2, true>(v, lane);
+    halve16<1, true>(v, lane);
     return add_ftz(v[0], __shfl_xor_sync(0xffffffffu, v[0], 1));
 }
 

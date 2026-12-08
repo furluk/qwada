@@ -398,6 +398,14 @@ __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __re
 }
 
 // ---------------------------------------------------------------- MoE
+// A float as an unsigned integer of the same order (bijective), for the warp's integer max
+__device__ __forceinline__ unsigned route_key(float f) {
+    const unsigned b = __float_as_uint(f);
+    return (b & 0x80000000u) ? ~b : b | 0x80000000u;
+}
+__device__ __forceinline__ float route_unkey(unsigned k) {
+    return __uint_as_float((k & 0x80000000u) ? k & 0x7fffffffu : ~k);
+}
 // REG = experts / 32, KT = experts picked
 template <int REG, int KT>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
@@ -425,12 +433,12 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         int ex = lane;
 #pragma unroll
         for (int i = 1; i < REG; ++i) if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
-#pragma unroll
-        for (int m = 16; m; m >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, m);
-            const int oi = __shfl_xor_sync(0xffffffffu, ex, m);
-            if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
-        }
+        // the warp's best, ties to the lowest index: the largest key, then the lowest index among the lanes holding it
+        // (v holds no -0 and no NaN, so key order is float order)
+        const unsigned key = route_key(best);
+        const unsigned top = __reduce_max_sync(0xffffffffu, key);
+        ex = (int) __reduce_min_sync(0xffffffffu, key == top ? (unsigned) ex : 0xffffffffu);
+        best = route_unkey(top);
         if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
         if (lane == 0) ids[t * KT + rank] = ex;
         if (rank == lane) selected = best;

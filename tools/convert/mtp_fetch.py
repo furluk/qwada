@@ -40,7 +40,7 @@ REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
 PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # the revision SHA256 covers
 # the checkpoints: repository and pinned commit (the SHA256 below are Flash-Next's MTP tensors')
 MODELS = {"qwen3.8-flash-next": ("Qwen/Qwen3.8-Flash-Next", PINNED_REVISION),
-          "qwen4-35b-a3b": ("Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920")}
+          "qwen4-35b-a3b": ("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8")}
 # the tensors each --part names; `form` is every language-model tensor tools/convert/checkpoint.py maps to a BF16 one
 PARTS = {
     "mtp": r"mtp\..+",

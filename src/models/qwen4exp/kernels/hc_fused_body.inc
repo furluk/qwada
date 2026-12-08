@@ -6,6 +6,7 @@
 #include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
 #include "qwada/kernels/pdl.hpp"
 #include "qwada/kernels/q8_1_finite.hpp"
+#include "resident_plan.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1057,6 +1058,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                                    cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag);
             if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr + 1, tid);   // the ids are out
             __syncthreads();
+            if (a.plan.pl != nullptr)   // the resident plan of the ids just written, in place of a launch after the read
+                resident_plan_body(*reinterpret_cast<ResidentPlanSmem*>(smem), tid, a.ids, T * KT, KT, a.plan.res,
+                                   a.plan.n_expert, a.plan.cache_base, a.plan.slot_off, a.plan.blob, a.plan.pl,
+                                   a.plan.capx, nullptr, 0u, a.plan.plan_err);
             stamp<DBG>(dbg, b, 6, tid);
         } else {
             const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
@@ -1187,7 +1192,8 @@ void read(const HcFusedArgs& a, void* stream) {
         (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
         (a.pub_ctr && (!a.w_router || !a.xq)) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
-        (a.xq_sh && !a.w_router)) {
+        (a.xq_sh && !a.w_router) ||
+        (a.plan.pl && (!a.w_router || !a.plan.res || a.T * KT > kResidentPlanMax || a.plan.capx < (long long) a.T * KT))) {
         qwada::log::error("qwada", "hc_fused_read: invalid arguments or unsupported device");
         std::exit(1);
     }

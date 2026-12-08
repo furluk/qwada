@@ -64,6 +64,20 @@ struct HcFusedArgs {
     /// all), the top-k adds one to pub_ctr[1] once the ids and weights are, and the last up slice adds one to
     /// pub_ctr[2] once mixed is complete.  Null: no counts.
     unsigned* pub_ctr = nullptr;
+    /// With a router: the top-k item also builds the window's resident plan from the ids it wrote, as resident_plan
+    /// (verify_kernels.hpp) does without a skip word: `res` [n_expert] slots, the blob addresses from cache_base and
+    /// slot_off (or slot * blob), the plan at pl for capx entries, *plan_err (mapped) set when an expert is not
+    /// resident.  pl null: no plan.
+    struct Plan {
+        const int32_t* res = nullptr;
+        int n_expert = 0;
+        const uint8_t* cache_base = nullptr;
+        const unsigned long long* slot_off = nullptr;
+        long long blob = 0;
+        int32_t* pl = nullptr;
+        long long capx = 0;
+        uint32_t* plan_err = nullptr;
+    } plan;
     /// 8-bit copies of w_down / w_up / w_inject (int8, one f16 scale per 32 consecutive values of a row); null: found
     /// from the copies hc8_prepare / hc8_upload registered for the bf16 matrices (every read needs them).
     const int8_t* q_down = nullptr;

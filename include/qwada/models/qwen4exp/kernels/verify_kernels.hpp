@@ -151,6 +151,8 @@ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int
                      unsigned long long* counts, void* stream);
 
 // ---- a layer whose routed experts are all in VRAM needs nothing from the host
+/// The most entries resident_plan plans (one thread each).
+inline constexpr int kResidentPlanMax = 128;
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
 /// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2, `capx` entries) and order (distinct experts in
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.

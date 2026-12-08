@@ -3,7 +3,8 @@
 // has its own reduction order and fast exponentials, so against those kernels each output must agree within
 // kRelTol of its largest value and pick the same experts; against itself it must be bitwise: repeated launches,
 // every window width, reversed token order and overlapped launches (--stress).  A read that counts its progress
-// against one that does not, its q8_1 rows against a CPU quantizer.  Then the time of both with the weights hot in L2
+// against one that does not, its q8_1 rows against a CPU quantizer; a read that builds the resident plan against
+// resident_plan on its ids.  Then the time of both with the weights hot in L2
 // and cold (L2 overwritten before every read).  --shape a3b: Qwen4-35B-A3B's widths (2048, rank 256) and router (256
 // experts, top-8).
 //
@@ -18,6 +19,7 @@
 #include "qwada/models/qwen4exp/kernels/native_router.hpp"
 #include "qwada/kernels/pdl.hpp"
 #include "qwada/models/qwen4exp/kernels/shared_expert.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
@@ -618,6 +620,79 @@ int main(int argc, char** argv) {
         failures += mism ? 1 : 0;
     }
 
+    // a read that also builds the resident plan: resident_plan's plan of the read's own ids, with the slot addresses
+    // from a table and from slot * blob, every other output the plain read's; an expert out of VRAM leaves the plan
+    // empty and sets the error word in both
+    {
+        const long long capx = (long long) TM * KT;
+        const size_t pw = (size_t) ((((4 + (capx + 1) + 2 * capx) + 1) & ~1ll) + 5 * capx + 2);   // the plan's words
+        int32_t *dres = nullptr, *dpl = nullptr, *dpl0 = nullptr;
+        unsigned long long* dso = nullptr;
+        uint32_t* derr = nullptr;
+        cudaMalloc((void**) &dres, (size_t) NE * 4);
+        cudaMalloc((void**) &dpl, pw * 4);
+        cudaMalloc((void**) &dpl0, pw * 4);
+        cudaMalloc((void**) &dso, (size_t) 4 * NE * 8);
+        cudaMalloc((void**) &derr, 8);
+        std::vector<int32_t> slots((size_t) 4 * NE);
+        for (int i = 0; i < 4 * NE; ++i) slots[(size_t) i] = i;
+        std::shuffle(slots.begin(), slots.end(), rng);
+        std::vector<unsigned long long> so((size_t) 4 * NE);
+        for (auto& x : so) x = (unsigned long long) (rng() & 0xffffff) << 8;
+        cudaMemcpy(dso, so.data(), so.size() * 8, cudaMemcpyHostToDevice);
+        const uint8_t* base = reinterpret_cast<const uint8_t*>((uintptr_t) 1 << 40);   // never read, only offset
+        int pbad = 0;
+        for (int T = t_lo; T <= t_hi; ++T)
+            for (int c = 0; c < 3; ++c) {   // 0: slot table, 1: slot * blob, 2: a routed expert not resident
+                std::vector<int32_t> res(slots.begin(), slots.begin() + NE);
+                if (c == 2) {   // the first routed expert of the read's last token
+                    std::vector<int32_t> ids((size_t) T * KT);
+                    cudaMemcpy(ids.data(), o[1].ids, ids.size() * 4, cudaMemcpyDeviceToHost);
+                    if (ids.back() >= 0 && ids.back() < NE) res[(size_t) ids[(size_t) (T - 1) * KT]] = -1;
+                }
+                cudaMemcpy(dres, res.data(), res.size() * 4, cudaMemcpyHostToDevice);
+                const unsigned long long* sop = c == 1 ? nullptr : dso;
+                const long long blob = c == 1 ? 3 << 20 : 0;
+                cudaMemset(dpl, 0x5a, pw * 4);
+                cudaMemset(dpl0, 0x5a, pw * 4);
+                cudaMemset(derr, 0, 8);
+                reset(1);
+                Out& x = o[1];
+                K::HcFusedArgs a;
+                a.T = T; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
+                a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
+                a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
+                a.w_router = dwr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w;
+                a.plan.res = dres; a.plan.n_expert = NE; a.plan.cache_base = base; a.plan.slot_off = sop;
+                a.plan.blob = blob; a.plan.pl = dpl; a.plan.capx = capx; a.plan.plan_err = derr;
+                {
+                    K::PdlScope ps(true);
+                    K::hc_fused_read(a, s);
+                }
+                K::resident_plan(x.ids, T * KT, KT, dres, NE, base, sop, blob, dpl0, capx, nullptr, 0, s, derr + 1);
+                if (cudaStreamSynchronize(s) != cudaSuccess) {
+                    std::printf("planning read failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                    return 1;
+                }
+                const std::vector<float> v = fetch(1, T);
+                std::vector<int32_t> p1(pw), p0(pw);
+                uint32_t err[2] = {0, 0};
+                cudaMemcpy(p1.data(), dpl, pw * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(p0.data(), dpl0, pw * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(err, derr, 8, cudaMemcpyDeviceToHost);
+                const bool bad = std::memcmp(p1.data(), p0.data(), pw * 4) != 0 || err[0] != err[1] ||
+                                 err[0] != (c == 2 ? 1u : 0u) || (c < 2 && p1[0] < 1) ||
+                                 (!by_t[T].empty() && std::memcmp(v.data(), by_t[T].data(), v.size() * 4) != 0);
+                if (bad) std::printf("T %d case %d: the read's plan differs (groups %d vs %d, error %u vs %u)\n", T, c, p1[0],
+                                     p0[0], err[0], err[1]);
+                pbad += bad;
+            }
+        std::printf("hc_fused_parity: %d cases where a planning read's plan, error word or outputs differ (must be 0)\n",
+                    pbad);
+        failures += pbad ? 1 : 0;
+        for (void* q : {(void*) dres, (void*) dpl, (void*) dpl0, (void*) dso, (void*) derr}) cudaFree(q);
+    }
+
     if (check_only) return failures ? 1 : 0;
 
     // time: hot (back to back) and cold (192 MB written before each read, then R, bo and w_norm rewritten as the
@@ -666,6 +741,52 @@ int main(int argc, char** argv) {
                         T, router ? "read+router" : "read", hot[0], hot[1], bytes_f / hot[1] / 1e3, cold[0], cold[1],
                         bytes_f / cold[1] / 1e3);
         }
+    }
+
+    // the resident plan: the read and a plan launch after it against a read that plans its ids itself (hot)
+    {
+        const long long capx = (long long) TM * KT;
+        const size_t pw = (size_t) ((((4 + (capx + 1) + 2 * capx) + 1) & ~1ll) + 5 * capx + 2);
+        int32_t *dres = nullptr, *dpl = nullptr;
+        uint32_t* derr = nullptr;
+        cudaMalloc((void**) &dres, (size_t) NE * 4);
+        cudaMalloc((void**) &dpl, pw * 4);
+        cudaMalloc((void**) &derr, 4);
+        std::vector<int32_t> res((size_t) NE);
+        for (int e = 0; e < NE; ++e) res[(size_t) e] = (e * 7) % NE;
+        cudaMemcpy(dres, res.data(), res.size() * 4, cudaMemcpyHostToDevice);
+        const uint8_t* base = reinterpret_cast<const uint8_t*>((uintptr_t) 1 << 40);
+        for (int T = t_lo; T <= t_hi; ++T) {
+            double us[2];
+            for (int f = 0; f < 2; ++f) {
+                auto once = [&] {
+                    Out& x = o[1];
+                    K::HcFusedArgs a;
+                    a.T = T; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
+                    a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
+                    a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
+                    a.w_router = dwr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w;
+                    if (f == 1) {
+                        a.plan.res = dres; a.plan.n_expert = NE; a.plan.cache_base = base; a.plan.blob = 1 << 20;
+                        a.plan.pl = dpl; a.plan.capx = capx; a.plan.plan_err = derr;
+                    }
+                    K::PdlScope ps(true);
+                    K::hc_fused_read(a, s);
+                    if (f == 0) K::resident_plan(x.ids, T * KT, KT, dres, NE, base, nullptr, 1 << 20, dpl, capx, nullptr, 0, s, derr);
+                };
+                for (int i = 0; i < 10; ++i) once();
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < iters; ++i) once();
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                us[f] = 1e3 * ms / iters;
+            }
+            std::printf("T %d read+router+plan | hot: read, then resident_plan %6.1f us  read planning itself %6.1f us\n",
+                        T, us[0], us[1]);
+        }
+        for (void* q : {(void*) dres, (void*) dpl, (void*) derr}) cudaFree(q);
     }
 
     // per-phase times of single reads (globaltimer, relative to the first CTA's start)

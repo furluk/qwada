@@ -182,6 +182,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
     bool read_xq = false;  // and wrote the routed experts' q8_1 rows
+    bool read_plan = false;   // and their resident plan
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
@@ -213,6 +214,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 } else if (!dm && qwada::kernels::cpu::expert_layout().native) {
                     h.xq = v_.nat_xq_;   // the routed experts' q8_1 rows: quantize_q8_1_rows' bits
                     read_xq = true;
+                    if (v_.ar_on() && n * (int) K <= kResidentPlanMax) {   // and their plan: resident_plan's
+                        h.plan.res = v_.hits_.d_res + l * g.n_expert; h.plan.n_expert = (int) g.n_expert;
+                        h.plan.cache_base = v_.hits_.cache_base; h.plan.slot_off = v_.slot_off_d_;
+                        h.plan.blob = (long long) v_.hits_.blob; h.plan.pl = v_.plan_;
+                        h.plan.capx = (long long) v_.max_t_ * K; h.plan.plan_err = v_.m_plan_err_;
+                        read_plan = true;
+                    }
                 }
                 if (sh_read) {
                     h.w_gate_sh = (const uint16_t*) w_gi->data;
@@ -320,10 +328,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
         }
     } else if (v_.ar_on()) {
-        resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                      v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
-                      v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
-                      v_.m_plan_err_);
+        if (!read_plan)   // the read planned the group itself
+            resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                          v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
+                          v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
+                          v_.m_plan_err_);
     } else {
         if (v_.device_plan_)   // every routed expert resident: this group's plan without the host
             resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

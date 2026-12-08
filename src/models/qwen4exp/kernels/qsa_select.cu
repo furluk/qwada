@@ -1430,6 +1430,10 @@ void topk_rows(const float* scores, const int32_t* steps, int64_t nq, int64_t ma
         block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
     else if (reach > fit)   // past the register kernel's reach
         block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
+    else if (reach <= (int64_t) TK_T * 8)   // the smallest build that holds the keys: TK_PER keys exceed the registers
+        block_topk_reg_kernel<8><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
+    else if (reach <= (int64_t) TK_T * 16)
+        block_topk_reg_kernel<16><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
     else
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, ids, listed);
     const cudaError_t e = cudaGetLastError();

@@ -942,6 +942,13 @@ __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, fl
 }
 
 // ---------------------------------------------------------------- the kernel
+// threadIdx.x read where an item uses it: what each item derives from it is not kept live across the item loop
+__device__ __forceinline__ int tid_here() {
+    int t;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
+    return t;
+}
+
 // The read is a queue of work items in dependency order: the down items, the up slices, the router rows, the top-10.
 // A CTA claims one item at a time (in claim order) and waits only on items before its own, all of them claimed by
 // running CTAs, so the read finishes however few of its CTAs are resident.  The down items form R' and x of their
@@ -984,6 +991,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     pdl_wait();
     stamp<DBG>(dbg, b, 1, tid);
     while (item < it.end) {
+        const int tid = tid_here();
         if (item < it.up) {
             const int d = item;
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 1;

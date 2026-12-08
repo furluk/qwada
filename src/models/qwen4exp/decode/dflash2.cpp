@@ -72,12 +72,14 @@ void DFlash2::State::init(const NativeHead& native) {
     candidate_counters = allocate<unsigned>(B - 1);
     check(cudaMemsetAsync(candidate_counters, 0, (B - 1) * sizeof(unsigned), stream));
     selected = allocate<int32_t>(B - 1);
+    selected_conf = allocate<float>(B - 1);
     pos_dev = allocate<int64_t>(1);
     anchor_dev = allocate<int32_t>(1);
     host_pos = allocate_host<int64_t>(1);
     host_anchor = allocate_host<int32_t>(1);
     host_ids = allocate_host<int32_t>(B);
     host_drafts = allocate_host<int32_t>(B - 1);
+    host_conf = allocate_host<float>(B - 1);
 }
 
 void DFlash2::State::project(const uint16_t* x, const uint16_t* w, uint16_t* y, int rows, int n, int in,
@@ -176,8 +178,8 @@ void DFlash2::State::record_selector(const uint16_t* states, const int32_t* firs
     else kernels::native_mmvq(head->type(), head->weights(), x_q8, logits, H, vocab, count, stream);
     kernels::top_logit_ids(logits, count, n, top_k, candidate_ids, candidate_scratch, candidate_counters, stream);
     project(states, selector, selector_rows, count, rank, H, stream);
-    select_dev(logits, candidate_ids, selector_rows, predecessor, successor, first_id, count, selected, stream,
-               draft_rows, n);
+    select_dev(logits, candidate_ids, selector_rows, predecessor, successor, first_id, count, selected, selected_conf,
+               stream, draft_rows, n);
     check(cudaGetLastError());
 }
 
@@ -250,6 +252,8 @@ void DFlash2::State::capture(int count) {
     record_block_forward(count);
     const int prefix = dmtp ? 1 : 0;
     check(cudaMemcpyAsync(host_drafts + prefix, selected, (size_t) (count - prefix) * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, stream));
+    check(cudaMemcpyAsync(host_conf + prefix, selected_conf, (size_t) (count - prefix) * sizeof(float),
                           cudaMemcpyDeviceToHost, stream));
     cudaGraph_t graph = nullptr;
     check(cudaStreamEndCapture(stream, &graph));
@@ -364,7 +368,7 @@ bool DFlash2::commit_verify(int64_t pos, int rows, std::string& err) {
     }
 }
 bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, std::string& err,
-                      const float* mtp_hidden) {
+                      const float* mtp_hidden, float* conf) {
     try {
         if (count < 1 || count >= block) throw std::runtime_error("DFlash2 draft count out of range");
         if (state_->dmtp) {
@@ -395,6 +399,8 @@ bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, s
         }
         check(cudaStreamSynchronize(state_->stream));
         std::copy_n(state_->host_drafts, count, drafts);
+        if (conf) std::copy_n(state_->host_conf + (state_->dmtp ? 1 : 0), count - (state_->dmtp ? 1 : 0),
+                              conf + (state_->dmtp ? 1 : 0));
         return true;
     } catch (const std::exception& e) {
         err = std::string("DFlash2 draft: ") + e.what();

@@ -108,11 +108,12 @@ __global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* 
     }
 }
 
-// Candidates index a row of `stride` logits; `map`, when given, turns that index into the token id.
+// Candidates index a row of `stride` logits; `map`, when given, turns that index into the token id.  `conf`, when
+// given, gets each pick's softmax share among the candidates' scores.
 template <bool FromDevice>
 __global__ void select_kernel(const float* logits, const int* ids, const int32_t* map, int stride, const Bf16* x,
                               const Bf16* pred, const Bf16* succ, int anchor_value, const int32_t* anchor_device,
-                              int count, int* out) {
+                              int count, int* out, float* conf) {
     __shared__ float scores[top_k];
     __shared__ int tokens[top_k];
     __shared__ int previous;
@@ -139,6 +140,11 @@ __global__ void select_kernel(const float* logits, const int* ids, const int32_t
             for (int j = 1; j < top_k; ++j) if (scores[j] > scores[best]) best = j;
             previous = tokens[best];
             out[i] = previous;
+            if (conf) {
+                float sum = 0;
+                for (int j = 0; j < top_k; ++j) sum += __expf(scores[j] - scores[best]);
+                conf[i] = 1.0f / sum;
+            }
         }
         __syncthreads();
     }
@@ -221,7 +227,7 @@ void qkv(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q,
 void select(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
             const uint16_t* succ, int anchor, int count, int* out, cudaStream_t s, const int32_t* map, int stride) {
     select_kernel<false><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), bf(pred), bf(succ), anchor, nullptr,
-                                                  count, out);
+                                                  count, out, nullptr);
 }
 void qkv_dev(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
              int rows, const int64_t* pos, cudaStream_t s) {
@@ -231,10 +237,10 @@ void qkv_dev(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t
         bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), 0, pos, W);
 }
 void select_dev(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
-                const uint16_t* succ, const int32_t* anchor, int count, int* out, cudaStream_t s, const int32_t* map,
-                int stride) {
+                const uint16_t* succ, const int32_t* anchor, int count, int* out, float* conf, cudaStream_t s,
+                const int32_t* map, int stride) {
     select_kernel<true><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), bf(pred), bf(succ), 0, anchor, count,
-                                                 out);
+                                                 out, conf);
 }
 
 void conv_post_f32(const uint16_t* x, const uint16_t* delta, const uint16_t* base, float* out,

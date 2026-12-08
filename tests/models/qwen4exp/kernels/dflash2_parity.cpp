@@ -283,6 +283,7 @@ void selector(Check& c) {
     BF input(count * rank), pred((top_k + 1) * rank), succ(top_k * rank);
     Buffer<float> logits(count * vocab);
     Buffer<int> candidates(count * top_k), out(count);
+    Buffer<float> conf(count);
     c.fill(input); c.fill(pred); c.fill(succ);
     for (int row = 0; row < count; ++row) for (int j = 0; j < top_k; ++j) {
         logits.cpu[row * vocab + j] = j / 10.0f;
@@ -294,30 +295,42 @@ void selector(Check& c) {
     device_anchor.upload();
     auto launch = [&] { select(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, anchor, count, out.gpu, nullptr); };
     auto launch_dev = [&] { select_dev(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, device_anchor.gpu,
-                                       count, out.gpu, nullptr); };
+                                       count, out.gpu, conf.gpu, nullptr); };
     measure("selector", 2 * count * (2 + top_k) * rank + 8 * count * top_k, launch);
     measure("selector, device anchor", 2 * count * (2 + top_k) * rank + 8 * count * top_k, launch_dev);
     launch();
     out.download();
     std::vector<int> expected(count);
+    std::vector<double> expected_conf(count);
     int prev = anchor;
     for (int row = 0; row < count; ++row) {
         int best = 0;
         double score = -std::numeric_limits<double>::infinity();
+        std::vector<double> scores(top_k);
         for (int j = 0; j < top_k; ++j) {
             double s = logits.cpu[row * vocab + j];
             for (int d = 0; d < rank; ++d)
                 s += value(input, row * rank + d) * value(pred, prev * rank + d) * value(succ, j * rank + d);
+            scores[(size_t) j] = s;
             if (s > score) { best = j; score = s; }
         }
+        double sum = 0;
+        for (const double s : scores) sum += std::exp(s - score);
         expected[row] = best;
+        expected_conf[(size_t) row] = 1.0 / sum;
         c.ok &= out.cpu[row] == best;
         prev = best;
     }
     launch_dev();
     out.download();
-    for (int row = 0; row < count; ++row) c.ok &= out.cpu[row] == expected[row];
-    std::printf("selector: %s\n", c.ok ? "matches CPU" : "parity failure");
+    conf.download();
+    double conf_err = 0;
+    for (int row = 0; row < count; ++row) {
+        c.ok &= out.cpu[row] == expected[row];
+        conf_err = std::max(conf_err, std::abs(conf.cpu[row] - expected_conf[(size_t) row]));
+    }
+    c.ok &= conf_err < 1e-4;
+    std::printf("selector: %s, confidence max abs error %.2e\n", c.ok ? "matches CPU" : "parity failure", conf_err);
 }
 
 void candidates(Check& c) {
@@ -409,7 +422,7 @@ void mapped_selector(Check& c) {
     }
     for (const bool dev : {false, true}) {
         if (dev) select_dev(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, device_anchor.gpu, count, out.gpu,
-                            nullptr, map.gpu, stride);
+                            nullptr, nullptr, map.gpu, stride);
         else select(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, anchor, count, out.gpu, nullptr, map.gpu,
                     stride);
         out.download();

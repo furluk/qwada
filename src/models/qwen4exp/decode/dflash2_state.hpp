@@ -86,6 +86,7 @@ struct DFlash2::State {
     uint8_t* candidate_scratch;
     unsigned* candidate_counters;
     int32_t *block_ids, *candidate_ids, *selected;
+    float *selected_conf, *host_conf;
     int64_t *pos_dev = nullptr, *host_pos = nullptr;
     int32_t *anchor_dev = nullptr, *host_anchor = nullptr;
     int32_t *host_ids = nullptr, *host_drafts = nullptr;

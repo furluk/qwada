@@ -39,8 +39,10 @@ public:
     void tap_verify(int64_t layer, const float* rows, int count, void* stream);
     bool commit_prefill(int64_t pos, int rows, void* stream, std::string& err);
     bool commit_verify(int64_t pos, int rows, std::string& err);
+    /// `conf` (or null): each draft's softmax share among its selector candidates; with DMTP, conf[0] is the caller's
+    /// (the MTP draft's) and is kept.
     bool propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, std::string& err,
-                 const float* mtp_hidden = nullptr);
+                 const float* mtp_hidden = nullptr, float* conf = nullptr);
     /// Runs once, right after propose launches the draft, while it runs.
     void set_launch_hook(std::function<void()> fn) { launch_hook_ = std::move(fn); }
 

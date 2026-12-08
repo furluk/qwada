@@ -54,9 +54,10 @@ void select(const float* logits, const int* ids, const uint16_t* selector, const
 // Device-side positions and a fixed tile count let a whole draft window be captured in one CUDA graph.
 void qkv_dev(const uint16_t* src, const uint16_t* q_norm, const uint16_t* k_norm, uint16_t* q, uint16_t* k,
              uint16_t* v, int rows, const int64_t* pos, cudaStream_t stream);
+// `conf` (or null): each pick's softmax share among its candidates' scores.
 void select_dev(const float* logits, const int* ids, const uint16_t* selector, const uint16_t* predecessor,
-                const uint16_t* successor, const int32_t* anchor, int count, int* out, cudaStream_t stream,
-                const int32_t* map = nullptr, int stride = vocab);
+                const uint16_t* successor, const int32_t* anchor, int count, int* out, float* conf,
+                cudaStream_t stream, const int32_t* map = nullptr, int stride = vocab);
 void dmtp_context_kv(const uint16_t* src, const uint16_t* k_norm, uint16_t* k, uint16_t* v,
                      int rows, int64_t pos, int capacity, cudaStream_t stream);
 void dmtp_qkv(const uint16_t* src, const uint16_t* q_norm, const uint16_t* k_norm, uint16_t* q, uint16_t* k,

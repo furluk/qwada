@@ -29,16 +29,13 @@ void MtpDrafter::prefetch_end(cudaStream_t cs) {
     pf_open_ = false;
 }
 
-// The end of chain step j: its token and probability to the mapped outputs and the next step's token, in one launch
-// that also sets the conditional handles this step ends with (the next step's input residual is the hidden input
+// The end of chain step j: its token and probability to the mapped slot and the next step's token, in one launch
+// that also sets the conditional handle this step ends with (the next step's input residual is the hidden input
 // already computed beside the head, so the residual is not carried).
 bool MtpDrafter::step_end(int j) {
     using namespace qwada::kernels;
-    const CondTail* c = ctail_;
-    if (!mtp_step_end(out_ids_, row_ + 1, tok_, m_out_, j, probs_, m_prob_, c ? c->h : nullptr, c ? c->n : 0, row_ + 3,
-                      m_prob_, cs_))
-        return false;
-    ctail_done_ = c != nullptr;
+    if (!mtp_step_end(out_ids_, row_ + 1, tok_, m_out_, j, probs_, ctail_, row_ + 3, dprob_, cs_)) return false;
+    ctail_done_ = ctail_ != nullptr;
     return true;
 }
 

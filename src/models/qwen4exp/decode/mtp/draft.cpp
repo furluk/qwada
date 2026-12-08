@@ -1,9 +1,24 @@
 #include "common.hpp"
 #include "qwada/core/spin_wait.hpp"
 
+#include <cstring>
+
 namespace qwada::core {
 
 using namespace mtp_detail;
+
+namespace {
+// A draft slot (h_out_): read once, its token and probability come from the same store
+uint64_t slot_at(const uint64_t* h, int j) { return ((const volatile uint64_t*) h)[j]; }
+int32_t slot_token(uint64_t s) { return (int32_t) (uint32_t) s; }
+float slot_prob(uint64_t s) {
+    const uint32_t b = (uint32_t) (s >> 32);
+    float p;
+    std::memcpy(&p, &b, sizeof p);
+    return p;
+}
+constexpr uint64_t kSlotEmpty = 0xffffffffull;   // token -1
+}  // namespace
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, int* n_drafts) {
@@ -67,7 +82,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     put(2 * max_t_ - 1, p + a);   // p + a: draft 0's cell
     for (int j = 1; j < max_steps; ++j)
         put(max_t_ + j - 1, p + a + j);
-    for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    for (int j = 0; j < max_steps; ++j) ((volatile uint64_t*) h_out_)[j] = kSlotEmpty;
     h_row_[0] = a;
     h_row_[1] = 0;
     // slot 2 is reserved: the row layout is fixed by the graphs that copy it
@@ -104,7 +119,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         auto wait_step = [&](int j) {
             uint32_t spins = 0;
             SpinWait spin;
-            while (((volatile int32_t*) h_out_)[j] < 0) {
+            while (slot_token(slot_at(h_out_, j)) < 0) {
                 spin();
                 // the stream is the fallback when the graph ends without writing the step: query it more often
                 // once the wait yields, since each check then takes a scheduler round trip
@@ -113,10 +128,11 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         };
         wait_step(0);
         // every draft arrived: the graph's kernels are done, only its skipped steps' conditional nodes remain
-        bool arrived = cond && ((volatile int32_t*) h_out_)[0] >= 0;
-        drafts[0] = ((volatile int32_t*) h_out_)[0];
+        const uint64_t s0 = slot_at(h_out_, 0);
+        bool arrived = cond && slot_token(s0) >= 0;
+        drafts[0] = slot_token(s0);
         float pr[kMtpChainMax];
-        float pj = ((volatile float*) h_prob_)[0];
+        float pj = slot_prob(s0);
         pr[0] = pj;
         if (probs) probs[0] = pj;
         n = 1;
@@ -133,12 +149,13 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             }
             prefetch_ple(drafts[j - 1]);
             wait_step(j);
-            if (cond && ((volatile int32_t*) h_out_)[j] < 0) {   // the graph ended without it: the sync says why
+            const uint64_t sj = slot_at(h_out_, j);
+            if (cond && slot_token(sj) < 0) {   // the graph ended without it: the sync says why
                 arrived = false;
                 break;
             }
-            drafts[j] = ((volatile int32_t*) h_out_)[j];
-            pj = ((volatile float*) h_prob_)[j];
+            drafts[j] = slot_token(sj);
+            pj = slot_prob(sj);
             pr[j] = pj;
             if (probs) probs[j] = pj;
             ++n;
@@ -193,9 +210,10 @@ cudaEvent_t MtpDrafter::done_event() {
 int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
     int n = have;
     for (; n < chain_steps_ && n < kMtpChainMax; ++n) {
-        if (((volatile int32_t*) h_out_)[n] < 0) break;
-        drafts[n] = ((volatile int32_t*) h_out_)[n];
-        if (probs) probs[n] = ((volatile float*) h_prob_)[n];
+        const uint64_t s = slot_at(h_out_, n);
+        if (slot_token(s) < 0) break;
+        drafts[n] = slot_token(s);
+        if (probs) probs[n] = slot_prob(s);
     }
     return n;
 }

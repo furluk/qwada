@@ -243,9 +243,8 @@ private:
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     uint8_t* xq2_ = nullptr;
     bool par_ = false, pre_next_ = false, have_pre_ = false, fork_open_ = false;
-    struct CondTail { unsigned long long h[kMtpChainMax]; int n; };
-    const CondTail* ctail_ = nullptr;   ///< the conditional handles the step being recorded ends with
-    bool ctail_done_ = false;           ///< that step's end already set them
+    const unsigned long long* ctail_ = nullptr;   ///< the conditional handle the step being recorded ends with
+    bool ctail_done_ = false;                     ///< that step's end already set it
     bool step_end(int j);
     cudaStream_t cs3_ = nullptr;          ///< the weight prefetch stream of the round and chain graphs
     cudaEvent_t ev_pf_ = nullptr, ev_pfj_ = nullptr;
@@ -322,11 +321,12 @@ private:
     // the drafts out
     int32_t *h_tok_ = nullptr, *m_tok_ = nullptr, *h_step_ = nullptr, *m_step_ = nullptr;
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
-    int32_t *h_out_ = nullptr, *m_out_ = nullptr;
+    /// per chain step: the draft token in the low word and its probability under the draft layer (float bits) in the
+    /// high word, written by one 64-bit store (no token before its probability); token -1 until written
+    uint64_t *h_out_ = nullptr, *m_out_ = nullptr;
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
     float host_th_ = -1.0f;  // < 0: cum_th_
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
-    float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float* diag_ = nullptr;                         ///< spec_log: the draft head's logits per chain step (pinned)
     int64_t diag_stride_ = 0;
     std::vector<int32_t> diag_map_;                 ///< spec_log: the draft head's row -> token id
@@ -359,6 +359,7 @@ private:
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
     float* probs_ = nullptr;
+    float* dprob_ = nullptr;   ///< the chain steps' draft probabilities in device memory (the conditional rule's hist)
     // device
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
     float *Rin_ = nullptr, *R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;

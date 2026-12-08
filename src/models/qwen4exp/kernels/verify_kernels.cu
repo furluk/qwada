@@ -904,35 +904,48 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
     check("mtp_take_row");
 }
 
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 namespace {
-struct CondHandles { unsigned long long h[16]; };
-__global__ void mtp_draft_cond_kernel(CondHandles hs, int n, const float* __restrict__ probs,
-                                      const int32_t* __restrict__ row, const int32_t* __restrict__ th_bits,
-                                      const float* hist, int j) {
-    const float p = probs[*row];
-    // the same products, in the same order, as draft_keep on the host
+constexpr int kDraftSteps = 16;   // chain steps the cumulative rule covers
+
+// The cumulative rule for chain step j: the same products, in the same order, as draft_keep on the host.  hist[0..j)
+// are device memory, loaded together before the products.
+__device__ __forceinline__ float draft_cum_dev(const float* hist, int j, float p) {
+    float h[kDraftSteps];
+#pragma unroll
+    for (int i = 0; i < kDraftSteps; ++i) h[i] = i < j ? hist[i] : 0.0f;
     float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * qwada::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * qwada::core::draft_cum_acc(p);
-    const bool keep = c >= __int_as_float(*th_bits);
-    cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
-    for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
+#pragma unroll
+    for (int i = 0; i < kDraftSteps; ++i)
+        if (i < j) c = c * qwada::core::draft_cum_acc(h[i]);
+    return c * qwada::core::draft_cum_acc(p);
 }
 }  // namespace
 
-bool mtp_draft_cond(const unsigned long long* h, int n, const float* probs, const int32_t* row,
-                    const int32_t* th_bits, void* stream, const float* hist, int j) {
-    if (n < 1 || n > 16) { qwada::log::error("qwada", "mtp_draft_cond: n out of range"); std::exit(1); }
-    CondHandles hs{};
-    for (int k = 0; k < n; ++k) hs.h[k] = h[k];
-    mtp_draft_cond_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(hs, n, probs, row, th_bits, hist, j);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+namespace {
+__global__ void mtp_draft_cond_kernel(unsigned long long h, const float* __restrict__ probs,
+                                      const int32_t* __restrict__ row, const int32_t* __restrict__ th_bits,
+                                      const float* __restrict__ hist, int j) {
+    const float c = draft_cum_dev(hist, j, probs[*row]);
+    const bool keep = c >= __int_as_float(*th_bits);
+    cudaGraphSetConditional((cudaGraphConditionalHandle) h, keep ? 1u : 0u);
+}
+}  // namespace
+
+bool mtp_draft_cond(unsigned long long h, const float* probs, const int32_t* row, const int32_t* th_bits,
+                    void* stream, const float* hist, int j) {
+    if (j < 0 || j >= kDraftSteps) {
+        qwada::log::error("qwada", "mtp_draft_cond: j out of range");
+        std::exit(1);
+    }
+    mtp_draft_cond_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(h, probs, row, th_bits, hist, j);
     check("mtp_draft_cond");
     return true;
 }
 #else
-bool mtp_draft_cond(const unsigned long long*, int, const float*, const int32_t*, const int32_t*, void*, const float*,
-                    int) { return false; }
+bool mtp_draft_cond(unsigned long long, const float*, const int32_t*, const int32_t*, void*, const float*, int) {
+    return false;
+}
 #endif
 
 namespace {
@@ -975,42 +988,40 @@ void mtp_stage(const MtpStageSeg* segs, int n_segs, float* f_dst, const float* f
 }
 
 namespace {
-struct StepEndCond { unsigned long long h[16]; };
 __global__ void mtp_step_end_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ row_dev,
-                                    int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p,
-                                    StepEndCond hs, int n, const int32_t* __restrict__ th_bits,
-                                    const float* hist) {
+                                    int32_t* __restrict__ tok_dst, unsigned long long* out, int j, const float* probs,
+                                    unsigned long long h, bool cond, const int32_t* __restrict__ th_bits,
+                                    float* __restrict__ hist) {
     const int row = *row_dev;
     const int32_t tok = ids[row];
     const float p = probs[row];
     *tok_dst = tok;
-    ((volatile float*) out_p)[j] = p;
-    __threadfence_system();
-    ((volatile int32_t*) out)[j] = tok;
+    // token and probability in one 64-bit store, single-copy atomic: the host never sees the token without its
+    // probability, with no system fence
+    ((volatile unsigned long long*) out)[j] =
+        (unsigned long long) (uint32_t) tok | ((unsigned long long) __float_as_uint(p) << 32);
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-    if (n <= 0) return;
-    // the same products, in the same order, as draft_keep on the host
-    float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * qwada::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * qwada::core::draft_cum_acc(p);
-    const bool keep = c >= __int_as_float(*th_bits);
-    cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
-    for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
+    if (cond) {
+        const float c = draft_cum_dev(hist, j, p);
+        const bool keep = c >= __int_as_float(*th_bits);
+        cudaGraphSetConditional((cudaGraphConditionalHandle) h, keep ? 1u : 0u);
+    }
 #endif
+    hist[j] = p;
 }
 }  // namespace
 
-bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, int32_t* tok_dst, int32_t* out, int j, const float* probs,
-                  float* out_p, const unsigned long long* h, int n, const int32_t* th_bits,
-                  const float* hist, void* stream) {
+bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, int32_t* tok_dst, uint64_t* out, int j,
+                  const float* probs, const unsigned long long* h, const int32_t* th_bits, float* hist, void* stream) {
 #if !(defined(CUDART_VERSION) && CUDART_VERSION >= 12040)
-    if (n > 0) return false;
+    if (h != nullptr) return false;
 #endif
-    if (n > 16) { qwada::log::error("qwada", "mtp_step_end: n out of range"); std::exit(1); }
-    StepEndCond hs{};
-    for (int k = 0; k < n; ++k) hs.h[k] = h[k];
-    mtp_step_end_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, row_dev, tok_dst, out, j, probs, out_p, hs, n, th_bits,
-                                                            hist);
+    if (j < 0 || j >= kDraftSteps) {
+        qwada::log::error("qwada", "mtp_step_end: j out of range");
+        std::exit(1);
+    }
+    mtp_step_end_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, row_dev, tok_dst, (unsigned long long*) out, j, probs,
+                                                            h ? *h : 0ull, h != nullptr, th_bits, hist);
     check("mtp_step_end");
     return true;
 }

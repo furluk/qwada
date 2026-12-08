@@ -45,15 +45,11 @@ bool MtpDrafter::capture_cond(int T, int steps) {
     cudaGraphNode_t prev = nullptr;
     if (ok) ok = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
     if (ok) {
-        CondTail ct{};
-        for (int k = 0; k + 1 < steps; ++k) ct.h[k] = hv[k + 1];
-        ct.n = steps - 1;
-        ctail_ = &ct;
+        ctail_ = &hv[1];
         ctail_done_ = false;
         bool rec = record_round(T, true, err);
         ctail_ = nullptr;
-        if (rec && !ctail_done_)
-            rec = mtp_draft_cond(hv + 1, steps - 1, probs_, row_ + 1, row_ + 3, cs_, m_prob_, 0);
+        if (rec && !ctail_done_) rec = mtp_draft_cond(hv[1], probs_, row_ + 1, row_ + 3, cs_, dprob_, 0);
         cudaGraph_t g0 = nullptr;
         const bool ended = cudaStreamEndCapture(cs_, &g0) == cudaSuccess;
         ok = rec && ended && g0 != nullptr && cudaGraphAddChildGraphNode(&prev, top, nullptr, 0, g0) == cudaSuccess;
@@ -72,15 +68,12 @@ bool MtpDrafter::capture_cond(int T, int steps) {
         ok = cudaStreamBeginCaptureToGraph(cs_, body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal) ==
              cudaSuccess;
         if (!ok) break;
-        CondTail ct{};
-        ct.h[0] = hv[j + 1];
-        ct.n = 1;
-        ctail_ = j + 1 < steps ? &ct : nullptr;
+        ctail_ = j + 1 < steps ? &hv[j + 1] : nullptr;
         ctail_done_ = false;
         bool rec = record_step(j, false, err);
         ctail_ = nullptr;
         if (rec && j + 1 < steps && !ctail_done_)
-            rec = mtp_draft_cond(hv + j + 1, 1, probs_, row_ + 1, row_ + 3, cs_, m_prob_, j);
+            rec = mtp_draft_cond(hv[j + 1], probs_, row_ + 1, row_ + 3, cs_, dprob_, j);
         cudaGraph_t captured = nullptr;   // the body itself, owned by the node
         ok = cudaStreamEndCapture(cs_, &captured) == cudaSuccess && rec;
         prev = node;

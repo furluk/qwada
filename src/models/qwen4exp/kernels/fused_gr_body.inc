@@ -238,51 +238,71 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
     }
 }
 
-constexpr int UPM_COLS = 16;                      // columns per block (x 4 streams = 64 rows, 8 per warp)
-constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
+constexpr int UPM_COLS = 8;                       // columns per block (x 4 streams = 32 rows, 4 per warp)
+static_assert(HC * UPM_COLS % WARPS == 0, "every warp of an up block has the same rows");
+constexpr int UPM_BLOCKS = N / UPM_COLS;
 
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
-// sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
+// sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.  A warp loads
+// all its rows' weights and epilogue inputs before the first dot, so its loads are in flight together (R_out may be R:
+// each element is read and then written by the same thread).
+constexpr int UPM_ROWS = HC * UPM_COLS / WARPS;   // rows per warp
 __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
-    pdl_wait();
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
     __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
-    __syncthreads();
-    for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
-        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+    uint4 wa[UPM_ROWS], wb[UPM_ROWS];
+#pragma unroll
+    for (int j = 0; j < UPM_ROWS; ++j) {
+        const int r = warp + j * WARPS, c = r / UPM_COLS, i = c * N + d0 + r - c * UPM_COLS;
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-        const uint4 wa = __ldg(w4 + lane);
-        const uint4 wb = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
-        // the epilogue inputs of this lane's token, fetched while the dots run
-        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
-        bool apply = false;
-        if (lane < T) {
-            const FusedGrArgs& a = m.a[lane];
-            rv = a.R[i];
-            wn = a.w_norm[i];
-            rsc = a.rs[c];
-            apply = a.apply;
-            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+        wa[j] = __ldg(w4 + lane);
+        wb[j] = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
+    }
+    pdl_wait();   // the weights above are constant; lo and the epilogue inputs are the previous kernels'
+    const int T = m.T;
+    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    // the epilogue inputs of this lane's token
+    float rv[UPM_ROWS], wn[UPM_ROWS], rsc[UPM_ROWS], bo[UPM_ROWS], ip[UPM_ROWS];
+    bool apply = false;
+    float* R_out = nullptr;
+    if (lane < T) {
+        const FusedGrArgs a = m.a[lane];
+        apply = a.apply;
+        R_out = a.R_out;
+#pragma unroll
+        for (int j = 0; j < UPM_ROWS; ++j) {
+            const int r = warp + j * WARPS, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+            rv[j] = a.R[i];
+            wn[j] = a.w_norm[i];
+            rsc[j] = a.rs[c];
+            bo[j] = apply ? a.bo_prev[d0 + dd] : 0.0f;
+            ip[j] = apply ? a.inj_prev[c] : 0.0f;
         }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < UPM_ROWS; ++j) {
+        const int r = warp + j * WARPS;
+        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const uint4 wa_ = wa[j], wb_ = wb[j];
         float mine = 0.0f;
 #pragma unroll
         for (int k = 0; k < kFusedGrMaxT; ++k) {
             if (k >= T) break;
-            float acc = dot8(wa, lo[k] + lane * 8);
-            if (lane < LR / 8 - 32) acc += dot8(wb, lo[k] + (32 + lane) * 8);
+            float acc = dot8(wa_, lo[k] + lane * 8);
+            if (lane < LR / 8 - 32) acc += dot8(wb_, lo[k] + (32 + lane) * 8);
             acc = warp_sum(acc);
             if (lane == k) mine = acc;
         }
         if (lane < T) {
+            float x = rv[j];
             if (apply) {
-                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
-                m.a[lane].R_out[i] = rv;
+                x = fmaf(bo[j], 2.0f * sigmoidf_(ip[j] / (float) HC), x);
+                R_out[i] = x;
             }
-            const float x = rv * wn * rsc;
+            x = x * wn[j] * rsc[j];
             g[lane][c][dd] = x * sigmoidf_(mine);
         }
     }
@@ -312,13 +332,18 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 //    memory as two planes (floats 0-3 and 4-7 of every 8), so a warp's reads hit no bank twice.  The next tile's
 //    weights are loaded while the current one is used.  A tile is 160 = 5 x 32 chunks of 8, so a lane still
 //    accumulates its chunks lane + 32 q in ascending order, as in the plain read with either tile.  Without cp.async
-//    support the staging is a plain copy: the same bits, only not asynchronous.
+//    support the staging is a plain copy: the same bits, only not asynchronous.  The tokens are split over the grid's
+//    y (kStagedTokens per block): a token's sums are its own, so the blocks multiply without changing a bit, and the
+//    blocks of one row group read its weights at about the same time, mostly from L2.
 constexpr int kHcPlain = 1, kHcSplit = 2, kHcStaged = 3;
+constexpr int kStagedTokens = 2;
 constexpr int H_TILE = N / 2;                          // staged tile: half a stream = 160 chunks of 8, 5 per lane
 constexpr int HQ = H_TILE / 8 / 32;
 constexpr int N_HTILES = D / H_TILE;                  // 8
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
 static_assert(H_TILE % 256 == 0, "a staged tile holds whole rounds of 32 chunks: the plain read's lane order");
+constexpr size_t staged_smem = (size_t) kStagedTokens * 2 * H_TILE * sizeof(float);   // two tiles of a block's tokens
+static_assert(staged_smem <= 48 * 1024, "the staged blocks need no shared-memory opt-in");
 
 __global__ void __launch_bounds__(THREADS) gr_norm_split_kernel(GrMulti m) {
     pdl_wait();
@@ -390,11 +415,12 @@ __device__ __forceinline__ float dot8v(const uint4 w, const float4 x0, const flo
     return acc;
 }
 
-// Stage tile `h` of every token into `buf`: [T][2 planes][160 chunks] float4, plane 0 = floats 0-3 of a chunk.
-__device__ __forceinline__ void stage_htile(const GrMulti& m, int T, int h, float4* buf, int t) {
+// Stage tile `h` of T tokens' activations `xn` into `buf`: [T][2 planes][160 chunks] float4, plane 0 = floats 0-3 of a
+// chunk.
+__device__ __forceinline__ void stage_htile(const float* xn, int T, int h, float4* buf, int t) {
     for (int i = t; i < T * (H_TILE / 4); i += THREADS) {
         const int k = i / (H_TILE / 4), s4 = i - k * (H_TILE / 4);   // s4: float4 of the tile, chunk s4/2, half s4&1
-        const float* src = m.xn + (size_t) k * D + (size_t) h * H_TILE + (size_t) s4 * 4;
+        const float* src = xn + (size_t) k * D + (size_t) h * H_TILE + (size_t) s4 * 4;
         cp_async16(buf + (size_t) k * (H_TILE / 4) + (s4 & 1) * (H_TILE / 8) + (s4 >> 1), src);
     }
 }
@@ -403,7 +429,8 @@ template <int MAX_T = kFusedGrMaxT>
 __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     extern __shared__ __align__(16) float4 hbuf[];      // 2 buffers x [T][2][160] float4
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = m.T;
+    const int k0 = blockIdx.y * MAX_T, T = min(MAX_T, m.T - k0);   // this block's tokens
+    const float* xn = m.xn + (size_t) k0 * D;
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
@@ -419,9 +446,9 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
         for (int q = 0; q < HQ; ++q) wv[q] = __ldg(w4 + lane + 32 * q);
     }
     pdl_wait();   // the weights above are constant; the activations below are the previous kernel's
-    stage_htile(m, T, 0, hbuf, t);
+    stage_htile(xn, T, 0, hbuf, t);
     cp_async_commit();
-    stage_htile(m, T, 1, hbuf + buf_f4, t);
+    stage_htile(xn, T, 1, hbuf + buf_f4, t);
     cp_async_commit();
 #pragma unroll 1
     for (int h = 0; h < N_HTILES; ++h) {
@@ -447,7 +474,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
             }
         }
         __syncthreads();                                // every warp is done with buffer h & 1
-        if (h + 2 < N_HTILES) stage_htile(m, T, h + 2, hbuf + (h & 1) * buf_f4, t);
+        if (h + 2 < N_HTILES) stage_htile(xn, T, h + 2, hbuf + (h & 1) * buf_f4, t);
         cp_async_commit();                              // an empty group at the end keeps the wait counts simple
         if (h + 1 < N_HTILES) {
 #pragma unroll
@@ -463,10 +490,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     for (int k = 0; k < MAX_T; ++k) {
         if (k >= T || lane != k) continue;
         if (inject_block) {
-            m.a[k].inject_out[row] = s[k];
+            m.a[k0 + k].inject_out[row] = s[k];
         } else {
             const float x = s[k] / (float) HC;
-            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+            m.a[k0 + k].lo[row] = x / (1.0f + __expf(-x));
         }
     }
 }
@@ -477,7 +504,8 @@ template <int MAX_T, int PD>
 __global__ void __launch_bounds__(THREADS) gr_down_staged_deep_kernel(GrMulti m) {
     extern __shared__ __align__(16) float4 hbuf[];      // 2 buffers x [T][2][160] float4
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = m.T;
+    const int k0 = blockIdx.y * MAX_T, T = min(MAX_T, m.T - k0);   // this block's tokens
+    const float* xn = m.xn + (size_t) k0 * D;
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
@@ -497,9 +525,9 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_deep_kernel(GrMulti m)
             for (int q = 0; q < HQ; ++q) w[p][q] = __ldg(w4 + p * (H_TILE / 8) + lane + 32 * q);
     }
     pdl_wait();   // the weights above are constant; the activations below are the previous kernel's
-    stage_htile(m, T, 0, hbuf, t);
+    stage_htile(xn, T, 0, hbuf, t);
     cp_async_commit();
-    stage_htile(m, T, 1, hbuf + buf_f4, t);
+    stage_htile(xn, T, 1, hbuf + buf_f4, t);
     cp_async_commit();
 #pragma unroll
     for (int h = 0; h < N_HTILES; ++h) {
@@ -525,7 +553,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_deep_kernel(GrMulti m)
             }
         }
         __syncthreads();                                // every warp is done with buffer h & 1
-        if (h + 2 < N_HTILES) stage_htile(m, T, h + 2, hbuf + (h & 1) * buf_f4, t);
+        if (h + 2 < N_HTILES) stage_htile(xn, T, h + 2, hbuf + (h & 1) * buf_f4, t);
         cp_async_commit();                              // an empty group at the end keeps the wait counts simple
     }
     if (!active) return;
@@ -537,10 +565,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_deep_kernel(GrMulti m)
     for (int k = 0; k < MAX_T; ++k) {
         if (k >= T || lane != k) continue;
         if (inject_block) {
-            m.a[k].inject_out[row] = s[k];
+            m.a[k0 + k].inject_out[row] = s[k];
         } else {
             const float x = s[k] / (float) HC;
-            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+            m.a[k0 + k].lo[row] = x / (1.0f + __expf(-x));
         }
     }
 }
@@ -562,13 +590,12 @@ void gr_opt_in(K kernel, int bytes, int optin) {
     if (optin > 0) opt_in_check(e, "fused_gr");
 }
 
-// The tokens a down kernel may carry in one launch on the current card, and the plain read's tile: the plain read
-// stages n_tok * TILEV floats (1280 with a small opt-in, 2560 otherwise), staged two tiles of n_tok * H_TILE.  The shared-memory
-// opt-in is set here once per device (a per-DEVICE setting: a layer split runs these kernels on two cards).
-int down_chunk(bool staged, int* tile_out) {
+// The tokens the plain down kernel may carry in one launch on the current card, and its tile: it stages n_tok * TILEV
+// floats (1280 with a small opt-in, 2560 otherwise).  The shared-memory opt-in is set here once per device (a
+// per-DEVICE setting: a layer split runs these kernels on two cards).
+int down_chunk(int* tile_out) {
     static std::atomic<bool> attr[64];
     static int chunk[64] = {};   // tokens the plain down kernel may carry in one launch on this card
-    static int chunk_staged[64] = {};  // the same for staged
     static int tile[64] = {};    // the plain down kernel's TILEV on this card (1280 with a small opt-in, 2560 otherwise)
     const int dev = opt_in_device("fused_gr");
     if (!attr[dev].load(std::memory_order_acquire)) {
@@ -585,45 +612,36 @@ int down_chunk(bool staged, int* tile_out) {
             int want = (int) (kFusedGrMaxT * tv * sizeof(float));
             if (optin > 0 && want > optin) want = optin;
             gr_opt_in(gr_down_multi_kernel<N>, want, optin);
-            int want_staged = (int) (2 * kFusedGrMaxT * H_TILE * sizeof(float));
-            if (optin > 0 && want_staged > optin) want_staged = optin;
-            gr_opt_in(gr_down_staged_kernel<>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 2>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 3>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 4>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 5>, want_staged, optin);
-            gr_opt_in(gr_down_staged_kernel<6>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 2>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 3>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 4>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 5>, want_staged, optin);
             cudaGetLastError();      // drop any error of a card that reports no opt-in
             int per_block = 0;
             cudaDeviceGetAttribute(&per_block, cudaDevAttrMaxSharedMemoryPerBlock, dev);
             const int usable = optin > 0 ? optin : per_block;
             const int capacity = usable / (int) (tv * sizeof(float));
             chunk[dev] = capacity < 1 ? 1 : (capacity > kFusedGrMaxT ? kFusedGrMaxT : capacity);
-            const int capacity_staged = usable / (int) (2 * H_TILE * sizeof(float));
-            chunk_staged[dev] = capacity_staged < 1 ? 1 : (capacity_staged > kFusedGrMaxT ? kFusedGrMaxT : capacity_staged);
             attr[dev].store(true, std::memory_order_release);
         }
     }
     *tile_out = tile[dev] ? tile[dev] : N;
-    return staged ? chunk_staged[dev] : chunk[dev];
+    return chunk[dev];
 }
 
-// The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection in launches of as
-// many tokens as fit the card, the up projection; the profile's stamps after the norm and after the down projection.
+// The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection (plain: in launches of as
+// many tokens as fit the card; staged: kStagedTokens per block), the up projection; the profile's stamps after the norm
+// and after the down projection.
 void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
     const int n_tok = m.T;
     if (variant >= kHcSplit) launch_pdl(gr_norm_split_kernel, dim3((unsigned) n_tok, HC), dim3(THREADS), 0, st, m);
     else launch_pdl(gr_norm_multi_kernel, dim3((unsigned) n_tok), dim3(THREADS), 0, st, m);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     const bool staged = variant >= kHcStaged;
+    if (staged) {
+        const dim3 dg(DOWN_BLOCKS + 1, (unsigned) ((n_tok + kStagedTokens - 1) / kStagedTokens));
+        launch_staged<kStagedTokens>(3, m, dg, staged_smem, st);   // three weight tiles in flight per warp
+    }
     int tv = N;
-    const int chunk_tok = down_chunk(staged, &tv);
-    const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
-    for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
+    const int chunk_tok = staged ? n_tok : down_chunk(&tv);
+    const size_t per_tok = (size_t) tv * sizeof(float);
+    for (int c0 = 0; c0 < n_tok && !staged; c0 += chunk_tok) {
         const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
         GrMulti c{};
         if (ct == n_tok) {
@@ -634,12 +652,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
             for (int k = 0; k < ct; ++k) c.a[k] = m.a[c0 + k];
         }
         const size_t smem = (size_t) ct * per_tok;
-        const dim3 dg(DOWN_BLOCKS + 1), db(THREADS);
-        if (staged) {
-            launch_staged<kFusedGrMaxT>(3, c, dg, smem, st);   // three weight tiles in flight per warp
-        } else {
-            launch_pdl(gr_down_multi_kernel<N>, dg, db, smem, st, c);
-        }
+        launch_pdl(gr_down_multi_kernel<N>, dim3(DOWN_BLOCKS + 1), dim3(THREADS), smem, st, c);
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
     launch_pdl(gr_up_multi_kernel, dim3(UPM_BLOCKS), dim3(THREADS), 0, st, m);

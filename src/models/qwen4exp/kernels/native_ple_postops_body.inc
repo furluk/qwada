@@ -235,6 +235,14 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
     }
 }
 __global__ void __launch_bounds__(1024) ple_win_rows_kernel(PleWinRows a) { ple_win_rows_dev(a, blockIdx.x, blockIdx.y); }
+// a[i] read by constant indices: indexed by a run-time i, a is kept in local memory
+__device__ __forceinline__ float hist_at(const float (&a)[HISTORY], int i) {
+    float v = a[0];
+#pragma unroll
+    for (int q = 1; q < HISTORY; ++q)
+        if (i == q) v = a[q];
+    return v;
+}
 // channel c: the T rows' conv and residual in order, each row's advanced history copied out, the last kept
 __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, const float* normalized,
                                                  const uint16_t* weights, float* history, float* snap, int T, int c) {
@@ -250,7 +258,7 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int p = t - 9 + 3 * k;
-            const float x = p >= 0 ? normalized[size_t(p) * D + c] : hist[9 + p];
+            const float x = p >= 0 ? normalized[size_t(p) * D + c] : hist_at(hist, 9 + p);
             const float term = __fmul_rn(x, wk[k]);
             sum = k == 0 ? term : __fadd_rn(sum, term);
         }
@@ -260,7 +268,7 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
 #pragma unroll
         for (int r = 0; r < HISTORY; ++r) {
             const int p = t - (HISTORY - 1) + r;
-            last[r] = p >= 0 ? normalized[size_t(p) * D + c] : hist[t + 1 + r];
+            last[r] = p >= 0 ? normalized[size_t(p) * D + c] : hist_at(hist, t + 1 + r);
             snap[size_t(t) * HISTORY * D + size_t(c) * HISTORY + r] = last[r];
         }
     }

@@ -28,6 +28,9 @@ constexpr int dmtp_ff = 512;
 constexpr int dmtp_mask = 248280;
 constexpr int hc = 4;
 constexpr std::array<int, taps> dmtp_capture_layers = {1, 11, 21, 31, 40};
+// Head rows for tokens the draft vocabulary lacks, after its base rows; the prompt fills at most its share.
+constexpr int context_rows = 512;
+constexpr int context_prompt_rows = 384;
 
 void project(const uint16_t* weight, const uint16_t* x, uint16_t* y, int rows, int out, int in,
              cudaStream_t stream);
@@ -43,14 +46,17 @@ void conv_post_f32(const uint16_t* src, const uint16_t* delta, const uint16_t* b
                    int rows, float clip, cudaStream_t stream);
 void qkv(const uint16_t* src, const uint16_t* q_norm, const uint16_t* k_norm, uint16_t* q, uint16_t* k,
          uint16_t* v, int rows, int64_t pos, cudaStream_t stream);
+// `ids` index rows of `stride` logits; `map` (or null for the whole vocabulary) turns an index into its token id.
 void select(const float* logits, const int* ids, const uint16_t* selector, const uint16_t* predecessor,
-            const uint16_t* successor, int anchor, int count, int* out, cudaStream_t stream);
+            const uint16_t* successor, int anchor, int count, int* out, cudaStream_t stream,
+            const int32_t* map = nullptr, int stride = vocab);
 
 // Device-side positions and a fixed tile count let a whole draft window be captured in one CUDA graph.
 void qkv_dev(const uint16_t* src, const uint16_t* q_norm, const uint16_t* k_norm, uint16_t* q, uint16_t* k,
              uint16_t* v, int rows, const int64_t* pos, cudaStream_t stream);
 void select_dev(const float* logits, const int* ids, const uint16_t* selector, const uint16_t* predecessor,
-                const uint16_t* successor, const int32_t* anchor, int count, int* out, cudaStream_t stream);
+                const uint16_t* successor, const int32_t* anchor, int count, int* out, cudaStream_t stream,
+                const int32_t* map = nullptr, int stride = vocab);
 void dmtp_context_kv(const uint16_t* src, const uint16_t* k_norm, uint16_t* k, uint16_t* v,
                      int rows, int64_t pos, int capacity, cudaStream_t stream);
 void dmtp_qkv(const uint16_t* src, const uint16_t* q_norm, const uint16_t* k_norm, uint16_t* q, uint16_t* k,

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -369,6 +370,114 @@ void candidates(Check& c) {
             check(cudaGraphDestroy(graph));
         }
     }
+    check(cudaStreamDestroy(stream));
+}
+
+// Candidates as indices into a draft-vocabulary row of logits, mapped to token ids in reverse order.
+void mapped_selector(Check& c) {
+    constexpr int count = B - 1, anchor = top_k, stride = 3 * top_k;
+    BF input(count * rank), pred((2 * top_k + 1) * rank), succ(2 * top_k * rank);
+    Buffer<float> logits(count * stride);
+    Buffer<int> candidates(count * top_k), out(count);
+    I32 map(stride), device_anchor(1);
+    c.fill(input); c.fill(pred); c.fill(succ);
+    std::uniform_real_distribution<float> rand(-1.0f, 1.0f);
+    for (auto& x : logits.cpu) x = rand(c.rng);
+    for (int i = 0; i < stride; ++i) map.cpu[i] = i < 2 * top_k ? 2 * top_k - 1 - i : -1;
+    for (int row = 0; row < count; ++row)
+        for (int j = 0; j < top_k; ++j) candidates.cpu[row * top_k + j] = (3 * j + row) % (2 * top_k);
+    candidates.cpu[top_k - 1] = 2 * top_k;   // an unused context row never wins
+    device_anchor.cpu[0] = anchor;
+    logits.upload(); candidates.upload(); map.upload(); device_anchor.upload();
+    std::vector<int> expected(count);
+    int prev = anchor;
+    for (int row = 0; row < count; ++row) {
+        int best = -1;
+        double score = -std::numeric_limits<double>::infinity();
+        for (int j = 0; j < top_k; ++j) {
+            const int id = candidates.cpu[row * top_k + j], token = map.cpu[id];
+            if (token < 0) continue;
+            double s = logits.cpu[row * stride + id];
+            for (int d = 0; d < rank; ++d)
+                s += value(input, row * rank + d) * value(pred, prev * rank + d) * value(succ, token * rank + d);
+            if (s > score) { best = token; score = s; }
+        }
+        expected[row] = prev = best;
+    }
+    for (const bool dev : {false, true}) {
+        if (dev) select_dev(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, device_anchor.gpu, count, out.gpu,
+                            nullptr, map.gpu, stride);
+        else select(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, anchor, count, out.gpu, nullptr, map.gpu,
+                    stride);
+        out.download();
+        c.ok &= out.cpu == expected;
+    }
+    std::printf("mapped selector: %s\n", out.cpu == expected ? "matches CPU" : "parity failure");
+}
+
+// The draft-vocabulary head: each mapped row the same bits as the whole head's row, an unmapped row -inf.
+void draft_vocabulary_head(Check& c) {
+    using namespace qwada::kernels;
+    constexpr int rows = 4096, mapped = 1500, count = B - 1;
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q6_K, H);
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_Q6_K);
+    Buffer<uint8_t> packed(row_bytes * rows), q8(native_q8_1_bytes(H, count));
+    BF input(count * H);
+    Buffer<float> full(count * rows), out(count * mapped);
+    I32 map(mapped);
+    std::uniform_real_distribution<float> rand(-1.0f, 1.0f);
+    std::vector<float> row(H);
+    for (int r = 0; r < rows; ++r) {
+        for (float& x : row) x = rand(c.rng);
+        traits->from_float_ref(row.data(), packed.cpu.data() + (size_t) r * row_bytes, H);
+    }
+    packed.upload();
+    c.fill(input);
+    std::vector<int> ids(rows);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::shuffle(ids.begin(), ids.end(), c.rng);
+    for (int i = 0; i < mapped; ++i) map.cpu[i] = i % 97 == 5 ? -1 : ids[i];
+    map.upload();
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    native_quantize_q8_1_bf16(input.gpu, q8.gpu, H, count, stream);
+    bool same = true;
+    for (int cols = 1; cols <= count; ++cols) {
+        native_q6_k_mmvq(packed.gpu, q8.gpu, full.gpu, H, rows, cols, stream);
+        native_q6_k_mmvq_rows_multi(packed.gpu, map.gpu, q8.gpu, out.gpu, H, mapped, cols, stream);
+        check(cudaStreamSynchronize(stream));
+        full.download();
+        out.download();
+        for (int j = 0; j < cols; ++j)
+            for (int i = 0; i < mapped; ++i) {
+                const float got = out.cpu[(size_t) j * mapped + i];
+                const int id = map.cpu[i];
+                same &= id < 0 ? std::isinf(got) && got < 0
+                               : std::memcmp(&got, &full.cpu[(size_t) j * rows + id], sizeof got) == 0;
+            }
+    }
+    c.ok &= same;
+    std::printf("draft-vocabulary head: %s\n", same ? "every row the whole head's bits" : "parity failure");
+
+    // the target head's geometry: the whole head against the base and context rows and against every draft row
+    const size_t head_bytes = row_bytes * vocab;
+    Buffer<uint8_t> head(head_bytes);
+    check(cudaMemset(head.gpu, 0x11, head_bytes));
+    Buffer<float> logits((size_t) count * vocab);
+    I32 base(40282 + context_rows), all(106056 + context_rows);
+    for (size_t i = 0; i < base.cpu.size(); ++i) base.cpu[i] = i < 40282 ? (int) (i * 6) : -1;
+    for (size_t i = 0; i < all.cpu.size(); ++i) all.cpu[i] = (int) (i * 2);
+    base.upload();
+    all.upload();
+    measure("head, 7 rows, whole vocabulary", head_bytes, [&] {
+        native_q6_k_mmvq(head.gpu, q8.gpu, logits.gpu, H, vocab, count, stream);
+    }, stream);
+    measure("head, 7 rows, base and context rows", row_bytes * base.cpu.size(), [&] {
+        native_q6_k_mmvq_rows_multi(head.gpu, base.gpu, q8.gpu, logits.gpu, H, (int) base.cpu.size(), count, stream);
+    }, stream);
+    measure("head, 7 rows, every draft row", row_bytes * all.cpu.size(), [&] {
+        native_q6_k_mmvq_rows_multi(head.gpu, all.gpu, q8.gpu, logits.gpu, H, (int) all.cpu.size(), count, stream);
+    }, stream);
     check(cudaStreamDestroy(stream));
 }
 
@@ -767,7 +876,9 @@ int main() {
     quantized_projection(c, "DMTP Q4_K FFN down", H, dmtp_ff);
     rotary_attention(c);
     selector(c);
+    mapped_selector(c);
     candidates(c);
+    draft_vocabulary_head(c);
     dmtp_parity(c);
     fused_quantization(c);
     fused_dmtp_inputs(c);

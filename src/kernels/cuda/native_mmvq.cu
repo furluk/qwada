@@ -1162,13 +1162,14 @@ struct SmallTraits {
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // the upstream layout is not the default
 
-template<typename F, int NCOLS, int NW, int ROWS, bool PAIR = false, class T = float>
+// MAP: output row r reads weight row map[r], with that row's bits; a negative map[r] gives -inf.
+template<typename F, int NCOLS, int NW, int ROWS, bool PAIR = false, class T = float, bool MAP = false>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
                                          const Q81Block* __restrict__ x,
                                          T* __restrict__ y, int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2,
-                                         T* __restrict__ y2) {
+                                         T* __restrict__ y2, const int32_t* __restrict__ map) {
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     int block = int(blockIdx.x);
@@ -1190,8 +1191,9 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
         const int kqs = F::kqs(tid);
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
-            if (row0 + i < n_out) {
-                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+            const int row = MAP && row0 + i < n_out ? map[row0 + i] : row0 + i;
+            if (row0 + i < n_out && row >= 0) {
+                const std::size_t block = std::size_t(row) * blocks_per_row + kbx;
                 const typename F::W wv = F::load(w + block, kqs);      // once per (row, block)
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j)                         // then per column
@@ -1215,7 +1217,12 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 #pragma unroll
             for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
             tmp[j][i] = warp_sum(tmp[j][i]);
-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = mmvq_result<T>(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) {
+                T value = mmvq_result<T>(tmp[j][i]);
+                if constexpr (MAP)
+                    if (map[row0 + i] < 0) value = mmvq_result<T>(__int_as_float(0xff800000));
+                y[std::size_t(j) * n_out + row0 + i] = value;
+            }
         }
     }
 }
@@ -1325,7 +1332,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, T>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y,
-                   n_in, n_out, nullptr, nullptr);
+                   n_in, n_out, nullptr, nullptr, nullptr);
         return;
     }
     if constexpr (std::is_same_v<F, Q6KTraits>) {
@@ -1336,10 +1343,10 @@ void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int
         constexpr int ROWS = 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, T>, dim3(blocks), threads, 0, s, w, x, y,
-                   n_in, n_out, nullptr, nullptr);
+                   n_in, n_out, nullptr, nullptr, nullptr);
     } else {
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, T>, dim3(unsigned(n_out)), threads, 0, s, w, x, y,
-                   n_in, n_out, nullptr, nullptr);
+                   n_in, n_out, nullptr, nullptr, nullptr);
     }
 }
 
@@ -1370,7 +1377,7 @@ void launch_pair_rows(const void* weights_a, const void* weights_b, const void* 
                                        ? unsigned((std::size_t(n_out) + ROWS - 1) / ROWS)
                                        : unsigned(n_out);
     launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true>, dim3(2U * matrix_blocks),
-               threads, 0, stream, wa, x, y_a, n_in, n_out, wb, y_b);
+               threads, 0, stream, wa, x, y_a, n_in, n_out, wb, y_b, nullptr);
 }
 
 template<typename F, int NCOLS>
@@ -2016,6 +2023,47 @@ void native_q6_k_mmvq_rows(const void* weights, const int32_t* rows, const void*
         native_q6_k_mmvq_rows_kernel<true><<<blocks, threads, 0, s>>>(w, rows, x, y, n_in, n_out);
     } else {
         native_q6_k_mmvq_rows_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, rows, x, y, n_in, n_out);
+    }
+    launch_check();
+}
+
+namespace {
+template<int NCOLS>
+void launch_q6_k_rows_multi(const Q6KBlock* w, const int32_t* rows, const Q81Block* x, float* y, int n_in, int n_out,
+                            cudaStream_t s) {
+    const dim3 threads(WARP, WARPS);
+    if (n_in / Q6KTraits::DIV < Q6KTraits::BPI)
+        launch_pdl(native_mmvq_multi_kernel<Q6KTraits, NCOLS, WARPS, 2, false, float, true>,
+                   dim3(unsigned((std::size_t(n_out) + 1) / 2)), threads, 0, s, w, x, y, n_in, n_out, nullptr, nullptr,
+                   rows);
+    else
+        launch_pdl(native_mmvq_multi_kernel<Q6KTraits, NCOLS, WARPS, 1, false, float, true>, dim3(unsigned(n_out)),
+                   threads, 0, s, w, x, y, n_in, n_out, nullptr, nullptr, rows);
+}
+}  // namespace
+
+void native_q6_k_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                                 int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 256);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(rows);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* w = static_cast<const Q6KBlock*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 1: launch_q6_k_rows_multi<1>(w, rows, x, y, n_in, n_out, s); break;
+        case 2: launch_q6_k_rows_multi<2>(w, rows, x, y, n_in, n_out, s); break;
+        case 3: launch_q6_k_rows_multi<3>(w, rows, x, y, n_in, n_out, s); break;
+        case 4: launch_q6_k_rows_multi<4>(w, rows, x, y, n_in, n_out, s); break;
+        case 5: launch_q6_k_rows_multi<5>(w, rows, x, y, n_in, n_out, s); break;
+        case 6: launch_q6_k_rows_multi<6>(w, rows, x, y, n_in, n_out, s); break;
+        case 7: launch_q6_k_rows_multi<7>(w, rows, x, y, n_in, n_out, s); break;
+        case 8: launch_q6_k_rows_multi<8>(w, rows, x, y, n_in, n_out, s); break;
+        default: throw std::invalid_argument("native MMVQ multi-column launch requires 1 <= ncols <= 8");
     }
     launch_check();
 }

@@ -89,7 +89,17 @@ struct DFlash2::State {
     int64_t *pos_dev = nullptr, *host_pos = nullptr;
     int32_t *anchor_dev = nullptr, *host_anchor = nullptr;
     int32_t *host_ids = nullptr, *host_drafts = nullptr;
-    cudaGraphExec_t graphs[dflash2::B] = {};
+    // The head scores the draft vocabulary's rows (base, context, added): the base and context rows, or all of them for
+    // a while after a token only the added rows hold.  Unused context rows map to -1.
+    enum RowKind : uint8_t { kNone, kBase, kAdded, kContext };
+    void note(int32_t token);
+    void flush_context();
+    int32_t* draft_rows = nullptr;
+    int32_t* host_context = nullptr;
+    int n_base = 0, n_rows = 0, context_used = 0, context_flushed = 0;
+    std::vector<uint8_t> kind;
+    int tier = 0, tier_recent = 0;
+    cudaGraphExec_t graphs[2][dflash2::B] = {};
     std::vector<void*> pinned;
 };
 }  // namespace qwada::core

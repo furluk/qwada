@@ -431,7 +431,16 @@ int sessions(Context& context) {
     if (!o.dflash2.empty()) {
         if (g.n_embd != qwada::core::DFlash2::hidden || g.n_layers != 40)
             return fatal_start_error("--dflash2 requires Qwen4-35B-A3B");
-        if (!dflash2.load(o.dflash2, native_head, n_vocab, (int) o.max_context, err)) return fatal_start_error(err);
+        std::vector<int32_t> draft_vocab;   // the pack's draft vocabulary, when it has one
+        if (const qwada::core::FileRange dv = model_file.range("mtp/draft_vocab"); dv.exists() && dv.size() >= 4) {
+            std::vector<uint8_t> raw;
+            if (!qwada::core::read_range(dv, raw, err)) return fatal_start_error("the pack's draft vocabulary: " + err);
+            if (raw.size() % 4 != 0) return fatal_start_error("the pack's draft vocabulary is not a list of int32 ids");
+            draft_vocab.resize(raw.size() / 4);
+            std::memcpy(draft_vocab.data(), raw.data(), raw.size());
+        }
+        if (!dflash2.load(o.dflash2, native_head, n_vocab, (int) o.max_context, draft_vocab, err))
+            return fatal_start_error(err);
         qwada::log::info("qwada dflash2", "BF16 draft checkpoint %s", o.dflash2.c_str());
         context.dflash2 = &dflash2;
     }

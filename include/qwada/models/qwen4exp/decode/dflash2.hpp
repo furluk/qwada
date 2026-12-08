@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace qwada::core {
 
@@ -23,9 +24,13 @@ public:
     DFlash2& operator=(const DFlash2&) = delete;
 
     static bool uses_mtp(const std::string& directory);
-    bool load(const std::string& directory, const NativeHead& head, int64_t vocab, int context_cap, std::string& err);
+    /// `draft_vocab`: the pack's draft vocabulary (base ids ascending, then the added ids), or empty for every head row.
+    bool load(const std::string& directory, const NativeHead& head, int64_t vocab, int context_cap,
+              const std::vector<int32_t>& draft_vocab, std::string& err);
     bool uses_mtp() const;
     void reset();
+    /// A request's prompt: its tokens the draft vocabulary lacks get head rows of their own.
+    void begin_request(const int64_t* prompt, int64_t n);
     bool ready(int64_t next) const;
     bool wait(std::string& err);
 

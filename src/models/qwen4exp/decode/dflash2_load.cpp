@@ -201,7 +201,7 @@ bool DFlash2::uses_mtp(const std::string& directory) {
 }
 
 bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t n_vocab, int context_cap,
-                   std::string& err) {
+                   const std::vector<int32_t>& draft_vocab, std::string& err) {
     using namespace dflash2;
     try {
         require(n_vocab == vocab, "unsupported target vocabulary");
@@ -299,9 +299,30 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             layer.context_v = next->allocate<uint16_t>(cells);
         }
         next->init(head);
+        // the draft vocabulary's rows of a Q6_K head; another head is scored whole
+        if (!draft_vocab.empty() && head.type() == GGML_TYPE_Q6_K && !head.planes()) {
+            for (const int32_t id : draft_vocab) require(id >= 0 && id < vocab, "draft vocabulary id out of range");
+            int n_base = (int) draft_vocab.size();
+            for (size_t i = 1; i < draft_vocab.size(); ++i)
+                if (draft_vocab[i] < draft_vocab[i - 1]) { n_base = (int) i; break; }
+            require(n_base >= top_k, "draft vocabulary too small");
+            std::vector<int32_t> rows(draft_vocab.size() + context_rows, -1);
+            std::copy_n(draft_vocab.begin(), n_base, rows.begin());
+            std::copy(draft_vocab.begin() + n_base, draft_vocab.end(), rows.begin() + n_base + context_rows);
+            next->draft_rows = next->allocate<int32_t>(rows.size());
+            check(cudaMemcpy(next->draft_rows, rows.data(), rows.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            next->host_context = next->allocate_host<int32_t>(context_rows);
+            next->n_base = n_base;
+            next->n_rows = (int) rows.size();
+            next->kind.assign(vocab, State::kNone);
+            for (size_t i = 0; i < draft_vocab.size(); ++i)
+                next->kind[(size_t) draft_vocab[i]] = (int) i < n_base ? State::kBase : State::kAdded;
+        }
         state_ = std::move(next);
-        qwada::log::info("qwada dflash2", "%s, %d layers, %d proposals, %d context cells",
-                         dmtp ? "DMTP Q4_K projections" : "Q4_K FFN", taps, B - 1, dmtp ? context_cap : W);
+        qwada::log::info("qwada dflash2", "%s, %d layers, %d proposals, %d context cells, head rows %d (%d base)",
+                         dmtp ? "DMTP Q4_K projections" : "Q4_K FFN", taps, B - 1, dmtp ? context_cap : W,
+                         state_->draft_rows ? state_->n_rows - context_rows : vocab,
+                         state_->draft_rows ? state_->n_base : vocab);
         return true;
     } catch (const std::exception& e) {
         err = std::string("DFlash2: ") + e.what();

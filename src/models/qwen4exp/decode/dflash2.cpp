@@ -17,7 +17,8 @@ DFlash2::~DFlash2() = default;
 
 DFlash2::State::~State() {
     if (stream) cudaStreamSynchronize(stream);
-    for (cudaGraphExec_t& graph : graphs) if (graph) cudaGraphExecDestroy(graph);
+    for (auto& tier_graphs : graphs)
+        for (cudaGraphExec_t graph : tier_graphs) if (graph) cudaGraphExecDestroy(graph);
     for (void* ptr : allocations) cudaFree(ptr);
     for (void* ptr : pinned) cudaFreeHost(ptr);
     if (stream) cudaStreamDestroy(stream);
@@ -168,11 +169,14 @@ void DFlash2::State::record_block_forward(int count) {
 
 void DFlash2::State::record_selector(const uint16_t* states, const int32_t* first_id, int count) {
     kernels::native_quantize_q8_1_bf16(states, x_q8, H, count, stream);
-    if (head->planes()) kernels::q80p_mmvq(head->weights(), x_q8, logits, H, vocab, count, stream);
+    const int n = draft_rows ? (tier ? n_rows : n_base + context_rows) : vocab;
+    if (draft_rows) kernels::native_q6_k_mmvq_rows_multi(head->weights(), draft_rows, x_q8, logits, H, n, count, stream);
+    else if (head->planes()) kernels::q80p_mmvq(head->weights(), x_q8, logits, H, vocab, count, stream);
     else kernels::native_mmvq(head->type(), head->weights(), x_q8, logits, H, vocab, count, stream);
-    kernels::top_logit_ids(logits, count, vocab, top_k, candidate_ids, candidate_scratch, candidate_counters, stream);
+    kernels::top_logit_ids(logits, count, n, top_k, candidate_ids, candidate_scratch, candidate_counters, stream);
     project(states, selector, selector_rows, count, rank, H, stream);
-    select_dev(logits, candidate_ids, selector_rows, predecessor, successor, first_id, count, selected, stream);
+    select_dev(logits, candidate_ids, selector_rows, predecessor, successor, first_id, count, selected, stream,
+               draft_rows, n);
     check(cudaGetLastError());
 }
 
@@ -236,7 +240,7 @@ void DFlash2::State::record_dmtp(int count) {
 }
 
 void DFlash2::State::capture(int count) {
-    if (graphs[count]) return;
+    if (graphs[tier][count]) return;
     copy_params(pos_dev, anchor_dev, block_ids, host_pos, host_anchor, host_ids, stream);
     record_block_forward(count);   // warm up the first launch before capture
     check(cudaStreamSynchronize(stream));
@@ -248,9 +252,9 @@ void DFlash2::State::capture(int count) {
                           cudaMemcpyDeviceToHost, stream));
     cudaGraph_t graph = nullptr;
     check(cudaStreamEndCapture(stream, &graph));
-    check(cudaGraphInstantiate(&graphs[count], graph, 0));
+    check(cudaGraphInstantiate(&graphs[tier][count], graph, 0));
     check(cudaGraphDestroy(graph));
-    check(cudaGraphUpload(graphs[count], stream));
+    check(cudaGraphUpload(graphs[tier][count], stream));
     check(cudaStreamSynchronize(stream));
 }
 
@@ -262,7 +266,50 @@ void DFlash2::State::block_forward(int32_t anchor, int64_t pos, int count, int32
     check(cudaStreamSynchronize(stream));
 }
 
-void DFlash2::reset() { state_->start = 0; state_->end = -1; }
+void DFlash2::reset() {
+    state_->start = 0;
+    state_->end = -1;
+    state_->tier_recent = 0;
+}
+
+void DFlash2::State::note(int32_t token) {
+    if (token < 0 || token >= vocab || kind[(size_t) token] != kNone || context_used == context_rows) return;
+    kind[(size_t) token] = kContext;
+    host_context[context_used++] = token;
+}
+
+// The noted tokens' ids into their context rows, ahead of the draft graph on its stream.
+void DFlash2::State::flush_context() {
+    if (context_flushed == context_used) return;
+    check(cudaMemcpyAsync(draft_rows + n_base + context_flushed, host_context + context_flushed,
+                          (size_t) (context_used - context_flushed) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    context_flushed = context_used;
+}
+
+void DFlash2::begin_request(const int64_t* prompt, int64_t n) {
+    State& s = *state_;
+    if (!s.draft_rows) return;
+    // the pinned ids of the last request's copies are reused; a failure here shows at the next draft
+    (void) cudaStreamSynchronize(s.stream);
+    for (int i = 0; i < s.context_used; ++i) s.kind[(size_t) s.host_context[i]] = State::kNone;
+    if (s.context_used > 0)
+        (void) cudaMemsetAsync(s.draft_rows + s.n_base, 0xff, (size_t) s.context_used * sizeof(int32_t), s.stream);
+    s.context_used = s.context_flushed = 0;
+    // the prompt's latest such tokens, which the reply is likelier to repeat
+    int64_t from = 0;
+    int distinct = 0;
+    for (int64_t i = n - 1; i >= 0; --i) {
+        const int64_t t = prompt[i];
+        if (t < 0 || t >= vocab || s.kind[(size_t) t] != State::kNone) continue;
+        if (distinct == context_prompt_rows) { from = i + 1; break; }
+        s.kind[(size_t) t] = State::kContext;
+        ++distinct;
+    }
+    for (int64_t i = from; i < n; ++i)
+        if (prompt[i] >= 0 && prompt[i] < vocab && s.kind[(size_t) prompt[i]] == State::kContext)
+            s.kind[(size_t) prompt[i]] = State::kNone;
+    for (int64_t i = from; i < n; ++i) s.note((int32_t) prompt[i]);
+}
 bool DFlash2::uses_mtp() const { return state_->dmtp != nullptr; }
 bool DFlash2::ready(int64_t next) const {
     return state_->end == next && state_->start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
@@ -324,9 +371,19 @@ bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, s
             check(cudaMemcpyAsync(state_->dmtp->first_head, mtp_hidden, H * sizeof(float), cudaMemcpyDeviceToDevice,
                                   state_->stream));
         }
+        if (State& s = *state_; s.draft_rows) {
+            auto added = [&](int32_t token) { return token >= 0 && token < vocab && s.kind[(size_t) token] == State::kAdded; };
+            if (added(anchor) || (s.dmtp && added(drafts[0]))) s.tier_recent = 32;
+            s.tier = s.tier_recent > 0 ? 1 : 0;
+            if (s.tier_recent > 0) --s.tier_recent;
+            s.note(anchor);
+            if (s.dmtp) s.note(drafts[0]);
+            s.flush_context();
+        }
         state_->stage_params(anchor, pos);
-        if (!state_->graphs[count]) state_->capture(count);
-        check(cudaGraphLaunch(state_->graphs[count], state_->stream));
+        auto& graph = state_->graphs[state_->tier][count];
+        if (!graph) state_->capture(count);
+        check(cudaGraphLaunch(graph, state_->stream));
         check(cudaStreamSynchronize(state_->stream));
         std::copy_n(state_->host_drafts, count, drafts);
         return true;

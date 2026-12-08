@@ -108,16 +108,20 @@ __global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* 
     }
 }
 
+// Candidates index a row of `stride` logits; `map`, when given, turns that index into the token id.
 template <bool FromDevice>
-__global__ void select_kernel(const float* logits, const int* ids, const Bf16* x, const Bf16* pred,
-                              const Bf16* succ, int anchor_value, const int32_t* anchor_device, int count, int* out) {
+__global__ void select_kernel(const float* logits, const int* ids, const int32_t* map, int stride, const Bf16* x,
+                              const Bf16* pred, const Bf16* succ, int anchor_value, const int32_t* anchor_device,
+                              int count, int* out) {
     __shared__ float scores[top_k];
+    __shared__ int tokens[top_k];
     __shared__ int previous;
     if (!threadIdx.x) previous = FromDevice ? *anchor_device : anchor_value;
     __syncthreads();
     const int c = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int i = 0; i < count; ++i) {
-        const int token = ids[i * top_k + c];
+        const int id = ids[i * top_k + c];
+        const int token = id < 0 || !map ? id : map[id];
         float correction = 0;
         if (token >= 0) {
             for (int r = lane; r < rank; r += 32)
@@ -125,12 +129,15 @@ __global__ void select_kernel(const float* logits, const int* ids, const Bf16* x
                                   float(succ[token * rank + r]), correction);
         }
         correction = sum_warp(correction);
-        if (!lane) scores[c] = token < 0 ? -CUDART_INF_F : logits[i * vocab + token] + correction;
+        if (!lane) {
+            scores[c] = token < 0 ? -CUDART_INF_F : logits[(size_t) i * stride + id] + correction;
+            tokens[c] = token;
+        }
         __syncthreads();
         if (!threadIdx.x) {
             int best = 0;
             for (int j = 1; j < top_k; ++j) if (scores[j] > scores[best]) best = j;
-            previous = ids[i * top_k + best];
+            previous = tokens[best];
             out[i] = previous;
         }
         __syncthreads();
@@ -212,8 +219,9 @@ void qkv(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q,
         bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, W);
 }
 void select(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
-            const uint16_t* succ, int anchor, int count, int* out, cudaStream_t s) {
-    select_kernel<false><<<1, top_k * 32, 0, s>>>(logits, ids, bf(x), bf(pred), bf(succ), anchor, nullptr, count, out);
+            const uint16_t* succ, int anchor, int count, int* out, cudaStream_t s, const int32_t* map, int stride) {
+    select_kernel<false><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), bf(pred), bf(succ), anchor, nullptr,
+                                                  count, out);
 }
 void qkv_dev(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
              int rows, const int64_t* pos, cudaStream_t s) {
@@ -223,8 +231,10 @@ void qkv_dev(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t
         bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), 0, pos, W);
 }
 void select_dev(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
-                const uint16_t* succ, const int32_t* anchor, int count, int* out, cudaStream_t s) {
-    select_kernel<true><<<1, top_k * 32, 0, s>>>(logits, ids, bf(x), bf(pred), bf(succ), 0, anchor, count, out);
+                const uint16_t* succ, const int32_t* anchor, int count, int* out, cudaStream_t s, const int32_t* map,
+                int stride) {
+    select_kernel<true><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), bf(pred), bf(succ), 0, anchor, count,
+                                                 out);
 }
 
 void conv_post_f32(const uint16_t* x, const uint16_t* delta, const uint16_t* base, float* out,

@@ -89,6 +89,10 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// row's output of native_q6_k_mmvq.
 void native_q6_k_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                            void* stream);
+/// native_q6_k_mmvq_rows over `ncols` columns: y[j * n_out + r] is weight row rows[r] times column j, the same bits as
+/// that row's output of native_q6_k_mmvq; a negative rows[r] gives -inf.
+void native_q6_k_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                                 int n_out, int ncols, void* stream);
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);

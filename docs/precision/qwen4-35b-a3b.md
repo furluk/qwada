@@ -62,13 +62,14 @@ the policy or the draft weights alter verification widths.
 DFlash2 captures the attention hyper-connection's mixed rows at the inputs to layers 20, 24, 28, 32 and 36 (zero-based).
 The drafter keeps its intermediate rows and KV in BF16. At load time it packs the FFN gate, up and down weights from the BF16
 checkpoint into Q4_K before sizing the GPU expert cache. These projections use Q8_1 inputs, FP32 accumulation and BF16 output.
-It re-ranks the target head's 16 highest-scoring candidates at each draft position. Every proposal must match the target
+At each draft position it re-ranks the 16 highest-scoring candidates among the target head rows it scores
+([drafting](../models/qwen4-35b-a3b.md#drafting)); each row's logit has the whole head's bits. Every proposal must match the target
 verifier's pick. Committing a window adds only the retained rows to the draft KV, and restoring a target snapshot rebuilds
 draft context from subsequent target rows.
 The draft window is replayed from one captured CUDA graph per draft count. Each graph runs the anchor and the requested
 proposal rows. Causal attention and convolutions give the same prefix as the full block. The position and anchor are device
-scalars, and sliding attention uses a fixed tile count. The graph sorts the head logits in parallel to get the top 16 IDs,
-breaking ties by lower token ID.
+scalars, and sliding attention uses a fixed tile count. The graph sorts the scored logits in parallel to get the top 16,
+breaking ties by the lower row; the base rows come first, in token-ID order.
 The BF16 draft projections use a warp-per-output-channel kernel that accumulates in FP32 and rounds once to BF16, so its
 reduction order differs from a library GEMM. Longer prompt projections tile the rows into groups of up to eight.
 

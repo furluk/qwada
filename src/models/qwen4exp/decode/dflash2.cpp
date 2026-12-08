@@ -5,6 +5,7 @@
 #include "qwada/kernels/sampler.hpp"
 #include "qwada/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
+#include "qwada/models/qwen4exp/decode/verify.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -353,6 +354,8 @@ bool DFlash2::commit_prefill(int64_t pos, int rows, void* s, std::string& err) {
 }
 bool DFlash2::commit_verify(int64_t pos, int rows, std::string& err) {
     try {
+        // DMTP's span starts at the native MTP launch, which records its own start
+        if (!state_->dmtp) decode_events().record(DecodeEvents::kDraftPre, state_->stream);
         state_->append(state_->verify_features, pos, rows, state_->stream);
         return true;
     } catch (const std::exception& e) {
@@ -384,6 +387,12 @@ bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, s
         auto& graph = state_->graphs[state_->tier][count];
         if (!graph) state_->capture(count);
         check(cudaGraphLaunch(graph, state_->stream));
+        decode_events().record(DecodeEvents::kDraftPost, state_->stream);
+        if (launch_hook_) {
+            auto hook = std::move(launch_hook_);
+            launch_hook_ = nullptr;
+            hook();
+        }
         check(cudaStreamSynchronize(state_->stream));
         std::copy_n(state_->host_drafts, count, drafts);
         return true;

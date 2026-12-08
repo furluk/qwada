@@ -457,17 +457,36 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
     if (auto* draft = runtime_.dflash2) {
         const int previous = dflash_count;
         dflash_count = 0;
-        if (!draft->commit_verify(p, kept_rows, runtime_.err)) return false;
-        after_launch();
         const int64_t next = p + kept_rows;
         const int64_t room = std::min<int64_t>(runtime_.o.max_context - next, max_new - produced_n) - 1;
         const int limit = will_draft && ppl == nullptr ? (int) std::clamp<int64_t>(room, 0, runtime_.S - 1) : 0;
+        // The first draft launches first; the commit and the output run while it does (the caller runs them when
+        // nothing launched), and so does DMTP's context append, which only its own graph reads.
+        bool appended = false, append_ok = true, launched = false;
+        auto append = [&] {
+            if (!appended) {
+                appended = true;
+                append_ok = draft->commit_verify(p, kept_rows, runtime_.err);
+            }
+            return append_ok;
+        };
+        auto after_draft_launch = [&] {
+            if (launched) return;
+            launched = true;
+            append();
+            after_launch();
+        };
+        if (!(draft->uses_mtp() && limit > 0) && !append()) return false;
         const float* hidden = nullptr;
         if (draft->uses_mtp()) {
             if (limit > 0) {
                 const float* rows = cv->final_R_all();
-                if (!runtime_.mtp.draft_from(rows, kept_rows, outv.data(), p, kept_rows - 1, drafts.data(), runtime_.err))
-                    return false;
+                runtime_.mtp.set_launch_hook(after_draft_launch);
+                const bool ok = runtime_.mtp.draft_from(rows, kept_rows, outv.data(), p, kept_rows - 1, drafts.data(),
+                                                        runtime_.err);
+                runtime_.mtp.set_launch_hook(nullptr);
+                const bool context_ok = append();   // also when the MTP step failed before its launch
+                if (!ok || !context_ok) return false;
                 hidden = runtime_.mtp.first_head_input();
                 dflash_count = 1;
             } else if (!runtime_.mtp.prefill(cv->final_R_all(), outv.data(), kept_rows, p, runtime_.err)) {
@@ -477,7 +496,12 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
         if (limit > 0 && draft->ready(next) && (!draft->uses_mtp() || runtime_.req_imgs.empty())) {
             const int count = dflash_policy.next(previous, a, limit, from_sfx);
             dflash_count = std::max(dflash_count, count);
-            if (dflash_count > 0) return draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err, hidden);
+            if (dflash_count > 0) {
+                draft->set_launch_hook(after_draft_launch);
+                const bool ok = draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err, hidden);
+                draft->set_launch_hook(nullptr);
+                return ok;
+            }
         }
         return draft->wait(runtime_.err);
     }

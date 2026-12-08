@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,10 +41,13 @@ public:
     bool commit_verify(int64_t pos, int rows, std::string& err);
     bool propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, std::string& err,
                  const float* mtp_hidden = nullptr);
+    /// Runs once, right after propose launches the draft, while it runs.
+    void set_launch_hook(std::function<void()> fn) { launch_hook_ = std::move(fn); }
 
 private:
     struct State;
     std::unique_ptr<State> state_;
+    std::function<void()> launch_hook_;
 };
 
 }  // namespace qwada::core

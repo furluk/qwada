@@ -49,7 +49,7 @@ __global__ void q80_proxy_pack_kernel(const uint8_t* __restrict__ q8, int64_t ro
     q80p::block_codes(q8 + (size_t) wr * RB, g, q, d);
     float w[32];
     for (int l = 0; l < 32; ++l) w[l] = d * (float) q[l];
-    px::pack_group<true>(w, row, g, wq, sc);
+    px::pack_group<true, px::kNw4>(w, row, g, wq, sc);
 }
 
 // ---- one row by one warp, in native_mmvq's order
@@ -166,7 +166,7 @@ void q80_proxy_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, 
     if (n <= 0) return;
     const int64_t total = n * BPR;
     q80_proxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
-        (const uint8_t*) q80_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap), rows);
+        (const uint8_t*) q80_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, px::kNw4), rows);
     check("q80_proxy_pack");
 }
 
@@ -182,10 +182,10 @@ bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1,
     }
     const int tiles = (int) px::tiles(n_rows);
     const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap);
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, px::kNw4);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
-    launch_pdl(px::score_kernel, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
+    launch_pdl(px::score_kernel<px::kNw4>, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
                (const px::X81*) x_q8_1, n_rows, map, cand, part);
     launch_pdl(q80_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const uint8_t*) q80_rows,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,

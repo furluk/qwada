@@ -24,16 +24,19 @@ size_t q6k_head_top1_scratch_bytes();
 bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, const int32_t* map,
                    int* out_id, float* out_prob, void* scratch, void* stream);
 
-/// The 2-bit copy of q5k_head.hpp packed from Q6_K head rows (n_in 2560, row r at r * 2100 bytes); its size is
-/// q5k_proxy_bytes(n_cap).  With `rows`, copy row r is packed from head row rows[r].
-void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
+/// The 2-bit copy of q5k_head.hpp packed from Q6_K head rows (n_in 2560 or 2048, row r at r * n_in / 256 * 210
+/// bytes); its size is q6k_proxy_bytes(n_cap, n_in).  With `rows`, copy row r is packed from head row rows[r].
+bool q6k_proxy_supported(int n_in);
+size_t q6k_proxy_bytes(int64_t n_cap, int n_in);
+void q6k_proxy_pack(const void* q6k_rows, int n_in, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
                     const int32_t* rows = nullptr);
 
 /// q5k_proxy_top1 for Q6_K rows: the approximate pass over the 2-bit copy, the near-best rows rescored exactly (the
-/// same bits as q6k_head_top1's logits), the exact best is the pick.  `scratch`: q5k_proxy_scratch_bytes(n_cap).
+/// same bits as the rows' one-column logits), the exact best is the pick.  `scratch`: q5k_proxy_scratch_bytes(n_cap).
 /// `rows_by_map`: q6k_rows is the whole head and the copy's row r is its row map[r] (map entries >= 0).
-/// `step_end`: the draft chain's step end for the pick (draft_step_end.hpp), done by the pick's own kernel.
-bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
+/// `step_end`: the draft chain's step end for the pick (draft_step_end.hpp), done by the pick's own kernel.  False
+/// (nothing launched): n_in is not supported.
+bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_in, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
                     bool rows_by_map = false, const DraftStepEnd* step_end = nullptr);
 

@@ -466,7 +466,7 @@ __global__ void q5k_proxy_pack_kernel(const uint8_t* __restrict__ q5, int64_t ro
         const int q = nib | (((b->qh[l] >> j) & 1) << 4);
         w[l] = d * (float) q - mn;
     }
-    px::pack_group<true>(w, row, g, wq, sc);
+    px::pack_group<true, px::kNw4>(w, row, g, wq, sc);
 }
 
 // One block: the rows near the best approximate score are scored exactly (a warp per row), the exact best is the pick.
@@ -505,7 +505,7 @@ __global__ void __launch_bounds__(512) q5k_proxy_final_kernel(const Q5KBlock* __
 
 }  // namespace
 
-size_t q5k_proxy_bytes(int64_t n_cap) { return px::bytes(n_cap); }
+size_t q5k_proxy_bytes(int64_t n_cap) { return px::bytes(n_cap, px::kNw4); }
 
 bool q5k_proxy_supported(int n_in) { return n_in == px::kNw4 * 64; }
 
@@ -515,7 +515,7 @@ void q5k_proxy_pack(const void* q5k_rows, int64_t row0, int64_t n, void* proxy, 
     if (n <= 0) return;
     const int64_t total = n * 80;
     q5k_proxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
-        (const uint8_t*) q5k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap));
+        (const uint8_t*) q5k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, px::kNw4));
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         qwada::log::error("qwada", "q5k_proxy_pack: %s", cudaGetErrorString(e));
@@ -535,10 +535,10 @@ bool q5k_proxy_top1(const void* proxy, const void* q5k_rows, const void* x_q8_1,
     }
     const int tiles = (int) px::tiles(n_rows);
     const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap);
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, px::kNw4);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
-    launch_pdl(px::score_kernel, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
+    launch_pdl(px::score_kernel<px::kNw4>, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
                (const px::X81*) x_q8_1, n_rows, map, cand, part);
     launch_pdl(q5k_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const Q5KBlock*) q5k_rows,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob, se);

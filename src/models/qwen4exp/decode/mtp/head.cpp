@@ -17,8 +17,15 @@ bool draft_rows_mapped(int head_type, int64_t n_in) {
 }
 // (the 2-bit copy only at the widths its kernels are built for; at others the subset's rows are scored as they are)
 bool draft_proxy(int head_type, int64_t n_in) {
-    return ((head_type == 13 || head_type == 14) && qwada::kernels::q5k_proxy_supported((int) n_in)) ||
+    return (head_type == 13 && qwada::kernels::q5k_proxy_supported((int) n_in)) ||
+           (head_type == 14 && qwada::kernels::q6k_proxy_supported((int) n_in)) ||
            (head_type == GGML_Q8_0 && q80_planed(n_in));
+}
+// the copy's bytes and its scratch for n_cap rows
+size_t draft_proxy_bytes(int head_type, int64_t n_in, int64_t n_cap) {
+    const size_t copy = head_type == 14 ? qwada::kernels::q6k_proxy_bytes(n_cap, (int) n_in)
+                                        : qwada::kernels::q5k_proxy_bytes(n_cap);
+    return copy + qwada::kernels::q5k_proxy_scratch_bytes(n_cap);
 }
 }  // namespace
 
@@ -39,8 +46,7 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t 
                     for (int64_t i = 1; i < size / 4; ++i)
                         if (ids[i] < ids[i - 1]) { n_base = i; break; }
                     if (draft_proxy(head_type, g_->n_embd))
-                        bytes += qwada::kernels::q5k_proxy_bytes(n_base + (int64_t) xr) +
-                                 qwada::kernels::q5k_proxy_scratch_bytes(n_base + (int64_t) xr);
+                        bytes += draft_proxy_bytes(head_type, g_->n_embd, n_base + (int64_t) xr);
                 }
             }
         }
@@ -131,8 +137,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 uint64_t need = map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 if (!mapped) need += (uint64_t) (n_dvocab_ * row_bytes);
                 if (draft_proxy(head->type(), g_->n_embd))
-                    need += qwada::kernels::q5k_proxy_bytes(n_base + n_xcap_) +
-                            qwada::kernels::q5k_proxy_scratch_bytes(n_base + n_xcap_);
+                    need += draft_proxy_bytes(head->type(), g_->n_embd, n_base + n_xcap_);
                 draft_head_hint(n_dvocab_, need);
                 return false;
             }
@@ -158,16 +163,19 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (exp_flag("spec_log", 0) != 0) diag_map_ = map;
             n_tier1_ = n_base + n_xcap_;
             if (draft_proxy(head->type(), g_->n_embd)) {   // the 2-bit copy of the leading rows: a fraction of the bytes
-                const size_t pb = qwada::kernels::q5k_proxy_bytes(n_tier1_);
                 const size_t sb = qwada::kernels::q5k_proxy_scratch_bytes(n_tier1_);
+                const size_t pb = draft_proxy_bytes(head->type(), g_->n_embd, n_tier1_) - sb;
                 if (cudaMalloc((void**) &proxy_, pb) == cudaSuccess && cudaMalloc(&proxy_scratch_, sb) == cudaSuccess) {
                     cudaMemset(proxy_, 0, pb);
                     if (head->type() == 13) qwada::kernels::q5k_proxy_pack(dhead_, 0, n_tier1_, proxy_, n_tier1_, nullptr);
                     else if (head->type() == GGML_Q8_0)   // the context rows (id -1 for now) are packed as they fill
                         qwada::kernels::q80_proxy_pack(head->weights(), 0, n_tier1_, proxy_, n_tier1_, nullptr, dvocab_);
                     else if (mapped)
-                        qwada::kernels::q6k_proxy_pack(head->weights(), 0, n_tier1_, proxy_, n_tier1_, nullptr, dvocab_);
-                    else qwada::kernels::q6k_proxy_pack(dhead_, 0, n_tier1_, proxy_, n_tier1_, nullptr);
+                        qwada::kernels::q6k_proxy_pack(head->weights(), (int) g_->n_embd, 0, n_tier1_, proxy_, n_tier1_,
+                                                       nullptr, dvocab_);
+                    else
+                        qwada::kernels::q6k_proxy_pack(dhead_, (int) g_->n_embd, 0, n_tier1_, proxy_, n_tier1_,
+                                                       nullptr);
                     cudaDeviceSynchronize();
                     vram_ += pb + sb;
                 } else {

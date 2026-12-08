@@ -41,11 +41,14 @@ struct DecRecArgs {
     // nk = 0: every head, the layer's own layout.
     int k0 = 0, nk = 0;
     float* qkv_out = nullptr;
+    unsigned* done = nullptr;   // dec_gdn_rec with o: one zeroed counter per value head, left zero
     unsigned long long* stamps = nullptr;   // bench: 10 per-phase timestamps per block
 };
 
 /// The recurrence of tokens [0, n_tok) from the untouched state; one block per value head
-/// (of the head map's value heads when a.nk > 0).
+/// (of the head map's value heads when a.nk > 0).  With a.o and a.done, a window of several tokens, or one token
+/// whose heads' four blocks fit in one wave, takes a block per column group: each writes its raw output to a.o and
+/// the head's last to finish applies the norm; the same bits.
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
 
 /// dec_gdn_rec over a segmented window (verify_kernels.hpp SegRow): each segment's tokens from its own state (the

@@ -4,8 +4,9 @@
 // norm), gdn_ab_multi (alpha/beta gates), gdn_step_norm_multi (the recurrence and the gated RMS norm).  The q8_1 of
 // the output is native_quantize_q8_1's (a fast-math file), its two divisions written as the instruction it uses.
 //
-// Four column groups share a block for a complete head. Split recurrence uses one block per group;
-// the following norm launch combines the groups in the same order.
+// Four column groups share a block for a complete head, or each group takes its own block and the head's last block
+// to finish applies the norm. Split recurrence uses one block per group; the following norm launch combines the
+// groups in the same order.
 #include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
 #include "qwada/kernels/pdl.hpp"
 #include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"

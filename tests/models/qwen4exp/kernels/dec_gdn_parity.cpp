@@ -5,19 +5,22 @@
 //
 // The reference is the verify window's GDN sequence: native_quantize_q8_1 + native_mmvq (qkv, z),
 // gdn_conv_l2_multi, gdn_ab_multi, gdn_step_norm_multi, native_quantize_q8_1 + native_mmvq (out).  The path under
-// test is the native in/out projections around dec_gdn_rec (mode 1) or dec_gdn_rec_split + dec_gdn_rec_norm with z on
-// a side stream forked after qkv (mode 2) or after the q8_1 (mode 3).  Every output both paths write (qkv, z, h,
-// gate, beta, the q8_1 of y, the out projection) must match bit for bit at the model's geometry, for T = 1..8 and
-// every projection type the model uses in every position, and each column must equal the same column of an
-// eight-token window; the state must be left untouched.  Weights are random bytes with normal fp16 scales
-// (mmvq_multi_parity's rule), activations and state random normal.
+// test is the native in/out projections around dec_gdn_rec (mode 1; mode 4 with a.o and a.done, which takes four
+// blocks per head where dec_gdn_rec's rule picks them) or dec_gdn_rec_split + dec_gdn_rec_norm with z on a side
+// stream forked after qkv (mode 2) or after the q8_1 (mode 3).  Every output both paths write (qkv, z, h, gate, beta,
+// the q8_1 of y, the out projection) must match bit for bit at the model's geometry, for T = 1..8 and every
+// projection type the model uses in every position, and each column must equal the same column of an eight-token
+// window; the state must be left untouched; mode 4 must leave its counters zero.  Weights are random bytes with
+// normal fp16 scales (mmvq_multi_parity's rule), state random normal, activations random normal at two scales:
+// model-like projections, and projections hundreds large that take the kernels' exact-division fallbacks.
 //
 // Segmented windows (part of the default run): conv_l2, the verify recurrence, dec_gdn_rec and the commit over a
 // device table of segments (1, 2, 5 or 8 segments, mixed tokens per segment, windows past kDecMaxT rows) against the
 // current kernels called once per segment (bitwise) and a CPU reference (tolerance).
 //
-// --bench: the reference and the three modes timed as CUDA graphs over enough layers' distinct weights that the L2
-// holds none of them, per stage and whole, in microseconds per layer and GB/s over the bytes each must move.
+// --bench: the reference and the four modes timed for each model shape as CUDA graphs over enough layers' distinct
+// weights that the L2 holds none of them, per stage and whole, in microseconds per layer and GB/s over the bytes each
+// must move.
 #include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
@@ -197,15 +200,17 @@ void run_ref(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int
     }
 }
 
-// native in-projections, dec_gdn_rec (1) or dec_gdn_rec_split + dec_gdn_rec_norm with z on a
+// native in-projections, dec_gdn_rec (1; 4 with the counters) or dec_gdn_rec_split + dec_gdn_rec_norm with z on a
 // side stream forked after qkv (2) or after the q8_1 (3), native out projection on the q8_1 (stage masks as
 // run_ref's; a partial mask runs modes 2/3 on one stream)
 cudaStream_t g_side = nullptr;
 cudaEvent_t g_fork = nullptr, g_join = nullptr;
 int g_gdnf = 1;
+unsigned* g_done = nullptr;   // dec_gdn_rec's per-head counters (mode 4)
+constexpr int kDoneMax = 64;
 void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int stages = 7,
               unsigned long long* = nullptr) {
-    const bool fork = g_gdnf >= 2 && stages == 7;
+    const bool fork = (g_gdnf == 2 || g_gdnf == 3) && stages == 7;
     auto z_side = [&] {
         CK(cudaEventRecord(g_fork, s));
         CK(cudaStreamWaitEvent(g_side, g_fork, 0));
@@ -218,6 +223,7 @@ void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, in
     a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = b.z; a.gamma = L.gamma; a.h = b.h; a.gate = b.gate; a.beta = b.beta;
     a.y = nullptr; a.yq = b.yq; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
     a.o = b.y;
+    if (g_gdnf == 4) a.done = g_done;
     if (stages & 1) {
         native_quantize_q8_1(x, b.xq, N, T, s);
         if (fork && g_gdnf == 3) z_side();
@@ -225,7 +231,7 @@ void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, in
         if (!fork) native_mmvq(L.tz, L.wz, b.xq, b.z, N, ZV, T, s);
     }
     if (stages & 2) {
-        if (g_gdnf == 1) {
+        if (g_gdnf == 1 || g_gdnf == 4) {
             dec_gdn_rec(a, T, s);
         } else {
             if (fork && g_gdnf == 2) z_side();
@@ -268,16 +274,21 @@ long long cmp_b(const char* what, const void* a, const void* b, size_t n) {
     return d;
 }
 
+// x's standard deviation for projections of model-like size (about 1 rms); 1.0 makes them hundreds, past the range
+// where SiLU's and the gates' exponentials stay finite
+constexpr float kXsd = 1.f / 512;
+
 bool parity_gdnf(cudaStream_t s) {
   bool ok = true;
-  for (g_gdnf = 1; g_gdnf <= 3; ++g_gdnf) {
+  for (g_gdnf = 1; g_gdnf <= 4; ++g_gdnf) {
     std::mt19937 rng(43);
     const int combos[5][3] = {{14, 23, 14}, {23, 21, 13}, {12, 14, 21}, {13, 12, 23}, {14, 13, 12}};
     Bufs r = make_bufs(), n = make_bufs(), w8 = make_bufs();
     for (const auto& cb : combos) {
         Layer L = make_layer(cb[0], cb[1], cb[2], rng);
         const std::vector<float> st0 = down(L.state, (size_t) S * HV * S + (size_t) C * 3);
-        float* x = upload(randn((size_t) kDecMaxT * N, 1.f, rng));
+      for (const float xsd : {kXsd, 1.f}) {
+        float* x = upload(randn((size_t) kDecMaxT * N, xsd, rng));
         clear(w8, s);
         run_gdnf(L, x, w8, kDecMaxT, s);
         for (int T = 1; T <= kDecMaxT; ++T) {
@@ -299,12 +310,19 @@ bool parity_gdnf(cudaStream_t s) {
             inv += cmp_f("out@8", w8.bo, n.bo, (size_t) T * N, ma);
             const std::vector<float> st1 = down(L.state, st0.size());
             const bool st_ok = std::memcmp(st0.data(), st1.data(), st0.size() * 4) == 0;
-            std::printf("gdnf=%d qkv %-6s z %-6s out %-6s T=%d: vs ref %s (max abs %.3g), columns vs T=8 %s%s\n",
-                        g_gdnf, fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, T, d == 0 ? "bitwise" : "DIFF", ma,
-                        inv == 0 ? "bitwise" : "DIFF", st_ok ? "" : " STATE WRITTEN");
+            std::printf("gdnf=%d qkv %-6s z %-6s out %-6s x sd %-6.4g T=%d: vs ref %s (max abs %.3g), columns vs T=8 %s%s\n",
+                        g_gdnf, fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, xsd, T, d == 0 ? "bitwise" : "DIFF",
+                        ma, inv == 0 ? "bitwise" : "DIFF", st_ok ? "" : " STATE WRITTEN");
             ok = ok && d == 0 && inv == 0 && st_ok;
         }
         CK(cudaFree(x));
+      }
+        if (g_gdnf == 4) {
+            const std::vector<unsigned> dn = down(g_done, (size_t) kDoneMax);
+            const bool zero = std::all_of(dn.begin(), dn.end(), [](unsigned v) { return v == 0; });
+            if (!zero) std::printf("gdnf=4: counters not left zero\n");
+            ok = ok && zero;
+        }
     }
   }
     return ok;
@@ -642,15 +660,15 @@ void bench(cudaStream_t s) {
     std::printf("bench: %d layers, %.1f MB per layer on average (in %.1f, rec %.1f, out %.1f)\n", NL,
                 tot / 1e6 / NL, totw[0] / 1e6 / NL, totw[1] / 1e6 / NL, totw[2] / 1e6 / NL);
     Bufs b = make_bufs();
-    float* x = upload(randn((size_t) kDecMaxT * N, 1.f, rng));
+    float* x = upload(randn((size_t) kDecMaxT * N, kXsd, rng));
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     const char* names[4] = {"in-proj", "conv+ab+rec", "out-proj", "whole"};
     const int masks[4] = {1, 2, 4, 7};
     for (int T : {1, 2, 3, 4, 6, 8}) {
         for (int k = 0; k < 4; ++k) {
-            double us[4];
-            for (int path = 0; path < 4; ++path) {
+            double us[5];
+            for (int path = 0; path < 5; ++path) {
                 g_gdnf = path;
                 cudaGraph_t g;
                 cudaGraphExec_t ge;
@@ -677,8 +695,9 @@ void bench(cudaStream_t s) {
                 CK(cudaGraphDestroy(g));
             }
             const double bytes = (k == 3 ? (double) tot : (double) totw[k]) / NL;
-            std::printf("T=%d %-12s ref %6.2f us (%5.0f GB/s)  gdnf1 %6.2f  gdnf2 %6.2f  gdnf3 %6.2f us (%5.0f GB/s)\n",
-                        T, names[k], us[0], bytes / us[0] / 1e3, us[1], us[2], us[3], bytes / us[3] / 1e3);
+            std::printf("T=%d %-12s ref %6.2f us (%5.0f GB/s)  gdnf1 %6.2f  gdnf2 %6.2f  gdnf3 %6.2f us (%5.0f GB/s)"
+                        "  gdnf4 %6.2f\n",
+                        T, names[k], us[0], bytes / us[0] / 1e3, us[1], us[2], us[3], bytes / us[3] / 1e3, us[4]);
         }
     }
 }
@@ -777,6 +796,8 @@ int main(int argc, char** argv) {
     CK(cudaStreamCreateWithFlags(&g_side, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&g_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&g_join, cudaEventDisableTiming));
+    CK(cudaMalloc(&g_done, sizeof(unsigned) * kDoneMax));
+    CK(cudaMemset(g_done, 0, sizeof(unsigned) * kDoneMax));
     bool ok = true;
     for (int i = 0; i < qwada::models::qwen4exp::kShapeCount && mode != "--bench-only"; ++i) {
         qwada::models::qwen4exp::active_shape_index_ref() = i;
@@ -785,9 +806,14 @@ int main(int argc, char** argv) {
         std::printf("-- hidden %d, %d value heads\n", N, HV);
         ok = ok && parity_gdnf(s) && parity_seg(s) && parity_ple_hist(s);
     }
-    qwada::models::qwen4exp::active_shape_index_ref() = qwada::models::qwen4exp::kFlashShape;
-    N = 2560; HV = 48; C = 2 * HK * S + HV * S; ZV = HV * S;
     if (mode != "--bench-only") std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
-    if (ok && (mode == "--bench" || mode == "--bench-only")) { bench_seg(s); bench(s); }
+    for (int i = 0; ok && (mode == "--bench" || mode == "--bench-only") && i < qwada::models::qwen4exp::kShapeCount; ++i) {
+        qwada::models::qwen4exp::active_shape_index_ref() = i;
+        const auto& sh = qwada::models::qwen4exp::active_shape();
+        N = sh.embd; HV = sh.gdn_v; C = sh.conv(); ZV = sh.value();
+        std::printf("-- bench: hidden %d, %d value heads\n", N, HV);
+        if (i == qwada::models::qwen4exp::kFlashShape) bench_seg(s);
+        bench(s);
+    }
     return ok ? 0 : 1;
 }

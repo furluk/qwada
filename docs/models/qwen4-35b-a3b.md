@@ -42,8 +42,9 @@ cap it at three proposals. After three consecutive full rejections it probes wit
 single-token decode and one-proposal probes until a probe lands. Drafted windows also fit the remaining reply and context.
 The draft has a 2,048-token BF16 KV window and uses the target's embedding. Of the target's output head it scores only the MTP
 draft vocabulary's 40,282 base rows, its 65,774 added rows during the 32 windows after one of their tokens, and up to 512 rows for
-the request's tokens outside that vocabulary: the latest 384 of the prompt's, then the reply's as they appear. The target
-keeps its configured `--kv` format.
+the request's tokens outside that vocabulary: the latest 384 of the prompt's, then the reply's as they appear. With the n-gram
+table on disk, the next verification waits for the proposals' rows; `--ple-io ram` avoids that wait. The target keeps its
+configured `--kv` format.
 
 To try DMTP for text, download its `config.json` and `model.safetensors` into a separate directory and pass that directory to
 `--dflash2`. Use a target pack containing native MTP. MTP proposes the first token, and the DMTP checkpoint proposes up to six

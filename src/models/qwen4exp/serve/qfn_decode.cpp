@@ -455,6 +455,13 @@ template <class After>
 inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, bool hold, bool will_draft, After& after_launch) {
     qwada::core::decode_gaps().mark(5);
     if (auto* draft = runtime_.dflash2) {
+        // the next window's first token is known: its n-gram rows load while the draft runs (DMTP's MTP step does it)
+        qwada::core::SessionState& ss = runtime_.ss;
+        if (will_draft && !draft->uses_mtp() && ss.ple.ready() && ss.ple.table != nullptr) {
+            uint32_t rows16[qwada::kernels::PLE_N_HEADS];
+            qwada::kernels::ngram_rows(&outv[(size_t) a], ss.ple_prev, 1, ss.ple.consts, rows16);
+            ss.ple.table->prefetch_rows(rows16);
+        }
         const int previous = dflash_count;
         dflash_count = 0;
         const int64_t next = p + kept_rows;

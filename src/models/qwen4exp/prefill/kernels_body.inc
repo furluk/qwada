@@ -269,11 +269,13 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     const int c = (int) (row % HC);
     float* r = R + row * N;
     const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    // counted loops (a constant trip count): they unroll, and v stays in registers
     float v[GRW_PER];
     float ss = 0.0f;
-    int k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = (int) threadIdx.x + 256 * k;
+        if (d >= N) break;
         const float x = fmaf(bo[t * N + d], sc, r[d]);
         r[d] = x;
         v[k] = x;
@@ -281,9 +283,10 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
-    k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = (int) threadIdx.x + 256 * k;
+        if (d >= N) break;
         const float x = v[k] * rs * w[c * N + d];
         const uint16_t h = bf(x);
         xn16[row * N + d] = h;

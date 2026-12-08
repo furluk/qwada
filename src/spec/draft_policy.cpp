@@ -12,6 +12,7 @@ namespace {
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
+constexpr double kRateAlpha = 0.05;   // EMA weight of a new round's committed tokens and time
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
 // on the same thing); worth 4 observations, so a few real windows override it
@@ -81,11 +82,27 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     return p;
 }
 
+double DraftPolicy::token_cost_ms() const {
+    double sw = 0.0, st = 0.0, sc = 0.0, stt = 0.0, stc = 0.0;
+    int sizes = 0;
+    for (int t = 1; t <= kMaxT; ++t)
+        if (cost_n_[t] > 0) {
+            const double w = std::min(cost_n_[t], 20.0);
+            sw += w; st += w * t; sc += w * cost_[t]; stt += w * t * t; stc += w * t * cost_[t];
+            ++sizes;
+        }
+    if (sizes < 2) return 0.0;
+    return (sw * stc - st * sc) / (sw * stt - st * st);
+}
+
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     if (round_ms > 0) {
         cost_[t] = cost_n_[t] > 0 ? (1.0 - kCostAlpha) * cost_[t] + kCostAlpha * round_ms : round_ms;
         cost_n_[t] += 1.0;
+        const bool first = round_ms_ <= 0;
+        round_tok_ = first ? accepted + 1.0 : (1.0 - kRateAlpha) * round_tok_ + kRateAlpha * (accepted + 1.0);
+        round_ms_ = first ? round_ms : (1.0 - kRateAlpha) * round_ms_ + kRateAlpha * round_ms;
     }
     if (lookup) {
         count_lookup(match, accepted, accepted < t - 1);

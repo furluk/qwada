@@ -6,7 +6,7 @@
 
 namespace qwada::models::qwen4exp {
 
-inline constexpr int kDFlash2VerifyDefault = 5;
+inline constexpr int kDFlash2VerifyDefault = 8;
 
 struct Options : CommonOptions {
     /// THE CONTEXT EXTENSION (rope scaling, rope_scaling.hpp).  These knobs resolve to ONE process config,

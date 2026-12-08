@@ -158,7 +158,8 @@ void QfnRequest::decode_stats_begin() {
 }
 
 inline int QfnRequest::draft_window() {
-    if (runtime_.dflash2) return dflash_count + 1;
+    if (runtime_.dflash2)
+        return 1 + runtime_.block_len.choose(dprob.data(), dflash_count, *runtime_.policy, runtime_.dflash2->uses_mtp());
     int T = 1;
         if (held.on) T = held.T;
         else
@@ -446,7 +447,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
 }
 
 inline void QfnRequest::note_draft_probs(bool from_sfx) {
-    wprob_n = runtime_.dflash2 ? 0 : std::min(runtime_.S_mtp, 16);
+    wprob_n = runtime_.dflash2 ? std::min(dflash_count, 16) : std::min(runtime_.S_mtp, 16);
     if (draft_log != nullptr)
         for (int i = 0; i < wprob_n; ++i) wprob[i] = first_window || from_sfx ? -1.0f : dprob[(size_t) i];
 }
@@ -463,6 +464,13 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             ss.ple.table->prefetch_rows(rows16);
         }
         const int previous = dflash_count;
+        bool landed = a > e0;   // the window's first draft held (or would have, when the window verified none)
+        if (previous > 0 && !from_sfx && e0 == 0) {
+            const int offered = std::min(T - 1, previous);
+            const bool next_held = a == offered && offered < previous && drafts[(size_t) offered] == outv[(size_t) offered];
+            runtime_.block_len.observe(dprob.data(), previous, offered, a, next_held, draft->uses_mtp());
+            landed = a > 0 || (offered == 0 && next_held);
+        }
         dflash_count = 0;
         const int64_t next = p + kept_rows;
         const int64_t room = std::min<int64_t>(runtime_.o.max_context - next, max_new - produced_n) - 1;
@@ -490,7 +498,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
                 const float* rows = cv->final_R_all();
                 runtime_.mtp.set_launch_hook(after_draft_launch);
                 const bool ok = runtime_.mtp.draft_from(rows, kept_rows, outv.data(), p, kept_rows - 1, drafts.data(),
-                                                        runtime_.err);
+                                                        runtime_.err, dprob.data());
                 runtime_.mtp.set_launch_hook(nullptr);
                 const bool context_ok = append();   // also when the MTP step failed before its launch
                 if (!ok || !context_ok) return false;
@@ -501,11 +509,12 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             }
         }
         if (limit > 0 && draft->ready(next) && (!draft->uses_mtp() || runtime_.req_imgs.empty())) {
-            const int count = dflash_policy.next(previous, a, limit, from_sfx);
+            const int count = dflash_policy.next(previous, landed, limit, from_sfx);
             dflash_count = std::max(dflash_count, count);
             if (dflash_count > 0) {
                 draft->set_launch_hook(after_draft_launch);
-                const bool ok = draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err, hidden);
+                const bool ok = draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err, hidden,
+                                               dprob.data());
                 draft->set_launch_hook(nullptr);
                 return ok;
             }

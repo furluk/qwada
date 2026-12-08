@@ -36,10 +36,13 @@ To use DFlash2, download `config.json` and `model.safetensors` from the RadixArk
 qwada serve PACK --dflash2 /path/to/checkpoint
 ```
 
-DFlash2 uses one target stage and one request at a time. `--spec` sets the verification-width cap from 2 to 8, defaulting to 5.
-The next draft normally proposes one token beyond the accepted prefix. At least five first-proposal misses in the last 16 draft windows
-cap it at three proposals. After three consecutive full rejections it probes with one proposal. After five it alternates
-single-token decode and one-proposal probes until a probe lands. Drafted windows also fit the remaining reply and context.
+DFlash2 uses one target stage and one request at a time. `--spec` sets the verification-width cap from 2 to 8, defaulting to 8.
+Each draft proposes its whole block, up to the cap and the remaining reply and context. Each proposal carries a confidence:
+its share of the selector's candidate scores. A window verifies proposals while the chance that all of them hold is worth
+one more window token, that is, at least the committed tokens per millisecond times the measured cost of that token. The
+chance comes from acceptance rates by confidence, learned from the verified windows. After five drafted windows in a row
+whose first proposal missed, drafting alternates with single-token decode until a drafted window lands. The window length
+changes only which proposals are verified, not the output.
 The draft has a 2,048-token BF16 KV window and uses the target's embedding. Of the target's output head it scores only the MTP
 draft vocabulary's 40,282 base rows, its 65,774 added rows during the 32 windows after one of their tokens, and up to 512 rows for
 the request's tokens outside that vocabulary: the latest 384 of the prompt's, then the reply's as they appear. With the n-gram
@@ -51,10 +54,11 @@ To try DMTP for text, download its `config.json` and `model.safetensors` into a 
 more in parallel. [Piggy12 Qwen4-35B-A3B DMTP](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)
 
 ```sh
-qwada serve PACK --dflash2 /path/to/dmtp-checkpoint --spec 8
+qwada serve PACK --dflash2 /path/to/dmtp-checkpoint
 ```
 
-DMTP quantizes its large projections to Q4_K when it loads and scores the same head rows as DFlash2. If the draft lacks the
+DMTP quantizes its large projections to Q4_K when it loads and scores the same head rows as DFlash2. The window rule
+rates MTP's proposal by its probability, with acceptance rates learned apart from the block's. If the draft lacks the
 full prefix after a cache restore, or the
 request contains images, the engine uses one native MTP proposal per window.
 

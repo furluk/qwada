@@ -10,7 +10,6 @@
 
 #include "qwada/core/diag.hpp"
 
-#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -35,33 +34,24 @@ DRAFT_CUM_HD inline bool draft_keep(const float* probs, int j, float th) {
     return c >= th;
 }
 
+/// Whether a block drafter (DFlash2, DMTP) drafts the next window: its whole block (`limit` proposals) or nothing.  How
+/// many of the block a window verifies is qwada::spec::BlockLength's choice.  After kPauseAfter drafted windows in a row
+/// whose first draft did not hold, drafting alternates with undrafted single-token windows until a drafted one lands.
 class BlockDraftPolicy {
 public:
-    int next(int previous, int accepted, int limit, bool from_lookup = false) {
-        if (from_lookup) return previous < limit ? previous : limit;
-        if (previous > 0) {
-            recent_misses_ = static_cast<uint16_t>((recent_misses_ << 1) | (accepted == 0));
-            if (std::popcount(recent_misses_) >= kWideMissLimit && limit > kNarrowCap) limit = kNarrowCap;
-        }
-        if (previous > 0 && accepted == 0) {
+    /// `drafted`: the last window's proposals (0 when it skipped drafting); `landed`: its first draft held.
+    int next(int drafted, bool landed, int limit, bool from_lookup = false) {
+        if (from_lookup) return limit;
+        if (drafted > 0 && !landed) {
             if (misses_ < kPauseAfter) ++misses_;
-            if (misses_ == kPauseAfter) return 0;
-            return misses_ < kProbeAfter && limit > 1 ? 2 : 1;
+            return misses_ == kPauseAfter ? 0 : limit;
         }
-        // After a skipped window, probe with one proposal while rejection persists.
-        if (previous == 0 && misses_ > 0) return 1;
-        misses_ = 0;
-        const int want = previous == 0 ? kStart : accepted + 1;
-        return want < limit ? want : limit;
+        if (drafted > 0) misses_ = 0;
+        return limit;   // after a skipped window: a probe
     }
 
 private:
-    static constexpr int kStart = 4;
-    static constexpr int kNarrowCap = 3;
-    static constexpr int kWideMissLimit = 5;
-    static constexpr int kProbeAfter = 3;
     static constexpr int kPauseAfter = 5;
-    uint16_t recent_misses_ = 0;
     int misses_ = 0;
 };
 

@@ -58,6 +58,7 @@
 #include "qwada/program/ppl_gate.hpp"
 #include "qwada/program/probe_rates.hpp"
 namespace qwada::models::qwen4exp { std::shared_ptr<qwada::program::ProbePeerPath> make_probe_peer_path(); }
+#include "qwada/spec/block_length.hpp"
 #include "qwada/spec/draft_policy.hpp"
 #include "qwada/spec/suffix_drafter.hpp"
 #include "qwada/core/progress.hpp"
@@ -311,6 +312,7 @@ private:
     int64_t rounds{};
     std::optional<qwada::spec::SuffixDrafter> sfx;
     std::optional<qwada::spec::DraftPolicy> policy;
+    qwada::spec::BlockLength block_len;   // how many of a DFlash2 block a window verifies, learned over the process
     bool mrope_identity{};
     std::vector<float> img_rows{};
     std::vector<const float*> row_ptr{};

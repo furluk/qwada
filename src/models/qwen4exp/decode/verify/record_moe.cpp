@@ -47,7 +47,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy, n);
     };
     // layer 1's PLE projections beside this layer's experts, ahead of the lazy launch below
     const bool ple_here = ple_side && l == 0;
@@ -129,13 +129,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         } else {
             v_.landed_glue_ = false;
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
+                                  v_.nat_xq_, v_.hit_scratch_, parts_out, cs, 0, n);
         }
         if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
             native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
-                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows, n);
         }
         stamp(l, 20);
         stamp(l, 21);

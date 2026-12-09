@@ -2386,9 +2386,12 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 }
 
 // native_down_multi_kernel's generic path with four rows a warp (32 a block) through row_dot_sub8, for a down row of
-// kDownSub8Calls calls (n_ff 2304 of 256-value blocks): the same bits.  DEP: launched as a programmatic dependent, the
-// block's first group's rows are prefetched into L2 before the wait.
+// kDownSub8Calls or kDownSub8CallsShort calls (n_ff 2304 or 512 of 256-value blocks): the same bits.  DEP: launched as
+// a programmatic dependent, the block's first group's rows are prefetched into L2 before the wait.
 constexpr int kDownSub8Calls = 72;
+constexpr int kDownSub8CallsShort = 32;   // one call a lane in the warp-a-row kernel: a warp's row is one short load;
+                                          // only for groups of several entries (one runs better on the warp-a-row
+                                          // kernel's smaller blocks beside the shared expert)
 constexpr int kDownSub8Rows = 32;
 template<int TD, bool DEP = false>
 __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -3136,20 +3139,24 @@ bool launch_gu_swiglu(unsigned gy, cudaStream_t s, const unsigned long long* grp
 }
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
-// through its generic path (not the n_ff 640 paths).
+// through its generic path (not the n_ff 640 paths), and kDownSub8CallsShort where a group can hold several entries.
 template<int TD>
-bool down_sub8(const NativeExpertLayout& L) {
+bool down_sub8(const NativeExpertLayout& L, bool several) {
     if constexpr (kDown40<TD> || TD == 42) return false;
-    else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
+    else {
+        if (L.n_ff % Fmt<TD>::qk != 0) return false;
+        const long long k = (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb;
+        return k == kDownSub8Calls || (several && k == kDownSub8CallsShort);
+    }
 }
 
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out, bool prefetch_weights = false) {
+                 float* out, bool prefetch_weights = false, bool several = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (!g_grouped_v1 && down_sub8<TD>(L)) {
+    else if (!g_grouped_v1 && down_sub8<TD>(L, several)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if (prefetch_weights) native_down_sub8_kernel<TD, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -3353,7 +3360,7 @@ template<bool CLAMP>
 void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                   int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                  int64_t grid_groups, [[maybe_unused]] float limit) {
+                  int64_t grid_groups, [[maybe_unused]] float limit, int64_t group_entries = 0) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (L.n_ff % 32 != 0) { qwada::log::error("qwada", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
@@ -3422,8 +3429,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
+    const bool several = (group_entries > 0 ? group_entries : cap_entries) > 1;
     switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down, several); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: qwada::log::error("qwada", "native_expert_grouped: down type %d", L.d_type); std::exit(1);
@@ -3436,21 +3444,22 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, int64_t group_entries) {
     if (L.swiglu_limit > 0.0f)
         grouped_impl<true>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
-                           out, stream, grid_groups, L.swiglu_limit);
+                           out, stream, grid_groups, L.swiglu_limit, group_entries);
     else
         grouped_impl<false>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
-                            out, stream, grid_groups, 0.0f);
+                            out, stream, grid_groups, 0.0f, group_entries);
 }
 
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
-                                   void* scratch, float* out, void* stream, int64_t grid_groups) {
+                                   void* scratch, float* out, void* stream, int64_t grid_groups,
+                                   int64_t group_entries) {
     grouped_impl<true>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
-                       out, stream, grid_groups, swiglu_limit);
+                       out, stream, grid_groups, swiglu_limit, group_entries);
 }
 
 namespace {

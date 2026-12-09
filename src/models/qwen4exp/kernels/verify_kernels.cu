@@ -333,19 +333,25 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
 }
 
+// Whether the state items run: not when the window already took its one token into the state (a.state_done).
+__device__ __forceinline__ bool state_owed(const GdnCommitLayers& a) {
+    return a.state_done == nullptr || __ldcg(a.state_done) == 0;
+}
+
 // The grid-stride items with the next state item's loads issued before the current item runs.
 __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
     const int step = gridDim.x;
+    const bool owed = state_owed(a);
     CommitPre cur, nxt;
     bool cur_state = (int) blockIdx.x < total && (int) blockIdx.x % per_layer < per_state;
-    if (cur_state) commit_pre_load(a, per_layer, n, blockIdx.x, cur);
+    if (cur_state && owed) commit_pre_load(a, per_layer, n, blockIdx.x, cur);
     for (int i = blockIdx.x; i < total; i += step) {
         const int in = i + step;
         const bool next_state = in < total && in % per_layer < per_state;
-        if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state && owed) commit_pre_load(a, per_layer, n, in, nxt);
         if (cur_state) {
-            commit_pre_run(a, per_layer, n, i, cur);
+            if (owed) commit_pre_run(a, per_layer, n, i, cur);
         } else {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -353,7 +359,7 @@ __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }
         cur_state = next_state;
-        if (next_state) cur = nxt;
+        if (next_state && owed) cur = nxt;
     }
 }
 
@@ -409,17 +415,18 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
+    const bool owed = state_owed(a);
     CommitPre cur, nxt;
     bool cur_state = i < total && i % per_layer < per_state;
-    if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
+    if (cur_state && owed) commit_pre_load(a, per_layer, n, i, cur);
     int unpub = 0;
     while (i < total) {
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
         const bool next_state = in < total && in % per_layer < per_state;
-        if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state && owed) commit_pre_load(a, per_layer, n, in, nxt);
         if (cur_state) {
-            commit_pre_run(a, per_layer, n, i, cur);
+            if (owed) commit_pre_run(a, per_layer, n, i, cur);
         } else {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -440,7 +447,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
         i = in;
         in = (int) s_c[0];
         cur_state = next_state;
-        if (next_state) cur = nxt;
+        if (next_state && owed) cur = nxt;
     }
     if (unpub > 0) {
         __syncthreads();
@@ -519,6 +526,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
     const int n = min(__ldcg(a.n_keep), kVerifyMaxT);
+    const bool owed = state_owed(a);
     for (;;) {
         if (lead) {
             const int c = (int) min(__ldcg(claim), (uint32_t) total);
@@ -531,9 +539,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (i >= total) break;
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre p;
-            commit_pre_load(a, per_layer, n, i, p);
-            commit_pre_run(a, per_layer, n, i, p);
+            if (owed) {
+                CommitPre p;
+                commit_pre_load(a, per_layer, n, i, p);
+                commit_pre_run(a, per_layer, n, i, p);
+            }
         } else {
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
                               a.qkv + (size_t) l * a.h_stride, a.C, n,

@@ -31,13 +31,15 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// DEC_COMMIT: n_layers consecutive GDN layers' commits in one launch (layer l's state at state + l *
 /// state_stride, its conv history right after the S x h_v x S state; h / qkv at l * h_stride, gate / beta at
-/// l * gb_stride): gdn_conv_commit and gdn_step_norm_multi's state-only commit, bitwise.
+/// l * gb_stride): gdn_conv_commit and gdn_step_norm_multi's state-only commit, bitwise.  With *state_done nonzero the
+/// window took its one token into the state (dec_gdn_rec's state_out): the state items do nothing, the conv items run.
 struct GdnCommitLayers {
     float* state = nullptr;
     const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;
     size_t state_stride = 0, h_stride = 0, gb_stride = 0;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
+    const int32_t* state_done = nullptr;   // device word, or none
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32);

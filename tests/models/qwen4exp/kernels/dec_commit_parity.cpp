@@ -5,7 +5,8 @@
 // GDN: gdn_commit_layers against gdn_conv_commit + gdn_step_norm_multi (state-only commit) per layer; QSA:
 // native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer.
 // Every state, conv history and indexer buffer must match bit for bit for n_keep = 0..7 at the model's geometry.
-// Inputs random normal.  --bench: both as CUDA graphs over a window's layers (36 GDN, 12 QSA), in microseconds; the
+// With the state taken by the window (state_done, n_keep 1) every GDN kernel leaves the states as they were and
+// commits the conv histories: in the default run, with --finisher and with --lazy.  Inputs random normal.  --bench: both as CUDA graphs over a window's layers (36 GDN, 12 QSA), in microseconds; the
 // grid-stride GDN form per block count, alone and beside a chain of small copies on another stream.
 // --finisher: the commit with its items claimed from a counter (begin kernel, indexer + PLE commits, GDN kernel on one
 // stream) against the per-layer calls, with the finisher (the first node of the next window) on another stream before,
@@ -70,6 +71,16 @@ std::vector<uint8_t> host(const void* d, size_t bytes) {
     CK(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost));
     return h;
 }
+// a device word holding 1: the window took its one token into the state (GdnCommitLayers::state_done)
+const int32_t* taken_word() {
+    static int32_t* d = nullptr;
+    if (d == nullptr) {
+        const int32_t one = 1;
+        CK(cudaMalloc(&d, 4));
+        CK(cudaMemcpy(d, &one, 4, cudaMemcpyHostToDevice));
+    }
+    return d;
+}
 
 struct Gdn {
     float *state0, *state, *h, *qkv, *gate, *beta, *z, *y, *gamma;
@@ -97,12 +108,20 @@ void gdn_ref(const Gdn& g, const int32_t* n_keep, cudaStream_t s) {
                             g.beta + (size_t) l * MT * HV, g.z, g.gamma, EPS, g.y, HK, HV, MT, n_keep, s, MT);
     }
 }
-void gdn_new(const Gdn& g, const int32_t* n_keep, cudaStream_t s, int blocks = 32) {
+void gdn_new(const Gdn& g, const int32_t* n_keep, cudaStream_t s, int blocks = 32, const int32_t* state_done = nullptr) {
     GdnCommitLayers a;
     a.state = g.state; a.h = g.h; a.qkv = g.qkv; a.gate = g.gate; a.beta = g.beta;
     a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
-    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = g.nl; a.n_keep = n_keep;
+    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = g.nl; a.n_keep = n_keep; a.state_done = state_done;
     gdn_commit_layers(a, s, blocks);
+}
+// what a commit of n_keep 1 leaves when the window took the token into the state: each layer's state as it was
+// (`before`), its conv history as the ordinary commit leaves it (`committed`)
+std::vector<uint8_t> taken_ref(const std::vector<uint8_t>& committed, const std::vector<uint8_t>& before, int nl) {
+    std::vector<uint8_t> r = committed;
+    for (int l = 0; l < nl; ++l)
+        std::memcpy(r.data() + (size_t) l * GDN_FLOATS * 4, before.data() + (size_t) l * GDN_FLOATS * 4, (size_t) S * HV * S * 4);
+    return r;
 }
 
 struct Qsa {
@@ -207,6 +226,39 @@ bool parity(cudaStream_t s) {
             if (qa == q0 && n_keep > 0) { std::printf("  QSA n_keep=%d p0=%d: no change (no power)\n", n_keep, p0); ok = false; }
         }
     std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer): %s\n", ok ? "BITWISE" : "FAILED");
+    {   // the state taken by the window
+        set_commit(commit, 1, 5);
+        CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaDeviceSynchronize());
+        gdn_ref(g, commit, s);
+        CK(cudaStreamSynchronize(s));
+        const auto before = host(g.state0, g.nl * GDN_FLOATS * 4);
+        const auto committed = host(g.state, g.nl * GDN_FLOATS * 4);
+        const auto want = taken_ref(committed, before, g.nl);
+        bool okt = want != committed && want != before;
+        for (int blocks : {1, 7, 24, 32, 170}) {
+            CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+            CK(cudaDeviceSynchronize());
+            gdn_new(g, commit, s, blocks, taken_word());
+            CK(cudaStreamSynchronize(s));
+            if (host(g.state, g.nl * GDN_FLOATS * 4) != want) { std::printf("  GDN state taken, blocks=%d: differs\n", blocks); okt = false; }
+        }
+        {   // a word holding 0: the ordinary commit
+            int32_t* zero = nullptr;
+            CK(cudaMalloc(&zero, 4));
+            CK(cudaMemset(zero, 0, 4));
+            for (int blocks : {1, 32}) {
+                CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+                CK(cudaDeviceSynchronize());
+                gdn_new(g, commit, s, blocks, zero);
+                CK(cudaStreamSynchronize(s));
+                if (host(g.state, g.nl * GDN_FLOATS * 4) != committed) { std::printf("  GDN state owed, blocks=%d: differs\n", blocks); okt = false; }
+            }
+            CK(cudaFree(zero));
+        }
+        std::printf("dec_commit parity, the state taken by the window (n_keep 1): %s\n", okt ? "BITWISE" : "FAILED");
+        ok = ok && okt;
+    }
     return ok;
 }
 
@@ -410,13 +462,14 @@ struct Rig {
     std::vector<uint8_t> q0;
     cudaStream_t sc, sf;
     cudaEvent_t ev;
+    const int32_t* state_done = nullptr;
 };
 
 GdnCommitLayers rig_args(const Rig& r, const int32_t* keep) {
     GdnCommitLayers a;
     a.state = r.g.state; a.h = r.g.h; a.qkv = r.g.qkv; a.gate = r.g.gate; a.beta = r.g.beta;
     a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
-    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = r.g.nl; a.n_keep = keep;
+    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = r.g.nl; a.n_keep = keep; a.state_done = r.state_done;
     return a;
 }
 
@@ -549,6 +602,19 @@ bool finisher_tests(cudaStream_t) {
     for (int k = 0; k < 200; ++k) ok200 = run_one(nk(rng), vr(rng)) && ok200;
     std::printf("finisher 200 epochs (both counter sets, mixed timing): %s\n", ok200 ? "BITWISE" : "FAILED");
     ok = ok && ok200;
+
+    {   // the state taken by the window: the commit and the finisher leave the states and commit the rest
+        const Ref keep1 = refs[1];
+        refs[1].state = taken_ref(keep1.state, host(r.g.state0, r.g.nl * GDN_FLOATS * 4), r.g.nl);
+        r.state_done = taken_word();
+        bool okt = true;
+        for (int v = 0; v < 5; ++v) okt = run_one(1, v) && okt;
+        r.state_done = nullptr;
+        refs[1] = keep1;
+        std::printf("finisher, the state taken by the window (n_keep 1 x before / during x3 / after): %s\n",
+                    okt ? "BITWISE" : "FAILED");
+        ok = ok && okt;
+    }
 
     // nothing pending: the finisher touches nothing, whatever the counters hold
     {
@@ -763,12 +829,13 @@ struct Lazy {
     int32_t *h_epoch = nullptr, *d_epoch = nullptr;
     uint32_t* stop = nullptr;   // the stand-in for the combine's word
     uint32_t epoch = 0;
+    const int32_t* state_done = nullptr;
 };
 GdnCommitLayers lazy_args(const Lazy& z) {
     GdnCommitLayers a;
     a.state = z.g.state; a.h = z.g.h; a.qkv = z.g.qkv; a.gate = z.g.gate; a.beta = z.g.beta;
     a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
-    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = z.g.nl; a.n_keep = z.commit;
+    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = z.g.nl; a.n_keep = z.commit; a.state_done = z.state_done;
     return a;
 }
 void lazy_init(Lazy& z, std::mt19937& rng, int nl) {
@@ -876,6 +943,28 @@ bool lazy_tests(cudaStream_t s) {
         CK(cudaStreamSynchronize(s));
         ++cases;
         if (host(z.g.state, bytes) != ref2) { std::printf("  lazy n_keep=%d: two epochs differ from two commits\n", n_keep); ok = false; }
+    }
+    {   // the state taken by the window: one launch owing every layer, and the window's forms
+        set_commit(z.commit, 1, 100);
+        reset();
+        gdn_new(z.g, z.commit, s, 32);
+        CK(cudaStreamSynchronize(s));
+        const auto want = taken_ref(host(z.g.state, bytes), host(z.g.state0, bytes), NL);
+        z.state_done = taken_word();
+        for (int blocks : {1, 32, 170})
+            for (int form = 0; form < 4; ++form) {
+                reset();
+                lazy_begin(z, s);
+                if (form == 0) gdn_commit_lazy(lazy_args(z), z.ctl, NL, nullptr, 0, s, blocks);
+                else lazy_pass(z, s, form == 1 ? 0u : form == 2 ? (1u << NL) - 1 : bits(rng), blocks);
+                CK(cudaStreamSynchronize(s));
+                ++cases;
+                if (host(z.g.state, bytes) != want) {
+                    std::printf("  lazy, the state taken, blocks=%d form %d: differs\n", blocks, form);
+                    ok = false;
+                }
+            }
+        z.state_done = nullptr;
     }
     // the stop word turned while a launch takes further items (another stream lowers it after a spin)
     {

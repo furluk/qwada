@@ -34,6 +34,7 @@ qwada::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) co
     ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
     ga.state_stride = gdn_floats; ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
     ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_keep = commit_;
+    ga.state_done = commit_ + 3 + MT;
     ga.n_layers = 1;
     return ga;
 }
@@ -53,6 +54,10 @@ qwada::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
 bool Verifier::finisher_on() const {
     return g_commit_async && next_ == nullptr && lb_ == 0 && le_ >= g_->n_layers && commit_ctl_ != nullptr &&
            fin_blocks_ > 0;
+}
+
+bool Verifier::writes_state(int T) const {
+    return state_in_place_ && T == 1 && next_ == nullptr && lb_ == 0 && gs_mixl_ == nullptr && !batch_rec_;
 }
 
 bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }
@@ -109,7 +114,7 @@ bool Verifier::capture_commit(std::string& err) {
     bool ok = true;
     try {
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
-        copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cm_);
+        copy_i32_from_mapped(commit_, m_commit_, 4 + MT, cm_);
         gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT, m_pend_, cm_);
         int64_t qsa_index = 0;
         for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
@@ -166,6 +171,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
         if (++commit_epoch_ == 0) ++commit_epoch_;
         h_commit_[2 + max_t_] = (int32_t) commit_epoch_;
+        h_commit_[3 + max_t_] = writes_state(last_t_) ? 1 : 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // after the window that produced the rows, on the commit's own stream
         cudaEventRecord(ev_commit_go_, cs_);

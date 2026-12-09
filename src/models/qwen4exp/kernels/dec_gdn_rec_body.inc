@@ -255,9 +255,9 @@ __device__ __forceinline__ void rec_sync(int rank = 0) {
     else __syncthreads();
 }
 
-// A column group's constants (the state too: the window does not write it): the 32 state rows of the thread's column,
-// the conv weights and history of the head's q and k channel `tid` and of the column's v channel, the gate constants;
-// the head's alpha/beta rows go into shared memory as one cp.async group.
+// A column group's constants (the state too: only a.state_out writes it, after the token): the 32 state rows of the
+// thread's column, the conv weights and history of the head's q and k channel `tid` and of the column's v channel,
+// the gate constants; the head's alpha/beta rows go into shared memory as one cp.async group.
 struct GroupIn {
     float s[RPG], wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
     float dt, sa, gam;
@@ -287,6 +287,15 @@ __device__ __forceinline__ void group_in(const DecRecArgs& a, const HeadMap& hm,
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     g.dt = a.dt[gh]; g.sa = a.ssm_a[gh]; g.gam = a.gamma[col];
+}
+
+// The state after the window's one token, where group_in read it (a.state_out == a.state; each thread its own cells).
+__device__ __forceinline__ void group_out(const DecRecArgs& a, int gh, int rank, int tid, const GroupIn& g) {
+    const int rg = tid / 32, col = rank * 32 + tid % 32;
+    float* base = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = g.s[r];
 }
 
 // One column group of a head, the four groups in one block (rec_kernel, rec_seg_kernel): they exchange their norm
@@ -407,6 +416,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             if (lane == t) wsum_t = sq_part;
         }
     }
+    if (a.state_out != nullptr) group_out(a, gh, rank, tid, g);
     stamp(a, 6, head * 4 + rank);
     if (rg == 0 && lane < T) sm.wsum[lane][0] = wsum_t;
     __syncthreads();
@@ -551,6 +561,7 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
                 (sm.red_o[p][0][lane] + sm.red_o[p][1][lane] + sm.red_o[p][2][lane] + sm.red_o[p][3][lane]) *
                 rsqrtf((float) S);
     }
+    if (a.state_out != nullptr) group_out(a, gh, rank, tid, g);
     stamp(a, 6, head * 4 + rank);
 }
 
@@ -739,7 +750,7 @@ static void launch_head(Kernel kernel, dim3 grid, cudaStream_t stream, Args... a
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > kDecMaxT || a.n_embd != 32 * 8 * NJ || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
-        mapped_heads(a) < 1) {
+        mapped_heads(a) < 1 || (a.state_out != nullptr && (n_tok != 1 || a.state_out != a.state || a.nk != 0))) {
         qwada::log::error("qwada", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
@@ -760,7 +771,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream) {
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || !rows || a.n_embd != 32 * 8 * NJ || a.h_k <= 0 ||
-        a.h_v % a.h_k != 0 || a.nk != 0) {
+        a.h_v % a.h_k != 0 || a.nk != 0 || a.state_out != nullptr) {
         qwada::log::error("qwada", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
@@ -775,7 +786,7 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > kDecMaxT || a.n_embd != 32 * 8 * NJ || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
-        mapped_heads(a) < 1) {
+        mapped_heads(a) < 1 || (a.state_out != nullptr && (n_tok != 1 || a.state_out != a.state || a.nk != 0))) {
         qwada::log::error("qwada", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }

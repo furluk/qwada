@@ -31,6 +31,7 @@ struct DecRecArgs {
     float* beta = nullptr;
     float* y = nullptr;              // optional fp32 output, token t at y + t * h_v * S
     float* o = nullptr;              // dec_gdn_rec_split: the raw (pre-norm) output, laid out as y
+    float* state_out = nullptr;      // one token, every head: the state after it, written over `state` (== state)
     void* yq = nullptr;              // q8_1 of the output, token t at block t * h_v * S / 32
     int C = 0, n_embd = 0, h_k = 0, h_v = 0;
     float eps = 0.0f;
@@ -48,18 +49,19 @@ struct DecRecArgs {
 /// The recurrence of tokens [0, n_tok) from the untouched state; one block per value head
 /// (of the head map's value heads when a.nk > 0).  With a.o and a.done, a window of several tokens, or one token
 /// whose heads' four blocks fit in one wave, takes a block per column group: each writes its raw output to a.o and
-/// the head's last to finish applies the norm; the same bits.
+/// the head's last to finish applies the norm; the same bits.  With a.state_out the state after the one token is
+/// written back where it was read: the window keeps its token, and the commit owes only the conv history.
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
 
 /// dec_gdn_rec over a segmented window (verify_kernels.hpp SegRow): each segment's tokens from its own state (the
 /// layer's at rows[].gdn + state_off), one launch for all n_rows window rows; a.state is unused.  max_n: the most rows
-/// a segment holds (at most kDecMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.
+/// a segment holds (at most kDecMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  No a.state_out.
 struct SegRow;
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream);
 
 /// dec_gdn_rec in two launches: the split kernel (conv, gates, recurrence; never reads z) writes the raw output to
-/// a.o, dec_gdn_rec_norm applies the gated RMS norm and writes a.yq (and a.y); the same bits as dec_gdn_rec.  The z
-/// projection can run beside the split kernel.
+/// a.o, dec_gdn_rec_norm applies the gated RMS norm and writes a.yq (and a.y); the same bits as dec_gdn_rec, a.state_out
+/// too.  The z projection can run beside the split kernel.
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream);
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
 

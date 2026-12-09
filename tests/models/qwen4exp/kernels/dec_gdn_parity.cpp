@@ -10,7 +10,8 @@
 // stream forked after qkv (mode 2) or after the q8_1 (mode 3).  Every output both paths write (qkv, z, h, gate, beta,
 // the q8_1 of y, the out projection) must match bit for bit at the model's geometry, for T = 1..8 and every
 // projection type the model uses in every position, and each column must equal the same column of an eight-token
-// window; the state must be left untouched; mode 4 must leave its counters zero.  Weights are random bytes with
+// window; the state must be left untouched; mode 4 must leave its counters zero.  At T = 1 each mode runs again with
+// a.state_out: the same outputs, the state the commit leaves (gdn_commit_layers, n_keep 1) and the conv history as it was.  Weights are random bytes with
 // normal fp16 scales (mmvq_multi_parity's rule), state random normal, activations random normal at two scales:
 // model-like projections, and projections hundreds large that take the kernels' exact-division fallbacks.
 //
@@ -206,6 +207,7 @@ void run_ref(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int
 cudaStream_t g_side = nullptr;
 cudaEvent_t g_fork = nullptr, g_join = nullptr;
 int g_gdnf = 1;
+bool g_in_place = false;   // a.state_out = the layer's state (one token)
 unsigned* g_done = nullptr;   // dec_gdn_rec's per-head counters (mode 4)
 constexpr int kDoneMax = 64;
 void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int stages = 7,
@@ -224,6 +226,7 @@ void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, in
     a.y = nullptr; a.yq = b.yq; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
     a.o = b.y;
     if (g_gdnf == 4) a.done = g_done;
+    if (g_in_place) a.state_out = L.state;
     if (stages & 1) {
         native_quantize_q8_1(x, b.xq, N, T, s);
         if (fork && g_gdnf == 3) z_side();
@@ -314,6 +317,42 @@ bool parity_gdnf(cudaStream_t s) {
                         g_gdnf, fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, xsd, T, d == 0 ? "bitwise" : "DIFF",
                         ma, inv == 0 ? "bitwise" : "DIFF", st_ok ? "" : " STATE WRITTEN");
             ok = ok && d == 0 && inv == 0 && st_ok;
+        }
+        {   // one token with the state written in place
+            const size_t ns = (size_t) S * HV * S;
+            clear(r, s); clear(n, s);
+            run_ref(L, x, r, 1, s);
+            float* want = upload(st0);   // the commit's state from the untouched one
+            int32_t* keep1 = upload(std::vector<int32_t>{1});
+            GdnCommitLayers ca;
+            ca.state = want; ca.h = r.h; ca.qkv = r.qkv; ca.gate = r.gate; ca.beta = r.beta;
+            ca.state_stride = st0.size(); ca.h_stride = (size_t) kDecMaxT * C; ca.gb_stride = (size_t) kDecMaxT * HV;
+            ca.C = C; ca.h_k = HK; ca.h_v = HV; ca.n_layers = 1; ca.n_keep = keep1;
+            gdn_commit_layers(ca, s, 32);
+            g_in_place = true;
+            run_gdnf(L, x, n, 1, s);
+            g_in_place = false;
+            CK(cudaStreamSynchronize(s));
+            double ma = 0;
+            long long d = 0;
+            d += cmp_f("qkv", r.qkv, n.qkv, C, ma);
+            d += cmp_f("z", r.z, n.z, ZV, ma);
+            d += cmp_f("gate", r.gate, n.gate, HV, ma);
+            d += cmp_f("beta", r.beta, n.beta, HV, ma);
+            d += cmp_f("h", r.h, n.h, C, ma);
+            d += cmp_b("yq", r.yq, n.yq, native_q8_1_bytes(ZV, 1));
+            d += cmp_f("out", r.bo, n.bo, N, ma);
+            const long long dst = cmp_f("state", want, L.state, ns, ma);
+            const std::vector<float> st1 = down(L.state, st0.size());
+            const bool conv_ok = std::memcmp(st0.data() + ns, st1.data() + ns, (st0.size() - ns) * 4) == 0;
+            const bool moved = std::memcmp(st0.data(), st1.data(), ns * 4) != 0;
+            std::printf("gdnf=%d qkv %-6s z %-6s out %-6s x sd %-6.4g T=1 in place: vs ref %s, state vs commit %s, conv "
+                        "history %s\n", g_gdnf, fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, xsd,
+                        d == 0 ? "bitwise" : "DIFF", dst == 0 && moved ? "bitwise" : "DIFF", conv_ok ? "untouched" : "WRITTEN");
+            ok = ok && d == 0 && dst == 0 && moved && conv_ok;
+            CK(cudaMemcpy(L.state, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaFree(want));
+            CK(cudaFree(keep1));
         }
         CK(cudaFree(x));
       }

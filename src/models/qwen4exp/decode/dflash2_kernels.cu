@@ -2,10 +2,13 @@
 
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/log.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+
+#include <cstdlib>
 
 namespace qwada::core::dflash2 {
 namespace {
@@ -150,42 +153,62 @@ __global__ void select_kernel(const float* logits, const int* ids, const int32_t
     }
 }
 
-__device__ void unpack_bf16(uint4 packed, float* out) {
-    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        out[2 * i] = __uint_as_float(words[i] << 16);
-        out[2 * i + 1] = __uint_as_float(words[i] & 0xffff0000u);
-    }
+// m16n8k16 with BF16 inputs and FP32 sums; A's rows 8-15 are zero.
+__device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a2, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
 }
 
-// One warp per output channel; lanes split K in eight-element chunks to hide load latency.
-__global__ void project_kernel(const Bf16* __restrict__ w, const Bf16* __restrict__ x, Bf16* __restrict__ y,
-                               int rows, int n, int in) {
+constexpr int kProjWarps = 8;   // warps per block, splitting K
+constexpr int kProjBatch = 8;   // 32-value chunks loaded ahead per warp
+
+// Eight output channels per block on tensor cores, eight tokens as the MMA's rows.  Lane (g, t) loads values 8 t .. 8 t
+// + 7 of every 32-value chunk of channel g's weights and token g's row; the MMA's k order is permuted alike in both
+// operands (values 0-3 in the first MMA, 4-7 in the second).  Tokens past `rows` are zeros, so a token's outputs do not
+// depend on the others.  The warps' sums are added in warp order.
+__global__ void __launch_bounds__(32 * kProjWarps) project_kernel(const Bf16* __restrict__ w, const Bf16* __restrict__ x,
+                                                                  Bf16* __restrict__ y, int rows, int n, int in) {
+    __shared__ float part[kProjWarps][B][8];
     const int first = blockIdx.y * B;
     rows = min(rows - first, B);
     x += (size_t) first * in;
     y += (size_t) first * n;
-    const int lane = threadIdx.x & 31;
-    const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (j >= n) return;
-    float acc[B] = {};
-    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) j * in);
-    const int chunks = in / 8;
-    for (int c = lane; c < chunks; c += 32) {
-        float wv[8];
-        unpack_bf16(wr[c], wv);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int c0 = blockIdx.x * 8;
+    const int chunks = in / 32, per = (chunks + kProjWarps - 1) / kProjWarps;
+    const int q0 = warp * per, q1 = min(chunks, q0 + per);
+    const bool live = g < rows;
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) (c0 + g) * in) + t;
+    const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t) (live ? g : 0) * in) + t;
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int q = q0; q < q1; q += kProjBatch) {
+        uint4 wv[kProjBatch], xv[kProjBatch];
 #pragma unroll
-        for (int r = 0; r < rows; ++r) {
-            float xv[8];
-            unpack_bf16(reinterpret_cast<const uint4*>(x + (size_t) r * in)[c], xv);
+        for (int i = 0; i < kProjBatch; ++i) {
+            const bool on = q + i < q1;
+            wv[i] = on ? __ldg(wr + 4 * (q + i)) : make_uint4(0u, 0u, 0u, 0u);
+            xv[i] = on && live ? __ldg(xr + 4 * (q + i)) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncwarp();   // no load sinks below it: the batch's loads are all in flight before its first MMA
 #pragma unroll
-            for (int q = 0; q < 8; ++q) acc[r] += wv[q] * xv[q];
+        for (int i = 0; i < kProjBatch; ++i) {
+            mma_bf16(c, xv[i].x, xv[i].y, wv[i].x, wv[i].y);
+            mma_bf16(c, xv[i].z, xv[i].w, wv[i].z, wv[i].w);
         }
     }
-    for (int r = 0; r < rows; ++r) {
-        const float value = sum_warp(acc[r]);
-        if (lane == 0) y[(size_t) r * n + j] = __float2bfloat16_rn(value);
+    part[warp][g][2 * t] = c[0];
+    part[warp][g][2 * t + 1] = c[1];
+    __syncthreads();
+    if (threadIdx.x < B * 8) {
+        const int r = threadIdx.x >> 3, j = threadIdx.x & 7;
+        if (r < rows) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int v = 0; v < kProjWarps; ++v) sum += part[v][r][j];
+            y[(size_t) r * n + c0 + j] = __float2bfloat16_rn(sum);
+        }
     }
 }
 
@@ -194,7 +217,11 @@ Bf16* bf(uint16_t* x) { return reinterpret_cast<Bf16*>(x); }
 }  // namespace
 
 void project(const uint16_t* w, const uint16_t* x, uint16_t* y, int rows, int n, int in, cudaStream_t s) {
-    project_kernel<<<dim3((n + 7) / 8, (rows + B - 1) / B), 256, 0, s>>>(bf(w), bf(x), bf(y), rows, n, in);
+    if (n % 8 != 0 || in % 32 != 0) {
+        qwada::log::error("qwada", "dflash2 project: %d outputs and %d inputs need multiples of 8 and 32", n, in);
+        std::exit(1);
+    }
+    project_kernel<<<dim3(n / 8, (rows + B - 1) / B), 32 * kProjWarps, 0, s>>>(bf(w), bf(x), bf(y), rows, n, in);
 }
 
 void project_q4_k(const uint8_t* w, const uint16_t* x, uint16_t* y, int rows, int n, int in,

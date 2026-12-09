@@ -124,6 +124,45 @@ __global__ void dmtp_widen_clip_kernel(const Bf16* x, float* y, int count, float
     if (i < count) y[i] = fminf(limit, fmaxf(-limit, float(x[i])));
 }
 
+__device__ void unpack_bf16(uint4 packed, float* out) {
+    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out[2 * i] = __uint_as_float(words[i] << 16);
+        out[2 * i + 1] = __uint_as_float(words[i] & 0xffff0000u);
+    }
+}
+
+// The warp-per-channel projection project replaced: lanes split K in eight-element chunks.
+__global__ void project_warp_kernel(const Bf16* __restrict__ w, const Bf16* __restrict__ x, Bf16* __restrict__ y,
+                                    int rows, int n, int in) {
+    const int first = blockIdx.y * B;
+    rows = min(rows - first, B);
+    x += (size_t) first * in;
+    y += (size_t) first * n;
+    const int lane = threadIdx.x & 31;
+    const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (j >= n) return;
+    float acc[B] = {};
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) j * in);
+    const int chunks = in / 8;
+    for (int c = lane; c < chunks; c += 32) {
+        float wv[8];
+        unpack_bf16(wr[c], wv);
+#pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            float xv[8];
+            unpack_bf16(reinterpret_cast<const uint4*>(x + (size_t) r * in)[c], xv);
+#pragma unroll
+            for (int q = 0; q < 8; ++q) acc[r] += wv[q] * xv[q];
+        }
+    }
+    for (int r = 0; r < rows; ++r) {
+        const float value = sum_warp(acc[r]);
+        if (lane == 0) y[(size_t) r * n + j] = __float2bfloat16_rn(value);
+    }
+}
+
 const Bf16* bf(const uint16_t* x) { return reinterpret_cast<const Bf16*>(x); }
 Bf16* bf(uint16_t* x) { return reinterpret_cast<Bf16*>(x); }
 }  // namespace
@@ -156,6 +195,10 @@ void dmtp_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, con
         attention_tiles<true, dmtp_dim, false><<<dim3(B * heads, splits), tile_keys, 0, s>>>(bf(q), bf(k), bf(v), bf(ck), bf(cv), 0, pos, tmp);
         attention_join<dmtp_dim, false><<<B * heads, dmtp_dim, splits * sizeof(float), s>>>(tmp, bf(out), splits, pos);
     }
+}
+
+void project_warp(const uint16_t* w, const uint16_t* x, uint16_t* y, int rows, int n, int in, cudaStream_t s) {
+    project_warp_kernel<<<dim3((n + 7) / 8, (rows + B - 1) / B), 256, 0, s>>>(bf(w), bf(x), bf(y), rows, n, in);
 }
 
 void dmtp_add_condition(uint16_t* embedding, const uint16_t* delta, cudaStream_t s) {

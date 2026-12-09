@@ -16,6 +16,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace qwada::core::dflash2;
@@ -580,20 +581,58 @@ void projection(Check& c) {
         }
     }
     c.compare("skinny projection", y, expected, 0.03);
+    BF previous(rows * n);
+    project_warp(weight.gpu, x.gpu, previous.gpu, rows, n, in, nullptr);
+    previous.download();
+    std::vector<double> warp_values(rows * n);
+    for (size_t i = 0; i < warp_values.size(); ++i) warp_values[i] = value(previous, i);
+    c.compare("skinny projection against the warp-per-channel kernel", y, warp_values, 0.03);
     const auto full = y.cpu;
     for (int r = 0; r < rows; ++r)
         project(weight.gpu, x.gpu + r * in, y.gpu + r * n, 1, n, in, nullptr);
     y.download();
     c.ok &= y.cpu == full;
 
+    // hot: one weight copy back to back; cold: copies past the L2 in turn
     auto benchmark = [&](const char* label, int n, int in) {
-        BF weight_big((size_t) n * in), x_big(B * in), y_big(B * n);
+        BF weight_big((size_t) n * in), x_big(B * in), y_big(B * n), y_warp(B * n);
         c.fill(weight_big); c.fill(x_big);
-        measure(label, 2 * ((size_t) n * in + B * in + B * n), [&] {
+        const size_t wbytes = (size_t) n * in * 2, bytes = 2 * ((size_t) n * in + B * in + B * n);
+        const int copies = (int) std::max<size_t>(2, ((size_t) 192 << 20) / wbytes + 1);
+        uint16_t* cold = nullptr;
+        check(cudaMalloc((void**) &cold, wbytes * copies));
+        for (int i = 0; i < copies; ++i)
+            check(cudaMemcpy(cold + (size_t) i * n * in, weight_big.gpu, wbytes, cudaMemcpyDeviceToDevice));
+        int turn = 0;
+        const std::string name(label);
+        measure((name + ", warp per channel, hot").c_str(), bytes, [&] {
+            project_warp(weight_big.gpu, x_big.gpu, y_warp.gpu, B, n, in, nullptr);
+        });
+        measure((name + ", hot").c_str(), bytes, [&] {
             project(weight_big.gpu, x_big.gpu, y_big.gpu, B, n, in, nullptr);
         });
+        measure((name + ", warp per channel, cold").c_str(), bytes, [&] {
+            project_warp(cold + (size_t) (turn++ % copies) * n * in, x_big.gpu, y_warp.gpu, B, n, in, nullptr);
+        });
+        measure((name + ", cold").c_str(), bytes, [&] {
+            project(cold + (size_t) (turn++ % copies) * n * in, x_big.gpu, y_big.gpu, B, n, in, nullptr);
+        });
+        check(cudaFree(cold));
+        project_warp(weight_big.gpu, x_big.gpu, y_warp.gpu, B, n, in, nullptr);
+        project(weight_big.gpu, x_big.gpu, y_big.gpu, B, n, in, nullptr);
+        y_warp.download();
         y_big.download();
         const auto full = y_big.cpu;
+        double max_warp = 0;
+        size_t differ = 0;
+        for (size_t i = 0; i < full.size(); ++i) {
+            const double a = value(y_big, i), b = value(y_warp, i);
+            differ += full[i] != y_warp.cpu[i];
+            max_warp = std::max(max_warp, std::fabs(a - b) / std::max(1e-4, std::fabs(b)));
+        }
+        std::printf("%s: %zu of %zu outputs differ from the warp-per-channel kernel's, max relative %.3g\n", label, differ,
+                    full.size(), max_warp);
+        c.ok &= max_warp <= 0.02;
         double max_abs = 0, max_rel = 0;
         for (int r = 0; r < B; ++r) for (int j : {0, 1, n / 2, n - 1}) {
             double sum = 0;

@@ -75,8 +75,12 @@ The draft window is replayed from one captured CUDA graph per draft count. Each 
 proposal rows. Causal attention and convolutions give the same prefix as the full block. The position and anchor are device
 scalars, and sliding attention uses a fixed tile count. The graph sorts the scored logits in parallel to get the top 16,
 breaking ties by the lower row; the base rows come first, in token-ID order.
-The BF16 draft projections use a warp-per-output-channel kernel that accumulates in FP32 and rounds once to BF16, so its
-reduction order differs from a library GEMM. Longer prompt projections tile the rows into groups of up to eight.
+The BF16 draft projections run on tensor cores with BF16 inputs and FP32 sums. Each block takes eight output channels and its
+eight warps split the inputs. The warps' sums are added in warp order and rounded once to BF16, so the reduction order differs
+from a library GEMM. A row's outputs do not depend on the other rows. Longer prompt projections tile the rows into groups of up
+to eight. Against the previous warp-per-channel kernel, at most 14 of the 4,096 to 20,480 outputs at each drafter shape differ
+(`dflash2_parity`). The [quality gate](quality.md#the-gate) does not use the drafter's output. On the RTX 4090 at 450 W, greedy
+DFlash2 and DMTP output on the bench fixtures did not change.
 
 With UD-IQ4_XS weights and INT8 target KV, the 100-chunk teacher-forced decode gate against the BF16 reference produced identical
 per-row results with MTP, BF16 DFlash2 and Q4_K FFN DFlash2 on an RTX 4090 at 450 W. PPL was 7.59926 (BF16 reference 7.52568),

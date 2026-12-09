@@ -66,7 +66,8 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < 4; ++c) l[(size_t) (rng() % (unsigned) n)] = top;
             }
             if (kind == 3) std::fill(l.begin(), l.end(), -INFINITY);
-            ck(cudaMemcpy(d_l, l.data(), (size_t) n * 4, cudaMemcpyHostToDevice), "l up");
+            // on s: a pageable copy can still be landing when cudaMemcpy returns, and s (non-blocking) does not wait for it
+            ck(cudaMemcpyAsync(d_l, l.data(), (size_t) n * 4, cudaMemcpyHostToDevice, s), "l up");
             const bool use_map = (tr & 1) != 0;
             // the three kernels
             k::sample_tokens(d_l, 1, n, nullptr, 0, sp, d_id + 1, s);

@@ -80,6 +80,11 @@ private:
     size_t nodes_ = 0;
 };
 
+/// Asks every kernel node of `graph` for the largest shared-memory carveout.  Kernels whose L1/shared-memory splits
+/// differ do not share an SM, so a side branch's kernel would wait for the blocks beside it to retire; the kernels with
+/// large shared memory take that split anyway.  A hint: a node the driver cannot give it keeps its own.
+void prefer_shared_carveout(cudaGraph_t graph);
+
 /// Capture-once, replay-many, keyed by `(layer_type, n_tokens)`.
 ///
 /// `record` is given a CALLABLE that launches the layer's ops.  On the first call for a key it captures;

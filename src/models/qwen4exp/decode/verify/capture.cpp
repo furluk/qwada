@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "qwada/core/graph.hpp"
 #include "qwada/core/load_progress.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 #include "qwada/kernels/pdl.hpp"
@@ -63,6 +64,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    prefer_shared_carveout(graph);   // the window's side branches run beside its main chain
     const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec_t, graph, cudaGraphInstantiateFlagUseNodePriority);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {

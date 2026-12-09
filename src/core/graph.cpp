@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <vector>
 
 namespace qwada::core {
 namespace {
@@ -17,6 +18,21 @@ bool fail(std::string& err, const char* what, cudaError_t e) {
 }
 
 }  // namespace
+
+void prefer_shared_carveout(cudaGraph_t graph) {
+    size_t n = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &n) != cudaSuccess || n == 0) { cudaGetLastError(); return; }
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (cudaGraphGetNodes(graph, nodes.data(), &n) != cudaSuccess) { cudaGetLastError(); return; }
+    cudaLaunchAttributeValue v{};
+    v.sharedMemCarveout = (unsigned) cudaSharedmemCarveoutMaxShared;
+    for (cudaGraphNode_t node : nodes) {
+        cudaGraphNodeType t;
+        if (cudaGraphNodeGetType(node, &t) == cudaSuccess && t == cudaGraphNodeTypeKernel)
+            cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributePreferredSharedMemoryCarveout, &v);
+    }
+    cudaGetLastError();
+}
 
 CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
     if (this != &o) {

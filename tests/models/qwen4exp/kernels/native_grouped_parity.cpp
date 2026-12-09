@@ -225,8 +225,9 @@ struct Setup {
         ck(cudaMemcpy(tok, tk_v.data(), tk_v.size() * 4, cudaMemcpyHostToDevice), "tok");
         return ng;
     }
+    // groups of at most T entries, as the engine passes them (one entry each at T 1)
     void call(int64_t grid_groups, cudaStream_t s) {
-        k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, grid_groups);
+        k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, grid_groups, T);
     }
     // `out` after one call from the NaN pattern, the scratch holding `junk` (what earlier calls left there)
     std::vector<uint32_t> result(bool v1, int64_t grid_groups, int junk, cudaStream_t s) {
@@ -255,8 +256,8 @@ double max_rel(const std::vector<uint32_t>& ref, const std::vector<uint32_t>& go
     return m;
 }
 
-void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng, int tokens = 6) {
-    Setup S(gu, dt, H, FF, tokens, 4, 9, rng, s);   // T tokens x 4 experts: cap 4T entries, groups of 1..T
+void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng, int tokens = 6, int k_per_token = 4) {
+    Setup S(gu, dt, H, FF, tokens, k_per_token, 9, rng, s);   // T tokens x K experts: cap KT entries, groups of 1..T
     int calls = 0, bad = 0;
     size_t written = 0;
     for (const int base : {0, 7}) {
@@ -318,7 +319,8 @@ struct Layers {
 };
 
 // the 48 calls of one variant captured in one graph
-cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, int64_t gy, int gu2 = -1, int gs = -1) {
+cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, int64_t gy, int64_t group_entries, int gu2 = -1,
+                           int gs = -1) {
     k::native_grouped_set_v1(v1);
     if (gu2 >= 0) k::native_grouped_set_gu2(gu2);
     if (gs >= 0) k::native_grouped_set_gu_swiglu(gs != 0);
@@ -326,7 +328,7 @@ cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, 
     cudaGraphExec_t ge;
     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
     for (int l = 0; l < 48; ++l)
-        k::native_expert_grouped(S.L, Ls.ptr[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, gy);
+        k::native_expert_grouped(S.L, Ls.ptr[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, gy, group_entries);
     ck(cudaStreamEndCapture(s, &g), "capture");
     ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
     ck(cudaGraphDestroy(g), "graph");
@@ -392,11 +394,12 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
     for (const auto& r : rows) {
         const int ng = S.plan_sizes(r.sizes, 0, rng);
         const Layers Ls(S, ng);                                       // 48 layers of experts, as the engine has
+        const int64_t ge = r.sizes.empty() ? 1 : *std::max_element(r.sizes.begin(), r.sizes.end());   // the largest group
         // --bench-ab gu2: the new launches without / with native_gu2_kernel instead of v1 / new
-        cudaGraphExec_t ga = ab_gu2  ? make_graph(s, S, Ls, false, r.gy, 0)
-                             : ab_gs ? make_graph(s, S, Ls, false, r.gy, -1, 0)
-                                     : make_graph(s, S, Ls, true, 0);
-        cudaGraphExec_t gb = make_graph(s, S, Ls, false, r.gy, ab_gu2 ? 1 : -1);
+        cudaGraphExec_t ga = ab_gu2  ? make_graph(s, S, Ls, false, r.gy, ge, 0)
+                             : ab_gs ? make_graph(s, S, Ls, false, r.gy, ge, -1, 0)
+                                     : make_graph(s, S, Ls, true, 0, ge);
+        cudaGraphExec_t gb = make_graph(s, S, Ls, false, r.gy, ge, ab_gu2 ? 1 : -1);
         std::vector<float> ta, tb;
         for (int i = 0; i < kWarmPairs + kPairs; ++i) {
             const bool a_first = i % 2 == 0;
@@ -612,6 +615,11 @@ int main(int argc, char** argv) {
         check(gu, 12, 2048, 512, s, rng);
     check(40, 40, 2048, 512, s, rng);
     check(23, 12, 2048, 512, s, rng, 12);                               // fused, groups of more than 8 entries
+    // one token: groups of one entry each, as a one-token window passes them
+    for (int dt : {20, 23, 42, 7, 6, 8, 10, 11, 18, 12, 14}) check(23, dt, 512, 256, s, rng, 1, 12);
+    check(23, 12, 2048, 512, s, rng, 1, 12);                            // Qwen4-35B-A3B's experts
+    check(40, 40, 2048, 512, s, rng, 1, 12);
+    for (int dt : {20, 23, 6}) check(21, dt, 2560, 640, s, rng, 1, 12);   // the n_ff 640 paths and one beside them
     check(12, 14, 2048, 512, s, rng, 12);
     check(29, 6, 2560, 640, s, rng);                                    // fused at 2560-value rows (IQ4_XS above)
     {   // --gu2: the new launches take native_gu2_kernel (2560-value rows only), v1 the multi kernel

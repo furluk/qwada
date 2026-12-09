@@ -6,7 +6,9 @@
 //     build/native_grouped_parity --bench   the checks, then v1/new timings of 48 calls in a graph (a window's layers)
 //     build/native_grouped_parity --glue    dec_moe_glue vs native_expert_grouped, every covered format pair, T 1..8
 //                                           (--glue-t/--bench-gu/-down/-ff pick one configuration and time it)
-//     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-ff/-t/-gy/-phase/-sizes/-ab shape the timings
+//     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-ff/-h/-t/-gy/-phase/-sizes/-ab shape the timings
+//
+// The new launches take the fused gate/up + SwiGLU + q8_1 kernel where it applies (2048-value rows here), v1 never.
 //
 // Every gate/up format with every down format; calls of 0..cap groups of 1..T entries each (an empty call is what the
 // verify window's PCIe call usually is), entries from 0 and from past 0 (the PCIe call's follow the VRAM call's),
@@ -316,9 +318,10 @@ struct Layers {
 };
 
 // the 48 calls of one variant captured in one graph
-cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, int64_t gy, int gu2 = -1) {
+cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, int64_t gy, int gu2 = -1, int gs = -1) {
     k::native_grouped_set_v1(v1);
     if (gu2 >= 0) k::native_grouped_set_gu2(gu2);
+    if (gs >= 0) k::native_grouped_set_gu_swiglu(gs != 0);
     cudaGraph_t g;
     cudaGraphExec_t ge;
     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
@@ -328,6 +331,7 @@ cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, 
     ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
     ck(cudaGraphDestroy(g), "graph");
     k::native_grouped_set_v1(false);
+    k::native_grouped_set_gu_swiglu(true);
     return ge;
 }
 
@@ -354,9 +358,10 @@ constexpr int kWarmPairs = 20, kPairs = 40;
 
 // the shape and variants --bench measures; each has a command-line flag (--bench-gu N, ...)
 struct BenchOptions {
-    int gu = 21, down = 23, ff = 768, t = 4, gy = 0, phase = 0;
+    int gu = 21, down = 23, ff = 768, t = 4, gy = 0, phase = 0, h = 2560;
     std::string sizes;    // another window's group sizes, e.g. "6,6,5,3,1"
-    std::string ab;       // "gu2": A / B of the new launches without / with the gate/up pair kernel
+    std::string ab;       // "gu2" / "gs": A / B of the new launches without / with the gate/up pair kernel / the
+                          // fused gate/up + SwiGLU kernel
 };
 
 void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
@@ -365,7 +370,7 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
                 "alternating, after %d warm-up pairs - idle GPU assumed\n", kPairs, kWarmPairs);
     // a verify window's shape: 4 tokens x 10 experts, 2560 x 768 IQ3_S / IQ4_XS experts (--bench-gu / --bench-down /
     // --bench-ff for other formats: 18 / 20 / 640 is IQ3_XXS with IQ4_NL down projections)
-    Setup S(bo.gu, bo.down, 2560, bo.ff, bo.t, 10, 32, rng, s);
+    Setup S(bo.gu, bo.down, bo.h, bo.ff, bo.t, 10, 32, rng, s);
     std::vector<int> vram(16, 1);
     vram.insert(vram.end(), 12, 2);                                   // 28 groups, 40 entries
     if (!bo.sizes.empty()) {
@@ -377,9 +382,10 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
         {"1 group of 2 entries (a PCIe call)", {2}, 4},
         {"28 groups, 40 entries (a VRAM call)", vram, bo.gy},
     };
-    const bool ab_gu2 = bo.ab == "gu2";
+    const bool ab_gu2 = bo.ab == "gu2", ab_gs = bo.ab == "gs";
     k::native_expert_set_mode(-1, bo.phase);   // 1: gate/up + SwiGLU only, 2: down only
     if (ab_gu2) std::printf("  A / B: the new launches without / with the gate/up pair kernel\n");
+    if (ab_gs) std::printf("  A / B: the new launches without / with the fused gate/up + SwiGLU kernel\n");
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
     ck(cudaEventCreate(&e1), "event");
@@ -387,7 +393,9 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
         const int ng = S.plan_sizes(r.sizes, 0, rng);
         const Layers Ls(S, ng);                                       // 48 layers of experts, as the engine has
         // --bench-ab gu2: the new launches without / with native_gu2_kernel instead of v1 / new
-        cudaGraphExec_t ga = ab_gu2 ? make_graph(s, S, Ls, false, r.gy, 0) : make_graph(s, S, Ls, true, 0);
+        cudaGraphExec_t ga = ab_gu2  ? make_graph(s, S, Ls, false, r.gy, 0)
+                             : ab_gs ? make_graph(s, S, Ls, false, r.gy, -1, 0)
+                                     : make_graph(s, S, Ls, true, 0);
         cudaGraphExec_t gb = make_graph(s, S, Ls, false, r.gy, ab_gu2 ? 1 : -1);
         std::vector<float> ta, tb;
         for (int i = 0; i < kWarmPairs + kPairs; ++i) {
@@ -559,6 +567,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-gu") { num(bo.gu); glue_one = true; }
         else if (a == "--bench-down") { num(bo.down); glue_one = true; }
         else if (a == "--bench-ff") { num(bo.ff); glue_one = true; }
+        else if (a == "--bench-h") num(bo.h);
         else if (a == "--bench-t") num(bo.t);
         else if (a == "--bench-gy") num(bo.gy);
         else if (a == "--bench-phase") num(bo.phase);
@@ -566,7 +575,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-ab" && i + 1 < argc) bo.ab = argv[++i];
         else {
             std::printf("usage: native_grouped_parity [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
-                        "[--bench-down N] [--bench-ff N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2]]\n");
+                        "[--bench-down N] [--bench-ff N] [--bench-h N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2|gs]]\n");
             return 2;
         }
     }
@@ -599,6 +608,12 @@ int main(int argc, char** argv) {
     check(21, 23, 2560, 768, s, rng);
     check(18, 20, 2560, 640, s, rng);
     check(18, 20, 512, 256, s, rng, 12);                                // groups of more than 8 entries
+    for (int gu : {16, 17, 18, 19, 21, 22, 23, 29, 42, 10, 11, 12, 13, 6})   // the fused gate/up + SwiGLU kernel
+        check(gu, 12, 2048, 512, s, rng);
+    check(40, 40, 2048, 512, s, rng);
+    check(23, 12, 2048, 512, s, rng, 12);                               // fused, groups of more than 8 entries
+    check(12, 14, 2048, 512, s, rng, 12);
+    check(29, 6, 2560, 640, s, rng);                                    // fused at 2560-value rows (IQ4_XS above)
     {   // --gu2: the new launches take native_gu2_kernel (2560-value rows only), v1 the multi kernel
         if (gu2) {
             for (int gu : {16, 17, 18, 21, 22, 42})

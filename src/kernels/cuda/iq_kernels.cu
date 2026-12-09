@@ -2501,6 +2501,81 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
     }
 }
 
+// native_gu_multi_kernel and swiglu_q8_1_entries_kernel in one kernel: a block takes kGsUnits consecutive hidden units
+// of a group (one q8_1 block of each entry), each warp kGsUw of them, each unit's gate and up rows together.
+// Each row against each entry is row_dot_multi's (the same calls, lane-strided, summed in the same order, the same
+// warp_sum, then the NVFP4 output scale), and the SwiGLU product and its q8_1 block are the entries kernel's on the
+// same values: the same blocks, bit for bit, without the gate and up rows going through memory and without the
+// second launch.  KI: the most calls a lane takes.
+constexpr int kGsUnits = 32;     // hidden units a block
+constexpr int kGsEntries = 8;    // entries a pass
+constexpr int kGsUw = 2;         // units a warp: a warp loads its units' rows one unit after another
+constexpr int kGsThreads = 32 * kGsUnits / kGsUw;
+
+template<int TG, int KI, bool STAGE_GRID = kStageIqGrid<TG>>
+__global__ void __launch_bounds__(kGsThreads) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                      const int32_t* __restrict__ grp_start,
+                                                                      const int32_t* __restrict__ n_groups,
+                                                                      const int32_t* __restrict__ ent_tok,
+                                                                      const block_q8_1* __restrict__ xq,
+                                                                      NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+    using F = Fmt<TG>;
+    using S = Split<TG>;
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    __shared__ float s_h[kGsEntries][kGsUnits];
+    const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, kGsThreads);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int u0 = blockIdx.x * kGsUnits;
+    const int xb = (int) (L.n_embd / 32), calls = (int) (L.n_embd / F::qk) * F::ipb;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_gu_kernel
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        [[maybe_unused]] const float scg = expert_out_scale<TG>(grp_ptr[g], L, 0);
+        [[maybe_unused]] const float scu = expert_out_scale<TG>(grp_ptr[g], L, 1);
+        for (int eb = e0; eb < e1; eb += kGsEntries) {
+            const int ne = min(kGsEntries, e1 - eb);
+#pragma unroll
+            for (int i = 0; i < kGsUw; ++i) {
+                const int r = u0 + kGsUw * warp + i;
+                const uint8_t* wr[2] = {blob + (size_t) r * L.gu_row, blob + L.up_off + (size_t) r * L.gu_row};
+                typename S::W w[2][KI];
+#pragma unroll
+                for (int m = 0; m < KI; ++m) {
+                    const int k = lane + 32 * m;
+                    if (k < calls) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        w[0][m] = S::template load<STAGE_GRID>(wr[0], kbx, iqs, s_grid);
+                        w[1][m] = S::template load<STAGE_GRID>(wr[1], kbx, iqs, s_grid);
+                    }
+                }
+                for (int c = 0; c < ne; ++c) {
+                    const block_q8_1* x = xq + (size_t) ent_tok[eb + c] * xb;
+                    float sg[1] = {0.0f}, su[1] = {0.0f};
+#pragma unroll
+                    for (int m = 0; m < KI; ++m) {
+                        const int k = lane + 32 * m;
+                        if (k < calls) {
+                            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                            sg[0] += S::apply(w[0][m], x + kbx * (F::qk / 32), iqs);
+                            su[0] += S::apply(w[1][m], x + kbx * (F::qk / 32), iqs);
+                        }
+                    }
+                    sg[0] = warp_sum(sg[0]);
+                    su[0] = warp_sum(su[0]);
+                    tail_scale<TG>(sg, scg);
+                    tail_scale<TG>(su, scu);
+                    if (lane == 0) s_h[c][kGsUw * warp + i] = __fmul_rn(sg[0] / (1.0f + __expf(-sg[0])), su[0]);
+                }
+            }
+            __syncthreads();
+            for (int c = warp; c < ne; c += kGsThreads / 32) q8_1_store(s_h[c][lane], hq, (long long) (eb + c) * L.n_ff + u0 + lane);
+            __syncthreads();
+        }
+    }
+}
+
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
 template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
@@ -2892,6 +2967,9 @@ constexpr bool g_gu_stage = false;
 // the grid formats' gate/up rows two a warp (native_gu2_kernel), and the SwiGLU pass inside the down kernel
 // (native_down2_kernel); native_grouped_set_gu2 sets it for tests.  The same bits.
 int g_gu2 = 2;
+// gate/up, SwiGLU and q8_1 in one kernel (native_gu_swiglu_kernel) where it applies; native_grouped_set_gu_swiglu
+// turns it off for tests.  The same bits.
+bool g_gu_swiglu = true;
 // the most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
 // the same bits)
 constexpr int g_dec_gy = 24;
@@ -3033,6 +3111,30 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     } else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 
+// L's gate/up rows, SwiGLU and q8_1 blocks on native_gu_swiglu_kernel (gy group rows): false where it does not
+// apply, for the caller to launch launch_gu and the entries kernel.
+template<int TG>
+bool launch_gu_swiglu(unsigned gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                      const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                      block_q8_1* hq) {
+    if constexpr (!kSplit<TG>) {
+        return false;
+    } else {
+        if constexpr (kGu2Q2<TG>) {
+            if (g_gu2 && (gu2_usable(L) || gu2_usable(L, 160))) return false;
+        }
+        if (!g_gu_swiglu || g_old_kernels || L.n_ff % kGsUnits != 0 || L.n_embd % Fmt<TG>::qk != 0) return false;
+        const int calls = (int) (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb;
+        const dim3 grid((unsigned) (L.n_ff / kGsUnits), gy);
+        switch ((calls + 31) / 32) {
+#define GS_KI(KI) case KI: native_gu_swiglu_kernel<TG, KI><<<grid, kGsThreads, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); return true;
+            GS_KI(2) GS_KI(3) GS_KI(4)
+#undef GS_KI
+            default: return false;
+        }
+    }
+}
+
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
 // through its generic path (not the n_ff 640 paths).
 template<int TD>
@@ -3063,6 +3165,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }
 void native_grouped_set_gu2(int mode) { g_gu2 = mode; }
+void native_grouped_set_gu_swiglu(bool on) { g_gu_swiglu = on; }
 bool iq_old_kernels() { return g_old_kernels; }
 void iq_set_mmvq_mma(bool on) { g_mmvq_mma = on; g_mmvq_mma_min_t = 1; }   // tests: every column count
 bool iq_mmvq_mma() { return g_mmvq_mma; }
@@ -3266,6 +3369,19 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (prefetch_down && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
+    bool fused = false;
+    if constexpr (!CLAMP) {
+        if (!v1 && L.up_type == L.gu_type) {
+            switch (L.gu_type) {
+#define GS_CASE(T) case T: fused = launch_gu_swiglu<T>(ggu.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                GU_FMTS(GS_CASE)
+#undef GS_CASE
+                default: break;
+            }
+            if (fused) check("native_expert_grouped/gu_swiglu");
+        }
+    }
+    if (!fused) {
     if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             qwada::log::error("qwada", "native_expert_grouped: gate %d / up %d rows need the default kernels",
@@ -3301,6 +3417,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                                                                                 (int) L.n_ff, hq);
     }
     check("native_expert_grouped/swiglu");
+    }
     }
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;

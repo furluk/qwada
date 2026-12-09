@@ -107,6 +107,9 @@ void native_grouped_set_mma_hint(bool on);
 /// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);
+/// Gate/up, SwiGLU and the q8_1 blocks in one kernel where it applies (on by default; bitwise the same).
+/// Set before graph capture.
+void native_grouped_set_gu_swiglu(bool on);
 
 /// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).

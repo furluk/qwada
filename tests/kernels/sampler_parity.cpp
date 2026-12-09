@@ -985,15 +985,168 @@ int split_parity(bool bench) {
     return bad;
 }
 
+// `--greedy`: sample_greedy_blocks against the one-block argmax and a serial host scan, row for row, at vocabularies of
+// one block, a tail block, Qwen3-size, the engine's 248,320 and the widest 262,144, for 1..64 rows.  The rows are
+// random, or hold the row maximum several times across blocks (the lowest index wins), at both ends, beside NaN, as -0
+// against +0, or only NaN or -inf (both answer 0).  The blocks' launch is also replayed from a captured graph (the row
+// counters must be left zero).  `bench`: then the per-call time of both at the engine's vocabulary, rows 1..8, from
+// calls replayed in a graph.
+int greedy_host(const float* l, int n) {
+    float bv = -std::numeric_limits<float>::infinity();
+    int best = n;
+    for (int v = 0; v < n; ++v)
+        if (l[v] > bv) { bv = l[v]; best = v; }
+    return best < n ? best : 0;
+}
+
+int greedy_parity(bool bench) {
+    using namespace qwada::kernels;
+    int bad = 0, ncase = 0;
+    std::mt19937 rng(17);
+    std::normal_distribution<float> g(0.0f, 3.0f);
+    cudaStream_t s = nullptr;
+    check(cudaStreamCreate(&s), "stream");
+    const int max_rows = 64, max_nv = 262144;
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    float* d_l = nullptr;
+    int *d_one = nullptr, *d_blk = nullptr;
+    check(cudaMalloc(&d_l, (size_t) max_rows * max_nv * sizeof(float)), "logits");
+    check(cudaMalloc(&d_one, max_rows * sizeof(int)), "out");
+    check(cudaMalloc(&d_blk, max_rows * sizeof(int)), "out");
+    if (!sampler_greedy_reserve(max_rows, max_nv, s)) {
+        std::printf("greedy: sampler_greedy_reserve failed\n");
+        return 1;
+    }
+    for (int NV : {1, 100, 4096, 4097, 151936, 248320, max_nv}) {
+        for (int T : {1, 2, 8, max_rows}) {
+            std::vector<float> l((size_t) T * NV);
+            for (auto& v : l) v = g(rng);
+            std::uniform_int_distribution<int> pos(0, NV - 1);
+            for (int t = 0; t < T; ++t) {
+                float* r = l.data() + (size_t) t * NV;
+                switch ((t + NV) % 8) {
+                case 0: break;
+                case 1: for (int k = 0; k < 5; ++k) r[pos(rng)] = 40.0f; break;
+                case 2: r[NV - 1] = 50.0f; break;
+                case 3: r[NV - 1] = 50.0f; r[0] = 50.0f; break;
+                case 4:
+                    for (int v = 0; v < NV; v += 3) r[v] = nan;
+                    r[pos(rng)] = 45.0f;
+                    break;
+                case 5: std::fill(r, r + NV, nan); break;
+                case 6: std::fill(r, r + NV, -inf); break;
+                default:
+                    std::fill(r, r + NV, -1.0f);
+                    r[pos(rng)] = -0.0f;
+                    r[pos(rng)] = 0.0f;
+                    break;
+                }
+            }
+            check(cudaMemcpy(d_l, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "logits");
+            sample_greedy_one_block(d_l, T, NV, d_one, s);
+            if (!sample_greedy_blocks(d_l, T, NV, d_blk, s)) {
+                std::printf("greedy: n_vocab %d rows %d: sample_greedy_blocks did not run\n", NV, T);
+                ++bad;
+                continue;
+            }
+            std::vector<int> one((size_t) T), blk((size_t) T), rep((size_t) T, -1);
+            check(cudaMemcpy(one.data(), d_one, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "out");
+            check(cudaMemcpy(blk.data(), d_blk, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "out");
+            {   // the same launch from a graph, replayed twice
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                check(cudaMemset(d_blk, 0xff, (size_t) T * sizeof(int)), "clear");
+                check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+                const bool ran = sample_greedy_blocks(d_l, T, NV, d_blk, s);
+                check(cudaStreamEndCapture(s, &graph), "capture end");
+                check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+                if (!ran) {
+                    std::printf("greedy: n_vocab %d rows %d: no captured launch\n", NV, T);
+                    ++bad;
+                }
+                for (int k = 0; k < 2; ++k) check(cudaGraphLaunch(exec, s), "replay");
+                check(cudaStreamSynchronize(s), "replay sync");
+                check(cudaMemcpy(rep.data(), d_blk, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "out");
+                cudaGraphExecDestroy(exec);
+                cudaGraphDestroy(graph);
+            }
+            for (int t = 0; t < T; ++t) {
+                ++ncase;
+                const int want = greedy_host(l.data() + (size_t) t * NV, NV);
+                if (one[(size_t) t] != want || blk[(size_t) t] != want || rep[(size_t) t] != want) {
+                    if (bad < 20)
+                        std::printf("greedy: n_vocab %d rows %d row %d: host %d, one block %d, blocks %d, replay %d\n", NV,
+                                    T, t, want, one[(size_t) t], blk[(size_t) t], rep[(size_t) t]);
+                    ++bad;
+                }
+            }
+        }
+    }
+    std::printf("greedy: %d rows, %d mismatches\n", ncase, bad);
+    if (bench) {
+        const int NV = 248320;
+        std::vector<float> l((size_t) 8 * NV);
+        for (auto& v : l) v = g(rng);
+        check(cudaMemcpy(d_l, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "logits");
+        cudaEvent_t e0, e1;
+        check(cudaEventCreate(&e0), "event");
+        check(cudaEventCreate(&e1), "event");
+        for (int T : {1, 2, 4, 8}) {
+            double us[2] = {};
+            for (int v = 0; v < 2; ++v) {   // 100 calls in one graph, as the engine replays them
+                const int calls = 100, reps = 20;
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+                for (int c = 0; c < calls; ++c) {
+                    if (v == 0) sample_greedy_one_block(d_l, T, NV, d_one, s);
+                    else sample_greedy_blocks(d_l, T, NV, d_blk, s);
+                }
+                check(cudaStreamEndCapture(s, &graph), "capture end");
+                check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+                for (int w = 0; w < 3; ++w) check(cudaGraphLaunch(exec, s), "warmup");
+                check(cudaStreamSynchronize(s), "warmup");
+                check(cudaEventRecord(e0, s), "record");
+                for (int it = 0; it < reps; ++it) check(cudaGraphLaunch(exec, s), "replay");
+                check(cudaEventRecord(e1, s), "record");
+                check(cudaEventSynchronize(e1), "sync");
+                float ms = 0.0f;
+                check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                us[v] = 1000.0 * (double) ms / (calls * reps);
+                cudaGraphExecDestroy(exec);
+                cudaGraphDestroy(graph);
+            }
+            std::printf("  bench: greedy n_vocab %d rows %d: one block %7.2f us, blocks %7.2f us per call\n", NV, T, us[0],
+                        us[1]);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    cudaFree(d_l);
+    cudaFree(d_one);
+    cudaFree(d_blk);
+    cudaStreamDestroy(s);
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool selftest = false, bench = false, split = false;
+    bool selftest = false, bench = false, split = false, greedy = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
         else if (std::string(argv[i]) == "--bench") bench = true;
         else if (std::string(argv[i]) == "--split") split = true;
-        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]]\n"); return 2; }
+        else if (std::string(argv[i]) == "--greedy") greedy = true;
+        else {
+            std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]] [--greedy [--bench]]\n");
+            return 2;
+        }
+    }
+    if (greedy) {
+        const int bad = greedy_parity(bench);
+        std::printf(bad ? "GREEDY PARITY FAIL (%d)\n" : "GREEDY PARITY OK\n", bad);
+        return bad ? 1 : 0;
     }
     if (split) {
         const int bad = split_parity(bench);

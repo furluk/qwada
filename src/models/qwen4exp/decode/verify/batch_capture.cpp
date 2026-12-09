@@ -28,6 +28,7 @@ bool Verifier::capture_batch(int R, int hbase, std::string& err) {
         ex = nullptr;
         return capture_batch(R, hbase, err);
     };
+    qwada::kernels::sampler_greedy_reserve(R, (int) n_vocab_, cs_);   // the greedy pick's block lists, made outside the capture
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;

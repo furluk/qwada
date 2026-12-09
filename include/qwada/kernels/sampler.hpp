@@ -79,6 +79,16 @@ bool sampler_wide_reserve(int n_vocab, void* stream);
 // cannot run: a device without thread-block clusters.  Device pointers; capturable.
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
 
+// The greedy pick (no penalties) from 4,096-logit blocks of each row over the whole GPU, the row's last block merging
+// their picks: the same token as sample_tokens' one-block argmax.  It uses the stream's scratch, which a stream under
+// capture cannot make: sampler_greedy_reserve first.  False (nothing launched) without it, with more than 64 rows or a
+// vocabulary over 262,144.  Device pointers; capturable once reserved.
+bool sampler_greedy_reserve(int n_tokens, int n_vocab, void* stream);
+bool sample_greedy_blocks(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+
+// The one-block argmax (sample_tokens' greedy pick where neither of the above runs), for sampler_parity.
+void sample_greedy_one_block(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+
 // The draft head's tail in one launch (MTP_FUSE_TOP): sample_greedy_cluster's pick, its probability summed as
 // row_top_prob sums it (verify_kernels.hpp), then map_ids through `map` (nullptr: none).  Bitwise those three calls;
 // false (nothing launched) where sample_greedy_cluster cannot run.  Device pointers; capturable.

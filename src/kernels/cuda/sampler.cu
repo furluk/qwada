@@ -7,8 +7,9 @@
 // and TEMPERATURE AFTER THE TRUNCATION FILTERS.  Every order produces a valid token, so only a comparison at the
 // distribution level can tell them apart; the parity test does that against an independently computed distribution.
 //
-// `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (with thread-block clusters and without penalties,
-// `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has these
+// `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (without penalties, with
+// thread-block clusters `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row; without them
+// `sampler_greedy_blocks_kernel`: the same token from 4,096-logit blocks over the whole GPU).  The sampled chain has these
 // implementations, which pick the same token, bit for bit:
 //   - the SORTED SPLIT (top_k <= 32, the engine's): `sampler_sort_kernel` cuts each row into 4,096-logit blocks over
 //     the whole GPU, each finds its first k with bitonic networks, and the row's last block merges the lists and runs
@@ -1169,7 +1170,7 @@ bool stream_capturing(void* stream) {
 // smaller than its live one, so a slot holds about 4 MB at most (0.5 MB for the engine's <= 16 rows).  nullptr
 // when the memory cannot be had, and the caller falls back to the one-block kernel; a failed grow is remembered, so
 // later calls of that size do not retry cudaMalloc each time.
-int2* split_scratch(void* stream, size_t entries, unsigned** done) {
+int2* split_scratch(void* stream, size_t entries, unsigned** done, bool may_alloc = true) {
     struct Slot {
         int device;
         void* stream;
@@ -1191,10 +1192,12 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     for (Slot& s : slots)
         if (s.device == device && s.stream == stream) slot = &s;
     if (slot == nullptr) {
+        if (!may_alloc) return nullptr;
         slots.push_back({device, stream, nullptr, 0, 0, nullptr});
         slot = &slots.back();
     }
     if (slot->done == nullptr) {
+        if (!may_alloc) return nullptr;
         unsigned* d = nullptr;
         // zeroed in the stream's own order: a non-blocking stream does not wait for the legacy stream
         if (cudaMalloc(&d, kSplitMaxRows * sizeof(unsigned)) != cudaSuccess ||
@@ -1207,7 +1210,7 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     }
     *done = slot->done;
     if (slot->entries >= entries) return slot->ptr;
-    if (slot->failed != 0 && entries >= slot->failed) return nullptr;
+    if (!may_alloc || (slot->failed != 0 && entries >= slot->failed)) return nullptr;
     constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
     if (want < entries) want = entries;
@@ -1225,6 +1228,76 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     slot->ptr = ptr;
     slot->entries = want;
     return ptr;
+}
+
+// ---- THE GREEDY ARGMAX OVER BLOCKS, for devices without thread-block clusters.  Each row is cut into kGbSpan-logit
+// blocks over the whole GPU; a block's pick goes to the stream's split scratch and the row's last block to finish
+// merges the picks.  The answer is a function of the row alone, as in sampler_greedy_cluster_kernel: the lowest index
+// whose value is the largest non-NaN value above -inf (each thread walks its elements in ascending order with a strict
+// `>`, and every merge takes the larger value or, on equality, the smaller index), and 0 when there is none.
+constexpr int kGbThreads = 256;
+constexpr int kGbSpan = kGbThreads * 16;   // 4,096 logits per block
+constexpr int kGbMaxBlocks = 64;           // a warp merges two picks a lane: n_vocab <= 262,144
+
+__device__ __forceinline__ void gb_take(float s, int v, float& bv, int& best) {
+    if (s > bv) { bv = s; best = v; }
+}
+__device__ __forceinline__ void gb_merge(float ov, int oi, float& bv, int& best) {
+    if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+}
+__device__ __forceinline__ void gb_warp(float& bv, int& best) {
+    for (int off = 16; off > 0; off >>= 1)
+        gb_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+}
+
+// grid (blocks, n_tokens), kGbThreads threads; done[t] is zero before the launch and left zero
+__global__ void __launch_bounds__(kGbThreads) sampler_greedy_blocks_kernel(const float* __restrict__ logits,
+                                                                           int n_vocab, int2* __restrict__ part,
+                                                                           unsigned* __restrict__ done,
+                                                                           int* __restrict__ out) {
+    __shared__ float sv[kGbThreads / 32];
+    __shared__ int si[kGbThreads / 32];
+    __shared__ bool last;
+    const int nb = (int) gridDim.x, t = (int) blockIdx.y;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const float* l = logits + (size_t) t * n_vocab;
+    const int v0 = (int) blockIdx.x * kGbSpan;
+    const int end = n_vocab - v0 < kGbSpan ? n_vocab : v0 + kGbSpan;
+    float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate", as in sampler_greedy_kernel
+    int best = n_vocab;
+    int v = v0 + (int) threadIdx.x;
+    constexpr int S = kGbThreads;
+    for (; v + 3 * S < end; v += 4 * S) {   // four independent loads, then taken in ascending order
+        const float x0 = l[v], x1 = l[v + S], x2 = l[v + 2 * S], x3 = l[v + 3 * S];
+        gb_take(x0, v, bv, best);
+        gb_take(x1, v + S, bv, best);
+        gb_take(x2, v + 2 * S, bv, best);
+        gb_take(x3, v + 3 * S, bv, best);
+    }
+    for (; v < end; v += S) gb_take(l[v], v, bv, best);
+    gb_warp(bv, best);
+    if (lane == 0) { sv[warp] = bv; si[warp] = best; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < kGbThreads / 32; ++w) gb_merge(sv[w], si[w], bv, best);
+        part[(size_t) t * nb + blockIdx.x] = make_int2(__float_as_int(bv), best);
+        __threadfence();
+        last = atomicAdd(&done[t], 1u) == (unsigned) nb - 1u;
+    }
+    __syncthreads();
+    if (!last || warp != 0) return;
+    __threadfence();
+    bv = __int_as_float(0xff800000);
+    best = n_vocab;
+    for (int b = lane; b < nb; b += 32) {
+        const int2 q = __ldcg(&part[(size_t) t * nb + b]);
+        gb_merge(__int_as_float(q.x), q.y, bv, best);
+    }
+    gb_warp(bv, best);
+    if (lane == 0) {
+        out[t] = (best < n_vocab) ? best : 0;   // a row with no candidate answers 0, as the serial scan did
+        done[t] = 0u;
+    }
 }
 
 // ---- THE WIDE PATH: a list longer than 64 entries (top_k 0 = the whole vocabulary).  A row's penalised logits become
@@ -1602,6 +1675,49 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     return true;
 }
 
+namespace {
+int greedy_blocks(int n_vocab) { return (n_vocab + kGbSpan - 1) / kGbSpan; }
+}  // namespace
+
+bool sampler_greedy_reserve(int n_tokens, int n_vocab, void* stream) {
+    if (n_tokens <= 0 || n_tokens > kSplitMaxRows || n_vocab <= 0 || greedy_blocks(n_vocab) > kGbMaxBlocks ||
+        stream_capturing(stream))
+        return false;
+    unsigned* done = nullptr;
+    return split_scratch(stream, (size_t) n_tokens * greedy_blocks(n_vocab), &done) != nullptr;
+}
+
+bool sample_greedy_blocks(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0) return true;
+    const int nb = greedy_blocks(n_vocab);
+    if (n_tokens > kSplitMaxRows || nb > kGbMaxBlocks) return false;
+    unsigned* done = nullptr;
+    int2* part = split_scratch(stream, (size_t) n_tokens * nb, &done, !stream_capturing(stream));
+    if (part == nullptr) return false;
+    sampler_greedy_blocks_kernel<<<dim3((unsigned) nb, (unsigned) n_tokens), kGbThreads, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, part, done, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        qwada::log::error("qwada", "sample_greedy_blocks launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+void sample_greedy_one_block(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0) return;
+    SamplerParams p;
+    p.greedy = true;
+    p.temperature = 0.0f;
+    sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, nullptr, 0, p, 0, 0,
+                                                                                   out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        qwada::log::error("qwada", "sample_greedy_one_block launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
@@ -1693,11 +1809,13 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
                                : 0;
     const cudaStream_t cs = (cudaStream_t) stream;
     if (p.greedy || p.temperature <= 0.0f) {
-        // Without penalties (shmem == 0: no window) with cluster support, a cluster of CTAs per token - the same token; see
-        // `sampler_greedy_cluster_kernel`.
-        // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
+        // Without penalties (shmem == 0: no window) a cluster of CTAs per token, or else blocks of the row over the GPU -
+        // the same token; see `sampler_greedy_cluster_kernel` and `sampler_greedy_blocks_kernel`.
+        // Otherwise one block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(shmem == 0 && p.logit_bias == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        if (!(shmem == 0 && p.logit_bias == nullptr &&
+              (sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream) ||
+               sample_greedy_blocks(logits, n_tokens, n_vocab, out, stream))))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else {

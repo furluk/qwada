@@ -41,6 +41,7 @@ bool Verifier::capture(int T, std::string& err) {
         exec_t = nullptr;
         return capture(T, err);
     };
+    qwada::kernels::sampler_greedy_reserve(T, (int) n_vocab_, cs_);   // the greedy pick's block lists, made outside the capture
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;

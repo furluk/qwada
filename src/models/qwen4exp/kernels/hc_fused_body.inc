@@ -454,7 +454,8 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
     }
 }
 // Warp w: rows 4 w .. 4 w + 3 against every token, lane L taking chunks L + 32 q, q ascending (one scale per chunk's dot
-// product); the sums of all (row, token) pairs reduced 16 at a time.
+// product); the sums of all (row, token) pairs reduced 16 at a time.  The q loop stays rolled: one chunk's code, run
+// once per chunk, stays in the instruction cache, where the unrolled loop's straight-line code is fetched as it runs.
 template <int T>
 __device__ void cn_dot(const CnRows& w, int tid, const char* smem, float* cnp) {
     const int warp = tid >> 5, lane = tid & 31;
@@ -466,7 +467,7 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, float* cnp) {
     float acc[4 * T];
 #pragma unroll
     for (int i = 0; i < 4 * T; ++i) acc[i] = 0.0f;
-#pragma unroll
+#pragma unroll 1
     for (int q = 0; q < CN_W / 256; ++q) {
         const int j = lane + 32 * q;
         float4 x0[T], x1[T];

@@ -11,6 +11,8 @@ namespace qwada::kernels {
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream);
 /// n_tok rows (parts [n,k,N], weights [n,k], shared/output [n,N]) in one launch, each as the single call.
+/// shared_gate [n], or null: each row's shared output times its gate first, a separate IEEE product as the shared
+/// expert's own gate kernel makes it.
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
-                              int64_t n_embd, int64_t k, int n_tok, void* stream);
+                              int64_t n_embd, int64_t k, int n_tok, void* stream, const float* shared_gate = nullptr);
 }

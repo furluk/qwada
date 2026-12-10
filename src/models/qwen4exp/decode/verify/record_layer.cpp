@@ -197,9 +197,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
-    // its three projections (gate and up side by side), and post's combine applies the gate
+    // its three projections (gate and up side by side), and post's combine applies the gate.  With the ring's glue,
+    // or in a one-token window of resident experts, whose q8_1 rows the read writes too (a wider window's shared
+    // expert keeps its gate/up pair in one launch).
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
-    sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    const bool res_rows = sh_fork && n == 1 && dec_hc && read_router && !dm &&
+                          qwada::kernels::cpu::expert_layout().native;
+    sh_read = (glue_on || res_rows) && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
+              ((uintptr_t) w_gi->data & 15u) == 0;
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {

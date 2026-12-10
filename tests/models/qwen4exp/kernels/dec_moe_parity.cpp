@@ -994,6 +994,16 @@ int main(int argc, char** argv) {
                                   var == 0 ? "no wait" : var == 1 ? "own wait" : "block waits", T);
                     report(what, l, ndg, c0.size());
                 }
+                {   // the resident experts' combine the same way
+                    K::native_moe_combine_multi(d_parts, d_w, d_shg, d_b0, H, KK, T, s0);
+                    K::native_moe_combine_multi(d_parts, d_w, d_sh, d_b1, H, KK, T, s0, d_g);
+                    ck(cudaStreamSynchronize(s0), "gated native combine");
+                    const auto c0 = down(d_b0, (size_t) T * H), c1 = down(d_b1, (size_t) T * H);
+                    size_t ndg = 0;
+                    for (size_t i = 0; i < c0.size(); ++i) ndg += std::memcmp(&c0[i], &c1[i], 4) != 0;
+                    std::snprintf(what, sizeof what, "native combine, gate inside T=%d", T);
+                    report(what, l, ndg, c0.size());
+                }
                 cudaFree(d_g);
                 cudaFree(d_shg);
                 cudaFree(d_b0);

@@ -456,9 +456,10 @@ int main(int argc, char** argv) {
     // a read that also gives the shared expert its gate and q8_1 rows: every other output is the plain read's, xq_sh is
     // native_quantize_q8_1's bytes, and the shared expert's projections from them (shared_expert_multi_rows, gate and
     // up on two streams) times gate_sh, one IEEE product per value, are shared_expert_multi's output bit for bit
-    // (random Q6_K gate/up and Q8_0 down at the model's shapes, a random bf16 gate-input row)
-    if (!a3b) {
-        const int FF = 640;
+    // (random gate/up in the model's format, Q6_K or Q8_0, and Q8_0 down at its shapes, a random bf16 gate-input row)
+    {
+        const int FF = a3b ? 512 : 640;
+        const int gu_type = a3b ? 8 : 14, gu_qk = a3b ? 32 : 256, gu_bytes = a3b ? 34 : 210, gu_scale = a3b ? 0 : 208;
         std::mt19937 wr8(23);
         auto sane_half = [&]() {   // a normal fp16 in +-[2^-10, 2^-5)
             const uint32_t r = wr8();
@@ -473,7 +474,8 @@ int main(int argc, char** argv) {
             }
             return w;
         };
-        const std::vector<uint8_t> wg = blocks((size_t) FF * (N / 256), 210, 208), wu8 = blocks((size_t) FF * (N / 256), 210, 208),
+        const std::vector<uint8_t> wg = blocks((size_t) FF * (N / gu_qk), gu_bytes, gu_scale),
+                                   wu8 = blocks((size_t) FF * (N / gu_qk), gu_bytes, gu_scale),
                                    wdn = blocks((size_t) N * (FF / 32), 34, 0);
         std::vector<uint16_t> wgi(N);
         for (auto& x : wgi) x = bf16(0.05f * nd(rng));
@@ -534,7 +536,8 @@ int main(int argc, char** argv) {
             const bool qbad = std::memcmp(qs.data(), qn.data(), qs.size()) != 0;
             // the shared expert both ways
             K::NativeSharedWeights nw;
-            nw.gate_type = 14; nw.gate_data = dwg; nw.up_type = 14; nw.up_data = dwu8; nw.down_type = 8; nw.down_data = dwdn;
+            nw.gate_type = gu_type; nw.gate_data = dwg; nw.up_type = gu_type; nw.up_data = dwu8; nw.down_type = 8;
+            nw.down_data = dwdn;
             nw.q8_1 = dxqn;
             K::shared_expert_multi(T, x.mix, nw, dwgi, dga, dupb, dgl, dold, N, FF, s);
             nw.q8_1 = dxqs;

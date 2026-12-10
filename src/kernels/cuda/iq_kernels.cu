@@ -3150,10 +3150,25 @@ bool down_sub8(const NativeExpertLayout& L, bool several) {
     }
 }
 
+// grid's group rows cut to what one wave of resident blocks covers (at least one): a block past the first wave
+// starts only when one ends, and each starts by waiting on its group's pointer before its weight loads
+template<typename K>
+dim3 one_wave(K kernel, dim3 grid) {
+    int dev = 0, sms = 0, per = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kernel, 256, 0) != cudaSuccess) {
+        cudaGetLastError();
+        return grid;
+    }
+    grid.y = std::max(1u, std::min(grid.y, (unsigned) (per * sms) / grid.x));
+    return grid;
+}
+
+// wave: the groups hold one entry each and grid.y is the call's own group rows: one wave of blocks takes them
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out, bool prefetch_weights = false, bool several = false) {
+                 float* out, bool prefetch_weights = false, bool several = false, bool wave = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L, several)) {
@@ -3161,8 +3176,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         if (prefetch_weights) native_down_sub8_kernel<TD, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
-    else if (prefetch_weights) native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else if (prefetch_weights) {
+        const dim3 g = wave ? one_wave(native_down_multi_kernel<TD, true>, grid) : grid;
+        native_down_multi_kernel<TD, true><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    } else {
+        const dim3 g = wave ? one_wave(native_down_multi_kernel<TD>, grid) : grid;
+        native_down_multi_kernel<TD><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    }
 }
 
 }  // namespace
@@ -3431,7 +3451,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     const bool several = (group_entries > 0 ? group_entries : cap_entries) > 1;
     switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down, several); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down, several, \
+                                              !several && grid_groups <= 0); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: qwada::log::error("qwada", "native_expert_grouped: down type %d", L.d_type); std::exit(1);

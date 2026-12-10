@@ -149,7 +149,9 @@ struct alignas(256) HcCtr {
     unsigned v;
 };
 struct HcSync {
-    HcCtr q, down, up, exit, epoch;
+    HcCtr q, up, exit, epoch;
+    HcCtr grp[CN_G + 1];   // finished down items per row group (CN_G: the inject rows)
+    HcCtr lo;              // combined groups
 };
 // consecutive reads take different counter sets: a read's CTAs claim work before the previous kernel is done
 constexpr int NSLOT = 4;
@@ -365,8 +367,8 @@ __device__ __forceinline__ float dot8ff(const float4 w0, const float4 w1, const 
 // ---- cn down items: item d < CN_G * CN_HS takes rows [CN_RG (d / CN_HS), +CN_RG) of the 8-bit w_down over half-stream
 // h = d % CN_HS (elements [CN_W h, +CN_W)), the later items w_inject's rows over half-stream d - CN_G * CN_HS.  The item
 // forms R' = R + bo * gate and x = R' * w_norm of its half-stream itself, so it waits on no other item; it writes the
-// dot products with x (rs not applied) and, for the first row group, the half-stream's sum of R'^2.  The up items then
-// form lo = silu(sum_c rs_c (dot_2c + dot_2c+1) / hc) (cn_lo).
+// dot products with x (rs not applied) and, for the first row group, the half-stream's sum of R'^2.  The last item of a
+// row group to finish then forms the group's lo = silu(sum_c rs_c (dot_2c + dot_2c+1) / hc) (cn_combine).
 struct CnRows {
     const int8_t* q;
     const uint16_t* s;
@@ -500,52 +502,41 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, float* cnp) {
         }
     }
 }
-// An up item's lo (into lo_s, row stride ls) and rs (into rs_s) from the down items' sums; `out`: also the read's lo, rs
-// and inject outputs.  `sm`: cnp and cns are the copy in shared memory (in place before the caller's barrier).
-template <int T, bool DBG>
-__device__ void cn_lo(const HcFusedArgs& a, const float* cnp, const float* cns, int tid, float* lo_s, int ls,
-                      float* rs_s, bool out, unsigned long long* dbg, int b, bool sm) {
-    constexpr int NI = (T * LR + THREADS - 1) / THREADS;
-    const auto ld = [sm](const float* q) { return sm ? *q : __ldcg(q); };
-    float p[NI][CN_HS];
+// Row group g's last item to finish (the inject rows' when g == CN_G), once row group 0's items (they write the sums of
+// squares) are done: rs, then the read's lo of the group's rows for every token (the up items load it) or its inject
+// output.  Group 0's combiner writes the read's rs.  One thread per (token, row): the group's dot products load at once.
+template <int T>
+__device__ void cn_combine(const HcFusedArgs& a, const float* cnp, const float* cns, const unsigned* grp0, int g, int tid,
+                           float* rs_s) {
+    static_assert(MAXT * CN_RG <= THREADS && MAXT * HC <= THREADS, "a thread per (token, row)");
+    if (tid == 0) while (ld_acquire(grp0) < (unsigned) CN_HS) {}
+    __syncthreads();
+    const int k = tid / CN_RG, row = g * CN_RG + tid - k * CN_RG;
+    const bool mine = g < CN_G && tid < T * CN_RG;
+    float p[CN_HS];
 #pragma unroll
-    for (int i = 0; i < NI; ++i) {
-        const int idx = tid + THREADS * i, k = idx / LR, row = idx - k * LR;
-#pragma unroll
-        for (int h = 0; h < CN_HS; ++h)
-            p[i][h] = idx < T * LR ? ld(cnp + ((size_t) k * CN_HS + h) * CN_ROWS + row) : 0.0f;
-    }
+    for (int h = 0; h < CN_HS; ++h) p[h] = mine ? __ldcg(cnp + ((size_t) k * CN_HS + h) * CN_ROWS + row) : 0.0f;
     if (tid < T * HC) {
-        const int k = tid / HC, c = tid - k * HC;
-        const float s = ld(cns + k * CN_HS + 2 * c) + ld(cns + k * CN_HS + 2 * c + 1);
+        const int kk = tid / HC, c = tid - kk * HC;
+        const float s = __ldcg(cns + kk * CN_HS + 2 * c) + __ldcg(cns + kk * CN_HS + 2 * c + 1);
         rs_s[tid] = rsqrtf(s / (float) N + a.eps);
+        if (g == 0) a.rs[tid] = rs_s[tid];
     }
     __syncthreads();
-    stamp<DBG>(dbg, b, 12, tid);
-#pragma unroll
-    for (int i = 0; i < NI; ++i) {
-        const int idx = tid + THREADS * i, k = idx / LR, row = idx - k * LR;
-        if (idx >= T * LR) continue;
+    if (mine) {
         float v = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) v = fmaf(rs_s[k * HC + c], p[i][2 * c] + p[i][2 * c + 1], v);
+        for (int c = 0; c < HC; ++c) v = fmaf(rs_s[k * HC + c], p[2 * c] + p[2 * c + 1], v);
         const float x = v / (float) HC;
-        const float l = x / (1.0f + __expf(-x));
-        lo_s[k * ls + row] = l;
-        if (out) a.lo[idx] = l;
-    }
-    stamp<DBG>(dbg, b, 14, tid);
-    if (out && tid < T * HC) {
-        a.rs[tid] = rs_s[tid];
-        if (a.inject_out != nullptr && a.q_inject != nullptr) {
-            const int k = tid / HC, r = tid - k * HC;
-            float v = 0.0f;
+        a.lo[k * LR + row] = x / (1.0f + __expf(-x));
+    } else if (g == CN_G && a.inject_out != nullptr && a.q_inject != nullptr && tid < T * HC) {
+        const int kk = tid / HC, r = tid - kk * HC;
+        float v = 0.0f;
 #pragma unroll
-            for (int c = 0; c < HC; ++c)
-                v = fmaf(rs_s[k * HC + c], ld(cnp + ((size_t) k * CN_HS + 2 * c) * CN_ROWS + LR + r) +
-                                               ld(cnp + ((size_t) k * CN_HS + 2 * c + 1) * CN_ROWS + LR + r), v);
-            a.inject_out[tid] = v;
-        }
+        for (int c = 0; c < HC; ++c)
+            v = fmaf(rs_s[kk * HC + c], __ldcg(cnp + ((size_t) kk * CN_HS + 2 * c) * CN_ROWS + LR + r) +
+                                            __ldcg(cnp + ((size_t) kk * CN_HS + 2 * c + 1) * CN_ROWS + LR + r), v);
+        a.inject_out[tid] = v;
     }
 }
 
@@ -585,12 +576,6 @@ __device__ __forceinline__ UpSmem up_smem(char* smem, int nc, int T) {
     u.sc = reinterpret_cast<uint16_t*>((reinterpret_cast<uintptr_t>(u.g + T * HC * nc) + 127) & ~(uintptr_t) 127);
     return u;
 }
-// Shared memory bytes an up item of nc columns uses (the slice's area, then UpSmem without the scales).
-template <int T>
-__device__ __forceinline__ int up_smem_bytes(int nc) {
-    return 128 + 4 * UPCM_SL * SU8 * 2 + up_w8_bytes(nc) + (T * LOS + 3 * T * HC * nc) * 4;
-}
-
 // Every thread: the slice's 8-bit rows (32 slots per stream from column c0, zeros past the matrix's last column) and
 // their scales, in up_smem's chunk layout.
 __device__ void hc_up_copy(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
@@ -673,17 +658,30 @@ __device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32
     hi = *reinterpret_cast<const uint32_t*>(&h);
     lo = *reinterpret_cast<const uint32_t*>(&l);
 }
-// The up rows on tensor cores: lo and rs come from the down items' sums (cn_lo; `out`: this item writes the read's lo,
-// rs and inject), the slice from up_smem's chunk layout with warp w on slots 16 w .. 16 w + 15.
+// The up rows on tensor cores: lo and rs are the read's (the row groups' combiners wrote them), the slice from up_smem's
+// chunk layout with warp w on slots 16 w .. 16 w + 15.
 
 template <int T, bool DBG>
-__device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b,
-                                const float* cnp, const float* cns, bool out, bool lst) {
+__device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b) {
     static_assert(T <= 8, "one mma column per token");
     const int lane = tid & 31, warp = tid >> 5, nc = sl.nc, c0 = sl.c0, g = lane >> 2, t4 = lane & 3;
     const UpSmem u = up_smem(smem, nc, T);
     __shared__ float s_rsv8[MAXT * HC];
-    cn_lo<T, DBG>(a, cnp, cns, tid, u.lo, LOS, s_rsv8, out, dbg, b, lst);
+    {
+        constexpr int NI = (T * LR + THREADS - 1) / THREADS;
+        float v[NI];
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const int idx = tid + THREADS * i;
+            v[i] = idx < T * LR ? __ldcg(a.lo + idx) : 0.0f;
+        }
+        if (tid < T * HC) s_rsv8[tid] = __ldcg(a.rs + tid);
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const int idx = tid + THREADS * i, k = idx / LR;
+            if (idx < T * LR) u.lo[k * LOS + idx - k * LR] = v[i];
+        }
+    }
     if (a.apply) hc_up_rout<T>(a, sl, tid, smem);
     __syncthreads();
     float rsr[2][HC];
@@ -964,8 +962,9 @@ __device__ __forceinline__ int tid_here() {
 // The read is a queue of work items in dependency order: the down items, the up slices, the router rows, the top-10.
 // A CTA claims one item at a time (in claim order) and waits only on items before its own, all of them claimed by
 // running CTAs, so the read finishes however few of its CTAs are resident.  The down items form R' and x of their
-// half-stream themselves and wait on nothing; the up slices wait on the down items, the router rows on the up slices,
-// and the top-10 item reads the tagged logits as they land.
+// half-stream themselves; a row group's last item waits on row group 0 (the sums of squares) and forms the group's lo
+// (the inject rows' last item: the inject output).  The up slices wait on every group's combine, the router rows on the
+// up slices, and the top-10 item reads the tagged logits as they land.
 struct Items {
     int nu, up, rt, t10, end;
     __device__ Items(int nb, int nu_, bool router) {
@@ -983,7 +982,8 @@ template <int T, bool DBG>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
     extern __shared__ __align__(128) char smem[];
     __shared__ float s_ssp[MAXT * WARPS];   // the sums of squares per (token, warp)
-    __shared__ int s_item;
+    __shared__ int s_item, s_comb;
+    __shared__ float s_rs[MAXT * HC];   // a combiner's rs
     __shared__ unsigned s_tag;
     const HcFusedArgs& a = L.a;
     const int b = blockIdx.x, tid = threadIdx.x, nb = L.nb;
@@ -1013,39 +1013,35 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 stamp<DBG>(dbg, b, 2, tid);
                 cn_dot<T>(w, tid, smem, L.cnp);
             }
-            cta_signal(&sy->down.v, tid);
+            const int g = d < CN_G * CN_HS ? d / CN_HS : CN_G;   // its row group (CN_G: the inject rows)
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                s_comb = atomicAdd(&sy->grp[g].v, 1u) == (unsigned) CN_HS - 1u ? 1 : 0;
+                if (s_comb) __threadfence();   // the group's other items' sums are visible
+            }
+            __syncthreads();
+            if (s_comb) {
+                cn_combine<T>(a, L.cnp, L.cns, &sy->grp[0].v, g, tid, s_rs);
+                cta_signal(&sy->lo.v, tid);
+            }
             stamp<DBG>(dbg, b, 3, tid);
         } else if (item < it.rt) {
             const UpSlice sl = up_slice(item - it.up, it.nu);
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
             uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
             hc_up_pre<T>(a, sl, tid, smem, sc8);   // with the slice's copy
-            // the down items' sums, once every down item is done, in a copy after the slice's shared memory
-            const int lst_off = (((up_smem_bytes<T>(sl.nc) + 15) & ~15) + 127) & ~127;
-            const unsigned lst_p = (unsigned) (T * CN_HS * CN_ROWS * 4), lst_s = (unsigned) (T * CN_HS * 4);
-            const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
-            float* const lsm = reinterpret_cast<float*>(smem + lst_off);
-            if (tid == 0) qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
-            if (lst) {
-                cta_wait(&sy->down.v, (unsigned) CN_ND, tid, false);
-                const int nch = (int) ((lst_p + lst_s) / 16);
-                for (int v = tid; v < nch; v += THREADS) {
-                    const unsigned o = (unsigned) v * 16;
-                    cp_async16(reinterpret_cast<char*>(lsm) + o,
-                               o < lst_p ? reinterpret_cast<const char*>(L.cnp) + o
-                                         : reinterpret_cast<const char*>(L.cns) + (o - lst_p));
-                }
-                cp_commit();
-            } else if (tid == 0) {
-                while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
+            if (tid == 0) {
+                qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
+                // every group combined: lo is out and no down item reads R any more (R_out may be R)
+                while (ld_acquire(&sy->lo.v) < (unsigned) CN_G + 1u) {}
             }
             stamp<DBG>(dbg, b, 11, 0);
             cp_wait0();
             stamp<DBG>(dbg, b, 10, tid);
             __syncthreads();
             stamp<DBG>(dbg, b, 2, tid);
-            hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
-                                    item == it.up, lst);
+            hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b);
             if (a.xq != nullptr && a.w_router == nullptr && !up_q8_inline(a, sl.c0, sl.nc))
                 hc_up_q8<T>(a, sl.c0, sl.nc, tid, g_hc_q8cnt[L.slot]);
             if (a.w_router != nullptr) {   // nothing waits on it without a router
@@ -1134,7 +1130,8 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     if (tid == 0) {
         __threadfence();
         if (atomicAdd(&sy->exit.v, 1u) == (unsigned) nb - 1) {
-            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0; sy->exit.v = 0;
+            sy->epoch.v += 1u; sy->q.v = 0; sy->up.v = 0; sy->exit.v = 0; sy->lo.v = 0;
+            for (int g = 0; g <= CN_G; ++g) sy->grp[g].v = 0;
             __threadfence();
         }
     }

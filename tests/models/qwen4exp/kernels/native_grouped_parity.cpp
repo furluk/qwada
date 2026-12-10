@@ -383,6 +383,7 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
         {"no group (the PCIe call at pcie_frac 0)", {}, 4},
         {"1 group of 2 entries (a PCIe call)", {2}, 4},
         {"28 groups, 40 entries (a VRAM call)", vram, bo.gy},
+        {"8 groups of 1 entry (a one-token call)", std::vector<int>(8, 1), 0},
     };
     const bool ab_gu2 = bo.ab == "gu2", ab_gs = bo.ab == "gs";
     k::native_expert_set_mode(-1, bo.phase);   // 1: gate/up + SwiGLU only, 2: down only

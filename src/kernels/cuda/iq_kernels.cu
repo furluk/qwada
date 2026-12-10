@@ -2353,6 +2353,56 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     }
 }
 
+// native_down_multi_kernel's warp-a-row path for groups of one entry (a one-token call) whose rows take at most one
+// call a lane.  A block reads its first group's words before n_groups (the first gridDim.y groups' are readable
+// whatever it holds), so its weight loads wait on one read instead of two, and stages each entry's q8_1 blocks in
+// shared memory once for its rows.  Each row is row_dot_multi's for one entry (the same call, added to 0.0f, the same
+// warp_sum): the same bits.
+constexpr int kDownOneHb = 32;   // q8_1 blocks an entry at most
+template<int TD>
+__global__ void __launch_bounds__(256) native_down_one_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                              const int32_t* __restrict__ grp_start,
+                                                              const int32_t* __restrict__ n_groups,
+                                                              const int32_t* __restrict__ ent_dst,
+                                                              const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                              float* __restrict__ out) {
+    using F = Fmt<TD>;
+    using S = Split<TD>;
+    __shared__ alignas(16) uint32_t s_hq[kDownOneHb * 9];
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const bool valid_r = r < L.n_embd;
+    const int K = (int) (L.n_ff / F::qk) * F::ipb, hb = (int) (L.n_ff / 32), words = hb * 9;
+    const int kbx = lane / F::ipb, iqs = F::step * (lane % F::ipb);
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    unsigned long long bp = grp_ptr[blockIdx.y];
+    int e = grp_start[blockIdx.y], n = grp_start[blockIdx.y + 1] - e;
+    const int ng = *n_groups;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_down_multi_kernel
+        if (g != (int) blockIdx.y) {
+            bp = grp_ptr[g];
+            e = grp_start[g];
+            n = grp_start[g + 1] - e;
+        }
+        typename S::W w;
+        if (valid_r && lane < K) w = S::load((const uint8_t*) bp + w_off, kbx, iqs);
+        [[maybe_unused]] const float sc = expert_out_scale<TD>(bp, L, 2);
+        for (int k = e; k < e + n; ++k) {
+            const int dst = ent_dst[k];
+            __syncthreads();   // the previous entry's dots are done with s_hq
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) k * hb);
+            for (int j = threadIdx.x; j < words; j += 256) s_hq[j] = src[j];
+            __syncthreads();
+            if (valid_r) {
+                float s1[1] = {0.0f};
+                if (lane < K) s1[0] += S::apply(w, reinterpret_cast<const block_q8_1*>(s_hq) + kbx * (F::qk / 32), iqs);
+                s1[0] = warp_sum(s1[0]);
+                tail_scale<TD>(s1, sc);
+                if (lane == 0) out[(size_t) dst * L.n_embd + r] = s1[0];
+            }
+        }
+    }
+}
+
 // 8-lane sub-warp row dot for any K = nb * ipb calls: lane t of the eight stands for the warp lanes t, t + 8, t + 16
 // and t + 24 of row_dot_multi, each one's calls lane-strided by 32 and summed in the same order, then warp_sum's tree:
 // the xor-16 and xor-8 steps inside the lane, the last three across the eight.  The same bits as row_dot_multi with
@@ -3164,7 +3214,8 @@ dim3 one_wave(K kernel, dim3 grid) {
     return grid;
 }
 
-// wave: the groups hold one entry each and grid.y is the call's own group rows: one wave of blocks takes them
+// wave: the groups hold one entry each and grid.y is the call's own group rows (at most the plan's):
+// native_down_one_kernel where its rows fit, else one wave of blocks takes them
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
@@ -3176,6 +3227,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         if (prefetch_weights) native_down_sub8_kernel<TD, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
+    else if (!g_grouped_v1 && wave && L.n_ff != 640 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb <= 32 &&
+             L.n_ff / 32 <= kDownOneHb)
+        native_down_one_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (prefetch_weights) {
         const dim3 g = wave ? one_wave(native_down_multi_kernel<TD, true>, grid) : grid;
         native_down_multi_kernel<TD, true><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

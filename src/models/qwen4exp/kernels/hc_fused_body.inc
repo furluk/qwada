@@ -766,8 +766,8 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                                bool sh) {
     const int lane = tid & 31, warp = tid >> 5, ne = e1 - e0, nr = ne + (sh ? 1 : 0);
     constexpr int PAIRS = N / 2 / THREADS;   // 5
-    constexpr int TG = T < 4 ? T : 4;        // tokens per pass
-    constexpr int NV = RMAX * TG;            // values per lane per pass (28 at most: two rounds of 16)
+    constexpr int TG = T < 32 / RMAX ? T : 32 / RMAX;   // tokens per pass: as many as two rounds of 16 values hold
+    constexpr int NV = RMAX * TG;            // values per lane per pass
     constexpr int ROUNDS = (NV + 15) / 16;
     static_assert(NV <= 32, "two rounds at most");
     constexpr int TP = (T + TG - 1) / TG * TG;   // the passes' tokens, padded

@@ -631,14 +631,15 @@ __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem,
     }
 }
 
-// R' of the slice to the read's R.
+// R' of the slice to the read's R: a warp per (token, stream) row.
 template <int T>
 __device__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
-    const int nc = sl.nc, c0 = sl.c0;
+    static_assert(UPCM_SL <= 32, "a lane per column");
+    const int nc = sl.nc, c0 = sl.c0, lane = tid & 31;
     const UpSmem u = up_smem(smem, nc, T);
-    for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
-        const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
-        a.R_out[(size_t) k * D + c * N + c0 + dd] = u.rp[idx];
+    for (int r = tid >> 5; r < T * HC; r += WARPS) {
+        const int k = r / HC, c = r - k * HC;
+        if (lane < nc) a.R_out[(size_t) k * D + c * N + c0 + lane] = u.rp[r * nc + lane];
     }
 }
 // The 8-bit up rows on tensor cores: one ldmatrix.x4 of int8 rows covers a whole scale group (32 values) of the tile's

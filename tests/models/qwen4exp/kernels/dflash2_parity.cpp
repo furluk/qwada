@@ -5,6 +5,7 @@
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/sampler.hpp"
 #include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
+#include "qwada/models/qwen4exp/kernels/q6k_head.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
 #include <algorithm>
@@ -435,25 +436,25 @@ void mapped_selector(Check& c) {
 // The draft-vocabulary head: each mapped row the same bits as the whole head's row, an unmapped row -inf.
 void draft_vocabulary_head(Check& c) {
     using namespace qwada::kernels;
-    constexpr int rows = 4096, mapped = 1500, count = B - 1;
+    constexpr int rows = 12288, mapped = 10003, count = B - 1;
     const size_t row_bytes = ggml_row_size(GGML_TYPE_Q6_K, H);
     const auto* traits = ggml_get_type_traits(GGML_TYPE_Q6_K);
     Buffer<uint8_t> packed(row_bytes * rows), q8(native_q8_1_bytes(H, count));
     BF input(count * H);
     Buffer<float> full(count * rows), out(count * mapped);
     I32 map(mapped);
-    std::uniform_real_distribution<float> rand(-1.0f, 1.0f);
+    // Fixed packed values keep the reference independent of host quantization and random distributions.
+    std::mt19937 rng(502);
     std::vector<float> row(H);
-    for (int r = 0; r < rows; ++r) {
-        for (float& x : row) x = rand(c.rng);
-        traits->from_float_ref(row.data(), packed.cpu.data() + (size_t) r * row_bytes, H);
+    for (auto& b : packed.cpu) b = (uint8_t) rng();
+    for (size_t end = traits->type_size; end <= packed.cpu.size(); end += traits->type_size) {
+        const ggml_fp16_t d = ggml_fp32_to_fp16((1 + rng() % 128) / 524288.f);
+        std::memcpy(&packed.cpu[end - sizeof(d)], &d, sizeof(d));
     }
     packed.upload();
-    c.fill(input);
-    std::vector<int> ids(rows);
-    std::iota(ids.begin(), ids.end(), 0);
-    std::shuffle(ids.begin(), ids.end(), c.rng);
-    for (int i = 0; i < mapped; ++i) map.cpu[i] = i % 97 == 5 ? -1 : ids[i];
+    for (auto& v : input.cpu) v = bf16_from_f32((int(rng() % 255) - 127) / 128.f);
+    input.upload();
+    for (int i = 0; i < mapped; ++i) map.cpu[i] = i % 97 == 5 ? -1 : int(rng() % rows);
     map.upload();
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -473,28 +474,82 @@ void draft_vocabulary_head(Check& c) {
                                : std::memcmp(&got, &full.cpu[(size_t) j * rows + id], sizeof got) == 0;
             }
     }
+    const auto reference = out.cpu;
+    check(cudaMemsetAsync(out.gpu, 0, out.cpu.size() * sizeof(float), stream));
+    q6k_draft_head(packed.gpu, map.gpu, q8.gpu, out.gpu, mapped, stream);
+    check(cudaStreamSynchronize(stream));
+    out.download();
+    same &= std::memcmp(reference.data(), out.cpu.data(), reference.size() * sizeof(float)) == 0;
+    q8.download();
+    uint64_t hash = 14695981039346656037ull;
+    for (float v : out.cpu) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        hash = (hash ^ bits) * 1099511628211ull;
+    }
+    c.ok &= hash == 0xa2aeb4686e3d7dadull;
+    struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };
+    static_assert(sizeof(Q81) == 36);
+    double abs = 0, rel = 0;
+    std::vector<double> column(H);
+    for (int j = 0; j < count; ++j) {
+        const size_t offset = j * native_q8_1_bytes(H, 1);
+        native_q6_k_mmvq_rows_multi(packed.gpu, map.gpu, q8.gpu + offset, full.gpu, H, mapped, 1, stream);
+        check(cudaStreamSynchronize(stream));
+        full.download();
+        same &= std::memcmp(full.cpu.data(), &out.cpu[j * mapped], mapped * sizeof(float)) == 0;
+        for (int k = 0; k < H; k += 32) {
+            Q81 block;
+            std::memcpy(&block, &q8.cpu[offset + (k / 32) * sizeof(block)], sizeof(block));
+            const double scale = ggml_fp16_to_fp32(block.d);
+            for (int l = 0; l < 32; ++l) column[k + l] = scale * block.qs[l];
+        }
+        for (int i = 0; i < mapped; ++i) {
+            if (map.cpu[i] < 0) continue;
+            traits->to_float(&packed.cpu[map.cpu[i] * row_bytes], row.data(), H);
+            const double dot = std::inner_product(row.begin(), row.end(), column.begin(), 0.0);
+            const double error = std::fabs(out.cpu[j * mapped + i] - dot);
+            abs = std::max(abs, error);
+            rel = std::max(rel, error / std::max(1e-4, std::fabs(dot)));
+            c.ok &= error < 1e-5;
+        }
+    }
     c.ok &= same;
-    std::printf("draft-vocabulary head: %s\n", same ? "every row the whole head's bits" : "parity failure");
+    std::printf("draft-vocabulary head: %s, hash %016llx, CPU max abs %.7g rel %.7g (floor 1e-4)\n",
+                same ? "bitwise" : "parity failure", (unsigned long long) hash, abs, rel);
 
     // the target head's geometry: the whole head against the base and context rows and against every draft row
     const size_t head_bytes = row_bytes * vocab;
     Buffer<uint8_t> head(head_bytes);
-    check(cudaMemset(head.gpu, 0x11, head_bytes));
+    for (size_t r = 0; r < vocab; r += rows)
+        std::memcpy(&head.cpu[r * row_bytes], packed.cpu.data(), std::min<size_t>(rows, vocab - r) * row_bytes);
+    head.upload();
     Buffer<float> logits((size_t) count * vocab);
     I32 base(40282 + context_rows), all(106056 + context_rows);
     for (size_t i = 0; i < base.cpu.size(); ++i) base.cpu[i] = i < 40282 ? (int) (i * 6) : -1;
     for (size_t i = 0; i < all.cpu.size(); ++i) all.cpu[i] = (int) (i * 2);
     base.upload();
     all.upload();
+    for (int i = 0; i < 150; ++i)
+        native_q6_k_mmvq(head.gpu, q8.gpu, logits.gpu, H, vocab, count, stream);
     measure("head, 7 rows, whole vocabulary", head_bytes, [&] {
         native_q6_k_mmvq(head.gpu, q8.gpu, logits.gpu, H, vocab, count, stream);
     }, stream);
-    measure("head, 7 rows, base and context rows", row_bytes * base.cpu.size(), [&] {
-        native_q6_k_mmvq_rows_multi(head.gpu, base.gpu, q8.gpu, logits.gpu, H, (int) base.cpu.size(), count, stream);
-    }, stream);
-    measure("head, 7 rows, every draft row", row_bytes * all.cpu.size(), [&] {
-        native_q6_k_mmvq_rows_multi(head.gpu, all.gpu, q8.gpu, logits.gpu, H, (int) all.cpu.size(), count, stream);
-    }, stream);
+    for (const I32* ids : {&base, &all}) {
+        const int n = (int) ids->cpu.size();
+        measure(ids == &base ? "head, base + context" : "head, all draft rows", row_bytes * n, [&] {
+            native_q6_k_mmvq_rows_multi(head.gpu, ids->gpu, q8.gpu, logits.gpu, H, n, count, stream);
+        }, stream);
+        check(cudaStreamSynchronize(stream));
+        logits.download();
+        const std::vector<float> expected(logits.cpu.begin(), logits.cpu.begin() + count * n);
+        check(cudaMemsetAsync(logits.gpu, 0, count * n * sizeof(float), stream));
+        measure(ids == &base ? "warp, base + context" : "warp, all draft rows", row_bytes * n, [&] {
+            q6k_draft_head(head.gpu, ids->gpu, q8.gpu, logits.gpu, n, stream);
+        }, stream);
+        logits.download();
+        c.ok &= std::memcmp(expected.data(), logits.cpu.data(), expected.size() * sizeof(float)) == 0;
+    }
     check(cudaStreamDestroy(stream));
 }
 

@@ -15,6 +15,8 @@ namespace qwada::kernels {
 bool q6k_head_supported(int n_in, int ncols);
 /// y[j * n_out + r] = row r of `weights` (Q6_K, n_in / 256 blocks per row) . column j of `x_q8_1`
 void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Seven 2048-wide draft columns. Output row r reads weights[rows[r]], or gets -inf for a negative id.
+void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_out, void* stream);
 
 /// One column: the logits as above, and in the same launch the first row of the largest logit (through `map` when
 /// non-null; rows with a negative id are skipped, their logits set to -inf) and its softmax probability over the

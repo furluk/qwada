@@ -4,6 +4,7 @@
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/sampler.hpp"
 #include "qwada/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "qwada/models/qwen4exp/kernels/q6k_head.hpp"
 #include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 
@@ -177,7 +178,8 @@ void DFlash2::State::record_block_forward(int count) {
 void DFlash2::State::record_selector(const uint16_t* states, const int32_t* first_id, int count) {
     kernels::native_quantize_q8_1_bf16(states, x_q8, H, count, stream);
     const int n = draft_rows ? (tier ? n_rows : n_base + context_rows) : vocab;
-    if (draft_rows) kernels::native_q6_k_mmvq_rows_multi(head->weights(), draft_rows, x_q8, logits, H, n, count, stream);
+    if (draft_rows && H == 2048 && count == 7) kernels::q6k_draft_head(head->weights(), draft_rows, x_q8, logits, n, stream);
+    else if (draft_rows) kernels::native_q6_k_mmvq_rows_multi(head->weights(), draft_rows, x_q8, logits, H, n, count, stream);
     else if (head->planes()) kernels::q80p_mmvq(head->weights(), x_q8, logits, H, vocab, count, stream);
     else kernels::native_mmvq(head->type(), head->weights(), x_q8, logits, H, vocab, count, stream);
     kernels::top_logit_ids(logits, count, n, top_k, candidate_ids, candidate_scratch, candidate_counters, stream);

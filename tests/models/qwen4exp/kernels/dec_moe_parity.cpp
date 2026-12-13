@@ -505,6 +505,19 @@ void stress(const qwada::GgufFile* gguf, int l, int gt, int dt, int windows, boo
                 windows, aborted, checked, warm_pct);
 }
 
+double graph_us(cudaStream_t s, const std::function<void()>& run) {
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), "capture");
+    for (int i = 0; i < 100; ++i) run();
+    ck(cudaStreamEndCapture(s, &graph), "end capture");
+    ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    const double us = time_us(s, 100, [&] { ck(cudaGraphLaunch(exec, s), "launch"); }) / 100;
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    return us;
+}
+
 void resident_combine(int n, int k, uint64_t expected, bool bench) {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
@@ -522,6 +535,17 @@ void resident_combine(int n, int k, uint64_t expected, bool bench) {
         return d;
     };
     float *dp = upload(p), *dw = upload(w), *dh = upload(h), *dg = upload(g), *out = dmal<float>(MT * n);
+    float* cpu = hmap<float>(p.size());
+    auto local = p;
+    for (int i = 0; i < MT * k; ++i) {
+        if (i % 3 != 0) continue;
+        std::copy_n(p.data() + i * n, n, cpu + i * n);
+        std::fill_n(local.data() + i * n, n, 0.f);
+    }
+    float* gpu = upload(local);
+    auto* plan = dmal<K::DmPlan>(1);
+    auto* done = hmap<uint32_t>(1);
+    auto* seen = dmal<unsigned>(1);
     double abs_max = 0, rel_max = 0;
     uint64_t hash = 14695981039346656037ull;
     for (int t = 1; t <= MT; ++t) {
@@ -552,17 +576,44 @@ void resident_combine(int n, int k, uint64_t expected, bool bench) {
             hash = (hash ^ bits) * 1099511628211ull;
         }
         if (bench && (t == 1 || t == MT)) {
-            cudaGraph_t graph;
-            cudaGraphExec_t exec;
-            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), "capture");
-            for (int i = 0; i < 100; ++i) run();
-            ck(cudaStreamEndCapture(s, &graph), "end capture");
-            ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
-            const double us = time_us(s, 100, [&] { ck(cudaGraphLaunch(exec, s), "launch"); }) / 100;
+            const double us = graph_us(s, run);
             std::printf("resident combine N=%d T=%d: %.3f us %.1f GB/s\n", n, t, us,
                         4.0 * t * (n * (k + 2) + k + 1) / (us * 1000));
-            cudaGraphExecDestroy(exec);
-            cudaGraphDestroy(graph);
+        }
+        if (k == KK) {
+            K::DmPlan mp{};
+            for (int j = 0; j < t * k; ++j) {
+                if ((b * k + j) % 3 == 0) { mp.kind[j] = -1; ++mp.counts[3]; }
+                else mp.kind[j] = j & 1;
+            }
+            ck(cudaMemcpy(plan, &mp, sizeof(mp), cudaMemcpyHostToDevice), "plan");
+            // A non-null peer buffer uses the general kernel on exactly the same plan.
+            for (bool general : {true, false}) {
+                const unsigned ring = 2 * t - int(general);
+                const bool late = !general && t == MT;
+                if (late) std::fill_n(cpu, n, 0.f);
+                *done = ring - unsigned(late);
+                ck(cudaMemsetAsync(out, 0, got.size() * sizeof(float), s), "clear combine");
+                auto mixed = [&] {
+                    K::dec_moe_combine(gpu + b * k * n, general ? cpu : nullptr, cpu + b * k * n, plan, dw + b * k,
+                                       dh + b * n, out, n, k, t, nullptr, nullptr, ring, s, false, done, done, seen, dg + b);
+                };
+                mixed();
+                if (late) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    std::copy_n(p.data(), n, cpu);
+                    _mm_sfence();
+                    *static_cast<volatile uint32_t*>(done) = ring;
+                }
+                ck(cudaStreamSynchronize(s), "mixed combine");
+                const auto result = down(out, t * n);
+                if (std::memcmp(result.data(), got.data(), got.size() * sizeof(float)) || down(seen, 1)[0] != ring) ++g_fail;
+                if (bench) {
+                    const double us = graph_us(s, mixed);
+                    std::printf("mixed combine %s T=%d: %.3f us %.1f GB/s mapped\n", general ? "general" : "single", t,
+                                us, 4.0 * n * mp.counts[3] / (us * 1000));
+                }
+            }
         }
     }
     if (hash != expected) ++g_fail;
@@ -581,7 +632,11 @@ void resident_combine(int n, int k, uint64_t expected, bool bench) {
     }
     std::printf("resident combine N=%d hash=%016llx CPU max abs %.3g rel %.3g failures %d\n",
                 n, (unsigned long long) hash, abs_max, rel_max, g_fail);
-    for (float* d : {dp, dw, dh, dg, out}) cudaFree(d);
+    cudaFreeHost(cpu);
+    cudaFreeHost(done);
+    cudaFree(plan);
+    cudaFree(seen);
+    for (float* d : {dp, dw, dh, dg, out, gpu}) cudaFree(d);
     cudaStreamDestroy(s);
 }
 }  // namespace

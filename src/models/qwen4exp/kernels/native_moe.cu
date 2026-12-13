@@ -154,7 +154,8 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
                                    const volatile uint32_t* tag_done = nullptr, uint32_t ring = 0,
                                    const volatile uint32_t* cpu_done = nullptr, unsigned* cpu_seen = nullptr,
                                    const float* __restrict__ sh_gate = nullptr) {
-    static_assert(!WAITC || (TAG && !DEP), "the CPU pool's word is waited for inside a plain launch");
+    static_assert(!WAITC || !DEP, "the CPU pool's word is waited for inside a plain launch");
+    if constexpr (WAITC && !TAG) k = KM;   // fixed picks with only local and CPU rows
     __shared__ int s_kind[16];
     // the next kernel (the hc read) may start its blocks and stage weights while this one waits
     if (DEP || WAITC) pdl_launch_dependents();
@@ -201,7 +202,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         // polled while the pool reads its experts).  cpu_seen only ever steps through a window's rings in order, so
         // holding this ring means this ring's word was seen.
         const bool cpu = plan->counts[3] > 0;
-        pmark = !cpu && plan->counts[2] > 0;   // only the peers' rows to wait for
+        pmark = TAG && !cpu && plan->counts[2] > 0;   // only the peers' rows to wait for
         if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             if (cpu) {
                 st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
@@ -285,7 +286,12 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;
-        if (cpu_done != nullptr)
+        if (cpu_done != nullptr && !peer_rows_m && k == 10) {
+            cfg.gridDim.x = unsigned((n_embd / 4 + 63) / 64);
+            cfg.blockDim.x = 64;
+            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, false, true>, parts, peer_rows_m, cpu_rows_m, plan,
+                                      weights, shared, output, n_embd, ki, none, ring, cpu_done, cpu_seen, shared_gate);
+        } else if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
                                       weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
         else if (dep && tag_done != nullptr)

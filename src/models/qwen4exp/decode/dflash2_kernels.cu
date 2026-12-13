@@ -71,10 +71,9 @@ __global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, 
     else out[i] = rounded;
 }
 
-template <bool Context, bool FromDevice, int D = dim, int R = D>
-__global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
-                          Bf16* v, int64_t pos_value, const int64_t* pos_device, int capacity) {
-    const int64_t pos = FromDevice ? *pos_device : pos_value;
+template <bool Context, int D, int R>
+__device__ __forceinline__ void qkv_head(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
+                                         Bf16* v, int64_t pos, int capacity) {
     // One warp handles a head; each lane holds both rotary pairs.
     const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
     const bool query = !Context && head < heads;
@@ -109,6 +108,12 @@ __global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* 
         Bf16* vd = v + out_row * KV + hi * D;
         for (int i = 0; i < D / 32; ++i) vd[lane + 32 * i] = values[lane + 32 * i];
     }
+}
+
+template <bool Context, bool FromDevice, int D = dim, int R = D>
+__global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
+                          Bf16* v, int64_t pos_value, const int64_t* pos_device, int capacity) {
+    qkv_head<Context, D, R>(x, wq, wk, q, k, v, FromDevice ? *pos_device : pos_value, capacity);
 }
 
 // Candidates index a row of `stride` logits; `map`, when given, turns that index into the token id.  `conf`, when
@@ -168,8 +173,8 @@ constexpr int kProjBatch = 8;   // 32-value chunks loaded ahead per warp
 // + 7 of every 32-value chunk of channel g's weights and token g's row; the MMA's k order is permuted alike in both
 // operands (values 0-3 in the first MMA, 4-7 in the second).  Tokens past `rows` are zeros, so a token's outputs do not
 // depend on the others.  The warps' sums are added in warp order.
-__global__ void __launch_bounds__(32 * kProjWarps) project_kernel(const Bf16* __restrict__ w, const Bf16* __restrict__ x,
-                                                                  Bf16* __restrict__ y, int rows, int n, int in) {
+__device__ __forceinline__ void project_tile(const Bf16* __restrict__ w, const Bf16* __restrict__ x,
+                                             Bf16* __restrict__ y, int rows, int n, int in) {
     __shared__ float part[kProjWarps][B][8];
     const int first = blockIdx.y * B;
     rows = min(rows - first, B);
@@ -212,9 +217,33 @@ __global__ void __launch_bounds__(32 * kProjWarps) project_kernel(const Bf16* __
     }
 }
 
-const Bf16* bf(const uint16_t* x) { return reinterpret_cast<const Bf16*>(x); }
-Bf16* bf(uint16_t* x) { return reinterpret_cast<Bf16*>(x); }
+__global__ void __launch_bounds__(32 * kProjWarps) project_kernel(const Bf16* __restrict__ w, const Bf16* __restrict__ x,
+                                                                  Bf16* __restrict__ y, int rows, int n, int in) {
+    project_tile(w, x, y, rows, n, in);
+}
+
+__host__ __device__ const Bf16* bf(const uint16_t* x) { return reinterpret_cast<const Bf16*>(x); }
+__host__ __device__ Bf16* bf(uint16_t* x) { return reinterpret_cast<Bf16*>(x); }
+
+// The layers read the same hidden rows, with disjoint projection buffers and cache rings.
+__global__ void project_context(ContextLayers layers, const Bf16* x, Bf16* y, int rows) {
+    const int i = blockIdx.z;
+    project_tile(bf(layers.layer[i].projection), x, y + i * rows * 2 * kv, rows, 2 * kv, H);
+}
+
+__global__ void store_context(ContextLayers layers, const Bf16* y, int64_t pos) {
+    const auto& layer = layers.layer[blockIdx.z];
+    qkv_head<true, dim, dim>(y + blockIdx.z * gridDim.x * 2 * kv, nullptr, bf(layer.norm), nullptr,
+                             bf(layer.keys), bf(layer.values), pos, W);
+}
 }  // namespace
+
+void append_context(const ContextLayers& layers, const uint16_t* x, uint16_t* scratch, int rows, int64_t pos,
+                    cudaStream_t s) {
+    const dim3 grid(2 * kv / 8, (rows + B - 1) / B, taps);
+    project_context<<<grid, 32 * kProjWarps, 0, s>>>(layers, bf(x), bf(scratch), rows);
+    store_context<<<dim3(rows, kv_heads, taps), 32, 0, s>>>(layers, bf(scratch), pos);
+}
 
 void project(const uint16_t* w, const uint16_t* x, uint16_t* y, int rows, int n, int in, cudaStream_t s) {
     if (n % 8 != 0 || in % 32 != 0) {

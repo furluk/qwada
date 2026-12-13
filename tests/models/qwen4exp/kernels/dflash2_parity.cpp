@@ -567,6 +567,106 @@ void dmtp_hc_read(Check& c) {
     check(cudaStreamDestroy(stream));
 }
 
+void context_projection(Check& c) {
+    constexpr int n = 2 * kv, pos = W - 3;
+    BF x(B * H), w(taps * n * H), norms(taps * dim), projected(taps * B * n);
+    BF keys(taps * W * kv), values(taps * W * kv);
+    std::mt19937 rng(156);
+    auto fill = [&](BF& b, float scale) {
+        for (auto& u : b.cpu) u = bf16_from_f32((int(rng() % 65537) - 32768) * scale);
+        b.upload();
+    };
+    fill(x, 1.f / 32768); fill(w, 1.f / 1048576); fill(norms, 1.f / 32768);
+    auto separate = [&] {
+        for (int i = 0; i < taps; ++i) {
+            uint16_t* y = projected.gpu + i * B * n;
+            project(w.gpu + i * n * H, x.gpu, y, B, n, H, nullptr);
+            qkv(y, nullptr, norms.gpu + i * dim, nullptr, keys.gpu + i * W * kv, values.gpu + i * W * kv, B, pos, nullptr);
+        }
+    };
+    const size_t bytes = 2 * (taps * (n * H + dim + B * n) + B * H);
+    measure("Context KV, separate", bytes, separate);
+    // The first token repeats as the first row of a second tile.
+    for (int i = 0; i < taps; ++i)
+        qkv(projected.gpu + i * B * n, nullptr, norms.gpu + i * dim, nullptr, keys.gpu + i * W * kv,
+            values.gpu + i * W * kv, 1, pos + B, nullptr);
+    projected.download(); keys.download(); values.download();
+    uint64_t hash = 14695981039346656037ull;
+    for (uint16_t u : projected.cpu) hash = (hash ^ u) * 1099511628211ull;
+    c.ok &= hash == 0x640e2163f2bf5436ull;
+
+    ContextLayers layers;
+    BF input(2 * B * H), scratch(taps * 2 * B * n), k(taps * W * kv), v(taps * W * kv);
+    for (int i = 0; i < taps; ++i)
+        layers.layer[i] = {w.gpu + i * n * H, norms.gpu + i * dim, k.gpu + i * W * kv, v.gpu + i * W * kv};
+    std::copy(x.cpu.begin(), x.cpu.end(), input.cpu.begin());
+    std::copy(x.cpu.begin(), x.cpu.end(), input.cpu.begin() + B * H);
+    input.upload();
+    auto batch = [&](int start, int rows) {
+        append_context(layers, input.gpu + start * H, scratch.gpu, rows, pos + start, nullptr);
+    };
+    measure("Context KV, batched", bytes, [&] { batch(0, B); });
+    // Slide the last token through the window, then cross a tile boundary and the cache wrap.
+    int mismatches = 0;
+    for (int rows = 1; rows <= B + 1; ++rows) {
+        const int start = std::max(0, B - rows);
+        check(cudaMemset(k.gpu, 0, k.cpu.size() * sizeof(uint16_t)));
+        check(cudaMemset(v.gpu, 0, v.cpu.size() * sizeof(uint16_t)));
+        batch(start, rows);
+        scratch.download(); k.download(); v.download();
+        for (int i = 0; i < taps; ++i) {
+            for (int r = 0; r < rows; ++r) {
+                const int a = (i * rows + r) * n, b = (i * B + (start + r) % B) * n;
+                for (int j = 0; j < n; ++j) mismatches += scratch.cpu[a + j] != projected.cpu[b + j];
+            }
+            for (int r = -1; r <= rows; ++r) {
+                const int offset = (i * W + (pos + start + r) % W) * kv;
+                const bool live = r >= 0 && r < rows;
+                for (int j = offset; j < offset + kv; ++j) {
+                    mismatches += k.cpu[j] != (live ? keys.cpu[j] : 0);
+                    mismatches += v.cpu[j] != (live ? values.cpu[j] : 0);
+                }
+            }
+        }
+    }
+    c.ok &= mismatches == 0;
+    std::printf("Context KV hash %016llx, mismatches %d\n", (unsigned long long) hash, mismatches);
+
+    batch(0, B);
+    scratch.download(); k.download(); v.download();
+    std::vector<double> ref(taps * B * n);
+    double max_abs = 0, max_rel = 0;
+    auto compare = [&](double a, double b) {
+        max_abs = std::max(max_abs, std::abs(a - b));
+        max_rel = std::max(max_rel, std::abs(a - b) / std::max(1e-4, std::abs(b)));
+    };
+    for (int i = 0; i < taps; ++i) for (int r = 0; r < B; ++r) {
+        const int base = (i * B + r) * n, dst = (i * W + (pos + r) % W) * kv;
+        for (int j = 0; j < n; ++j) {
+            double sum = 0;
+            for (int z = 0; z < H; ++z) sum += value(x, r * H + z) * value(w, (i * n + j) * H + z);
+            compare(value(scratch, base + j), sum);
+            ref[base + j] = round_bf(sum);
+        }
+        for (int h = 0; h < kv; h += dim) {
+            double ss = 0;
+            for (int j = 0; j < dim; ++j) ss += std::pow(ref[base + h + j], 2);
+            auto normed = [&](int j) {
+                return round_bf(ref[base + h + j] * value(norms, i * dim + j) / std::sqrt(ss / dim + 1e-6));
+            };
+            for (int j = 0; j < dim / 2; ++j) {
+                const double a = normed(j), b = normed(j + dim / 2);
+                const double angle = (pos + r) * std::pow(1e7, -2.0 * j / dim);
+                compare(value(k, dst + h + j), a * std::cos(angle) - b * std::sin(angle));
+                compare(value(k, dst + h + j + dim / 2), b * std::cos(angle) + a * std::sin(angle));
+            }
+        }
+        for (int j = 0; j < kv; ++j) compare(value(v, dst + j), ref[base + kv + j]);
+    }
+    std::printf("Context KV vs CPU: max abs %.7g rel %.7g (floor 1e-4)\n", max_abs, max_rel);
+    c.ok &= max_abs < 0.03;
+}
+
 void projection(Check& c) {
     constexpr int rows = 2 * B + 1, n = 256, in = 128;
     BF weight(n * in), x(rows * in), y(rows * n);
@@ -1007,5 +1107,6 @@ int main() {
     dmtp_hc_read(c);
     fused_quantization(c);
     fused_dmtp_inputs(c);
+    context_projection(c);
     return c.ok ? 0 : 1;
 }

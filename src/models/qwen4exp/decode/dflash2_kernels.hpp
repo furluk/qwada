@@ -32,6 +32,14 @@ constexpr std::array<int, taps> dmtp_capture_layers = {1, 11, 21, 31, 40};
 constexpr int context_rows = 512;
 constexpr int context_prompt_rows = 384;
 
+struct ContextLayers {
+    struct Layer {
+        const uint16_t *projection, *norm;
+        uint16_t *keys, *values;
+    } layer[taps];
+};
+void append_context(const ContextLayers& layers, const uint16_t* x, uint16_t* scratch, int rows, int64_t pos,
+                    cudaStream_t stream);
 void project(const uint16_t* weight, const uint16_t* x, uint16_t* y, int rows, int out, int in,
              cudaStream_t stream);
 void project_q4_k(const uint8_t* weight, const uint16_t* x, uint16_t* y, int rows, int out, int in,

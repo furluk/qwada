@@ -36,7 +36,9 @@ void DFlash2::State::init(const NativeHead& native) {
     prefill_features = reinterpret_cast<uint16_t*>(attn_partial);
     verify_features = allocate<uint16_t>(B * H * taps);
     context = allocate<uint16_t>(W * H);
-    context_kv = allocate<uint16_t>(W * 2 * (dmtp ? dmtp_kv : kv));
+    // The context projection consumes the captured features before the layer projections need their scratch.
+    static_assert(2 * kv <= H);
+    context_kv = dmtp ? allocate<uint16_t>(W * 2 * dmtp_kv) : prefill_features;
     residual = allocate<uint16_t>(B * H);
     normalized = allocate<uint16_t>(B * H);
     convolved = allocate<uint16_t>(B * H);
@@ -105,10 +107,12 @@ void DFlash2::State::append(const uint16_t* features, int64_t pos, int rows, cud
     } else {
         project(features, fc, context, rows, H, taps * H, s);
         norm(context, hidden_norm, context, rows, s);
-        for (const auto& layer : layers) {
-            project(context, layer.qkv + H * H, context_kv, rows, 2 * kv, H, s);
-            dflash2::qkv(context_kv, nullptr, layer.k_norm, nullptr, layer.context_k, layer.context_v, rows, pos, s);
+        ContextLayers batch;
+        for (int i = 0; i < taps; ++i) {
+            const auto& l = layers[i];
+            batch.layer[i] = {l.qkv + H * H, l.k_norm, l.context_k, l.context_v};
         }
+        append_context(batch, context, context_kv, rows, pos, s);
     }
     check(cudaGetLastError());
     if (end != pos) start = pos;

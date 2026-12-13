@@ -74,7 +74,8 @@ public:
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
-    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
+    /// With resident_only, every expert must stay in the local cache until the next relayout.
+    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, bool resident_only = false);
     int64_t chunk() const;
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
@@ -99,14 +100,15 @@ public:
     static double pinned_share();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                 bool resident_only = false);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity);
+                            uint64_t* used, uint64_t* capacity, bool resident_only = false);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
@@ -227,7 +229,7 @@ private:
     std::future<bool> next_run_;
     int hand_buf_ = 0;
 
-    bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
+    bool carve(std::size_t T, void* alloc, bool resident_only = false);
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;

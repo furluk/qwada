@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/core/device.hpp"
 #include "qfn_request.hpp"
 
 namespace qwada::models::qwen4exp::serve {
@@ -129,7 +130,14 @@ bool QfnRequest::reserve_prompt(uint64_t need, std::string& e) {
     size_t avail = 0, total = 0;
     auto status = cudaMemGetInfo(&avail, &total);
     if (status == cudaSuccess) {
-        if (avail < reserve || need > avail - reserve) return true;
+        if (need > avail) return true;
+        if (avail - need < reserve) {
+            // A negative reserve permits the driver's budget to run low. Keep headroom on the card itself.
+            int dev = 0;
+            uint64_t card = 0;
+            if (runtime_.o.vram_reserve_mib >= 0 || cudaGetDevice(&dev) != cudaSuccess ||
+                !qwada::core::device_card_free(dev, card) || card < need || card - need < reserve) return true;
+        }
         void* ptr = nullptr;
         status = cudaMalloc(&ptr, need);
         if (status == cudaSuccess) {
@@ -204,11 +212,11 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (p.first < 0) continue;
         if (runtime_.pf_parts.size() == 1 && !runtime_.multi_gpu && runtime_.o.batch <= 0 &&
             !runtime_.peer.valid() && p.lent.empty() && !runtime_.experts_out()) {
-            const uint64_t need = qwada::prefill::Prefill::bytes_needed(runtime_.g, *p.ses, want);
+            const uint64_t need = qwada::prefill::Prefill::bytes_needed(runtime_.g, *p.ses, want, true);
             if (!reserve_prompt(need, e)) return false;
             if (prompt_space) {
                 p.first_now = -1;   // force the next cache loan to rebind the layout
-                return p.sp->relayout(want, prompt_space.get(), prompt_bytes, e);
+                return p.sp->relayout(want, prompt_space.get(), prompt_bytes, e, true);
             }
         }
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - runtime_.part_slots(p, want)));

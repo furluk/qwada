@@ -179,7 +179,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
 
 }
 
-bool Prefill::carve(size_t T, void* alloc) {
+bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
     const core::ModelGeometry& g = *m.g;
@@ -255,9 +255,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         // lends them - a write now would corrupt a resident expert)
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
+    // Keep the same batching and kernel selection even when no expert needs a staging slot.
     m.ring = ring_slots(T);
+    m.resident_only = resident_only;
     for (int i = 0; i < m.ring; ++i) {
-        m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
+        m.stage_dev[i] = resident_only ? nullptr : o.take<uint8_t>((size_t) MAXBLOB(), ok);
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
         m.used_of[i] = i;
     }
@@ -268,7 +270,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     return ok;
 }
 
-bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
+bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, bool resident_only) {
     Impl& m = *impl_;
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
@@ -287,7 +289,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
-    if (!ok || !carve((size_t) chunk, &o)) {
+    if (!ok || !carve((size_t) chunk, &o, resident_only)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -306,7 +308,7 @@ double Prefill::pinned_share() { return g_pinned_share; }
 
 namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack of a borrowed region
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool resident_only) {
     // the same allocation sequence as `init`, counted
     sync_dims(g);
     const size_t T = (size_t) chunk;
@@ -336,7 +338,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
     }
-    for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+    if (!resident_only)
+        for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) qwada::kernels::ple_hc_dim());
     qwada::kernels::KvHostPools stage;
@@ -345,14 +348,14 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                          uint64_t* used, uint64_t* capacity) {
+                          uint64_t* used, uint64_t* capacity, bool resident_only) {
     sync_dims(g);
     Prefill p;
     Impl& m = *p.impl_;
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk) - kSizingSlack;   // the layout must fit the count itself
+    const uint64_t cap = bytes_needed(g, ss, chunk, resident_only) - kSizingSlack;
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
@@ -360,7 +363,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     o.owned = &m.owned;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
-    ok = p.carve((size_t) chunk, &o) && ok;
+    ok = p.carve((size_t) chunk, &o, resident_only) && ok;
     if (used) *used = o.used;
     if (capacity) *capacity = cap;
     return ok && o.used <= cap;

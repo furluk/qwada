@@ -73,15 +73,17 @@ int main(int argc, char** argv) {
             for (int ring : {9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
                 for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
-                    for (bool src : {true, false}) {
+                    for (int layout = 0; layout < 3; ++layout) {
+                        const bool src = layout != 0, resident = layout == 2;
                         uint64_t used = 0, cap = 0;
-                        const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap);
+                        const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap, resident) &&
+                                        (!resident || Prefill::bytes_needed(g, ss, T, true) < Prefill::bytes_needed(g, ss, T));
                         ++cases;
                         if (cap >= used) worst_headroom = std::min<uint64_t>(worst_headroom, cap - used);
                         if (!ok) {
                             ++fails;
-                            std::printf("  FAIL layout=%s kv_mode=%d stream_min=%lld ring=%d T=%lld src=%d: used %llu of %llu\n",
-                                        mode.c_str(), kv_mode, (long long) stream_min, ring, (long long) T, (int) src,
+                            std::printf("  FAIL layout=%s kv_mode=%d stream_min=%lld ring=%d T=%lld src=%d resident=%d: used %llu of %llu\n",
+                                        mode.c_str(), kv_mode, (long long) stream_min, ring, (long long) T, (int) src, (int) resident,
                                         (unsigned long long) used, (unsigned long long) cap);
                         }
                     }

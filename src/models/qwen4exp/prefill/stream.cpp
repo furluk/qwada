@@ -17,6 +17,15 @@ namespace qwada::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::start_stream() {
+    if (m.resident_only) {
+        if (!m.cache || !m.host_res || std::any_of(m.host_res + LB * g.n_expert, m.host_res + LE * g.n_expert,
+                                                  [](int32_t slot) { return slot < 0; })) {
+            err = "prefill: missing expert in resident layout";
+            return false;
+        }
+        if (stream_all) seq_start.assign((size_t) g.n_layers + 1, 0);
+        return true;
+    }
     if (stream_all) {
         seq_start.assign((size_t) g.n_layers + 1, 0);
         std::vector<Stager::Job> js;

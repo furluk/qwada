@@ -40,9 +40,11 @@ __device__ __forceinline__ float sh_mul(float a, float b) {
     return d;
 }
 // sh_gate: the shared expert's per-token gate, applied here instead of by its own kernel (null: already applied)
+template<int K = 0>
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
                         const float* __restrict__ shared, float* __restrict__ output,
-                        int64_t n_embd, int k, const float* __restrict__ sh_gate = nullptr) {
+                        int64_t n_embd, int picks, const float* __restrict__ sh_gate = nullptr) {
+    const int k = K ? K : picks;
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
@@ -77,17 +79,21 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
-    combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    native_moe_combine_multi(parts, weights, shared, output, n_embd, k, 1, stream);
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const float* shared_gate) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k), shared_gate);
+    // Fixed pick counts let the loads overlap without changing the FMA chain.
+    const dim3 grid(unsigned((n_embd + 63) / 64), (unsigned) n_tok);
+    const auto cs = static_cast<cudaStream_t>(stream);
+    if (k == 8)
+        combine<8><<<grid, 64, 0, cs>>>(parts, weights, shared, output, n_embd, int(k), shared_gate);
+    else if (k == 10)
+        combine<10><<<grid, 64, 0, cs>>>(parts, weights, shared, output, n_embd, int(k), shared_gate);
+    else
+        combine<><<<grid, 64, 0, cs>>>(parts, weights, shared, output, n_embd, int(k), shared_gate);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

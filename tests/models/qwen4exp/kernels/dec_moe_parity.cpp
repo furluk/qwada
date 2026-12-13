@@ -2,6 +2,7 @@
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
+//     build/dec_moe_parity --combine [--bench]   (resident experts, both shapes)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, no GGUF)
 //
@@ -504,13 +505,93 @@ void stress(const qwada::GgufFile* gguf, int l, int gt, int dt, int windows, boo
                 windows, aborted, checked, warm_pct);
 }
 
+void resident_combine(int n, int k, uint64_t expected, bool bench) {
+    cudaStream_t s;
+    ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+    std::mt19937 rng(829);
+    auto random_rows = [&](int size) {
+        std::vector<float> v(size);
+        for (float& x : v) x = float(int(rng() % 2000001) - 1000000) / 1000000.f;
+        return v;
+    };
+    const auto p = random_rows(MT * k * n), w = random_rows(MT * k);
+    const auto h = random_rows(MT * n), g = random_rows(MT);
+    auto upload = [&](const std::vector<float>& v) {
+        float* d = dmal<float>(v.size());
+        ck(cudaMemcpy(d, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice), "upload");
+        return d;
+    };
+    float *dp = upload(p), *dw = upload(w), *dh = upload(h), *dg = upload(g), *out = dmal<float>(MT * n);
+    double abs_max = 0, rel_max = 0;
+    uint64_t hash = 14695981039346656037ull;
+    for (int t = 1; t <= MT; ++t) {
+        // Slide the window so the last token occupies every position.
+        const int b = MT - t;
+        auto run = [&] {
+            K::native_moe_combine_multi(dp + b * k * n, dw + b * k, dh + b * n, out, n, k, t, s, dg + b);
+        };
+        run();
+        ck(cudaStreamSynchronize(s), "resident combine");
+        auto got = down(out, t * n);
+        for (int i = 0; i < t * n; ++i) {
+            const int tok = b + i / n;
+            double ref = double(h[b * n + i]) * g[tok];
+            float exact = 0;
+            for (int j = 0; j < k; ++j) {
+                const float x = p[(tok * k + j) * n + i % n], y = w[tok * k + j];
+                ref += double(x) * y;
+                exact = std::fma(x, y, exact);
+            }
+            const volatile float shared = h[b * n + i] * g[tok];   // keep the gate's product rounded separately
+            if (got[i] != exact + shared) ++g_fail;
+            const double err = std::abs(ref - got[i]);
+            abs_max = std::max(abs_max, err);
+            rel_max = std::max(rel_max, err / std::max(1e-20, std::abs(ref)));
+            uint32_t bits;
+            std::memcpy(&bits, &got[i], sizeof bits);
+            hash = (hash ^ bits) * 1099511628211ull;
+        }
+        if (bench && (t == 1 || t == MT)) {
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), "capture");
+            for (int i = 0; i < 100; ++i) run();
+            ck(cudaStreamEndCapture(s, &graph), "end capture");
+            ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+            const double us = time_us(s, 100, [&] { ck(cudaGraphLaunch(exec, s), "launch"); }) / 100;
+            std::printf("resident combine N=%d T=%d: %.3f us %.1f GB/s\n", n, t, us,
+                        4.0 * t * (n * (k + 2) + k + 1) / (us * 1000));
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+        }
+    }
+    if (hash != expected) ++g_fail;
+    // The single-token entry point also accepts an already gated row or no shared expert.
+    for (int picks : {k, k - 1}) {
+        const int width = picks == k ? n : n - 1;
+        const bool shared = picks == k;
+        K::native_moe_combine(dp, dw, shared ? dh : nullptr, out, width, picks, s);
+        ck(cudaStreamSynchronize(s), "single combine");
+        auto got = down(out, width);
+        for (int i = 0; i < width; ++i) {
+            float sum = p[i] * w[0];
+            for (int j = 1; j < picks; ++j) sum = std::fma(p[j * width + i], w[j], sum);
+            if (got[i] != (shared ? sum + h[i] : sum)) ++g_fail;
+        }
+    }
+    std::printf("resident combine N=%d hash=%016llx CPU max abs %.3g rel %.3g failures %d\n",
+                n, (unsigned long long) hash, abs_max, rel_max, g_fail);
+    for (float* d : {dp, dw, dh, dg, out}) cudaFree(d);
+    cudaStreamDestroy(s);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n");
+                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n"
+                     "       dec_moe_parity --combine [--bench]\n");
         return 2;
     }
     bool bench = false;
@@ -529,6 +610,11 @@ int main(int argc, char** argv) {
         std::stringstream ss(argv[i]);
         std::string t;
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
+    }
+    if (std::strcmp(argv[1], "--combine") == 0) {
+        resident_combine(2048, 8, 0x3ed4ffcb5597ac9cull, bench);
+        resident_combine(2560, 10, 0x2b6dc83f45e2a5a6ull, bench);
+        return g_fail != 0;
     }
     const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
     const bool synth = nvfp4 || kq;

@@ -81,7 +81,7 @@ struct Prefill::Impl {
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
     std::vector<char> cpu_need;
     cudaStream_t cpu_s = nullptr;
-    cudaEvent_t cpu_ev_in = nullptr, cpu_ev_x = nullptr, cpu_gev[2] = {};
+    cudaEvent_t picks_ready = nullptr, cpu_ev_x = nullptr;
     // The share of the streamed experts the CPU computes. Fixed, not timing-driven: the CPU and the GPU round
     // differently, so a share that moved with timing would change the output from run to run.
     double cpu_share_now = 0.6;
@@ -98,8 +98,7 @@ struct Prefill::Impl {
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
     bool stage_live[RING_MAX] = {};
-    // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
-    // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
+    // An MMQ group or fused batch releases its slots with the last slot's event.
     int used_of[RING_MAX] = {};
     // A chunk below stream_all_min(): the next layer's routing guessed from this layer's FFN rows (the next layer's router
     // on them; on the device and in mapped host memory), the rows it gives each expert, and per layer parity the

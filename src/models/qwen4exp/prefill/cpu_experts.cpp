@@ -18,30 +18,24 @@ namespace qwada::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
-    if (cpu_maybe) {
-        const size_t want = (size_t) T * N;
-        if (m.cpu_x_n < want) {
-            if (m.cpu_x) cudaFreeHost(m.cpu_x);
-            m.cpu_x = nullptr;
-            m.cpu_x_n = 0;
-            if (cudaHostAlloc((void**) &m.cpu_x, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-                err = "prefill: cannot allocate the CPU experts' activations";
-                return false;
-            }
-            m.cpu_x_n = want;
+    const size_t want = (size_t) T * N;
+    if (m.cpu_x_n < want) {
+        if (m.cpu_x) cudaFreeHost(m.cpu_x);
+        m.cpu_x = nullptr;
+        m.cpu_x_n = 0;
+        if (cudaHostAlloc((void**) &m.cpu_x, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            err = "prefill: cannot allocate the CPU experts' activations";
+            return false;
         }
-        if (m.cpu_s == nullptr) {
-            cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking);
-            cudaEventCreateWithFlags(&m.cpu_ev_in, cudaEventDisableTiming);
-            cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming);
-            cudaEventCreate(&m.cpu_gev[0]);
-            cudaEventCreate(&m.cpu_gev[1]);
-        }
-        cudaEventRecord(m.cpu_ev_in, m.cs);
-        cudaStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
-        cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
-        cudaEventRecord(m.cpu_ev_x, m.cpu_s);
+        m.cpu_x_n = want;
     }
+    if (m.cpu_s == nullptr) {
+        cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking);
+        cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming);
+    }
+    // The host already waited for the picks, which follow the activation writes.
+    cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
+    cudaEventRecord(m.cpu_ev_x, m.cpu_s);
     return true;
 }
 

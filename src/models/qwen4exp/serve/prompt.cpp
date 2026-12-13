@@ -101,6 +101,8 @@ bool QfnRequest::refill_one(PfPart& p, std::string& e) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool QfnRequest::refill(std::string& e) {
+    prompt_space.reset();
+    prompt_bytes = 0;
     int64_t n_parts = 0;
     for (PfPart& p : runtime_.pf_parts)
         if (!p.lent.empty()) ++n_parts;
@@ -116,6 +118,32 @@ bool QfnRequest::refill(std::string& e) {
     if (n_parts > 0) runtime_.res_upload();
     ov_copied = false;
     return true;
+}
+
+// Keep the decode cache intact if the prompt fits beside it. An empty result uses the normal loan.
+bool QfnRequest::reserve_prompt(uint64_t need, std::string& e) {
+    if (need <= prompt_bytes) return true;
+    prompt_space.reset();
+    prompt_bytes = 0;
+    const uint64_t reserve = (uint64_t) std::max(512, runtime_.o.vram_reserve_mib) << 20;
+    size_t avail = 0, total = 0;
+    auto status = cudaMemGetInfo(&avail, &total);
+    if (status == cudaSuccess) {
+        if (avail < reserve || need > avail - reserve) return true;
+        void* ptr = nullptr;
+        status = cudaMalloc(&ptr, need);
+        if (status == cudaSuccess) {
+            prompt_space.reset(ptr);
+            prompt_bytes = need;
+            return true;
+        }
+        if (status == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            return true;
+        }
+    }
+    e = cudaGetErrorString(status);
+    return false;
 }
 
 // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
@@ -174,6 +202,15 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     const int ring_now = (int) qwada::prefill::Prefill::ring_slots_for(want);
     for (PfPart& p : runtime_.pf_parts) {
         if (p.first < 0) continue;
+        if (runtime_.pf_parts.size() == 1 && !runtime_.multi_gpu && runtime_.o.batch <= 0 &&
+            !runtime_.peer.valid() && p.lent.empty() && !runtime_.experts_out()) {
+            const uint64_t need = qwada::prefill::Prefill::bytes_needed(runtime_.g, *p.ses, want);
+            if (!reserve_prompt(need, e)) return false;
+            if (prompt_space) {
+                p.first_now = -1;   // force the next cache loan to rebind the layout
+                return p.sp->relayout(want, prompt_space.get(), prompt_bytes, e);
+            }
+        }
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - runtime_.part_slots(p, want)));
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {

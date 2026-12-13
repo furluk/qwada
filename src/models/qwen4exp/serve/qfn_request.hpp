@@ -181,6 +181,9 @@ private:
     int64_t req_hits{};
     int64_t req_look{};
     int64_t req_offload{};
+    std::unique_ptr<void, decltype(&cudaFree)> prompt_space{nullptr, cudaFree};
+    uint64_t prompt_bytes = 0;
+    bool reserve_prompt(uint64_t need, std::string& e);
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);

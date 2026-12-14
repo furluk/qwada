@@ -185,11 +185,6 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
     bool ok = true;
-    m.R = o.take<float>(T * D, ok);
-    m.inj = o.take<float>(T * HC, ok);
-    m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
-    m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
-    m.steps_dev = o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
     qwada::kernels::QsaShapes s = qwada::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -202,7 +197,9 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz),
                                           hc_set_bytes(T)});
+        // Place the largest contiguous buffer before the smaller rows can crowd it out of spare memory.
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
+        if (!base) return false;
         m.region = base;
         m.region_bytes = region;
         {
@@ -243,8 +240,12 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
             m.H = c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
         }
-        if (base == nullptr) ok = false;
     }
+    m.R = o.take<float>(T * D, ok);
+    m.inj = o.take<float>(T * HC, ok);
+    m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
+    m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
+    m.steps_dev = o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
     for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -270,9 +271,10 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     return ok;
 }
 
-bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, bool resident_only) {
+bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, bool resident_only,
+                       void* spare, uint64_t spare_bytes) {
     Impl& m = *impl_;
-    if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
+    if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max || (spare_bytes && !spare)) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
@@ -285,6 +287,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     Alloc o;
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
+    o.spare = static_cast<uint8_t*>(spare);
+    o.spare_cap = spare_bytes;
     o.owned = &m.owned;
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
@@ -308,32 +312,32 @@ double Prefill::pinned_share() { return g_pinned_share; }
 
 namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack of a borrowed region
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool resident_only) {
+static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                             bool with_source, bool resident_only, uint64_t* spare_bytes) {
     // the same allocation sequence as `init`, counted
     sync_dims(g);
     const size_t T = (size_t) chunk;
     bool ok = true;
     Alloc o;
     o.count_only = true;
+    if (spare_bytes) o.spare_cap = *spare_bytes;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order, buffer for buffer: R, inj, mixed, mixed_bf, mixed_h, bo (the hyper-connection rows live in the region).
-    f(T * D);
-    f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
-    o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
     qwada::kernels::QsaShapes s = qwada::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     const int64_t cap = qwada::kernels::qsa_selection_width(qwada::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, true)),
+                                       moe_set_bytes(T, g.n_expert, fused_layout(T, with_source)),
                                        hc_set_bytes(T)}), ok);
+    f(T * D);
+    f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
+    o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
-        o.take<int32_t>(T * K, ok);
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
         o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
@@ -344,29 +348,39 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f((size_t) qwada::kernels::ple_hc_dim());
     qwada::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
-    return o.used + kSizingSlack;
+    if (spare_bytes) *spare_bytes = o.spare_used;
+    // Keep the sizing allowance for the MMQ row map outside the two-region placement.
+    const uint64_t mmq_slack = mmq_plan().any ? Alloc::padded(T * K * sizeof(int32_t)) : 0;
+    return o.used + mmq_slack + kSizingSlack;
+}
+
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                               bool resident_only, uint64_t* spare_bytes) {
+    return layout_bytes(g, ss, chunk, true, resident_only, spare_bytes);
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                          uint64_t* used, uint64_t* capacity, bool resident_only) {
+                          uint64_t* used, uint64_t* capacity, bool resident_only, uint64_t spare_bytes) {
     sync_dims(g);
     Prefill p;
     Impl& m = *p.impl_;
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk, resident_only) - kSizingSlack;
+    const uint64_t cap = layout_bytes(g, ss, chunk, with_source, resident_only, &spare_bytes) - kSizingSlack;
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
     o.cap = cap;
+    o.spare = reinterpret_cast<uint8_t*>(uint64_t{1} << 40);
+    o.spare_cap = spare_bytes;
     o.owned = &m.owned;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     ok = p.carve((size_t) chunk, &o, resident_only) && ok;
     if (used) *used = o.used;
     if (capacity) *capacity = cap;
-    return ok && o.used <= cap;
+    return ok && o.used <= cap && o.spare_used == spare_bytes;
 }
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }

@@ -121,8 +121,10 @@ bool QfnRequest::refill(std::string& e) {
     return true;
 }
 
-// Keep the decode cache intact if the prompt fits beside it. An empty result uses the normal loan.
-bool QfnRequest::reserve_prompt(uint64_t need, std::string& e) {
+// Use spare memory first. A partial loan must include the staging ring for displaced experts.
+bool QfnRequest::reserve_prompt(const PfPart& p, int64_t chunk, uint64_t& loan_bytes, std::string& e) {
+    using qwada::prefill::Prefill;
+    uint64_t need = Prefill::bytes_needed(runtime_.g, *p.ses, chunk, true);
     if (need <= prompt_bytes) return true;
     prompt_space.reset();
     prompt_bytes = 0;
@@ -130,19 +132,27 @@ bool QfnRequest::reserve_prompt(uint64_t need, std::string& e) {
     size_t avail = 0, total = 0;
     auto status = cudaMemGetInfo(&avail, &total);
     if (status == cudaSuccess) {
-        if (need > avail) return true;
-        if (avail - need < reserve) {
-            // A negative reserve permits the driver's budget to run low. Keep headroom on the card itself.
+        uint64_t budget = avail > reserve ? avail - reserve : 0;
+        if (budget < need && runtime_.o.vram_reserve_mib < 0 && avail > 0) {
+            // Keep the reserve on the card and stay within the driver's allocation limit.
             int dev = 0;
             uint64_t card = 0;
-            if (runtime_.o.vram_reserve_mib >= 0 || cudaGetDevice(&dev) != cudaSuccess ||
-                !qwada::core::device_card_free(dev, card) || card < need || card - need < reserve) return true;
+            if (cudaGetDevice(&dev) == cudaSuccess && qwada::core::device_card_free(dev, card))
+                budget = card > reserve ? std::min<uint64_t>(avail, card - reserve) : 0;
+        }
+        if (budget == 0) return true;
+        uint64_t remaining = 0;
+        if (need > budget) {
+            need = budget;
+            remaining = Prefill::bytes_needed(runtime_.g, *p.ses, chunk, false, &need);
+            if (!need) return true;
         }
         void* ptr = nullptr;
         status = cudaMalloc(&ptr, need);
         if (status == cudaSuccess) {
             prompt_space.reset(ptr);
             prompt_bytes = need;
+            loan_bytes = remaining;
             return true;
         }
         if (status == cudaErrorMemoryAllocation) {
@@ -210,16 +220,17 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     const int ring_now = (int) qwada::prefill::Prefill::ring_slots_for(want);
     for (PfPart& p : runtime_.pf_parts) {
         if (p.first < 0) continue;
+        uint64_t loan_bytes = 0;
         if (runtime_.pf_parts.size() == 1 && !runtime_.multi_gpu && runtime_.o.batch <= 0 &&
             !runtime_.peer.valid() && p.lent.empty() && !runtime_.experts_out()) {
-            const uint64_t need = qwada::prefill::Prefill::bytes_needed(runtime_.g, *p.ses, want, true);
-            if (!reserve_prompt(need, e)) return false;
-            if (prompt_space) {
+            if (!reserve_prompt(p, want, loan_bytes, e)) return false;
+            if (prompt_space && !loan_bytes) {
                 p.first_now = -1;   // force the next cache loan to rebind the layout
                 return p.sp->relayout(want, prompt_space.get(), prompt_bytes, e, true);
             }
         }
-        const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - runtime_.part_slots(p, want)));
+        const int64_t slots = loan_bytes ? serve_loans::cache_slots_for(*p.cache, loan_bytes) : runtime_.part_slots(p, want);
+        const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - slots));
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
             if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied &&
@@ -246,9 +257,10 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!runtime_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }
-        if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
-            if (!p.sp->relayout(want, p.cache->device_slot(first), runtime_.part_bytes(p, first), e)) return false;
-            p.first_now = first;
+        if (loan_bytes || want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
+            if (!p.sp->relayout(want, p.cache->device_slot(first), runtime_.part_bytes(p, first), e, false,
+                                loan_bytes ? prompt_space.get() : nullptr, loan_bytes ? prompt_bytes : 0)) return false;
+            p.first_now = loan_bytes ? -1 : first;   // a request's spare allocation ends at refill
         }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
             for (int64_t ex = 0; ex < runtime_.g.n_expert; ++ex) {

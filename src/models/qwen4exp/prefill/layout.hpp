@@ -18,10 +18,18 @@ namespace qwada::prefill::detail {
 struct Alloc {
     uint8_t* base = nullptr;
     uint64_t cap = 0, used = 0;
+    uint8_t* spare = nullptr;
+    uint64_t spare_cap = 0, spare_used = 0;
     bool count_only = false;
     std::vector<void*>* owned = nullptr;
+    static uint64_t padded(uint64_t size) { return (size + 256 + 255) & ~255ull; }
     template <typename T> T* take(size_t n, bool& ok) {
-        const uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
+        const uint64_t bytes = padded(n * sizeof(T));
+        // Keep each buffer contiguous. Counting and carving make the same first-fit choices.
+        if (bytes <= spare_cap - spare_used) {
+            spare_used += bytes;
+            return count_only ? nullptr : reinterpret_cast<T*>(spare + (spare_used - bytes));
+        }
         if (count_only) { used += bytes; return nullptr; }
         if (base != nullptr) {
             if (used + bytes > cap) { ok = false; return nullptr; }

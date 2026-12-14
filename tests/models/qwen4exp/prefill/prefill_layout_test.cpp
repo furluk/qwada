@@ -3,15 +3,16 @@
 // hyper-connection rows' scratch share one region sized as the largest of them; `Prefill::layout_fits` carves the
 // same sequence over a region of exactly that count and fails when a buffer or an aliased set overruns it.  Swept over
 // chunk sizes around every threshold (the streamed walk's minimum, the largest chunk), with and without an
-// expert source, a resident and a streamed KV, and the ring depths.  The expert layout is process-wide, so the layout
-// is the argument: nvfp4 (every layer NVFP4 with a scale tail: MMQ's nvfp4 loader), mixed (NVFP4 and K-quant layers),
-// kquant (Q4_K / Q5_1) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a CUDA device for the MMQ plan (exit 77 without).
+// expert source, a resident and a streamed KV, ring depths and spare memory budgets. Each expert layout runs in
+// its own process. Needs a CUDA device for the MMQ plan (exit 77 without).
+#include "qwada/ggml/ggml.h"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/decode/session.hpp"
 #include "qwada/kernels/cpu/expert_layout.hpp"
 #include "qwada/models/qwen4exp/geometry.hpp"
 #include "qwada/kernels/cpu/native_expert.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,25 +24,29 @@
 
 namespace {
 namespace cpu = qwada::kernels::cpu;
+namespace Q4 = qwada::models::qwen4exp;
 using qwada::prefill::Prefill;
 
-constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7;
-
-bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
-    if (mode == "q2") return true;   // no layout: the IQ and Q2_0 packs'
+bool load_layout(const std::string& mode, const qwada::core::ModelGeometry& g, std::string& err) {
+    if (mode == "q2") return true;   // no native layout
     std::ostringstream t;
     t << "# experts v6: test\n";
     uint64_t off = 0;
-    for (int64_t l = 0; l < layers; ++l) {
-        int gt = kNvfp4, dt = kNvfp4;
-        if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
-        if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        int gt = GGML_TYPE_NVFP4, dt = GGML_TYPE_NVFP4;
+        if (mode == "a3b") { gt = GGML_TYPE_IQ4_XS; dt = GGML_TYPE_Q4_K; }
+        if (mode == "flash") {
+            constexpr int types[][2] = {{GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_0}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL},
+                                        {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0}};
+            gt = types[l % 3][0]; dt = types[l % 3][1];
+        }
+        if (mode == "kquant" || (mode == "mixed" && l % 2 == 1)) { gt = GGML_TYPE_Q4_K; dt = GGML_TYPE_Q5_1; }
         cpu::NativeFmt f;
-        if (!cpu::native_fmt(gt, dt, 2560, 640, f, err)) return false;
+        if (!cpu::native_fmt(gt, dt, g.n_embd, g.n_ff, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';
-        off += f.bytes * 512;
+        off += f.bytes * g.n_expert;
     }
-    return cpu::expert_layout_load_text(t.str(), layers, 512, err, 2560, 640);
+    return cpu::expert_layout_load_text(t.str(), g.n_layers, g.n_expert, err, g.n_embd, g.n_ff);
 }
 }  // namespace
 
@@ -53,8 +58,15 @@ int main(int argc, char** argv) {
     }
     const std::string mode = argc > 1 ? argv[1] : "nvfp4";
     qwada::core::ModelGeometry g;
+    if (mode == "a3b") {
+        Q4::active_shape_index_ref() = Q4::kA3bShape;
+        g.n_layers = 40; g.n_embd = Q4::kA3b.embd; g.n_head = Q4::kA3b.heads;
+        g.n_expert = Q4::kA3b.n_expert; g.n_expert_used = Q4::kA3b.top_k; g.n_ff = Q4::kA3b.ff;
+        g.hc_lr = Q4::kA3b.lr; g.ssm_v_heads = Q4::kA3b.gdn_v;
+        g.ssm_conv_channels = Q4::kA3b.conv(); g.ssm_value_dim = Q4::kA3b.value();
+    }
     std::string err;
-    if (!load_layout(mode, g.n_layers, err)) {
+    if (!load_layout(mode, g, err)) {
         std::printf("layout %s: %s\n", mode.c_str(), err.c_str());
         return 1;
     }
@@ -63,7 +75,7 @@ int main(int argc, char** argv) {
     for (int kv_mode : {0, 1}) {
         qwada::core::SessionState ss;
         qwada::core::QsaState qs;
-        qs.max_cells = 300000;
+        qs.max_cells = mode == "a3b" ? 1048576 : mode == "flash" ? 262144 : 300000;
         qs.kv_mode = kv_mode;
         qs.kv_int8 = true;
         qs.n_pages = 1024;
@@ -72,7 +84,7 @@ int main(int argc, char** argv) {
             Prefill::set_stream_all_min(stream_min);
             for (int ring : {9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
-                for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
+                for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 25088, 32768}) {
                     for (int layout = 0; layout < 3; ++layout) {
                         const bool src = layout != 0, resident = layout == 2;
                         uint64_t used = 0, cap = 0;
@@ -85,6 +97,19 @@ int main(int argc, char** argv) {
                             std::printf("  FAIL layout=%s kv_mode=%d stream_min=%lld ring=%d T=%lld src=%d resident=%d: used %llu of %llu\n",
                                         mode.c_str(), kv_mode, (long long) stream_min, ring, (long long) T, (int) src, (int) resident,
                                         (unsigned long long) used, (unsigned long long) cap);
+                        }
+                    }
+                    const uint64_t full = Prefill::bytes_needed(g, ss, T);
+                    for (uint64_t budget : {uint64_t{255}, full / 3, full / 2, full - 1}) {
+                        uint64_t spare = budget;
+                        const uint64_t loan = Prefill::bytes_needed(g, ss, T, false, &spare);
+                        ++cases;
+                        if (spare > budget || loan + spare != full || (budget == full / 2 && spare == 0) ||
+                            !Prefill::layout_fits(g, ss, T, true, nullptr, nullptr, false, budget)) {
+                            ++fails;
+                            std::printf("  FAIL split layout=%s T=%lld budget=%llu spare=%llu loan=%llu\n",
+                                        mode.c_str(), (long long) T, (unsigned long long) budget,
+                                        (unsigned long long) spare, (unsigned long long) loan);
                         }
                     }
                 }

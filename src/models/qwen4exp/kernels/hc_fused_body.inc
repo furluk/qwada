@@ -64,8 +64,8 @@ constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squar
 static_assert(LR % CN_RG == 0 && CN_W % 256 == 0 && CN_XOFF % 16 == 0 && CN_SWT >= CN_SWB && CN_SWT % 128 == 0 &&
               CN_WB % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
 static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
-static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 + 3 * (2 * NE + 2 * KT) * 4 <= SMEM,
-              "an 8-bit mma up slice of 32 columns with its B fragments and the top-10's dry run");
+static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 <= SMEM,
+              "an 8-bit mma up slice of 32 columns with its B fragments");
 
 // One q8_1 block (iq_kernels.cu's block_q8_1) and its q8_1_store: lane i holds value i of block ib.
 struct HcQ81 {
@@ -748,9 +748,16 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
     stamp<DBG>(dbg, b, 5, tid);
 }
 
-// warp_sum16 with the flush-to-zero adds of a fast-math build (mmvf_warp_sum)
+// The first xor step needs no exchange of rows when only the lower eight are populated.
+template <int NV>
 __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
-    halve16<8, true>(v, lane);
+    if constexpr (NV <= 8) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i)
+            v[i] = add_ftz(v[i], __shfl_xor_sync(0xffffffffu, v[i], 16));
+    } else {
+        halve16<8, true>(v, lane);
+    }
     halve16<4, true>(v, lane);
     halve16<2, true>(v, lane);
     halve16<1, true>(v, lane);
@@ -759,7 +766,7 @@ __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
 
 // Router rows [e0, e1) (at most RT_MAX_ROWS, their weights at wsm): bf16_f32_mmvf_multi_kernel<256, *>'s per-row
 // order - thread t's pairs t + 256 j, two ordered FMAs each, the warp's xor tree, then the tree over the 8 warp sums
-// and 24 zeros - for every row and token at once; the xor trees run 16 values at a time (warp_sum16_ftz).
+// and 24 zeros - for every row and token at once.
 // `sh`: one row more at wsm, the shared expert's gate input, whose dot gives gate_sh (shared_expert_multi's sigmoid).
 template <int T, int RMAX = RT_MAX_ROWS>
 __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
@@ -808,32 +815,32 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
             float v[16];
 #pragma unroll
             for (int i = 0; i < 16; ++i) v[i] = acc[r * 16 + i];
-            const float sum = warp_sum16_ftz(v, lane);
+            const float sum = warp_sum16_ftz<NV>(v, lane);
             const int m = r * 16 + (lane >> 1);
             if ((lane & 1) == 0 && m < NV) partials[m * WARPS + warp] = sum;
         }
         __syncthreads();
-        // the tree over the warps: warp 0, lane l < 8 holds warp l's sum, the rest zeros
-        if (warp == 0) {
+        // Eight adjacent lanes finish one dot. The first two xor steps both add zero.
+        static_assert(WARPS == 8 && NV * WARPS <= THREADS);
+        const int m = tid / WARPS;
+        if (warp * 32 < NV * WARPS) {
+            float sum = add_ftz(m < NV ? partials[tid] : 0.0f, 0.0f);
 #pragma unroll
-            for (int r = 0; r < ROUNDS; ++r) {
-                float v[16];
-#pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const int m = r * 16 + i;
-                    v[i] = lane < WARPS && m < NV ? partials[m * WARPS + lane] : 0.0f;
-                }
-                const float sum = warp_sum16_ftz(v, lane);
-                const int m = r * 16 + (lane >> 1), e = m / TG, q = m - e * TG;
-                if ((lane & 1) == 0 && m < NV && e < ne && k0 + q < T) {
+            for (int offset = WARPS / 2; offset; offset >>= 1)
+                sum = add_ftz(sum, __shfl_xor_sync(0xffffffffu, sum, offset, WARPS));
+            const int e = m / TG, q = m - e * TG;
+            if (lane % WARPS == 0 && m < NV && k0 + q < T) {
+                if (e < ne) {
                     a.logits[(size_t) (k0 + q) * NE + e0 + e] = sum;
                     st_tagged(lg64 + (size_t) (k0 + q) * NE + e0 + e, sum, tag);
-                } else if ((lane & 1) == 0 && m < NV && e == ne && sh && k0 + q < T) {
+                } else if (e == ne && sh) {
                     a.gate_sh[k0 + q] = __fdividef(1.0f, 1.0f + __expf(-sum));
                 }
             }
         }
-        __syncthreads();
+        if constexpr (T > TG) {
+            if (k0 + TG < T) __syncthreads();
+        }
     }
 }
 
@@ -978,6 +985,7 @@ struct Items {
 };
 
 constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per warp
+static_assert(MAXT * CAND_WORDS * sizeof(uint32_t) <= SMEM, "top-k candidates fit");
 
 template <int T, bool DBG>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
@@ -1061,10 +1069,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 3;
             {   // a down CTA may claim the item: its code once on fixed logits while the router runs
                 const int warp = tid >> 5;
-                if (warp >= 1 && warp <= 3)
+                if (warp == 1)
                     hc_top10_item<DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * KT),
                                        L.t10_scratch + (size_t) b * 2 * KT + KT, tid & 31,
-                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0);
+                                       reinterpret_cast<uint32_t*>(smem), nullptr, b, nullptr, 0);
                 __syncthreads();
             }
             stamp<DBG>(dbg, b, 8, tid);
@@ -1080,6 +1088,8 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                                    a.plan.n_expert, a.plan.cache_base, a.plan.slot_off, a.plan.blob, a.plan.pl,
                                    a.plan.capx, nullptr, 0u, a.plan.plan_err);
             stamp<DBG>(dbg, b, 6, tid);
+            __syncthreads();
+            break;   // the top-k is the last item in the queue
         } else {
             const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
             const bool sh = r == 0 && a.w_gate_sh != nullptr;   // item 0's spare row: the shared expert's gate input

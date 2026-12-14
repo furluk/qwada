@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <array>
 #include <chrono>
@@ -137,7 +138,7 @@ int main(int argc, char** argv) {
     }
     const size_t evict_bytes = (size_t) 192 << 20;
     void* devict = nullptr;
-    if (cudaMalloc(&devict, evict_bytes) != cudaSuccess) {
+    if (!check_only && cudaMalloc(&devict, evict_bytes) != cudaSuccess) {
         std::printf("hc_fused_parity: no room for the L2 eviction buffer\n");
         return 1;
     }
@@ -252,6 +253,63 @@ int main(int argc, char** argv) {
     };
 
     int failures = 0;
+    // Check selection separately from the router projection. Use the fused logits for both references.
+    int route_bad = 0;
+    double route_abs = 0, route_rel = 0;
+    double dot_abs = 0, dot_scale = 0;
+    auto check_route = [&](int T, bool tied_rows) {
+        K::bf16_gemv_fp32_mmvf_multi(o[1].mix, N, dwr, o[0].logits, NE, N, NE, T, s);
+        K::native_router_multi(o[1].logits, o[0].ids, o[0].w, T, NE, KT, s);
+        if (cudaStreamSynchronize(s) != cudaSuccess) { ++route_bad; return; }
+        std::vector<float> logits(T * NE), weights(T * KT), ref_weights(T * KT);
+        std::vector<int32_t> ids(T * KT), ref_ids(T * KT);
+        cudaMemcpy(logits.data(), o[1].logits, logits.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        std::vector<float> ref_logits(T * NE);
+        cudaMemcpy(ref_logits.data(), o[0].logits, logits.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        if (std::memcmp(logits.data(), ref_logits.data(), logits.size() * sizeof(float))) ++route_bad;
+        if (!tied_rows && T == t_hi) {
+            std::vector<float> mix(T * N);
+            cudaMemcpy(mix.data(), o[1].mix, mix.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int t = 0; t < T; ++t)
+                for (int e = 0; e < NE; ++e) {
+                    double dot = 0;
+                    for (int j = 0; j < N; ++j) {
+                        const uint32_t bits = (uint32_t) wr[e * N + j] << 16;
+                        float w;
+                        std::memcpy(&w, &bits, sizeof(w));
+                        dot += (double) mix[t * N + j] * w;
+                    }
+                    dot_abs = std::max(dot_abs, std::fabs(logits[t * NE + e] - dot));
+                    dot_scale = std::max(dot_scale, std::fabs(dot));
+                }
+        }
+        cudaMemcpy(ids.data(), o[1].ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ref_ids.data(), o[0].ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(weights.data(), o[1].w, weights.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ref_weights.data(), o[0].w, weights.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        if (ids != ref_ids || std::memcmp(weights.data(), ref_weights.data(), weights.size() * sizeof(float))) ++route_bad;
+        std::vector<int> order(NE);
+        for (int t = 0; t < T; ++t) {
+            const float* row = logits.data() + t * NE;
+            if (!std::all_of(row, row + NE, [](float v) { return std::isfinite(v); })) { ++route_bad; continue; }
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + KT, order.end(), [&](int a, int b) {
+                return row[a] > row[b] || (row[a] == row[b] && a < b);
+            });
+            const double mx = row[order[0]];
+            double sum = 0;
+            for (int r = 0; r < KT; ++r) sum += std::exp(row[order[r]] - mx);
+            for (int r = 0; r < KT; ++r) {
+                const double p = std::exp(row[order[r]] - mx) / sum;
+                const double error = std::fabs(weights[t * KT + r] - p);
+                route_abs = std::max(route_abs, error);
+                if (p > 0) route_rel = std::max(route_rel, error / p);
+                // Rounding the softmax can make distinct random logits tie.
+                if (tied_rows && ids[t * KT + r] != order[r]) ++route_bad;
+                route_bad += !(error <= kRelTol);
+            }
+        }
+    };
     // --tol (a path that is not bitwise): per output the max |diff| against the plain kernels (and relative to the
     // largest |value|), routed experts that differ, and - bit for bit - each token's outputs against the same token in a
     // window of t_hi tokens
@@ -278,6 +336,7 @@ int main(int argc, char** argv) {
                 }
                 cudaStreamSynchronize(s);
                 const std::vector<float> v2 = fetch(1, T);
+                if (router) check_route(T, false);
                 {
                     double mx[8] = {0}, ref[8] = {0}, sum[8] = {0};
                     size_t cnt[8] = {0};
@@ -369,6 +428,24 @@ int main(int argc, char** argv) {
         std::printf("hc_fused_parity: %d (token, output) pairs differ when the window's tokens are reversed (must be 0)\n", badc);
         failures += badc ? 1 : 0;
     }
+    // First tie all experts, then repeat opposite rows so the winners share a lane for either sign.
+    for (bool same_lane : {false, true}) {
+        std::vector<uint16_t> tied(wr.size(), 0);
+        if (same_lane)
+            for (int e = 0; e < NE; e += 32) {
+                std::copy_n(wr.data(), N, tied.data() + (size_t) e * N);
+                for (int j = 0; j < N; ++j) tied[(size_t) (e + 1) * N + j] = wr[j] ^ 0x8000u;
+            }
+        cudaMemcpy(dwr, tied.data(), tied.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        reset(1);
+        run(1, TM, true, true, true);
+        check_route(TM, true);
+    }
+    cudaMemcpy(dwr, wr.data(), wr.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    if (!(dot_abs <= kRelTol * dot_scale)) ++route_bad;
+    std::printf("router: %d failures, double max abs/rel logits %.3g/%.3g weights %.3g/%.3g\n",
+                route_bad, dot_abs, dot_scale ? dot_abs / dot_scale : 0, route_abs, route_rel);
+    failures += route_bad != 0;
     std::printf("hc_fused_parity: %d differing cases (T %d..%d, 3 modes, with and without the pending write)\n",
                 failures, t_lo, t_hi);
 

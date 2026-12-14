@@ -2462,14 +2462,21 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     }
     const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
     if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
-    const int K = (int) (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb, hb = (int) (L.n_ff / 32);
+    // down_sub8 admits two row lengths. Q4_K blocks cannot tile the long row.
+    using F = Fmt<TD>;
+    constexpr bool short_only = TD == 12;
+    static_assert(!short_only || kDownSub8Calls % F::ipb != 0);
+    // Limit live accumulators when all four calls per lane are unrolled.
+    constexpr int NC = short_only ? 4 : GRP_NC;
+    const int K = short_only ? kDownSub8CallsShort : (int) (L.n_ff / F::qk) * F::ipb;
+    const int hb = short_only ? kDownSub8CallsShort / F::ipb * (F::qk / 32) : (int) (L.n_ff / 32);
     const size_t w_off = L.down_off + (size_t) r * L.d_row;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
+        for (int e = e0; e < e1; e += NC) {
+            const int n = min(NC, e1 - e);
             if (n == 1) {
                 const int off1[1] = { e * hb };
                 float s1[1];
@@ -2483,14 +2490,14 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
                 tail_scale<TD>(s2, sc);
                 if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
             } else {
-                int off[GRP_NC];
+                int off[NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
-                float s[GRP_NC];
-                row_dot_sub8<TD, GRP_NC>(wr, hq, off, n, K, t, s);
+                for (int c = 0; c < NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+                float s[NC];
+                row_dot_sub8<TD, NC>(wr, hq, off, n, K, t, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
+                for (int c = 0; c < NC; ++c)
                     if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
             }
         }

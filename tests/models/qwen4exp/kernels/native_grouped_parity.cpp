@@ -287,6 +287,30 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     g_fail += bad;
 }
 
+// Keep the same expert and move token zero through each position, including across the down kernel's entry tiles.
+void check_positions(cudaStream_t s, std::mt19937& rng) {
+    constexpr int H = 2048, tokens = 8;
+    Setup S(23, 12, H, 512, tokens, 1, 1, rng, s);
+    std::vector<uint32_t> first;
+    int bad = 0;
+    for (int width = 1; width <= tokens; ++width) {
+        S.T = width;
+        S.plan_sizes({width}, 0, rng);
+        std::vector<int32_t> idx(width);
+        std::iota(idx.begin(), idx.end(), 0);
+        for (int pos = 0; pos < width; ++pos) {
+            ck(cudaMemcpy(S.tok, idx.data(), width * sizeof(int32_t), cudaMemcpyHostToDevice), "tok");
+            ck(cudaMemcpy(S.dst, idx.data(), width * sizeof(int32_t), cudaMemcpyHostToDevice), "dst");
+            const auto got = S.result(false, 0, 0, s);
+            if (width == 1) first.assign(got.begin(), got.begin() + H);
+            bad += !std::equal(first.begin(), first.end(), got.begin());
+            std::rotate(idx.begin(), idx.end() - 1, idx.end());
+        }
+    }
+    std::printf("IQ4_XS/Q4_K width and position: %d mismatches\n", bad);
+    g_fail += bad;
+}
+
 // ------------------------------------------------------------------------------------------------ --bench
 // A window's 48 calls, one per layer, each with ITS OWN experts as the layers have: copies of the Setup's blobs in one
 // arena, so the weights stream from DRAM as in the engine.  (48 calls re-reading the same few experts would read part of them
@@ -382,7 +406,8 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
     const struct { const char* what; std::vector<int> sizes; int64_t gy; } rows[] = {
         {"no group (the PCIe call at pcie_frac 0)", {}, 4},
         {"1 group of 2 entries (a PCIe call)", {2}, 4},
-        {"28 groups, 40 entries (a VRAM call)", vram, bo.gy},
+        {"VRAM groups", vram, bo.gy},
+        {"8 groups of T entries", std::vector<int>(8, bo.t), bo.gy},
         {"8 groups of 1 entry (a one-token call)", std::vector<int>(8, 1), 0},
     };
     const bool ab_gu2 = bo.ab == "gu2", ab_gs = bo.ab == "gs";
@@ -394,6 +419,12 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
     ck(cudaEventCreate(&e1), "event");
     for (const auto& r : rows) {
         const int ng = S.plan_sizes(r.sizes, 0, rng);
+        if (bo.phase == 2) {
+            k::native_expert_set_mode(-1, 1);
+            S.call(r.gy, s);
+            ck(cudaStreamSynchronize(s), "prepare down inputs");
+            k::native_expert_set_mode(-1, 2);
+        }
         const Layers Ls(S, ng);                                       // 48 layers of experts, as the engine has
         const int64_t ge = r.sizes.empty() ? 1 : *std::max_element(r.sizes.begin(), r.sizes.end());   // the largest group
         // --bench-ab gu2: the new launches without / with native_gu2_kernel instead of v1 / new
@@ -411,7 +442,9 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
         }
         ck(cudaGraphExecDestroy(ga), "graph");
         ck(cudaGraphExecDestroy(gb), "graph");
-        std::printf("  %-42s %8.2f / %8.2f us (grid_groups %lld)\n", r.what, median(ta), median(tb), (long long) r.gy);
+        const size_t bytes = (bo.phase == 1 ? S.L.down_off : bo.phase == 2 ? S.L.bytes - S.L.down_off : S.L.bytes);
+        std::printf("  %-34s %8.2f / %8.2f us (%d groups, grid_groups %lld, %.0f GB/s of weights)\n", r.what,
+                    median(ta), median(tb), ng, (long long) r.gy, (double) ng * bytes / median(tb) / 1e3);
     }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
@@ -623,6 +656,8 @@ int main(int argc, char** argv) {
     for (int dt : {20, 23, 6}) check(21, dt, 2560, 640, s, rng, 1, 12);   // the n_ff 640 paths and one beside them
     check(12, 14, 2048, 512, s, rng, 12);
     check(29, 6, 2560, 640, s, rng);                                    // fused at 2560-value rows (IQ4_XS above)
+    check(23, 12, 2048, 512, s, rng, 8);
+    check_positions(s, rng);
     {   // --gu2: the new launches take native_gu2_kernel (2560-value rows only), v1 the multi kernel
         if (gu2) {
             for (int gu : {16, 17, 18, 21, 22, 42})
@@ -632,6 +667,7 @@ int main(int argc, char** argv) {
     }
     if (do_bench) bench(s, rng, bo);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
+    std::fflush(stdout);
     cudaStreamDestroy(s);
     return g_fail ? 1 : 0;
 }

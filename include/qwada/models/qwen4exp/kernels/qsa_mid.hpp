@@ -7,11 +7,19 @@
 // output.  The query half runs on every SM; the gate half on a share of them beside the attention.
 #pragma once
 
+#include "qwada/models/qwen4exp/shape.hpp"
+
 namespace qwada::kernels {
 
 /// dense_tc takes this projection (its bit in dense_tc_mask, the type, the shape) as whole 16-row tiles, the layout
 /// the halves reproduce; n_out a multiple of 512; and the device has the SMs to run the gate half beside the attention.
 bool qsa_qproj_half_supported(int ggml_type, const void* weights, int n_in, int n_out);
+
+/// Four 16-row tiles per block for a single A3B gate. Zero keeps the gate behind query post on its default grid.
+inline int qsa_early_gate_blocks(int n_in, int ncols) {
+    constexpr auto shape = qwada::models::qwen4exp::kA3b;
+    return ncols == 1 && n_in == shape.embd ? shape.heads * 256 / (4 * 16) : 0;
+}
 
 /// One half (0: query rows, 1: gate rows) of y = W x for ncols (1..8) q8_1 columns, written at the rows dense_tc
 /// writes them (y[c * n_out + row]).  blocks: the grid (0: one block per SM for the query half, the gate share of the

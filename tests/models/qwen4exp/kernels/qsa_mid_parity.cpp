@@ -4,8 +4,9 @@
 //
 // The QSA query projection's shape at each model shape (n_embd inputs, 256 query + 256 gate rows per head) for each
 // format dense_tc takes there, random blocks (fp16 scales rewritten as normal values), normal activations quantized to q8_1 once.  Checks:
-//   - the query half then the gate half (on the launcher's grids, 64, 33 and 1 blocks) give dense_tc's output bit for
+//   - the query half then the gate half (on the launcher's grids, 64, 48, 33 and 1 blocks) give dense_tc's output bit for
 //     bit, T = 1..8, and each half writes only its own rows;
+//   - the single-token halves give the same output on independent streams;
 //   - the error of both against a double reference over the dequantized weights and the q8_1 columns.
 // --bench: dense_tc, the query half and the gate half on the launcher's grids, per T, timed as CUDA graphs over enough
 // weight copies that the L2 holds none.
@@ -122,14 +123,31 @@ int run_case(const Case& c, const Geo& geo, cudaStream_t s, bool bench) {
             }
         }
     }
-    double worst_ref = 0, worst_half = 0;
+    double worst_ref = 0, worst_half = 0, worst_abs = 0;
     for (int T = 1; T <= TM; ++T) {
         ck(cudaMemsetAsync(yref, 0, ybytes, s), "memset");
         k::dense_tc(c.type, dw, xq, yref, NIN, NOUT, T, s);
         std::vector<float> ref((std::size_t) T * NOUT);
         ck(cudaMemcpyAsync(ref.data(), yref, ref.size() * 4, cudaMemcpyDeviceToHost, s), "down");
         ck(cudaStreamSynchronize(s), "dense_tc");
-        for (const int blocks : {0, 64, 33, 1}) {   // 0: the launcher's own grid (every SM, the gate share)
+        if (T == 1) {
+            cudaStream_t gate;
+            ck(cudaStreamCreateWithFlags(&gate, cudaStreamNonBlocking), "gate stream");
+            ck(cudaMemsetAsync(yh, 0xff, ybytes, s), "memset");
+            ck(cudaStreamSynchronize(s), "clear both halves");
+            k::qsa_qproj_half(c.type, dw, xq, yh, NIN, NOUT, T, 0, 0, s);
+            k::qsa_qproj_half(c.type, dw, xq, yh, NIN, NOUT, T, 1, k::qsa_early_gate_blocks(NIN, T), gate);
+            ck(cudaStreamSynchronize(gate), "gate half");
+            ck(cudaStreamDestroy(gate), "gate stream");
+            std::vector<float> got(ref.size());
+            ck(cudaMemcpyAsync(got.data(), yh, got.size() * 4, cudaMemcpyDeviceToHost, s), "down");
+            ck(cudaStreamSynchronize(s), "concurrent halves");
+            if (std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) != 0) {
+                ++fails;
+                std::printf("%-10s %-7s: concurrent halves differ from dense_tc\n", geo.name, c.name);
+            }
+        }
+        for (const int blocks : {0, 64, 48, 33, 1}) {   // 0: the launcher's own grid (every SM, the gate share)
             std::vector<float> got((std::size_t) T * NOUT);
             ck(cudaMemsetAsync(yh, 0xff, ybytes, s), "memset");   // NaN everywhere
             k::qsa_qproj_half(c.type, dw, xq, yh, NIN, NOUT, T, 0, blocks, s);
@@ -157,12 +175,14 @@ int run_case(const Case& c, const Geo& geo, cudaStream_t s, bool bench) {
                     for (int r = 0; r < NOUT; ++r) {
                         const double cr = ycpu[(std::size_t) j * NOUT + r], sc = std::max(1.0, std::fabs(cr));
                         worst_ref = std::max(worst_ref, std::fabs((double) ref[(std::size_t) j * NOUT + r] - cr) / sc);
-                        worst_half = std::max(worst_half, std::fabs((double) got[(std::size_t) j * NOUT + r] - cr) / sc);
+                        const double delta = std::fabs((double) got[(std::size_t) j * NOUT + r] - cr);
+                        worst_half = std::max(worst_half, delta / sc);
+                        worst_abs = std::max(worst_abs, delta);
                     }
         }
     }
-    std::printf("%-10s %-7s halves vs dense_tc: %s (T 1..8, grids own/64/33/1); vs the double reference: dense_tc %.3g, halves %.3g (max |d| / max(1, |ref|))\n",
-                geo.name, c.name, fails ? "FAIL" : "bitwise", worst_ref, worst_half);
+    std::printf("%-10s %-7s halves vs dense_tc: %s (T 1..8, grids own/64/48/33/1); vs the double reference: dense_tc %.3g, halves %.3g (max |d| / max(1, |ref|)), max abs %.3g\n",
+                geo.name, c.name, fails ? "FAIL" : "bitwise", worst_ref, worst_half, worst_abs);
     if (bench) {
         // copies of the weights past the L2, one per launch in turn
         int dev = 0, l2 = 0;
@@ -178,7 +198,7 @@ int run_case(const Case& c, const Geo& geo, cudaStream_t s, bool bench) {
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
         const double gb = (double) wbytes / 2 / 1e9;
-        for (int T = 1; T <= 4; ++T) {
+        for (int T = 1; T <= TM; ++T) {
             float ms[3] = {0, 0, 0};
             for (int arm = 0; arm < 3; ++arm) {
                 cudaGraph_t g;
@@ -187,7 +207,8 @@ int run_case(const Case& c, const Geo& geo, cudaStream_t s, bool bench) {
                 for (int i = 0; i < ncopy; ++i) {
                     k::PdlScope pdl(true, i == 0);
                     if (arm == 0) k::dense_tc(c.type, cw[i], xq, yref, NIN, NOUT, T, s);
-                    else k::qsa_qproj_half(c.type, cw[i], xq, yh, NIN, NOUT, T, arm - 1, 0, s);
+                    else k::qsa_qproj_half(c.type, cw[i], xq, yh, NIN, NOUT, T, arm - 1,
+                                           arm == 2 ? k::qsa_early_gate_blocks(NIN, T) : 0, s);
                 }
                 ck(cudaStreamEndCapture(s, &g), "capture end");
                 ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");

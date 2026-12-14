@@ -82,6 +82,8 @@ const Case CASES[] = {
     {"tail Q8_0", 8, 1024, 1000, 34, {0, -1}},
     {"tail2 Q8_0", 8, 1536, 999, 34, {0, -1}},
     {"kv IQ3_S", 21, 6144, 512, 110, {0, -1}},
+    {"qkv Q5_K", 13, 2048, 8192, 176, {0, 2}},
+    {"z Q5_K", 13, 2048, 4096, 176, {0, 2}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -337,6 +339,8 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
     std::vector<float> x((std::size_t) TM * a.n_in);
     std::normal_distribution<float> nd(0.f, 1.f);
     for (auto& v : x) v = nd(rng);
+    const bool q5_pair = a.type == 13 && b.type == 13;
+    if (q5_pair) std::copy_n(x.begin(), a.n_in, x.end() - a.n_in);
     const std::size_t qcol = qwada::kernels::native_q8_1_bytes(a.n_in, 1);
     void *dwa = nullptr, *dwb = nullptr, *xq = nullptr;
     float *dx = nullptr, *ra = nullptr, *rb = nullptr, *ya = nullptr, *yb = nullptr;
@@ -369,6 +373,17 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
         cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
         long long bits = 0;
         const float* g8 = got.data() + (std::size_t) TM * TM * c.n_out;
+        if (q5_pair) {
+            std::vector<uint8_t> xh(qcol * TM);
+            cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);
+            const auto expected = cpu_ref(c, m == 0 ? wa : wb, xh, TM);
+            Err cpu;
+            for (std::size_t i = 0; i < expected.size(); ++i) cpu.add(g8[i], expected[i]);
+            const bool position = !std::memcmp(g8, g8 + (TM - 1) * c.n_out, c.n_out * sizeof(float));
+            ok = ok && position && cpu.nonfinite == 0 && cpu.rms() < 1e-5 && cpu.relative() <= 1e-4;
+            std::printf("pair %s vs cpu double: max|d| %.3e  max|d|/max|ref| %.3e  position %s\n",
+                        c.name, cpu.maxabs, cpu.relative(), position ? "PASS" : "FAIL");
+        }
         for (int T = 1; T <= TM; ++T)
             for (int j = 0; j < T; ++j)
                 for (int r = 0; r < c.n_out; ++r)
@@ -488,7 +503,7 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
 
 // --bench-pair: dense_tc_pair of qkv + z against dense_tc qkv then native z, L2-cold (--bench-warm: L2-warm)
 void bench_pair(cudaStream_t s, bool warm) {
-    const int pairs[][2] = {{0, 6}, {1, 5}, {3, 5}, {0, 4}, {1, 6}, {3, 6}, {25, 26}};
+    const int pairs[][2] = {{0, 6}, {1, 5}, {3, 5}, {0, 4}, {1, 6}, {3, 6}, {25, 26}, {33, 34}};
     std::printf("\npair bench: us per call (median of 7 graph replays)\n");
     for (const auto& pr : pairs) {
         const Case &a = CASES[pr[0]], &b = CASES[pr[1]];
@@ -517,9 +532,8 @@ void bench_pair(cudaStream_t s, bool warm) {
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
         qwada::kernels::native_quantize_q8_1(dx, xq, a.n_in, 8, s);
-        std::printf("%-10s + %-10s %.1f MB  floor %.2f us at 1.79 TB/s\n   T   serial us   pair us   GB/s\n", a.name,
-                    b.name, (wba + wbb) / 1e6, (wba + wbb) / 1.79e6);
-        for (int T = 1; T <= 4; ++T) {
+        std::printf("%-10s + %-10s %.1f MB\n   T   serial us   pair us   GB/s\n", a.name, b.name, (wba + wbb) / 1e6);
+        for (int T : {1, 2, 3, 4, 8}) {
             const double ts = time_graph([&](int l0) {
                 const int l = warm ? 0 : l0;
                 qwada::kernels::dense_tc(a.type, dw + wb * l, xq, y0, a.n_in, a.n_out, T, s);
@@ -579,7 +593,7 @@ int main(int argc, char** argv) {
         if (!pair_only)
             for (const Case& c : CASES) ok = parity(c, s) && ok;   // parity() skips a shape the path rejects
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}};
+                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {33, 34}};
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
     }
     if (run_bench) {
@@ -587,5 +601,6 @@ int main(int argc, char** argv) {
         else bench(s, pick, warm);
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
     return ok ? 0 : 1;
 }

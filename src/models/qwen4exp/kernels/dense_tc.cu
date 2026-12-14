@@ -14,8 +14,8 @@
 //
 // Whole tiles (dense_tc_tile_block, dense_tc_one_block, dense_tc_pair_block) are staged by the same 16-byte cp.async
 // copies, one cp.async group per tile: a tile's group is waited on before it is read, the next tile's group is issued
-// while it is read, and the block's barrier publishes the copies to every thread.  The whole-tile and pair forms keep
-// two tiles in flight; the one-tile form needs a single slot.
+// while it is read, and the block's barrier publishes the copies to every thread. The whole-tile and pair forms keep
+// two tiles in flight, or three for the fixed-width Q5_K pair. The one-tile form needs a single slot.
 #include "qwada/models/qwen4exp/kernels/dense_tc.hpp"
 #include "qwada/kernels/pdl.hpp"
 
@@ -117,8 +117,9 @@ __device__ __forceinline__ void stage_bytes(uint8_t* dst, const uint8_t* src, in
 }
 
 __device__ __forceinline__ void stage_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-// at most the last group is still in flight: the one issued after the group this call is waiting on
-__device__ __forceinline__ void stage_wait_ahead() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
+// Wait for the oldest slot, leaving the newer copies in flight.
+template<int Ahead = 1>
+__device__ __forceinline__ void stage_wait_ahead() { asm volatile("cp.async.wait_group %0;\n" ::"n"(Ahead) : "memory"); }
 __device__ __forceinline__ void stage_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
 
 // The column data of a warp's four blocks: column g's codes 4t.. (b0) and 16 + 4t.. (b1), and the q8_1 scales of
@@ -716,6 +717,8 @@ constexpr int one_smem_bytes(int n_in) {
 
 // Two matrices of one input in one launch (dense_tc_pair): whole 16-row tiles as in dense_tc_tile_block, the first
 // matrix's tiles then the second's, each tile with its own format; a tile's arithmetic is dense_tc_tile_block's.
+constexpr int kPairQ5Width = 2048;
+constexpr int kPairQ5Slots = 3;
 struct PairMat {
     const uint8_t* w;
     float* y;
@@ -814,14 +817,18 @@ __device__ __forceinline__ void pair_terms_xr(float (&acc)[4], const uint8_t* ro
     }
 }
 
-// block blk of nblk (256 threads); smem: 128 + 4096 (DB: 8192) + 2048 (IQ3_S grid) + 2 slots of the larger tile.  XR:
+// block blk of nblk (256 threads); smem: 128 + 4096 (DB: 8192) + 2048 (IQ3_S grid) + slots of the larger tile.  XR:
 // the x fragments in registers (n_in <= 3072); DB: two warp-sum buffers, one barrier per tile less; LQ: Q3_K and Q2_0
 // tiles too (a build of their own, so the other formats' kernels stay as they were).  m0 and m1 are the kernel's
 // __grid_constant__ parameters: a tile's matrix is a reference to one of them, which by value would copy both to local
 // memory.
-template<bool XR, bool DB, bool LQ>
+template<bool XR, bool DB, bool LQ, bool Q5>
 __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* smem, const PairMat& m0, const PairMat& m1,
-                                                    const uint8_t* __restrict__ x, int n_in, int ncols) {
+                                                    const uint8_t* __restrict__ x, int width, int ncols) {
+    // Equal Q5_K formats on full tiles give each warp two chunks and a fixed copy size.
+    const int n_in = Q5 ? kPairQ5Width : width;
+    constexpr int slots_count = Q5 ? kPairQ5Slots : 2;
+    auto stride = [&](int type) { return (n_in / 256) * (Q5 ? Fmt<13>::SB : pair_sb<LQ>(type)); };
     constexpr int RB = (DB ? 2 : 1) * 8 * 16 * kMaxCols * 4;
     float* red0 = reinterpret_cast<float*>(smem + 128);   // [buffer][warp][row][column]
     uint32_t* grid = reinterpret_cast<uint32_t*>(smem + 128 + RB);
@@ -830,25 +837,26 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
     const int hb = wp & 3, n = hb & 1;
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
-    const int tb0 = 16 * (n_in / 256) * pair_sb<LQ>(m0.type), tb1 = 16 * (n_in / 256) * pair_sb<LQ>(m1.type);
+    const int tb0 = 16 * stride(m0.type), tb1 = 16 * stride(m1.type);
     const int slot_bytes = tb0 > tb1 ? tb0 : tb1;
     const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
-    if (m0.type == 21 || m1.type == 21)
+    if (!Q5 && (m0.type == 21 || m1.type == 21))
         for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
     auto issue = [&](int i) {
         const int tile = blk + i * nblk;
         const bool second = tile >= nt0;
         const PairMat& m = second ? m1 : m0;
         const int lt = second ? tile - nt0 : tile;
-        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
-        const int rows = min(16, m.n_out - lt * 16);
-        stage_bytes(slots + (size_t) (i & 1) * slot_bytes, m.w + (size_t) lt * 16 * row_bytes, rows * row_bytes, tid,
-                    256);
+        const int row_bytes = stride(m.type);
+        const int rows = Q5 ? 16 : min(16, m.n_out - lt * 16);
+        stage_bytes(slots + (size_t) (i % slots_count) * slot_bytes, m.w + (size_t) lt * 16 * row_bytes,
+                    rows * row_bytes, tid, 256);
     };
-    if (0 < mine) issue(0);
-    stage_commit();
-    if (1 < mine) issue(1);
-    stage_commit();
+#pragma unroll
+    for (int i = 0; i < slots_count; ++i) {
+        if (i < mine) issue(i);
+        stage_commit();
+    }
     __syncthreads();   // the codebook is filled and every thread's copies are issued
     pdl_wait();
     XFrag xs[3];
@@ -862,14 +870,16 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const bool second = tile >= nt0;
         const PairMat& m = second ? m1 : m0;
         const int row0 = (second ? tile - nt0 : tile) * 16;
-        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
-        stage_wait_ahead();   // slot i is in; slot i + 1's copies may still be moving
+        const int row_bytes = stride(m.type);
+        stage_wait_ahead<slots_count - 1>();
         __syncthreads();
-        const uint8_t* slot = slots + (size_t) (i & 1) * slot_bytes;
+        const uint8_t* slot = slots + (size_t) (i % slots_count) * slot_bytes;
         const uint8_t* rowA = slot + g * row_bytes;
         const uint8_t* rowB = slot + (g + 8) * row_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (XR && LQ) {
+        if constexpr (Q5) {
+            pair_terms_xr<13>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid);
+        } else if constexpr (XR && LQ) {
             switch (m.type) {
                 case 12: pair_terms_xr<12>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
                 case 13: pair_terms_xr<13>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
@@ -916,7 +926,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // the slot is read and the warp sums are in
-        if (i + 2 < mine) issue(i + 2);
+        if (i + slots_count < mine) issue(i + slots_count);
         stage_commit();
         if (tid < 16 * kMaxCols) {
             const int row = tid / kMaxCols, col = tid % kMaxCols;
@@ -934,13 +944,13 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
 }
 #endif
 
-template<bool XR, bool DB, bool LQ>
+template<bool XR, bool DB, bool LQ, bool Q5 = false>
 __global__ void __launch_bounds__(256) dense_tc_pair_kernel(const __grid_constant__ PairMat m0,
                                                             const __grid_constant__ PairMat m1,
                                                             const uint8_t* __restrict__ x, int n_in, int ncols) {
 #if defined(__CUDA_ARCH__)
     extern __shared__ __align__(128) uint8_t smem[];
-    dense_tc_pair_block<XR, DB, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
+    dense_tc_pair_block<XR, DB, LQ, Q5>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
 #endif
 }
 
@@ -1137,12 +1147,12 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_pair");
     if (!attr[dev].load(std::memory_order_acquire)) {
-        // The type is spelled out because some front ends cannot deduce it from a braced list of these kernel
-        // pointers. The six instantiations in a fixed order.
+        // Some front ends cannot deduce the type of the kernel pointer list.
         void (*const pair_kernels[])(PairMat, PairMat, const uint8_t*, int, int) = {
             dense_tc_pair_kernel<false, false, false>, dense_tc_pair_kernel<true, false, false>,
             dense_tc_pair_kernel<true, true, false>, dense_tc_pair_kernel<false, false, true>,
-            dense_tc_pair_kernel<true, false, true>, dense_tc_pair_kernel<true, true, true>};
+            dense_tc_pair_kernel<true, false, true>, dense_tc_pair_kernel<true, true, true>,
+            dense_tc_pair_kernel<true, true, false, true>};
         for (auto k : pair_kernels)
             opt_in_check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
                          "dense_tc_pair");
@@ -1158,6 +1168,10 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kern, 256, smem);
     if (xr && (g_pair & 4) && occ == 1 && smem + 4096 <= 99 * 1024) {
         kern = lq ? dense_tc_pair_kernel<true, true, true> : dense_tc_pair_kernel<true, true, false>;
+        if (t0 == 13 && t1 == 13 && n_in == kPairQ5Width && n_out0 % 16 == 0 && n_out1 % 16 == 0) {
+            kern = dense_tc_pair_kernel<true, true, false, true>;
+            smem += (kPairQ5Slots - 2) * 16 * (n_in / 256) * sb_bytes(t0);
+        }
         smem += 4096;
     }
     if (occ < 1) occ = 1;

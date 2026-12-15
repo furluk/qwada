@@ -978,15 +978,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const int g = d < CN_G * CN_HS ? d / CN_HS : CN_G;   // its row group (CN_G: the inject rows)
             __syncthreads();
             if (tid == 0) {
-                if constexpr (A3B) {
-                    unsigned v;
-                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(&sy->grp[g].v) : "memory");
-                    s_comb = v == (unsigned) CN_HS - 1u;
-                } else {
-                    __threadfence();
-                    s_comb = atomicAdd(&sy->grp[g].v, 1u) == (unsigned) CN_HS - 1u ? 1 : 0;
-                    if (s_comb) __threadfence();
-                }
+                // Publish this partial and acquire the group's earlier writes before combining.
+                unsigned v;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(&sy->grp[g].v) : "memory");
+                s_comb = v == (unsigned) CN_HS - 1u;
             }
             __syncthreads();
             if (s_comb) {

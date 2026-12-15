@@ -85,7 +85,7 @@ uint64_t gdn_qkv_bytes(size_t T) { return std::max<uint64_t>((uint64_t) T * C * 
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint8_t>(gdn_qkv_bytes(T), ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
-    a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
+    a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok);
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
@@ -209,7 +209,9 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         a.base = base; a.cap = region; a.owned = &m.owned;
         m.qkv = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-        m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
+        m.y = a.take<float>(T * ZV, ok);
+        // The output norm writes the half rows after the recurrence finishes reading the conv rows.
+        m.y_h = reinterpret_cast<uint16_t*>(m.hbuf);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
@@ -246,8 +248,11 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     }
     m.R = o.take<float>(T * D, ok);
     m.inj = o.take<float>(T * HC, ok);
-    m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
-    m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
+    m.mixed = o.take<float>(T * N, ok);
+    // The output projection or expert combine follows the last read of both half images.
+    m.bo = o.take<float>(T * N, ok);
+    m.mixed_bf = reinterpret_cast<uint16_t*>(m.bo);
+    m.mixed_h = m.mixed_bf ? m.mixed_bf + T * N : nullptr;
     m.steps_dev = o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
     for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
@@ -336,7 +341,7 @@ static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionSt
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, with_source)),
                                        hc_set_bytes(T)}), ok);
     f(T * D);
-    f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
+    f(T * HC); f(T * N); f(T * N);
     o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {

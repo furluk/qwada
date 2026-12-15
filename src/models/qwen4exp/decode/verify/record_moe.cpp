@@ -152,17 +152,28 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             wait_flag_ge(v_.m_flagA_, ring, cs);                  // the pool published this group's GPU plan
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
+        // The host plan has separate pointer lists for resident and staged experts. The device planner's
+        // ring stream is idle here, so the PCIe copy can run beside the resident groups. Leave most of
+        // the SMs to those groups and join before the first use of the staged pointers.
+        const bool overlap = !v_.device_plan_ && !v_.batch_rec_ && !v_.prof_on_ && g.n_expert == 256 && K == 8;
+        auto stage = [&](cudaStream_t stream) {
+            if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, stream);
+            else wait_flag_ge(v_.m_flagB_, ring, stream);
+            const int64_t bytes = (int64_t) lay.blob_bytes(l);
+            fetch_blobs(p_ptr2, p_counts + 2, v_.staging_, bytes, overlap ? 16 : 384, stream);
+            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, v_.staging_, bytes, stream);
+        };
         stamp(l, 19);
+        if (overlap) {
+            cudaEventRecord(v_.ev_ring_, cs);
+            cudaStreamWaitEvent(v_.ring_hi_, v_.ev_ring_, 0);
+            stage(v_.ring_hi_);
+            cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
+        }
         grouped(p_ptr, p_start, p_counts, 0, hit_out);
         stamp(l, 20);
-        if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
-        else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
-        {   // stage them with a copy kernel, then point at staging
-            const int64_t per = kStagingBlobs;
-            uint8_t* stage = v_.staging_;
-            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
-        }
+        if (overlap) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);
+        else stage(cs);
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them

@@ -33,6 +33,22 @@
 
 namespace qwada::kernels {
 namespace {
+// Two warps poll the host flags independently. The other warps can prepare the staging addresses
+// while they wait. The copy and the resident expert launches both depend on this block.
+__global__ void upload_plan_kernel(int32_t* plan, const volatile int32_t* mapped, int words,
+                                   const volatile uint32_t* ready, const volatile uint32_t* staged, uint32_t ring,
+                                   unsigned long long* ptrs, const uint8_t* base, int64_t bytes, int slots) {
+    const int i = threadIdx.x;
+    if (i == 0 || i == 32) {
+        const volatile uint32_t* flag = i == 0 ? ready : staged;
+        while (*flag < ring) __nanosleep(64);
+        __threadfence_system();
+    }
+    if (i >= 64 && i < 64 + slots) ptrs[i - 64] = (unsigned long long) (base + (i - 64) * bytes);
+    __syncthreads();
+    for (int j = i; j < words; j += blockDim.x) plan[j] = mapped[j];
+}
+
 // The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
 __device__ __forceinline__ float sh_mul(float a, float b) {
     float d;
@@ -86,6 +102,19 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 }
+void native_moe_upload_plan(int32_t* plan, const int32_t* mapped, int words, const uint32_t* ready,
+                            const uint32_t* staged, uint32_t ring, unsigned long long* ptrs, const uint8_t* base,
+                            int64_t bytes, int slots, void* stream) {
+    if (slots < 1 || slots > 64 || words <= 0 || bytes <= 0)
+        throw std::invalid_argument("invalid host MoE plan size");
+    // Issue the mapped reads together when possible, with room for both flags and the staging addresses.
+    const int threads = words <= 128 ? 128 : words >= 1024 ? 1024 : ((words + 31) & ~31);
+    upload_plan_kernel<<<1, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        plan, mapped, words, ready, staged, ring, ptrs, base, bytes, slots);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
     if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)

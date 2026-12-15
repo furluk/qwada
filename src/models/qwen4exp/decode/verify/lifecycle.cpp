@@ -237,7 +237,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
-        plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
+        // Keep the staged addresses after the plan so the copy can still read the host addresses.
+        plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16 + 2 * kStagingBlobs);
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * qwada::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);

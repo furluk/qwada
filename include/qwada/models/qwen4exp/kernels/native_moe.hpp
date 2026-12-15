@@ -20,4 +20,9 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 void native_moe_combine_host8(const float* parts, const float* mapped, const int32_t* dst, const int32_t* count,
                               const float* weights, const float* shared, float* output, int64_t n_embd, int n_tok,
                               void* stream, const float* shared_gate);
+/// Wait for the host plan and its PCIe list, copy the plan, and build the device pointers for staging.
+/// ptrs has slots entries separate from the incoming plan, which still holds the source addresses.
+void native_moe_upload_plan(int32_t* plan, const int32_t* mapped, int words, const uint32_t* ready,
+                            const uint32_t* staged, uint32_t ring, unsigned long long* ptrs, const uint8_t* base,
+                            int64_t bytes, int slots, void* stream);
 }

@@ -26,6 +26,7 @@
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/iq_kernels.hpp"
 #include "qwada/models/qwen4exp/kernels/native_moe.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "qwada/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 
 #include <cuda_runtime.h>
@@ -519,6 +520,70 @@ double graph_us(cudaStream_t s, const std::function<void()>& run) {
     return us;
 }
 
+void host_plan(bool bench) {
+    cudaStream_t s;
+    ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "plan stream");
+    constexpr int slots = 16, bytes = 1703936;
+    auto* stage = dmal<uint8_t>(slots * bytes);
+    auto* flags = hmap<uint32_t>(32);
+    std::mt19937 rng(732);
+    for (int t : {1, 3, 8}) {
+        const int cap = 8 * t, off = 6 + 3 * cap, words = off + 5 * cap + 2;
+        auto* src = hmap<int32_t>(words);
+        auto* dst = dmal<int32_t>(words + 2 * slots);
+        auto* ptrs = reinterpret_cast<unsigned long long*>(dst + words);
+        auto* old = reinterpret_cast<unsigned long long*>(dst + off + 2 * cap);
+        std::vector<int32_t> input(words);
+        for (auto& x : input) x = int32_t(rng());
+        for (int delayed : {-1, 0, 16}) {
+            const uint32_t ring = 11 + t;
+            input[2] = delayed < 0 ? 0 : std::min(slots, cap);
+            auto upload = [&] {
+                K::native_moe_upload_plan(dst, src, words, flags, flags + 16, ring, ptrs, stage, bytes, slots, s);
+            };
+            auto separate = [&] {
+                K::wait_flag_ge(flags, ring, s);
+                K::copy_i32_from_mapped(dst, src, words, s);
+                K::wait_flag_ge(flags + 16, ring, s);
+                K::rebase_ptrs(old, dst + 2, stage, bytes, s);
+            };
+            std::copy(input.begin(), input.end(), src);
+            flags[0] = flags[16] = ring;
+            separate();
+            ck(cudaStreamSynchronize(s), "separate plan");
+            const auto ref = down(old, input[2] ? input[2] : 1);
+            if (delayed >= 0) {
+                flags[delayed] = ring - 1;
+                std::fill_n(src, words, -1);
+            }
+            upload();
+            if (delayed >= 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                const auto status = cudaStreamQuery(s);
+                std::copy(input.begin(), input.end(), src);
+                _mm_sfence();
+                static_cast<volatile uint32_t*>(flags)[delayed] = delayed == 0 ? ring : UINT32_MAX;
+                if (status != cudaErrorNotReady) ++g_fail;
+            }
+            ck(cudaStreamSynchronize(s), "host plan");
+            const auto got = down(ptrs, slots);
+            if (down(dst, words) != input) ++g_fail;
+            for (int i = 0; i < slots; ++i)
+                if (got[i] != (unsigned long long) (stage + i * bytes) || (i < input[2] && got[i] != ref[i])) ++g_fail;
+            if (bench && delayed == 0) {
+                const double before = graph_us(s, separate), after = graph_us(s, upload);
+                std::printf("host plan T=%d separate %.3f us fused %.3f us\n", t, before, after);
+            }
+        }
+        cudaFreeHost(src);
+        cudaFree(dst);
+    }
+    cudaFreeHost(flags);
+    cudaFree(stage);
+    cudaStreamDestroy(s);
+    std::printf("host plan failures %d\n", g_fail);
+}
+
 void resident_combine(int n, int k, uint64_t expected, bool bench) {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
@@ -720,6 +785,7 @@ int main(int argc, char** argv) {
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
     if (std::strcmp(argv[1], "--combine") == 0) {
+        host_plan(bench);
         resident_combine(2048, 8, 0x3ed4ffcb5597ac9cull, bench);
         resident_combine(2560, 10, 0x2b6dc83f45e2a5a6ull, bench);
         return g_fail != 0;

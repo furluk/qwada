@@ -5,7 +5,8 @@
 // every window width, reversed token order and overlapped launches (--stress).  A read that counts its progress
 // against one that does not, its q8_1 rows against a CPU quantizer; a read that builds the resident plan against
 // resident_plan on its ids.  Then the time of both with the weights hot in L2
-// and cold (L2 overwritten before every read).  --shape a3b: Qwen4-35B-A3B's widths (2048, rank 256) and router (256
+// and cold (L2 overwritten before every read).  --rot N replays a graph over N weight sets.
+// --shape a3b: Qwen4-35B-A3B's widths (2048, rank 256) and router (256
 // experts, top-8).
 //
 //     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N] [--shape a3b]
@@ -253,6 +254,7 @@ int main(int argc, char** argv) {
     };
 
     int failures = 0;
+    double rs_abs = 0, rs_rel = 0;
     // Check selection separately from the router projection. Use the fused logits for both references.
     int route_bad = 0;
     double route_abs = 0, route_rel = 0;
@@ -359,6 +361,21 @@ int main(int argc, char** argv) {
                             }
                     }
                     bool bad = std::memcmp(v[1].data(), v2.data(), v[1].size() * 4) != 0 || idiff != 0;
+                    // Check the published inverse RMS against each updated stream in double precision.
+                    for (int i = 0; i < T * HC; ++i) {
+                        const float* row = v[1].data() + i * N;
+                        double ss = 0;
+                        for (int j = 0; j < N; ++j) ss += (double) row[j] * row[j];
+                        const double rs = 1.0 / std::sqrt(ss / N + K::HcFusedArgs{}.eps);
+                        const float got = v[1][T * (D + LR) + i];
+                        const double err = std::fabs(got - rs);
+                        rs_abs = std::max(rs_abs, err);
+                        rs_rel = std::max(rs_rel, err / rs);
+                        if (!(err <= 1e-6 * rs)) {
+                            std::printf("T %d stream %d: rs %.9g expected %.9g\n", T, i, got, rs);
+                            bad = true;
+                        }
+                    }
                     for (int pt : {0, 1, 2, 3, 4, 5, 6})
                         if (cnt[pt] && ref[pt] > 0 && mx[pt] > kRelTol * ref[pt]) bad = true;
                     if (bad) ++failures;
@@ -443,6 +460,7 @@ int main(int argc, char** argv) {
     }
     cudaMemcpy(dwr, wr.data(), wr.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
     if (!(dot_abs <= kRelTol * dot_scale)) ++route_bad;
+    std::printf("inverse RMS: double max abs/rel %.3g/%.3g\n", rs_abs, rs_rel);
     std::printf("router: %d failures, double max abs/rel logits %.3g/%.3g weights %.3g/%.3g\n",
                 route_bad, dot_abs, dot_scale ? dot_abs / dot_scale : 0, route_abs, route_rel);
     failures += route_bad != 0;
@@ -806,14 +824,24 @@ int main(int argc, char** argv) {
                 cold[f] = 1e3 * tot / ci;
                 if (f == 1 && rot) {   // back to back over the weight sets: each read's matrices are out of L2
                     for (int i = 0; i < 2 * rot; ++i) { wcur = i % rot; run(1, T, true, true, router); }
+                    cudaGraph_t graph;
+                    cudaGraphExec_t exec;
+                    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return 1;
+                    for (int i = 0; i < rot; ++i) { wcur = i; run(1, T, true, true, router); }
+                    if (cudaStreamEndCapture(s, &graph) != cudaSuccess ||
+                        cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) return 1;
+                    const int reps = std::max(1, iters / rot);
+                    if (cudaGraphLaunch(exec, s) != cudaSuccess) return 1;
                     cudaEventRecord(e0, s);
-                    for (int i = 0; i < iters; ++i) { wcur = i % rot; run(1, T, true, true, router); }
+                    for (int i = 0; i < reps; ++i) if (cudaGraphLaunch(exec, s) != cudaSuccess) return 1;
                     cudaEventRecord(e1, s);
-                    cudaEventSynchronize(e1);
-                    cudaEventElapsedTime(&ms, e0, e1);
+                    if (cudaEventSynchronize(e1) != cudaSuccess || cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) return 1;
+                    cudaGraphExecDestroy(exec);
+                    cudaGraphDestroy(graph);
                     wcur = -1;
-                    std::printf("T %d %-12s | rotating over %d weight sets: fused %6.1f us (%5.0f GB/s)\n", T,
-                                router ? "read+router" : "read", rot, 1e3 * ms / iters, bytes_f / (1e3 * ms / iters) / 1e3);
+                    const double us = 1e3 * ms / (reps * rot);
+                    std::printf("T %d %-12s | rotating over %d weight sets: fused %6.2f us (%5.0f GB/s)\n", T,
+                                router ? "read+router" : "read", rot, us, bytes_f / us / 1e3);
                 }
             }
             std::printf("T %d %-12s | hot: old %6.1f us  fused %6.1f us (%5.0f GB/s) | cold: old %6.1f us  fused %6.1f us "

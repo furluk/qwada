@@ -41,7 +41,8 @@ static_assert(NE % 32 == 0 && REG <= 16 && KT <= 32, "the top-k's lanes");
 constexpr int MAXT = 8;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int NRT = 81;              // router items: the experts split over this many CTAs
+constexpr bool A3B = NE == qwada::models::qwen4exp::kA3b.n_expert;
+constexpr int NRT = A3B ? 65 : 81;  // keep at most four or seven router rows per CTA
 constexpr int SMEM = 98 * 1024;      // dynamic shared memory per CTA
 constexpr int RT_MAX_ROWS = (NE + NRT - 1) / NRT;   // router rows per router item
 static_assert(NE / NRT < RT_MAX_ROWS, "router item 0 has a spare row");
@@ -231,8 +232,12 @@ __device__ __forceinline__ void tagged_settle(unsigned long long (&w)[M], unsign
 __device__ __forceinline__ void cta_signal(unsigned* ctr, int tid) {
     __syncthreads();
     if (tid == 0) {
-        __threadfence();
-        atomicAdd(ctr, 1u);
+        if constexpr (A3B) {
+            asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"(ctr) : "memory");
+        } else {
+            __threadfence();
+            atomicAdd(ctr, 1u);
+        }
     }
 }
 // fence false: the acquire load and the barrier order the CTA's later accesses (no full fence)
@@ -1025,9 +1030,15 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const int g = d < CN_G * CN_HS ? d / CN_HS : CN_G;   // its row group (CN_G: the inject rows)
             __syncthreads();
             if (tid == 0) {
-                __threadfence();
-                s_comb = atomicAdd(&sy->grp[g].v, 1u) == (unsigned) CN_HS - 1u ? 1 : 0;
-                if (s_comb) __threadfence();   // the group's other items' sums are visible
+                if constexpr (A3B) {
+                    unsigned v;
+                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(&sy->grp[g].v) : "memory");
+                    s_comb = v == (unsigned) CN_HS - 1u;
+                } else {
+                    __threadfence();
+                    s_comb = atomicAdd(&sy->grp[g].v, 1u) == (unsigned) CN_HS - 1u ? 1 : 0;
+                    if (s_comb) __threadfence();
+                }
             }
             __syncthreads();
             if (s_comb) {
@@ -1211,6 +1222,7 @@ const DevInfo& dev_info() {
 }  // namespace
 
 bool supported() { return dev_info().ok; }
+unsigned pub_arrivals() { return NRT; }
 void set_debug(unsigned long long* dbg) { g_dbg = dbg; }
 
 void read(const HcFusedArgs& a, void* stream) {

@@ -12,7 +12,7 @@
 // One CTA per SM; the work is a queue of items in dependency order, handed on through counters in global memory
 // instead of kernel boundaries: the down items (the matrices' 8-bit rows over half-streams of the stream rows, each
 // forming R' and x itself; 88 at Flash-Next's widths), one up item per remaining CTA (its slice of w_up copied into
-// shared memory), 81 router items and the top-k item.  Built at each shape's widths, experts and picks.  A CTA claims
+// shared memory), the router items and the top-k item.  Built at each shape's widths, experts and picks.  A CTA claims
 // items in order and waits only on earlier items, so the read finishes even when other work holds some of the SMs.  The matrices are read from their 8-bit copies, so the
 // outputs are not the bf16 kernels' bits; every token's outputs are independent of the window width and its column.
 //

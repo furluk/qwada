@@ -42,13 +42,16 @@ static_assert(kShapeCount == 2, "each shape has its own copy of the read and a c
 
 namespace q4_a3b {   // hc_fused_a3b.cu
 bool supported();
+unsigned pub_arrivals();
 void set_debug(unsigned long long* dbg);
 void read(const HcFusedArgs& a, void* stream);
 }  // namespace q4_a3b
 
 bool hc_fused_q8_rows_ok() { return true; }
 
-unsigned hc_fused_pub_arrivals() { return q4_flash::NRT; }
+unsigned hc_fused_pub_arrivals() {
+    return shape_index() == kA3bShape ? q4_a3b::pub_arrivals() : q4_flash::pub_arrivals();
+}
 
 namespace {
 

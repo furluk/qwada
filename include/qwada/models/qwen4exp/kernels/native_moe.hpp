@@ -15,4 +15,9 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 /// expert's own gate kernel makes it.
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const float* shared_gate = nullptr);
+/// Eight picks per token. dst[0..*count) lists the resident and staged GPU rows in parts.
+/// Read all other rows from mapped memory after the stream has waited for the host.
+void native_moe_combine_host8(const float* parts, const float* mapped, const int32_t* dst, const int32_t* count,
+                              const float* weights, const float* shared, float* output, int64_t n_embd, int n_tok,
+                              void* stream, const float* shared_gate);
 }

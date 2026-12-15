@@ -37,7 +37,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     const unsigned long long* p_ptr = (const unsigned long long*) (pl + ptr_off);
     const unsigned long long* p_ptr2 = p_ptr + capx;
     const int32_t* p_start2 = pl + ptr_off + 4 * capx;
-    float* hit_out = v_.hit_out_;
+    const bool direct = !dm && !v_.ar_on() && !v_.device_plan_ && !v_.batch_rec_ && g.n_expert == 256 && K == 8;
+    float* hit_out = direct ? v_.parts_ : v_.hit_out_;
     float* parts_out = v_.parts_;
     const auto& lay = qwada::kernels::cpu::expert_layout();
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
@@ -186,11 +187,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         } else {
             wait_flag_ge(v_.m_flag_, ring, cs);               // the CPU's share is in the mapped rows
             stamp(l, 23);
-            // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
-            copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N,
-                                  p_dst, p_counts + 1, cs);
+            if (!direct)
+                copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
         }
-        moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+        if (!direct) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
     if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
@@ -212,6 +212,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             dec_moe_combine(v_.parts_, peer_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
+        } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (direct) {
+        try {
+            native_moe_combine_host8(parts_out, v_.m_ymiss_, p_dst, p_counts + 1, v_.w_, v_.shared_, v_.bo_,
+                                     N, n, cs, sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else if (n > 1 || sh_read) {   // one launch for the window's rows
         try {

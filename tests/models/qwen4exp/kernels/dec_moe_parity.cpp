@@ -2,7 +2,7 @@
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
-//     build/dec_moe_parity --combine [--bench]   (resident experts, both shapes)
+//     build/dec_moe_parity --combine [--bench] [--exclusive-cuda]   (resident experts, both shapes)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, no GGUF)
 //
@@ -20,6 +20,7 @@
 // All bitwise.  --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the
 // route + wait with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer), and the
 // staged share's copy (us, GB/s over the link).
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/artifact/gguf_reader.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 #include "qwada/kernels/elementwise.hpp"
@@ -580,6 +581,54 @@ void resident_combine(int n, int k, uint64_t expected, bool bench) {
             std::printf("resident combine N=%d T=%d: %.3f us %.1f GB/s\n", n, t, us,
                         4.0 * t * (n * (k + 2) + k + 1) / (us * 1000));
         }
+        if (k == 8) {
+            // The host plan lists resident and staged rows together, in expert order. Poison the
+            // opposite source so that even an in-range mistake in the row mask changes the sum.
+            auto* scratch = dmal<float>(t * k * n);
+            for (int misses : {0, 1, t * k / 3, t * k}) {
+                K::DmPlan mp{};
+                for (int j = 0; j < t * k; ++j) mp.dst[j] = j;
+                std::shuffle(mp.dst, mp.dst + t * k, rng);
+                mp.counts[1] = t * k - misses;
+                std::fill_n(cpu, t * k * n, 123.f);
+                std::fill_n(local.data(), t * k * n, -456.f);
+                for (int j = 0; j < t * k; ++j) {
+                    const int row = mp.dst[j];
+                    std::copy_n(p.data() + (b * k + row) * n, n,
+                                (j < mp.counts[1] ? local.data() : cpu) + row * n);
+                }
+                ck(cudaMemcpy(plan, &mp, sizeof(mp), cudaMemcpyHostToDevice), "host plan");
+                ck(cudaMemcpy(gpu, local.data(), t * k * n * sizeof(float), cudaMemcpyHostToDevice), "host hits");
+                for (const float* gate : {dg + b, (float*) nullptr}) {
+                    auto separate = [&] {
+                        K::copy_rows_from_mapped(scratch, cpu, t * k, n, plan->dst, plan->counts + 1, s);
+                        K::moe_hit_add(scratch, gpu, plan->dst, plan->counts + 1, t * k, n, s);
+                        K::native_moe_combine_multi(scratch, dw + b * k, dh + b * n, out, n, k, t, s, gate);
+                    };
+                    auto merged = [&] {
+                        K::native_moe_combine_host8(gpu, cpu, plan->dst, plan->counts + 1, dw + b * k, dh + b * n,
+                                                    out, n, t, s, gate);
+                    };
+                    separate();
+                    ck(cudaStreamSynchronize(s), "separate");
+                    const auto ref = down(out, t * n);
+                    merged();
+                    ck(cudaStreamSynchronize(s), "merged");
+                    const auto result = down(out, t * n);
+                    if (std::memcmp(result.data(), ref.data(), ref.size() * sizeof(float)) ||
+                        (gate && std::memcmp(result.data(), got.data(), got.size() * sizeof(float)))) {
+                        std::printf("host combine mismatch T=%d misses=%d gate=%d\n", t, misses, int(gate != nullptr));
+                        ++g_fail;
+                    }
+                    if (bench && gate && (t == 1 || t == MT)) {
+                        const double before = graph_us(s, separate), after = graph_us(s, merged);
+                        std::printf("host combine T=%d mapped=%d/%d separate %.3f us merged %.3f us\n",
+                                    t, misses, t * k, before, after);
+                    }
+                }
+            }
+            cudaFree(scratch);
+        }
         if (k == KK) {
             K::DmPlan mp{};
             for (int j = 0; j < t * k; ++j) {
@@ -646,7 +695,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n"
-                     "       dec_moe_parity --combine [--bench]\n");
+                     "       dec_moe_parity --combine [--bench] [--exclusive-cuda]\n");
         return 2;
     }
     bool bench = false;
@@ -656,6 +705,10 @@ int main(int argc, char** argv) {
     int stress_warm = 75;
     std::vector<int> layers;
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--exclusive-cuda") == 0) {
+            if (!qwada::test::claim_cuda()) return 1;
+            continue;
+        }
         if (std::strcmp(argv[i], "--bench") == 0) { bench = true; continue; }
         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc) { stress_n = std::atoi(argv[++i]); continue; }
         if (std::strcmp(argv[i], "--stress-dup") == 0) { stress_dup = true; continue; }

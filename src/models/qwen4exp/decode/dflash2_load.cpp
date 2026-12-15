@@ -1,6 +1,7 @@
 #include "dflash2_state.hpp"
 
 #include "qwada/core/model_file.hpp"
+#include "qwada/core/diag.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/kernels/bf16_bits.hpp"
 #include "qwada/log.hpp"
@@ -59,22 +60,34 @@ bool mtp_checkpoint(const Json& cfg) {
     return mtp && mtp->b;
 }
 
-void check_config(const Json& cfg, bool dmtp) {
+void check_config(const Json& cfg, bool dmtp, bool flash_next) {
+    const Shape shape = flash_next ? flash : a3b;
+    require(!flash_next || !dmtp, "DMTP requires Qwen4-35B-A3B");
     const Json& arch = member(cfg, "architectures");
     require(arch.type == Json::Type::Array && arch.items.size() == 1 && arch.items[0].s == "DFlash2DraftModel",
             "expected DFlash2DraftModel");
-    integer(cfg, "hidden_size", H);
-    integer(cfg, "intermediate_size", dmtp ? dmtp_ff : ff);
+    integer(cfg, "hidden_size", shape.width);
+    integer(cfg, "intermediate_size", dmtp ? dmtp_ff : shape.intermediate);
     integer(cfg, "num_hidden_layers", taps);
-    integer(cfg, "num_attention_heads", heads);
-    integer(cfg, "num_key_value_heads", kv_heads);
+    integer(cfg, "num_attention_heads", shape.queries);
+    integer(cfg, "num_key_value_heads", shape.keys);
     integer(cfg, "head_dim", dmtp ? dmtp_dim : dim);
     integer(cfg, "sliding_window", dmtp ? W + 1 : W);
     integer(cfg, "vocab_size", vocab);
-    require(member(cfg, "is_causal").b != dmtp && member(cfg, "use_sliding_window").b &&
-            member(cfg, "rope_theta").num() == 10000000 &&
+    require(member(cfg, "is_causal").b == (!dmtp && !flash_next) && member(cfg, "use_sliding_window").b &&
             member(cfg, "rms_norm_eps").num() == 1e-6 && !member(cfg, "attention_bias").b &&
             member(cfg, "hidden_act").s == "silu", "unsupported layer configuration");
+    if (flash_next) {
+        integer(cfg, "num_target_layers", 48);
+        integer(cfg, "max_position_embeddings", 262144);
+        const auto& types = member(cfg, "layer_types");
+        require(types.type == Json::Type::Array && types.items.size() == taps, "unsupported layer types");
+        for (const auto& type : types.items)
+            require(type.s == "sliding_attention", "expected sliding attention in every Flash-Next layer");
+        const auto& rope = member(cfg, "rope_parameters");
+        require(member(rope, "rope_theta").num() == 10000 && member(rope, "rope_type").s == "default",
+                "unsupported Flash-Next rotary configuration");
+    } else require(member(cfg, "rope_theta").num() == 10000000, "unsupported Qwen4 rotary configuration");
     const Json& detail = member(cfg, "dflash_config");
     integer(detail, "block_size", B);
     integer(detail, "conv_kernel_size", 2);
@@ -112,15 +125,15 @@ void check_config(const Json& cfg, bool dmtp) {
         require(slots.type == Json::Type::Array && slots.items.size() == B - 2, "unsupported DMTP score slots");
         for (int i = 0; i < B - 2; ++i)
             require(slots.items[i].i64() == i + 1, "unexpected DMTP score slot");
-    } else {
+    } else if (!flash_next) {
         require(member(cfg, "rope_is_neox_style").b && !member(cfg, "attention_sink_bias").b &&
                 !member(cfg, "has_embed_tokens").b && !member(cfg, "use_gemma_norm").b, "unsupported layer configuration");
         require(member(detail, "attention_mode").s == "gqa" && member(detail, "output_multiplier").num() == 1 &&
                 member(detail, "final_logit_softcapping").type == Json::Type::Null, "unsupported selector configuration");
     }
-    const auto& layers = dmtp ? dmtp_capture_layers : DFlash2::capture_layers;
+    const auto& layers = dmtp ? dmtp_capture_layers : flash_next ? flash_capture_layers : DFlash2::capture_layers;
     for (int i = 0; i < taps; ++i)
-        require(ids.items[i].i64() == layers[i] - 1, "unexpected Qwen4 tap layer");
+        require(ids.items[i].i64() == layers[i] - 1, "unexpected target tap layer");
 }
 
 struct TensorFile {
@@ -166,7 +179,7 @@ struct TensorFile {
             std::vector<std::jthread> jobs;
             for (int worker = 0; worker < workers; ++worker) {
                 jobs.emplace_back([&, worker] {
-                    std::array<float, taps * H> row;
+                    std::vector<float> row(in);
                     for (int r = worker; r < out; r += workers) {
                         const auto* input = src.data() + (size_t) r * in * sizeof(uint16_t);
                         for (int j = 0; j < in; ++j) {
@@ -201,13 +214,18 @@ bool DFlash2::uses_mtp(const std::string& directory) {
 }
 
 bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t n_vocab, int context_cap,
-                   const std::vector<int32_t>& draft_vocab, std::string& err) {
+                   const std::vector<int32_t>& draft_vocab, std::string& err, bool flash_next) {
     using namespace dflash2;
     try {
         require(n_vocab == vocab, "unsupported target vocabulary");
         const Json cfg = checkpoint_config(directory + "/config.json");
         const bool dmtp = mtp_checkpoint(cfg);
-        check_config(cfg, dmtp);
+        check_config(cfg, dmtp, flash_next);
+        const Shape shape = flash_next ? flash : a3b;
+        const int h = shape.width, keys = shape.kv_width(), queries = shape.q_width();
+        const double quant = dmtp ? 2 : exp_flag("dflash_quant", 1);
+        require(quant == 0 || quant == 1 || quant == 2 || quant == 3,
+                "dflash_quant must be 0 (BF16), 1 (Q4_K FFN), 2 (Q4_K projections) or 3 (also Q4_K codebooks)");
         const TensorFile file(directory + "/model.safetensors");
         auto next = std::make_unique<State>();
         auto load = [&]<typename... Dims>(const std::string& name, Dims... dim) {
@@ -219,6 +237,15 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             auto* dst = next->allocate<uint8_t>(out * ggml_row_size(GGML_TYPE_Q4_K, in));
             file.upload_q4_k(name, out, in, dst);
             return dst;
+        };
+        next->shape = shape;
+        next->flash_next = flash_next;
+        next->q4_ffn = quant >= 1;
+        next->q4_projections = quant >= 2;
+        next->q4_codebooks = quant == 3;
+        auto projection = [&](const std::string& name, int out, int in) -> const void* {
+            if (next->q4_projections) return load_q4(name, out, in);
+            return load(name, out, in);
         };
         auto load_hc = [&](const std::string& p, bool inject) {
             const auto raw_norm = file.bf16_tensor(p + "hc_norm.weight", {hc * H});
@@ -244,18 +271,22 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             next->dmtp->condition_down = load("mtp_prefix_conditioner.down_proj.weight", rank, H);
             next->dmtp->condition_up = load("mtp_prefix_conditioner.proj.weight", H, rank);
         } else {
-            next->fc = load("fc.weight", H, taps * H);
-            next->final_norm = load("norm.weight", H);
+            next->fc = projection("fc.weight", h, taps * h);
+            next->final_norm = load("norm.weight", h);
         }
-        next->hidden_norm = load("hidden_norm.weight", H);
-        next->selector = load("candidate_selector.hidden_projection.weight", rank, H);
-        next->predecessor = load("candidate_selector.predecessor_codebook", vocab, rank);
-        next->successor = load("candidate_selector.successor_codebook", vocab, rank);
+        next->hidden_norm = load("hidden_norm.weight", h);
+        next->selector = load("candidate_selector.hidden_projection.weight", rank, h);
+        auto codebook = [&](const std::string& name) -> const void* {
+            if (next->q4_codebooks) return load_q4(name, vocab, rank);
+            return load(name, vocab, rank);
+        };
+        next->predecessor = codebook("candidate_selector.predecessor_codebook");
+        next->successor = codebook("candidate_selector.successor_codebook");
         for (int i = 0; i < taps; ++i) {
             auto& layer = next->layers[i];
             const std::string p = "layers." + std::to_string(i) + ".";
             const int hd = dmtp ? dmtp_dim : dim;
-            const int width = dmtp ? dmtp_ff : ff;
+            const int width = dmtp ? dmtp_ff : shape.intermediate;
             layer.q_norm = load(p + "self_attn.q_norm.weight", hd);
             layer.k_norm = load(p + "self_attn.k_norm.weight", hd);
             if (dmtp) {
@@ -276,25 +307,44 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
                 layer.attn_conv.base = load(p + "attention_conv.base_kernel", 2, 2, H);
                 layer.mlp_conv.base = load(p + "mlp_conv.base_kernel", 2, 2, H);
             } else {
-                layer.input_norm = load(p + "input_layernorm.weight", H);
-                layer.post_attn_norm = load(p + "post_attention_layernorm.weight", H);
-                layer.out = load(p + "self_attn.o_proj.weight", H, H);
-                layer.qkv = next->allocate<uint16_t>((H + 2 * kv) * H);
-                file.upload(p + "self_attn.q_proj.weight", {H, H}, layer.qkv);
-                file.upload(p + "self_attn.k_proj.weight", {kv, H}, layer.qkv + H * H);
-                file.upload(p + "self_attn.v_proj.weight", {kv, H}, layer.qkv + (H + kv) * H);
-                layer.attn_conv = {load(p + "attention_conv.base_kernel", 2, 2, H),
-                                   load(p + "attention_conv.kernel_projection.weight", conv_coeffs, H)};
-                layer.mlp_conv = {load(p + "mlp_conv.base_kernel", 2, 2, H),
-                                  load(p + "mlp_conv.kernel_projection.weight", conv_coeffs, H)};
+                layer.input_norm = load(p + "input_layernorm.weight", h);
+                layer.post_attn_norm = load(p + "post_attention_layernorm.weight", h);
+                layer.out = projection(p + "self_attn.o_proj.weight", h, queries);
+                if (next->q4_projections) {
+                    const size_t stride = ggml_row_size(GGML_TYPE_Q4_K, h);
+                    auto* w = next->allocate<uint8_t>((queries + 2 * keys) * stride);
+                    file.upload_q4_k(p + "self_attn.q_proj.weight", queries, h, w);
+                    file.upload_q4_k(p + "self_attn.k_proj.weight", keys, h, w + queries * stride);
+                    file.upload_q4_k(p + "self_attn.v_proj.weight", keys, h, w + (queries + keys) * stride);
+                    layer.qkv = w;
+                } else {
+                    auto* w = next->allocate<uint16_t>((queries + 2 * keys) * h);
+                    file.upload(p + "self_attn.q_proj.weight", {queries, h}, w);
+                    file.upload(p + "self_attn.k_proj.weight", {keys, h}, w + queries * h);
+                    file.upload(p + "self_attn.v_proj.weight", {keys, h}, w + (queries + keys) * h);
+                    layer.qkv = w;
+                }
+                layer.attn_conv = {load(p + "attention_conv.base_kernel", 2, 2, h),
+                                   projection(p + "attention_conv.kernel_projection.weight", shape.coeffs(), h)};
+                layer.mlp_conv = {load(p + "mlp_conv.base_kernel", 2, 2, h),
+                                  projection(p + "mlp_conv.kernel_projection.weight", shape.coeffs(), h)};
             }
-            const size_t gate_bytes = width * ggml_row_size(GGML_TYPE_Q4_K, H);
-            layer.gate_up = next->allocate<uint8_t>(2 * gate_bytes);
-            file.upload_q4_k(p + "mlp.gate_proj.weight", width, H, layer.gate_up);
-            file.upload_q4_k(p + "mlp.up_proj.weight", width, H, layer.gate_up + gate_bytes);
-            layer.down = load_q4(p + "mlp.down_proj.weight", H, width);
+            if (next->q4_ffn) {
+                const size_t gate_bytes = width * ggml_row_size(GGML_TYPE_Q4_K, h);
+                auto* w = next->allocate<uint8_t>(2 * gate_bytes);
+                file.upload_q4_k(p + "mlp.gate_proj.weight", width, h, w);
+                file.upload_q4_k(p + "mlp.up_proj.weight", width, h, w + gate_bytes);
+                layer.gate_up = w;
+                layer.down = load_q4(p + "mlp.down_proj.weight", h, width);
+            } else {
+                auto* w = next->allocate<uint16_t>(2 * width * h);
+                file.upload(p + "mlp.gate_proj.weight", {width, h}, w);
+                file.upload(p + "mlp.up_proj.weight", {width, h}, w + width * h);
+                layer.gate_up = w;
+                layer.down = load(p + "mlp.down_proj.weight", h, width);
+            }
             if (dmtp && i == taps - 1) continue;
-            const size_t cells = W * (dmtp ? dmtp_kv : kv);
+            const size_t cells = W * (dmtp ? dmtp_kv : keys);
             layer.context_k = next->allocate<uint16_t>(cells);
             layer.context_v = next->allocate<uint16_t>(cells);
         }
@@ -319,10 +369,12 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
                 next->kind[(size_t) draft_vocab[i]] = (int) i < n_base ? State::kBase : State::kAdded;
         }
         state_ = std::move(next);
-        qwada::log::info("qwada dflash2", "%s, %d layers, %d proposals, %d context cells, head rows %d (%d base)",
-                         dmtp ? "DMTP Q4_K projections" : "Q4_K FFN", taps, B - 1, dmtp ? state_->dmtp->prefix.limit : W,
+        qwada::log::info("qwada dflash2", "%s, %d layers, %d proposals, %d context cells, head rows %d (%d base), %.1f MiB allocated",
+                         dmtp ? "DMTP Q4_K projections" : quant == 3 ? "Q4_K projections and codebooks" :
+                         quant == 2 ? "Q4_K projections" :
+                         quant == 1 ? "Q4_K FFN" : "BF16", taps, B - 1, dmtp ? state_->dmtp->prefix.limit : W,
                          state_->draft_rows ? state_->n_rows - context_rows : vocab,
-                         state_->draft_rows ? state_->n_base : vocab);
+                         state_->draft_rows ? state_->n_base : vocab, state_->device_bytes / 1048576.0);
         return true;
     } catch (const std::exception& e) {
         err = std::string("DFlash2: ") + e.what();

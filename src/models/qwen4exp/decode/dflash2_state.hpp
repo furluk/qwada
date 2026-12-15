@@ -20,7 +20,7 @@ inline void check(cudaError_t status) {
 struct DFlash2::State {
     struct Conv {
         uint16_t* base;
-        uint16_t* projection;
+        const void* projection;
     };
     struct Hc {
         float* norm;
@@ -42,8 +42,8 @@ struct DFlash2::State {
     struct Layer {
         Conv attn_conv, mlp_conv;
         uint16_t *input_norm, *post_attn_norm, *q_norm, *k_norm;
-        uint16_t *qkv, *out;
-        uint8_t *gate_up, *down;
+        const void *qkv, *out;
+        const void *gate_up, *down;
         uint16_t *context_k, *context_v;
     };
     ~State();
@@ -52,6 +52,7 @@ struct DFlash2::State {
         T* ptr = nullptr;
         dflash2::check(cudaMalloc(&ptr, count * sizeof(T)));
         allocations.push_back(ptr);
+        device_bytes += count * sizeof(T);
         return ptr;
     }
     template <class T>
@@ -64,7 +65,7 @@ struct DFlash2::State {
     void init(const NativeHead& head);
     void resize_dmtp(int64_t cells);
     void discard_graphs();
-    void project(const uint16_t* x, const uint16_t* weight, uint16_t* y, int rows, int out, int in,
+    void project(const uint16_t* x, const void* weight, uint16_t* y, int rows, int out, int in,
                  cudaStream_t stream);
     void append(const uint16_t* features, int64_t pos, int rows, cudaStream_t stream);
     void block_forward(int32_t anchor, int64_t pos, int count, int32_t* drafts);
@@ -80,7 +81,14 @@ struct DFlash2::State {
     int64_t start = 0, end = -1;
     std::array<Layer, dflash2::taps> layers{};
     std::unique_ptr<Dmtp> dmtp;
-    uint16_t *fc, *hidden_norm, *final_norm, *selector, *predecessor, *successor;
+    bool flash_next = false;
+    dflash2::Shape shape = dflash2::a3b;
+    size_t device_bytes = 0;
+    bool q4_ffn = true, q4_projections = false, q4_codebooks = false;
+    const void* fc = nullptr;
+    uint16_t* activated = nullptr;
+    uint16_t *hidden_norm, *final_norm, *selector;
+    const void *predecessor, *successor;
     uint16_t *prefill_features, *verify_features, *context, *context_kv;
     uint16_t *residual, *normalized, *convolved, *delta, *qkv_rows, *q, *k, *v, *attn;
     uint16_t *gate_up, *out, *selector_rows;

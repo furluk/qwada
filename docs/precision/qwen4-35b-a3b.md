@@ -87,6 +87,10 @@ per-row results with MTP, BF16 DFlash2 and Q4_K FFN DFlash2 on an RTX 4090 at 45
 mean KLD was 0.064408 and top-1 agreement was 89.92%. The greedy conversation fixture first diverged from BF16 DFlash2 at
 token 212 with the same INT8 target KV.
 
+The [optional DFlash2 modes](../models/qwen4-35b-a3b.md#drafting) also allow BF16 FFN weights or packing more matrices.
+In mode 3 each 256-element selector entry occupies one 144-byte Q4_K block. The selector unpacks only the predecessor
+and candidate entries it needs. This saves 174.3 MiB across the two codebooks compared with BF16.
+
 ## DMTP
 
 DMTP uses the first native MTP proposal and its head input. A rank-256 linear residual conditions the second draft input row.

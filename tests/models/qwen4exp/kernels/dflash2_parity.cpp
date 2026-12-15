@@ -170,50 +170,72 @@ void pointwise(Check& c) {
     }
 }
 
-void rotary_attention(Check& c) {
-    BF src(B * (H + 2 * kv)), q(B * H), k(B * kv), v(B * kv), wq(dim), wk(dim);
-    BF ck(W * kv), cv(W * kv), answer(B * H);
-    Buffer<float> partial(B * heads * tiles * (dim + 2));
-    Buffer<float> mma_partial(attention_workspace(dim, W));
+void flash_capture(Check& c) {
+    constexpr int width = flash.width;
+    Buffer<float> residual(B * 4 * width);
+    BF features(B * taps * width);
+    for (size_t i = 0; i < residual.cpu.size(); ++i) residual.cpu[i] = float(int(i % 347) - 175) / 128;
+    residual.upload();
+    measure("Flash-Next residual mean", B * width * 18, [&] {
+        capture_mean(residual.gpu, features.gpu, B, 0, nullptr);
+    });
+    for (int slot = 0; slot < taps; ++slot) capture_mean(residual.gpu, features.gpu, B, slot, nullptr);
+    features.download();
+    for (int r = 0; r < B; ++r) for (int i = 0; i < width; ++i) {
+        float mean = 0;
+        for (int j = 0; j < 4; ++j) mean += residual.cpu[(4 * r + j) * width + i] * 0.25f;
+        for (int slot = 0; slot < taps; ++slot)
+            c.ok &= features.cpu[(taps * r + slot) * width + i] == bf16_from_f32(mean);
+    }
+}
+
+void rotary_attention(Check& c, bool flash_next) {
+    const auto shape = flash_next ? flash : a3b;
+    const int query_width = shape.q_width(), key_width = shape.kv_width(), num_heads = shape.queries, num_keys = shape.keys;
+    BF src(B * (query_width + 2 * key_width)), q(B * query_width), k(B * key_width), v(B * key_width), wq(dim), wk(dim);
+    BF ck(W * key_width), cv(W * key_width), answer(B * query_width);
+    Buffer<float> partial(B * num_heads * tiles * (dim + 2));
+    Buffer<float> mma_partial(attention_workspace(dim, W) * num_heads / a3b.queries);
     c.fill(src); c.fill(wq); c.fill(wk); c.fill(ck); c.fill(cv);
     for (const int pos : {0, 62, W + 193}) {
         I64 device_pos(1);
         device_pos.cpu[0] = pos;
         device_pos.upload();
         auto rotary = [&] { qkv(src.gpu, wq.gpu, wk.gpu, q.gpu, k.gpu, v.gpu, B, pos, nullptr); };
-        auto rotary_dev = [&] { qkv_dev(src.gpu, wq.gpu, wk.gpu, q.gpu, k.gpu, v.gpu, B, device_pos.gpu, nullptr); };
+        auto rotary_dev = [&] { qkv_dev(src.gpu, wq.gpu, wk.gpu, q.gpu, k.gpu, v.gpu, B, device_pos.gpu, nullptr, flash_next); };
         auto attend = [&] { attention(q.gpu, k.gpu, v.gpu, ck.gpu, cv.gpu, pos, partial.gpu, answer.gpu, nullptr); };
         auto attend_dev = [&](int rows) { attention_dev(q.gpu, k.gpu, v.gpu, ck.gpu, cv.gpu, rows, device_pos.gpu,
                                                         partial.gpu, answer.gpu, nullptr); };
         auto attend_mma = [&](int rows) {
             attention_mma(q.gpu, k.gpu, v.gpu, ck.gpu, cv.gpu, rows, dim, device_pos.gpu, W, false,
-                          mma_partial.gpu, answer.gpu, nullptr);
+                          mma_partial.gpu, answer.gpu, nullptr, flash_next);
         };
-        if (pos > 0) {
-            measure("QKV RMS norm + RoPE", 4 * B * (H + 2 * kv), rotary);
-            measure("QKV RoPE, device pos", 4 * B * (H + 2 * kv), rotary_dev);
+        if (pos > 0 && !flash_next) {
+            measure("QKV RMS norm + RoPE", 4 * B * (query_width + 2 * key_width), rotary);
+            measure("QKV RoPE, device pos", 4 * B * (query_width + 2 * key_width), rotary_dev);
         }
-        rotary();
-        std::vector<double> query(B * H), keys(B * kv), values(B * kv), expected(B * H);
+        if (flash_next) rotary_dev();
+        else rotary();
+        std::vector<double> query(B * query_width), keys(B * key_width), values(B * key_width), expected(B * query_width);
         for (int r = 0; r < B; ++r) {
-            for (int h = 0; h < heads + kv_heads; ++h) {
-                const int offset = r * (H + 2 * kv) + h * dim;
-                const bool is_query = h < heads;
+            for (int h = 0; h < num_heads + num_keys; ++h) {
+                const int offset = r * (query_width + 2 * key_width) + h * dim;
+                const bool is_query = h < num_heads;
                 const BF& weights = is_query ? wq : wk;
-                auto* dst = is_query ? query.data() + r * H + h * dim : keys.data() + r * kv + (h - heads) * dim;
+                auto* dst = is_query ? query.data() + r * query_width + h * dim : keys.data() + r * key_width + (h - num_heads) * dim;
                 double sum = 0;
                 for (int i = 0; i < dim; ++i) sum += std::pow(value(src, offset + i), 2);
                 const double scale = 1 / std::sqrt(sum / dim + 1e-6);
                 for (int i = 0; i < dim / 2; ++i) {
                     const int j = i + dim / 2;
-                    const double theta = (pos + r) * std::pow(1e7, -2.0 * i / dim);
+                    const double theta = (pos + r) * std::pow(flash_next ? 1e4 : 1e7, -2.0 * i / dim);
                     const double a = round_bf(value(src, offset + i) * value(weights, i) * scale);
                     const double b = round_bf(value(src, offset + j) * value(weights, j) * scale);
                     dst[i] = a * std::cos(theta) - b * std::sin(theta);
                     dst[j] = b * std::cos(theta) + a * std::sin(theta);
                 }
             }
-            for (int i = 0; i < kv; ++i) values[r * kv + i] = value(src, r * (H + 2 * kv) + H + kv + i);
+            for (int i = 0; i < key_width; ++i) values[r * key_width + i] = value(src, r * (query_width + 2 * key_width) + query_width + key_width + i);
         }
         c.compare("query RMS norm + RoPE", q, query);
         c.compare("key RMS norm + RoPE", k, keys);
@@ -223,30 +245,32 @@ void rotary_attention(Check& c) {
         c.compare("key RMS norm + RoPE (device pos)", k, keys);
         c.compare("value copy (device pos)", v, values, 0);
 
-        BF ctx_input(B * 2 * kv), ctx_k(W * kv), ctx_v(W * kv);
+        BF ctx_input(B * 2 * key_width), ctx_k(W * key_width), ctx_v(W * key_width);
         for (int r = 0; r < B; ++r)
-            std::copy_n(src.cpu.data() + r * (H + 2 * kv) + H, 2 * kv, ctx_input.cpu.data() + r * 2 * kv);
+            std::copy_n(src.cpu.data() + r * (query_width + 2 * key_width) + query_width, 2 * key_width, ctx_input.cpu.data() + r * 2 * key_width);
         ctx_input.upload();
-        qkv(ctx_input.gpu, nullptr, wk.gpu, nullptr, ctx_k.gpu, ctx_v.gpu, B, pos, nullptr);
+        store_kv(ctx_input.gpu, wk.gpu, ctx_k.gpu, ctx_v.gpu, B, pos, flash_next, nullptr);
         ctx_k.download(); ctx_v.download();
-        for (int r = 0; r < B; ++r) for (int i = 0; i < kv; ++i) {
-            const int slot = ((pos + r) % W) * kv + i;
-            c.ok &= ctx_k.cpu[slot] == k.cpu[r * kv + i] && ctx_v.cpu[slot] == v.cpu[r * kv + i];
+        for (int r = 0; r < B; ++r) for (int i = 0; i < key_width; ++i) {
+            const int slot = ((pos + r) % W) * key_width + i;
+            c.ok &= ctx_k.cpu[slot] == k.cpu[r * key_width + i] && ctx_v.cpu[slot] == v.cpu[r * key_width + i];
         }
 
-        if (pos > 0) {
-            measure("sliding attention", 4ull * W * kv + 4 * B * H, attend);
-            measure("sliding attention, eight rows", 4ull * W * kv + 4 * B * H, [&] { attend_dev(B); });
-            measure("sliding attention, four rows", 4ull * W * kv + 4 * 4 * H, [&] { attend_dev(4); });
+        if (pos > 0 && !flash_next) {
+            measure("sliding attention", 4ull * W * key_width + 4 * B * query_width, attend);
+            measure("sliding attention, eight rows", 4ull * W * key_width + 4 * B * query_width, [&] { attend_dev(B); });
+            measure("sliding attention, four rows", 4ull * W * key_width + 4 * 4 * query_width, [&] { attend_dev(4); });
         }
-        attend();
-        for (int r = 0; r < B; ++r) for (int h = 0; h < heads; ++h) {
-            const int output = r * H + h * dim;
-            const int kh = h / (heads / kv_heads);
+        if (flash_next) measure("Flash-Next non-causal attention", 4ull * std::min(pos, W) * key_width +
+                                4 * B * query_width, [&] { attend_mma(B); });
+        else attend();
+        for (int r = 0; r < B; ++r) for (int h = 0; h < num_heads; ++h) {
+            const int output = r * query_width + h * dim;
+            const int kh = h / (num_heads / num_keys);
             double sum = 0;
-            for (int at = std::max(0, pos + r - W + 1); at <= pos + r; ++at) {
+            for (int at = std::max(0, pos + r - W + 1); at <= pos + (flash_next ? B - 1 : r); ++at) {
                 const int src_row = at < pos ? at % W : at - pos;
-                const int offset = src_row * kv + kh * dim;
+                const int offset = src_row * key_width + kh * dim;
                 double dot = 0;
                 for (int j = 0; j < dim; ++j)
                     dot += value(q, output + j) * value(at < pos ? ck : k, offset + j);
@@ -257,19 +281,20 @@ void rotary_attention(Check& c) {
             for (int j = 0; j < dim; ++j) expected[output + j] /= sum;
         }
         c.compare("sliding attention", answer, expected, 0.003);
+        if (flash_next) continue;  // All eight draft rows attend to one another.
         const auto full = answer.cpu;
         attend_dev(B);
         c.compare("sliding attention (fixed tiles, device pos)", answer, expected, 0.003);
         c.ok &= answer.cpu == full;
         for (int rows = 2; rows < B; ++rows) {
-            answer.cpu.assign(B * H, 0);
+            answer.cpu.assign(B * query_width, 0);
             answer.upload();
             attend_dev(rows);
             answer.download();
-            c.ok &= std::equal(answer.cpu.begin(), answer.cpu.begin() + rows * H, full.begin());
-            c.ok &= std::all_of(answer.cpu.begin() + rows * H, answer.cpu.end(), [](uint16_t x) { return x == 0; });
+            c.ok &= std::equal(answer.cpu.begin(), answer.cpu.begin() + rows * query_width, full.begin());
+            c.ok &= std::all_of(answer.cpu.begin() + rows * query_width, answer.cpu.end(), [](uint16_t x) { return x == 0; });
         }
-        const size_t bytes = 4ull * std::min(pos, W) * kv + 4 * B * H;
+        const size_t bytes = 4ull * std::min(pos, W) * key_width + 4 * B * query_width;
         measure("DFlash2 tensor attention, eight rows", bytes, [&] { attend_mma(B); });
         c.compare("DFlash2 tensor attention against CPU", answer, expected, 0.003);
         std::transform(full.begin(), full.end(), expected.begin(), f32_from_bf16);
@@ -278,18 +303,32 @@ void rotary_attention(Check& c) {
         for (int rows = 1; rows < B; ++rows) {
             attend_mma(rows);
             answer.download();
-            c.ok &= std::equal(answer.cpu.begin(), answer.cpu.begin() + rows * H, tensor.begin());
+            c.ok &= std::equal(answer.cpu.begin(), answer.cpu.begin() + rows * query_width, tensor.begin());
         }
     }
 }
 
-void selector(Check& c) {
+void selector(Check& c, bool quantized) {
     constexpr int count = B - 1, anchor = top_k;
     BF input(count * rank), pred((top_k + 1) * rank), succ(top_k * rank);
     Buffer<float> logits(count * vocab);
     Buffer<int> candidates(count * top_k), out(count);
     Buffer<float> conf(count);
     c.fill(input); c.fill(pred); c.fill(succ);
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_Q4_K);
+    const size_t stride = ggml_row_size(GGML_TYPE_Q4_K, rank);
+    Buffer<uint8_t> pred_q4((top_k + 1) * stride), succ_q4(top_k * stride);
+    auto table = [&](const BF& src, Buffer<uint8_t>& packed) {
+        std::vector<float> values(src.cpu.size());
+        std::transform(src.cpu.begin(), src.cpu.end(), values.begin(), f32_from_bf16);
+        if (quantized) {
+            traits->from_float_ref(values.data(), packed.cpu.data(), values.size());
+            traits->to_float(packed.cpu.data(), values.data(), values.size());
+            packed.upload();
+        }
+        return values;
+    };
+    auto prev_codes = table(pred, pred_q4), next_codes = table(succ, succ_q4);
     for (int row = 0; row < count; ++row) for (int j = 0; j < top_k; ++j) {
         logits.cpu[row * vocab + j] = j / 10.0f;
         candidates.cpu[row * top_k + j] = j;
@@ -298,12 +337,19 @@ void selector(Check& c) {
     I32 device_anchor(1);
     device_anchor.cpu[0] = anchor;
     device_anchor.upload();
-    auto launch = [&] { select(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, anchor, count, out.gpu, nullptr); };
-    auto launch_dev = [&] { select_dev(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, device_anchor.gpu,
-                                       count, out.gpu, conf.gpu, nullptr); };
-    measure("selector", 2 * count * (2 + top_k) * rank + 8 * count * top_k, launch);
-    measure("selector, device anchor", 2 * count * (2 + top_k) * rank + 8 * count * top_k, launch_dev);
-    launch();
+    auto launch_dev = [&] {
+        const void* p = quantized ? static_cast<void*>(pred_q4.gpu) : static_cast<void*>(pred.gpu);
+        const void* q = quantized ? static_cast<void*>(succ_q4.gpu) : static_cast<void*>(succ.gpu);
+        select_dev(logits.gpu, candidates.gpu, input.gpu, p, q, device_anchor.gpu, count, out.gpu,
+                   conf.gpu, nullptr, nullptr, vocab, quantized);
+    };
+    if (quantized) measure("selector, Q4_K codebooks", count * (1 + top_k) * stride, launch_dev);
+    else {
+        auto launch = [&] { select(logits.gpu, candidates.gpu, input.gpu, pred.gpu, succ.gpu, anchor, count, out.gpu, nullptr); };
+        measure("selector", 2 * count * (2 + top_k) * rank + 8 * count * top_k, launch);
+        measure("selector, device anchor", 2 * count * (2 + top_k) * rank + 8 * count * top_k, launch_dev);
+        launch();
+    }
     out.download();
     std::vector<int> expected(count);
     std::vector<double> expected_conf(count);
@@ -315,7 +361,7 @@ void selector(Check& c) {
         for (int j = 0; j < top_k; ++j) {
             double s = logits.cpu[row * vocab + j];
             for (int d = 0; d < rank; ++d)
-                s += value(input, row * rank + d) * value(pred, prev * rank + d) * value(succ, j * rank + d);
+                s += value(input, row * rank + d) * prev_codes[prev * rank + d] * next_codes[j * rank + d];
             scores[(size_t) j] = s;
             if (s > score) { best = j; score = s; }
         }
@@ -1317,8 +1363,8 @@ int main(int argc, char** argv) {
     quantized_projection(c, "DMTP Q4_K attention QKV", dmtp_q + 2 * dmtp_kv, H);
     quantized_projection(c, "DMTP Q4_K FFN gate/up", 2 * dmtp_ff, H);
     quantized_projection(c, "DMTP Q4_K FFN down", H, dmtp_ff);
-    rotary_attention(c);
-    selector(c);
+    rotary_attention(c, false);
+    selector(c, false);
     mapped_selector(c);
     candidates(c);
     draft_vocabulary_head(c);
@@ -1332,5 +1378,22 @@ int main(int argc, char** argv) {
     fused_quantization(c);
     fused_dmtp_inputs(c);
     context_projection(c);
+    // Keep the seeded fixtures above stable when adding new geometries.
+    for (const int width : {ff, flash.intermediate}) {
+        BF gate(B * 2 * width), reference(B * width), result(B * width);
+        c.fill(gate);
+        swiglu(gate.gpu, reference.gpu, B, nullptr, width);
+        measure("BF16 draft SwiGLU", B * 6 * width, [&] { swiglu(gate.gpu, result.gpu, B, width, nullptr); });
+        reference.download();
+        result.download();
+        const bool same = result.cpu == reference.cpu;
+        std::printf("BF16 draft SwiGLU width %d matches reference: %s\n", width, same ? "yes" : "no");
+        c.ok &= same;
+    }
+    flash_capture(c);
+    quantized_projection(c, "Flash-Next Q4_K context projection", flash.width, taps * flash.width);
+    quantized_projection(c, "Flash-Next Q4_K FFN down", flash.width, flash.intermediate);
+    rotary_attention(c, true);
+    selector(c, true);
     return c.ok ? 0 : 1;
 }

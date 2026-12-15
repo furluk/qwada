@@ -49,6 +49,23 @@ pack 带 MTP drafter 时开启。`--spec N` 设置窗口（默认 8：最后一�
 1.75）设定 draft 需要多有把握：越高 draft 越少，CPU 从较慢的 RAM 读取专家时更划算。`qwada-probe` 会测量其他取值
 （[probe](../probe.md#建议值)）。
 
+要试用 DFlash2，将 [IncoAI 的 Flash-Next 草稿模型](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) 中的 `config.json` 和 `model.safetensors` 放在同一目录下。使用单个目标模型阶段，每次处理一个请求。
+
+```sh
+qwada serve PACK --dflash2 /path/to/checkpoint --spec 8 --exp dflash_quant=1
+```
+
+用 `--exp dflash_quant=N` 选择加载时要打包成 Q4_K 的草稿权重。所有模式都读取同一个 BF16 检查点。
+
+| N | Q4_K 权重 |
+| --- | --- |
+| 0 | 无 |
+| 1（默认） | FFN 的 gate、up 和 down |
+| 2 | 模式 1 加上上下文投影、Q/K/V、注意力输出和卷积系数投影 |
+| 3 | 模式 2 加上候选选择器的两个码本 |
+
+所有模式的草稿 KV 和选择器隐层投影都保留 BF16。目标模型验证每个提案。此选项不影响 DMTP。
+
 ## 并行槽位
 
 `--parallel N`（1 到 8）同时服务 N 个请求（[运行](../running.md#并发请求--parallel-n)）。

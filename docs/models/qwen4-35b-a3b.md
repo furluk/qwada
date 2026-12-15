@@ -36,6 +36,17 @@ To use DFlash2, download `config.json` and `model.safetensors` from the RadixArk
 qwada serve PACK --dflash2 /path/to/checkpoint
 ```
 
+Use `--exp dflash_quant=N` to choose which draft weights the loader packs into Q4_K. The same BF16 checkpoint works for every setting.
+
+| N | Q4_K weights |
+| --- | --- |
+| 0 | None |
+| 1 (default) | FFN gate, up and down |
+| 2 | Mode 1 plus the context projection, Q/K/V, attention output and convolution coefficient projections |
+| 3 | Mode 2 plus both candidate selector codebooks |
+
+All modes keep the draft KV and selector hidden projection in BF16. The target verifies every proposal. This option leaves DMTP unchanged.
+
 DFlash2 uses one target stage and one request at a time. `--spec` sets the verification-width cap from 2 to 8, defaulting to 8.
 Each draft proposes its whole block, up to the cap and the remaining reply and context. Each proposal carries a confidence:
 its share of the selector's candidate scores. A window verifies proposals while the chance that all of them hold is worth

@@ -143,6 +143,14 @@ Speed, 400 W + 180 W, ABBA, 6 fresh processes per arm:
 
 Quality: the Q6_K against Q8_0 dense row of [measured costs](#measured-costs).
 
+## Flash-Next DFlash2
+
+The [optional drafter](../models/qwen38-flash-next.md#drafting) takes the mean of the four residual streams after
+zero-based layers 5, 15, 25, 35 and 45. Its five layers have 32 query heads and eight KV heads of width 128.
+The rotary base is 10,000. Attention uses a 2,048-token sliding window and includes all eight draft rows even when
+the verifier requests fewer proposals. The target retains its own weights and KV format.
+Changing the draft precision can change expert placement and the sequence of adaptive swaps. Pin both for greedy comparisons.
+
 ## Drafting does not change output
 
 The drafter proposes; verify decides. A window runs T rows (default 8) through the same kernels. Each row's logits equal plain decode's

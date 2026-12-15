@@ -27,7 +27,7 @@ public:
     static bool uses_mtp(const std::string& directory);
     /// `draft_vocab`: the pack's draft vocabulary (base ids ascending, then the added ids), or empty for every head row.
     bool load(const std::string& directory, const NativeHead& head, int64_t vocab, int context_cap,
-              const std::vector<int32_t>& draft_vocab, std::string& err);
+              const std::vector<int32_t>& draft_vocab, std::string& err, bool flash_next = false);
     bool uses_mtp() const;
     void prepare_request(int64_t n, bool reset, bool images);
     /// A request's prompt: its tokens the draft vocabulary lacks get head rows of their own.
@@ -36,8 +36,9 @@ public:
     bool ready(int64_t next) const;
     bool wait(std::string& err);
 
-    bool tap_prefill(int64_t layer, const uint16_t* rows, int count, void* stream, std::string& err);
-    void tap_verify(int64_t layer, const float* rows, int count, void* stream);
+    bool tap_prefill(int64_t layer, const uint16_t* rows, int count, void* stream, std::string& err,
+                     const float* residual = nullptr);
+    void tap_verify(int64_t layer, const float* rows, int count, void* stream, const float* residual = nullptr);
     bool commit_prefill(int64_t pos, int rows, void* stream, std::string& err);
     bool commit_verify(int64_t pos, int rows, std::string& err);
     /// `conf` (or null): each draft's softmax share among its selector candidates; with DMTP, conf[0] is the caller's

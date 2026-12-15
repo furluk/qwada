@@ -429,8 +429,9 @@ int sessions(Context& context) {
     }
     qwada::core::DFlash2 dflash2;
     if (!o.dflash2.empty()) {
-        if (g.n_embd != qwada::core::DFlash2::hidden || g.n_layers != 40)
-            return fatal_start_error("--dflash2 requires Qwen4-35B-A3B");
+        const bool flash_next = g.n_embd == 2560 && g.n_layers == 48;
+        if (!flash_next && (g.n_embd != qwada::core::DFlash2::hidden || g.n_layers != 40))
+            return fatal_start_error("--dflash2 requires Qwen4-35B-A3B or Qwen3.8-Flash-Next");
         std::vector<int32_t> draft_vocab;   // the pack's draft vocabulary, when it has one
         if (const qwada::core::FileRange dv = model_file.range("mtp/draft_vocab"); dv.exists() && dv.size() >= 4) {
             std::vector<uint8_t> raw;
@@ -439,7 +440,7 @@ int sessions(Context& context) {
             draft_vocab.resize(raw.size() / 4);
             std::memcpy(draft_vocab.data(), raw.data(), raw.size());
         }
-        if (!dflash2.load(o.dflash2, native_head, n_vocab, (int) o.max_context, draft_vocab, err))
+        if (!dflash2.load(o.dflash2, native_head, n_vocab, (int) o.max_context, draft_vocab, err, flash_next))
             return fatal_start_error(err);
         qwada::log::info("qwada dflash2", "BF16 draft checkpoint %s", o.dflash2.c_str());
         context.dflash2 = &dflash2;

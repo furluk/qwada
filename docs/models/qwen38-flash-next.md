@@ -51,6 +51,23 @@ plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-no
 and prose least. `--draft-threshold-scale` (default 1.75) sets how sure the drafts must be: higher drafts less, which pays when the
 CPU reads experts from slow RAM. `qwada-probe` measures other values ([probe](../probe.md#suggested-values)).
 
+To try DFlash2, put `config.json` and `model.safetensors` from [IncoAI’s Flash-Next drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) in the same directory. Use one target stage and one request at a time.
+
+```sh
+qwada serve PACK --dflash2 /path/to/checkpoint --spec 8 --exp dflash_quant=1
+```
+
+Use `--exp dflash_quant=N` to choose which draft weights the loader packs into Q4_K. The same BF16 checkpoint works for every setting.
+
+| N | Q4_K weights |
+| --- | --- |
+| 0 | None |
+| 1 (default) | FFN gate, up and down |
+| 2 | Mode 1 plus the context projection, Q/K/V, attention output and convolution coefficient projections |
+| 3 | Mode 2 plus both candidate selector codebooks |
+
+All modes keep the draft KV and selector hidden projection in BF16. The target verifies every proposal. This option leaves DMTP unchanged.
+
 ## Parallel slots
 
 `--parallel N` (1 to 8) serves N requests at once ([running](../running.md#concurrent-requests---parallel-n)).

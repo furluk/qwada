@@ -30,13 +30,30 @@ __global__ void widen_kernel(const Bf16* x, float* out, int count) {
     if (i < count) out[i] = float(x[i]);
 }
 
+// Flash-Next taps the mean of the four post-layer residual streams, before the next mix.
+__global__ void mean_kernel(const float* x, Bf16* out, int slot) {
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    const int row = blockIdx.y;
+    x += row * hc * flash.width + col;
+    float sum = x[0] + x[flash.width] + x[2 * flash.width] + x[3 * flash.width];
+    out[(row * taps + slot) * flash.width + col] = __float2bfloat16_rn(sum * 0.25f);
+}
+
+__global__ void swiglu_kernel(const Bf16* x, Bf16* y, int width) {
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    x += blockIdx.y * 2 * width + col;
+    const float g = float(x[0]);
+    y[blockIdx.y * width + col] = __float2bfloat16_rn(g / (1.f + expf(-g)) * float(x[width]));
+}
+
+template <int Width>
 __global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out, bool centered) {
     __shared__ float sums[8];
     const int row = blockIdx.x, t = threadIdx.x;
-    x += row * H;
-    out += row * H;
+    x += row * Width;
+    out += row * Width;
     float sum = 0;
-    for (int col = t; col < H; col += 256) {
+    for (int col = t; col < Width; col += 256) {
         const float v = x[col];
         sum += v * v;
     }
@@ -45,21 +62,21 @@ __global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out, bool c
     __syncthreads();
     sum = 0;
     for (int w = 0; w < 8; ++w) sum += sums[w];
-    const float inv = rsqrtf(sum / H + 1e-6f);
-    for (int col = t; col < H; col += 256)
+    const float inv = rsqrtf(sum / Width + 1e-6f);
+    for (int col = t; col < Width; col += 256)
         out[col] = __float2bfloat16_rn(float(x[col]) * inv * (centered ? 1.0f + float(weight[col]) : float(weight[col])));
 }
 
-template <bool Post, bool FloatOutput = false>
+template <bool Post, bool FloatOutput = false, int Width = H>
 __global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, Bf16* out, Bf16* residual,
                             float* wide = nullptr, float limit = 0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row = i / H, col = i % H;
+    const int row = i / Width, col = i % Width;
     const int group = col / 16;
-    const Bf16* coef = delta + row * conv_coeffs + (Post ? 2 * conv_groups : 0) + group;
-    const Bf16* filter = base + (Post ? 2 * H : 0) + col;
+    const Bf16* coef = delta + row * (Width / 4) + (Post ? 2 * (Width / 16) : 0) + group;
+    const Bf16* filter = base + (Post ? 2 * Width : 0) + col;
     float value = (float(filter[0]) + float(coef[0])) * float(x[i]);
-    if (row > 0) value = fmaf(float(filter[H]) + float(coef[conv_groups]), float(x[i - H]), value);
+    if (row > 0) value = fmaf(float(filter[Width]) + float(coef[(Width / 16)]), float(x[i - Width]), value);
     const Bf16 rounded = __float2bfloat16_rn(value);
     if constexpr (FloatOutput) {
         const float f = rounded;
@@ -71,14 +88,15 @@ __global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, 
     else out[i] = rounded;
 }
 
-template <bool Context, int D, int R>
+template <bool Context, int D, int R, bool Flash = false>
 __device__ __forceinline__ void qkv_head(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
                                          Bf16* v, int64_t pos, int capacity) {
     // One warp handles a head; each lane holds both rotary pairs.
     const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
-    const bool query = !Context && head < heads;
-    const int hi = query ? head : head - (Context ? 0 : heads);
-    constexpr int Q = D * heads, KV = D * kv_heads;
+    constexpr int queries = Flash ? flash.queries : heads;
+    constexpr int Q = D * queries, KV = D * (Flash ? flash.keys : kv_heads);
+    const bool query = !Context && head < queries;
+    const int hi = query ? head : head - (Context ? 0 : queries);
     const Bf16* src = x + row * (Context ? 2 * KV : Q + 2 * KV) + head * D;
     const Bf16* norm_weight = query ? wq : wk;
     float data[D / 32];
@@ -98,7 +116,7 @@ __device__ __forceinline__ void qkv_head(const Bf16* x, const Bf16* wq, const Bf
     for (int i = 0; i < R / 64; ++i) {
         const int col = lane + i * 32;
         float sin, cos;
-        sincosf((float) position * expf(-logf(10000000.0f) * col / (R / 2)), &sin, &cos);
+        sincosf((float) position * expf(-logf(Flash ? 10000.0f : 10000000.0f) * col / (R / 2)), &sin, &cos);
         dst[col] = __float2bfloat16_rn(data[i] * cos - data[i + R / 64] * sin);
         dst[col + R / 2] = __float2bfloat16_rn(data[i + R / 64] * cos + data[i] * sin);
     }
@@ -110,17 +128,33 @@ __device__ __forceinline__ void qkv_head(const Bf16* x, const Bf16* wq, const Bf
     }
 }
 
-template <bool Context, bool FromDevice, int D = dim, int R = D>
+template <bool Context, bool FromDevice, int D = dim, int R = D, bool Flash = false>
 __global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
                           Bf16* v, int64_t pos_value, const int64_t* pos_device, int capacity) {
-    qkv_head<Context, D, R>(x, wq, wk, q, k, v, FromDevice ? *pos_device : pos_value, capacity);
+    qkv_head<Context, D, R, Flash>(x, wq, wk, q, k, v, FromDevice ? *pos_device : pos_value, capacity);
 }
 
 // Candidates index a row of `stride` logits; `map`, when given, turns that index into the token id.  `conf`, when
 // given, gets each pick's softmax share among the candidates' scores.
-template <bool FromDevice>
+// Each 256-wide selector entry is exactly one GGML Q4_K block. Only the
+// predecessor and the top-k successors are read at each speculative position.
+template <bool Q4>
+__device__ __forceinline__ float code(const void* table, int token, int index) {
+    if constexpr (!Q4) return float(static_cast<const Bf16*>(table)[token * rank + index]);
+    static_assert(rank == 256);
+    const auto* block = static_cast<const uint8_t*>(table) + token * 144;
+    const auto* scales = block + 4;
+    const int g = index / 32;
+    const int scale = g < 4 ? scales[g] & 63 : (scales[g + 4] & 15) | ((scales[g - 4] >> 6) << 4);
+    const int minval = g < 4 ? scales[g + 4] & 63 : (scales[g + 4] >> 4) | ((scales[g] >> 6) << 4);
+    const int q = (block[16 + (g / 2) * 32 + index % 32] >> (4 * (g & 1))) & 15;
+    const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
+    return dm.x * scale * q - dm.y * minval;
+}
+
+template <bool FromDevice, bool Q4 = false>
 __global__ void select_kernel(const float* logits, const int* ids, const int32_t* map, int stride, const Bf16* x,
-                              const Bf16* pred, const Bf16* succ, int anchor_value, const int32_t* anchor_device,
+                              const void* pred, const void* succ, int anchor_value, const int32_t* anchor_device,
                               int count, int* out, float* conf) {
     __shared__ float scores[top_k];
     __shared__ int tokens[top_k];
@@ -134,8 +168,8 @@ __global__ void select_kernel(const float* logits, const int* ids, const int32_t
         float correction = 0;
         if (token >= 0) {
             for (int r = lane; r < rank; r += 32)
-                correction = fmaf(float(pred[previous * rank + r]) * float(x[i * rank + r]),
-                                  float(succ[token * rank + r]), correction);
+                correction = fmaf(code<Q4>(pred, previous, r) * float(x[i * rank + r]),
+                                  code<Q4>(succ, token, r), correction);
         }
         correction = sum_warp(correction);
         if (!lane) {
@@ -259,18 +293,31 @@ void project_q4_k(const uint8_t* w, const uint16_t* x, uint16_t* y, int rows, in
     kernels::native_q4_k_mmvq_bf16(w, scratch_q8, y, in, n, rows, s);
 }
 
+void capture_mean(const float* residual, uint16_t* out, int count, int slot, cudaStream_t s) {
+    mean_kernel<<<dim3(flash.width / 256, count), 256, 0, s>>>(residual, bf(out), slot);
+}
+void swiglu(const uint16_t* gate_up, uint16_t* dst, int rows, int width, cudaStream_t s) {
+    swiglu_kernel<<<dim3(width / 256, rows), 256, 0, s>>>(bf(gate_up), bf(dst), width);
+}
 void capture(const float* rows, uint16_t* out, int count, int slot, cudaStream_t s) {
     capture_kernel<<<(count * H + 255) / 256, 256, 0, s>>>(rows, bf(out), count, slot);
 }
 void widen(const uint16_t* src, float* dst, int count, cudaStream_t s) {
     widen_kernel<<<(count + 255) / 256, 256, 0, s>>>(bf(src), dst, count);
 }
-void norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, cudaStream_t s, bool centered) {
-    norm_kernel<<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered);
+void norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, cudaStream_t s, bool centered, int width) {
+    if (width == flash.width)
+        norm_kernel<flash.width><<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered);
+    else norm_kernel<H><<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered);
 }
 void conv(const uint16_t* x, const uint16_t* delta, const uint16_t* base, uint16_t* out,
-          int rows, bool post, uint16_t* residual, cudaStream_t s) {
-    if (post) conv_kernel<true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), bf(residual));
+          int rows, bool post, uint16_t* residual, cudaStream_t s, int width) {
+    if (width == flash.width) {
+        if (post) conv_kernel<true, false, flash.width><<<rows * width / 256, 256, 0, s>>>(
+            bf(x), bf(delta), bf(base), bf(out), bf(residual));
+        else conv_kernel<false, false, flash.width><<<rows * width / 256, 256, 0, s>>>(
+            bf(x), bf(delta), bf(base), bf(out), nullptr);
+    } else if (post) conv_kernel<true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), bf(residual));
     else conv_kernel<false><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), nullptr);
 }
 void qkv(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
@@ -285,18 +332,30 @@ void select(const float* logits, const int* ids, const uint16_t* x, const uint16
     select_kernel<false><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), bf(pred), bf(succ), anchor, nullptr,
                                                   count, out, nullptr);
 }
+void store_kv(const uint16_t* x, const uint16_t* wk, uint16_t* k, uint16_t* v, int rows,
+              int64_t pos, bool flash_next, cudaStream_t s) {
+    if (flash_next) qkv_kernel<true, false, dim, dim, true><<<dim3(rows, flash.keys), 32, 0, s>>>(
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, W);
+    else qkv(x, nullptr, wk, nullptr, k, v, rows, pos, s);
+}
 void qkv_dev(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
-             int rows, const int64_t* pos, cudaStream_t s) {
-    if (q) qkv_kernel<false, true><<<dim3(rows, heads + kv_heads), 32, 0, s>>>(
+             int rows, const int64_t* pos, cudaStream_t s, bool flash_next) {
+    if (flash_next) qkv_kernel<false, true, dim, dim, true><<<dim3(rows, flash.queries + flash.keys), 32, 0, s>>>(
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, W);
+    else if (q) qkv_kernel<false, true><<<dim3(rows, heads + kv_heads), 32, 0, s>>>(
         bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, W);
     else qkv_kernel<true, true><<<dim3(rows, kv_heads), 32, 0, s>>>(
         bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), 0, pos, W);
 }
-void select_dev(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
-                const uint16_t* succ, const int32_t* anchor, int count, int* out, float* conf, cudaStream_t s,
-                const int32_t* map, int stride) {
-    select_kernel<true><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), bf(pred), bf(succ), 0, anchor, count,
-                                                 out, conf);
+void select_dev(const float* logits, const int* ids, const uint16_t* x, const void* pred,
+                const void* succ, const int32_t* anchor, int count, int* out, float* conf, cudaStream_t s,
+                const int32_t* map, int stride, bool q4_codebooks) {
+    if (q4_codebooks)
+        select_kernel<true, true><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), pred, succ, 0, anchor,
+                                                          count, out, conf);
+    else
+        select_kernel<true><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), pred, succ, 0, anchor,
+                                                    count, out, conf);
 }
 
 void conv_post_f32(const uint16_t* x, const uint16_t* delta, const uint16_t* base, float* out,

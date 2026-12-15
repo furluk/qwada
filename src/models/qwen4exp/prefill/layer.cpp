@@ -42,8 +42,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         experts.packed_input = up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs,
                                       (const float*) wn->data, half == 0 ? nullptr : m.mixed, m.mixed_bf,
                                       m.mixed_h, T, m.cs, half != 0 && experts.fused_nat);
-        if (half == 0 && owner.dflash2_ &&
-            !owner.dflash2_->tap_prefill(l, m.mixed_bf + draft_offset * N, (int) (T - draft_offset), m.cs, err)) return false;
+        if (half == 0 && run.draft &&
+            !run.draft->tap_prefill(l, m.mixed_bf + draft_offset * N, (int) (T - draft_offset), m.cs, err)) return false;
         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {

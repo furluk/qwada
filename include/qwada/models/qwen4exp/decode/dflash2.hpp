@@ -29,9 +29,10 @@ public:
     bool load(const std::string& directory, const NativeHead& head, int64_t vocab, int context_cap,
               const std::vector<int32_t>& draft_vocab, std::string& err);
     bool uses_mtp() const;
-    void reset();
+    void prepare_request(int64_t n, bool reset, bool images);
     /// A request's prompt: its tokens the draft vocabulary lacks get head rows of their own.
-    void begin_request(const int64_t* prompt, int64_t n);
+    void begin_request(const int64_t* prompt, int64_t n, int64_t resume);
+    bool active() const;
     bool ready(int64_t next) const;
     bool wait(std::string& err);
 

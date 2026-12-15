@@ -39,11 +39,12 @@ struct Prefill::Run {
     int64_t chunk_len(int64_t at) {
         const int64_t cap = at == 0 && head > 0 ? head : m.T;
         const int64_t rows = std::min(cap, n - at);
-        return owner.dflash2_ && owner.dflash2_->uses_mtp() ? std::min<int64_t>(rows, core::DFlash2::window) : rows;
+        return draft && draft->uses_mtp() ? std::min<int64_t>(rows, core::DFlash2::window) : rows;
     }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
     Prefill& owner;
+    core::DFlash2* const draft = owner.dflash2_ && owner.dflash2_->active() ? owner.dflash2_ : nullptr;
     const int64_t* tokens;
     int64_t n, pos0;
     std::string& err;
@@ -129,7 +130,7 @@ struct Prefill::Run::Chunk {
     decltype(Run::owner)& owner = run.owner;
     int64_t c0;
     const int64_t T, p0;
-    const int64_t draft_offset = owner.dflash2_ && owner.dflash2_->uses_mtp()
+    const int64_t draft_offset = run.draft && run.draft->uses_mtp()
         ? 0 : std::clamp(n - core::DFlash2::window - c0, int64_t{0}, T);
     bool ple_pending = ple_on;
     int ple_up = -1;   // the host buffer whose upload holds this chunk's rows

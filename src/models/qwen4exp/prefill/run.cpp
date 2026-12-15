@@ -71,7 +71,7 @@ bool Prefill::Run::Chunk::execute() {
     for (int64_t l = LB; l < LE; ++l) {
         if (!layer(l)) return false;
     }
-    if (owner.dflash2_ && owner.dflash2_->uses_mtp()) {
+    if (run.draft && run.draft->uses_mtp()) {
         const auto* wn = m.wt->find("output_hc_norm.weight");
         const auto* wd = m.wt->find("output_hc_down.weight");
         const auto* wu = m.wt->find("output_hc_up.weight");
@@ -82,10 +82,10 @@ bool Prefill::Run::Chunk::execute() {
         gr_silu(m.lo, m.lo16, T, m.cs);
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, norm,
                nullptr, m.mixed_bf, nullptr, T, m.cs);
-        if (!owner.dflash2_->tap_prefill(LE, m.mixed_bf, (int) T, m.cs, err)) return false;
+        if (!run.draft->tap_prefill(LE, m.mixed_bf, (int) T, m.cs, err)) return false;
     }
-    return !owner.dflash2_ || T == draft_offset ||
-           owner.dflash2_->commit_prefill(p0 + draft_offset, (int) (T - draft_offset), m.cs, err);
+    return !run.draft || T == draft_offset ||
+           run.draft->commit_prefill(p0 + draft_offset, (int) (T - draft_offset), m.cs, err);
 }
 
 }  // namespace qwada::prefill

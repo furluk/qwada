@@ -1,6 +1,8 @@
 // The elastic KV pools (kv_arena.hpp).  Mapping backs whole pages of every array, zeroed; unmapping gives the VRAM
 // back and keeps the cells below the cut exactly as they were; the addresses never move.  Needs a CUDA device with
 // virtual memory management (exits 77 without one).
+#include "../exclusive_cuda.hpp"
+#include "../../src/models/qwen4exp/decode/dmtp_context.hpp"
 #include "qwada/models/qwen4exp/decode/kv_arena.hpp"
 
 #include <cuda_runtime.h>
@@ -31,7 +33,8 @@ bool all(const uint8_t* p, uint64_t bytes, uint8_t v) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--exclusive-cuda" && !qwada::test::claim_cuda()) return 1;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::puts("no CUDA device: skipped");
@@ -50,6 +53,29 @@ int main() {
         return fail("open", err);
     }
     if (a.cells() != 0 || a.mapped_bytes() != 0 || a.max_cells() != kPages * kPage) return fail("open sizes");
+    {
+        using namespace qwada::core::dflash2;
+        DmtpContext short_target, short_draft, d;
+        if (!short_target.open(W, 262144, err) || short_target.limit != W || short_target.arena.valid())
+            return fail("DMTP short target", err);
+        if (!short_draft.open(1048576, 192, err) || !short_draft.fits(192 - B) || short_draft.fits(193 - B))
+            return fail("DMTP short checkpoint boundary", err);
+        if (!d.open(1048576, 262144, err) || !d.fits(262144 - B) || d.fits(262145 - B) || d.fits(1048576))
+            return fail("DMTP full block boundary", err);
+        const auto bytes = d.arena.mapped_bytes();
+        auto* const k = d.arena.array(0);
+        const size_t keep = (size_t) d.initial * dmtp_kv * sizeof(uint16_t);
+        if (d.cap >= d.limit || cudaMemset(k, 0x5a, keep) != cudaSuccess ||
+            cudaMemset(d.arena.array(2), 0, feature_bytes) != cudaSuccess)
+            return fail("DMTP initial backing");
+        if (!d.resize(d.initial + 1, err) || d.cap <= d.initial || d.arena.mapped_bytes() <= bytes ||
+            d.arena.array(0) != k || !all(k, keep, 0x5a)) return fail("DMTP grow", err);
+        const size_t scratch = attention_workspace(dmtp_dim, d.cap) * sizeof(float);
+        if (cudaMemset(d.arena.array(2), 0, scratch) != cudaSuccess ||
+            cudaMemset(d.arena.array(1), 0, (size_t) d.cap * dmtp_kv * sizeof(uint16_t)) != cudaSuccess ||
+            !d.resize(0, err) || d.cap != d.initial || d.arena.mapped_bytes() != bytes || !all(k, keep, 0x5a))
+            return fail("DMTP scratch and shrink", err);
+    }
     std::vector<uint8_t*> base;
     for (size_t i = 0; i < page_bytes.size(); ++i) base.push_back(a.array(i));
     // back 10000 cells: whole pages, and whole granules of each array

@@ -94,6 +94,10 @@ The draft attends over all eight query rows. The first four layers use a 2,048-t
 committed prefix. The text path uses the first 64 dimensions of each 256-dimensional Q/K head for NeoX rotary encoding.
 The target feature taps use the attention mixes at layers 1, 11, 21 and 31 (zero-based) and the final head mix.
 
+Growing the full-attention KV and scratch buffers preserves the prefix and recaptures draft graphs with the new tile count.
+When the full query block exceeds the [draft position limit](../models/qwen4-35b-a3b.md#drafting), only native MTP proposes
+tokens. The target still verifies each proposal.
+
 The target feature, attention, convolution-coefficient and FFN projections use Q4_K weights, Q8_1 inputs, FP32 accumulation
 and BF16 output. The residual conditioner, selector and hyper-connection projections retain BF16 weights. The hyper-connections
 use QwAda's FP32 activation path. K and V are BF16. Packed draft weights occupy about 433 MiB, down from about 684 MiB in BF16,
@@ -111,6 +115,9 @@ and round to BF16. The tile layout and reduction order can change draft logits.
 Q4_K projections convert BF16 inputs directly to Q8_1 and round their outputs to BF16 in the projection kernel.
 The fused SwiGLU conversion keeps the BF16 rounding before quantization. DMTP shares the quantized activations across
 its query/key/value and attention-gate projections, and across the five sets of context key and value projections.
+
+For six and seven columns the Q6_K draft vocabulary head uses one warp per mapped row. Each column matches the generic
+mapped-row kernel bit for bit, including negative infinity for unused rows.
 
 With UD-IQ4_XS weights and INT8 target KV on the RTX 4090 at 450 W, both optimized drafters matched their previous
 per-row results across the 100-chunk teacher-forced gate. PPL was 7.59926 (BF16 reference 7.52568), mean KLD was

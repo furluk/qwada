@@ -208,8 +208,6 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
         const Json cfg = checkpoint_config(directory + "/config.json");
         const bool dmtp = mtp_checkpoint(cfg);
         check_config(cfg, dmtp);
-        if (dmtp) require(context_cap > 0 && context_cap <= member(cfg, "max_position_embeddings").i64(),
-                          "DMTP context exceeds the draft position limit");
         const TensorFile file(directory + "/model.safetensors");
         auto next = std::make_unique<State>();
         auto load = [&]<typename... Dims>(const std::string& name, Dims... dim) {
@@ -238,7 +236,8 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
         };
         if (dmtp) {
             next->dmtp = std::make_unique<State::Dmtp>();
-            next->dmtp->cap = context_cap;
+            if (!next->dmtp->prefix.open(context_cap, member(cfg, "max_position_embeddings").i64(), err))
+                throw std::runtime_error(err);
             next->dmtp->fc = load_q4("fc.weight", H, taps * H);
             next->dmtp->final_hc = load_hc("hc_mixer.", false);
             next->dmtp->condition_norm = load("mtp_prefix_conditioner.norm.weight", H);
@@ -294,7 +293,8 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             file.upload_q4_k(p + "mlp.gate_proj.weight", width, H, layer.gate_up);
             file.upload_q4_k(p + "mlp.up_proj.weight", width, H, layer.gate_up + gate_bytes);
             layer.down = load_q4(p + "mlp.down_proj.weight", H, width);
-            const size_t cells = dmtp ? (size_t) (i == taps - 1 ? context_cap : W) * dmtp_kv : W * kv;
+            if (dmtp && i == taps - 1) continue;
+            const size_t cells = W * (dmtp ? dmtp_kv : kv);
             layer.context_k = next->allocate<uint16_t>(cells);
             layer.context_v = next->allocate<uint16_t>(cells);
         }
@@ -320,7 +320,7 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
         }
         state_ = std::move(next);
         qwada::log::info("qwada dflash2", "%s, %d layers, %d proposals, %d context cells, head rows %d (%d base)",
-                         dmtp ? "DMTP Q4_K projections" : "Q4_K FFN", taps, B - 1, dmtp ? context_cap : W,
+                         dmtp ? "DMTP Q4_K projections" : "Q4_K FFN", taps, B - 1, dmtp ? state_->dmtp->prefix.limit : W,
                          state_->draft_rows ? state_->n_rows - context_rows : vocab,
                          state_->draft_rows ? state_->n_base : vocab);
         return true;

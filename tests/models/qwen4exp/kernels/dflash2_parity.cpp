@@ -1,3 +1,4 @@
+#include "../../../exclusive_cuda.hpp"
 #include "dflash2_reference.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/kernels/bf16_bits.hpp"
@@ -475,11 +476,13 @@ void draft_vocabulary_head(Check& c) {
             }
     }
     const auto reference = out.cpu;
-    check(cudaMemsetAsync(out.gpu, 0, out.cpu.size() * sizeof(float), stream));
-    q6k_draft_head(packed.gpu, map.gpu, q8.gpu, out.gpu, mapped, stream);
-    check(cudaStreamSynchronize(stream));
-    out.download();
-    same &= std::memcmp(reference.data(), out.cpu.data(), reference.size() * sizeof(float)) == 0;
+    for (int cols : {6, 7}) {
+        check(cudaMemsetAsync(out.gpu, 0, out.cpu.size() * sizeof(float), stream));
+        q6k_draft_head(packed.gpu, map.gpu, q8.gpu, out.gpu, mapped, cols, stream);
+        check(cudaStreamSynchronize(stream));
+        out.download();
+        same &= std::memcmp(reference.data(), out.cpu.data(), (size_t) cols * mapped * sizeof(float)) == 0;
+    }
     q8.download();
     uint64_t hash = 14695981039346656037ull;
     for (float v : out.cpu) {
@@ -537,18 +540,21 @@ void draft_vocabulary_head(Check& c) {
     }, stream);
     for (const I32* ids : {&base, &all}) {
         const int n = (int) ids->cpu.size();
-        measure(ids == &base ? "head, base + context" : "head, all draft rows", row_bytes * n, [&] {
-            native_q6_k_mmvq_rows_multi(head.gpu, ids->gpu, q8.gpu, logits.gpu, H, n, count, stream);
-        }, stream);
-        check(cudaStreamSynchronize(stream));
-        logits.download();
-        const std::vector<float> expected(logits.cpu.begin(), logits.cpu.begin() + count * n);
-        check(cudaMemsetAsync(logits.gpu, 0, count * n * sizeof(float), stream));
-        measure(ids == &base ? "warp, base + context" : "warp, all draft rows", row_bytes * n, [&] {
-            q6k_draft_head(head.gpu, ids->gpu, q8.gpu, logits.gpu, n, stream);
-        }, stream);
-        logits.download();
-        c.ok &= std::memcmp(expected.data(), logits.cpu.data(), expected.size() * sizeof(float)) == 0;
+        for (int cols : {6, 7}) {
+            std::printf("draft head columns %d\n", cols);
+            measure(ids == &base ? "head, base + context" : "head, all draft rows", row_bytes * n, [&] {
+                native_q6_k_mmvq_rows_multi(head.gpu, ids->gpu, q8.gpu, logits.gpu, H, n, cols, stream);
+            }, stream);
+            check(cudaStreamSynchronize(stream));
+            logits.download();
+            const std::vector<float> expected(logits.cpu.begin(), logits.cpu.begin() + cols * n);
+            check(cudaMemsetAsync(logits.gpu, 0, cols * n * sizeof(float), stream));
+            measure(ids == &base ? "warp, base + context" : "warp, all draft rows", row_bytes * n, [&] {
+                q6k_draft_head(head.gpu, ids->gpu, q8.gpu, logits.gpu, n, cols, stream);
+            }, stream);
+            logits.download();
+            c.ok &= std::memcmp(expected.data(), logits.cpu.data(), expected.size() * sizeof(float)) == 0;
+        }
     }
     check(cudaStreamDestroy(stream));
 }
@@ -1140,7 +1146,8 @@ void fused_dmtp_inputs(Check& c) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--exclusive-cuda" && !qwada::test::claim_cuda()) return 1;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;

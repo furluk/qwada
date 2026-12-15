@@ -83,7 +83,8 @@ void QfnRequest::validate_incoming() {
         incoming.reset();
         runtime_.err.clear();
     }
-    if (runtime_.dflash2 && (!from_live || incoming || slot_source >= 0)) runtime_.dflash2->reset();
+    if (runtime_.dflash2)
+        runtime_.dflash2->prepare_request(n, !from_live || incoming || slot_source >= 0, !runtime_.req_imgs.empty());
 }
 
 Flow QfnRequest::make_room() {
@@ -247,7 +248,8 @@ void QfnRequest::draft_begin() {
         runtime_.mtp.set_prompt_len(n);
         runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
     }
-    if (runtime_.dflash2) runtime_.dflash2->begin_request(ids.data(), (int64_t) ids.size());
+    if (runtime_.dflash2)
+        runtime_.dflash2->begin_request(ids.data(), (int64_t) ids.size(), resume);
 }
 
 void QfnRequest::prompt_parts_reset() {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dflash2_kernels.hpp"
+#include "dmtp_context.hpp"
 #include "qwada/models/qwen4exp/decode/native_head.hpp"
 
 #include <cuda_runtime.h>
@@ -30,7 +31,7 @@ struct DFlash2::State {
         const uint8_t *qkv, *kv, *out, *gate, *attn_conv, *mlp_conv;
     };
     struct Dmtp {
-        int cap;
+        dflash2::DmtpContext prefix;
         const uint8_t* fc;
         std::array<DmtpLayer, dflash2::taps> layers{};
         Hc final_hc{};
@@ -61,6 +62,8 @@ struct DFlash2::State {
         return ptr;
     }
     void init(const NativeHead& head);
+    void resize_dmtp(int64_t cells);
+    void discard_graphs();
     void project(const uint16_t* x, const uint16_t* weight, uint16_t* y, int rows, int out, int in,
                  cudaStream_t stream);
     void append(const uint16_t* features, int64_t pos, int rows, cudaStream_t stream);

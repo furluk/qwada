@@ -1,5 +1,6 @@
 #include "dflash2_state.hpp"
 
+#include "qwada/log.hpp"
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/sampler.hpp"
@@ -19,11 +20,34 @@ DFlash2::~DFlash2() = default;
 
 DFlash2::State::~State() {
     if (stream) cudaStreamSynchronize(stream);
-    for (auto& tier_graphs : graphs)
-        for (cudaGraphExec_t graph : tier_graphs) if (graph) cudaGraphExecDestroy(graph);
+    discard_graphs();
     for (void* ptr : allocations) cudaFree(ptr);
     for (void* ptr : pinned) cudaFreeHost(ptr);
     if (stream) cudaStreamDestroy(stream);
+}
+
+void DFlash2::State::discard_graphs() {
+    for (auto& tier_graphs : graphs)
+        for (auto& graph : tier_graphs) if (graph) {
+            cudaGraphExecDestroy(graph);
+            graph = nullptr;
+        }
+}
+
+void DFlash2::State::resize_dmtp(int64_t cells) {
+    auto& prefix = dmtp->prefix;
+    const int previous = prefix.cap;
+    std::string err;
+    if (!prefix.resize(cells, err)) {
+        log::warn("qwada dflash2", "DMTP using native MTP: %s", err.c_str());
+        prefix.active = false;
+        end = -1;
+    }
+    if (previous == prefix.cap) return;
+    // The captured full-attention grid and partial strides depend on the backed prefix.
+    discard_graphs();
+    log::info("qwada dflash2", "DMTP mapped %d cells, %llu MiB", prefix.cap,
+              (unsigned long long) (prefix.arena.mapped_bytes() >> 20));
 }
 
 void DFlash2::State::init(const NativeHead& native) {
@@ -31,9 +55,23 @@ void DFlash2::State::init(const NativeHead& native) {
         throw std::runtime_error("the target must provide its native token embedding and output head");
     head = &native;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    const size_t attention_elements = attention_workspace(dmtp ? dmtp_dim : dim, dmtp ? std::max(dmtp->cap, W) : W);
-    // Graph replay starts after prefill releases its feature buffer.
-    attn_partial = allocate<float>(std::max(attention_elements, (size_t) W * H * taps / 2));
+    if (dmtp && dmtp->prefix.arena.valid()) {
+        auto& prefix = dmtp->prefix;
+        layers.back().context_k = reinterpret_cast<uint16_t*>(prefix.arena.array(0));
+        layers.back().context_v = reinterpret_cast<uint16_t*>(prefix.arena.array(1));
+        attn_partial = reinterpret_cast<float*>(prefix.arena.array(2));
+        log::info("qwada dflash2", "DMTP mapped %d cells, %llu MiB", prefix.cap,
+                  (unsigned long long) (prefix.arena.mapped_bytes() >> 20));
+    } else {
+        if (dmtp) {
+            const size_t cells = (size_t) dmtp->prefix.cap * dmtp_kv;
+            layers.back().context_k = allocate<uint16_t>(cells);
+            layers.back().context_v = allocate<uint16_t>(cells);
+        }
+        const size_t elems = dmtp ? attention_workspace(dmtp_dim, std::max(dmtp->prefix.cap, W))
+                                  : attention_workspace(dim, W);
+        attn_partial = allocate<float>(std::max(elems, feature_bytes / sizeof(float)));
+    }
     prefill_features = reinterpret_cast<uint16_t*>(attn_partial);
     verify_features = allocate<uint16_t>(B * H * taps);
     context = allocate<uint16_t>(W * H);
@@ -93,6 +131,17 @@ void DFlash2::State::project(const uint16_t* x, const uint16_t* w, uint16_t* y, 
 void DFlash2::State::append(const uint16_t* features, int64_t pos, int rows, cudaStream_t s) {
     if (rows == 0) return;
     if (dmtp) {
+        if (!dmtp->prefix.active) return;
+        if ((pos != 0 && pos != end) || !dmtp->prefix.fits(pos + rows)) {
+            dmtp->prefix.active = false;
+            end = -1;
+            resize_dmtp(0);
+            return;
+        }
+        if (pos + rows > dmtp->prefix.cap) {
+            resize_dmtp(pos + rows);
+            if (!dmtp->prefix.active) return;
+        }
         for (int r = 0; r < rows; r += B) {
             const int n = std::min(B, rows - r);
             project_q4_k(dmtp->fc, features + (size_t) r * taps * H, context, n, H, taps * H, x_q8, s);
@@ -102,7 +151,7 @@ void DFlash2::State::append(const uint16_t* features, int64_t pos, int rows, cud
                 const auto& layer = layers[i];
                 kernels::native_q4_k_mmvq_bf16(dmtp->layers[i].kv, x_q8, context_kv, H, 2 * dmtp_kv, n, s);
                 dmtp_context_kv(context_kv, layer.k_norm, layer.context_k, layer.context_v, n,
-                                 pos + r, i == taps - 1 ? dmtp->cap : W, s);
+                                 pos + r, i == taps - 1 ? dmtp->prefix.cap : W, s);
             }
         }
     } else {
@@ -178,7 +227,8 @@ void DFlash2::State::record_block_forward(int count) {
 void DFlash2::State::record_selector(const uint16_t* states, const int32_t* first_id, int count) {
     kernels::native_quantize_q8_1_bf16(states, x_q8, H, count, stream);
     const int n = draft_rows ? (tier ? n_rows : n_base + context_rows) : vocab;
-    if (draft_rows && H == 2048 && count == 7) kernels::q6k_draft_head(head->weights(), draft_rows, x_q8, logits, n, stream);
+    if (draft_rows && H == 2048 && (count == 6 || count == 7))
+        kernels::q6k_draft_head(head->weights(), draft_rows, x_q8, logits, n, count, stream);
     else if (draft_rows) kernels::native_q6_k_mmvq_rows_multi(head->weights(), draft_rows, x_q8, logits, H, n, count, stream);
     else if (head->planes()) kernels::q80p_mmvq(head->weights(), x_q8, logits, H, vocab, count, stream);
     else kernels::native_mmvq(head->type(), head->weights(), x_q8, logits, H, vocab, count, stream);
@@ -229,7 +279,7 @@ void DFlash2::State::record_dmtp(int count) {
         kernels::native_quantize_q8_1_bf16(convolved, x_q8, H, B, stream);
         kernels::native_q4_k_mmvq_bf16(dl.qkv, x_q8, qkv_rows, H, dmtp_q + 2 * dmtp_kv, B, stream);
         dmtp_qkv(qkv_rows, layer.q_norm, layer.k_norm, q, k, v, pos_dev, stream);
-        attention_mma(q, k, v, layer.context_k, layer.context_v, B, dmtp_dim, pos_dev, dmtp->cap,
+        attention_mma(q, k, v, layer.context_k, layer.context_v, B, dmtp_dim, pos_dev, dmtp->prefix.cap,
                        i == taps - 1, attn_partial, attn, stream);
         kernels::native_q4_k_mmvq_bf16(dl.gate, x_q8, dmtp->gate, H, dmtp_q, B, stream);
         dmtp_gate(attn, dmtp->gate, stream);
@@ -277,10 +327,20 @@ void DFlash2::State::block_forward(int32_t anchor, int64_t pos, int count, int32
     check(cudaStreamSynchronize(stream));
 }
 
-void DFlash2::reset() {
-    state_->start = 0;
-    state_->end = -1;
-    state_->tier_recent = 0;
+void DFlash2::prepare_request(int64_t n, bool reset, bool images) {
+    State& s = *state_;
+    if (reset) {
+        s.start = 0;
+        s.end = -1;
+        s.tier_recent = 0;
+    }
+    if (!s.dmtp) return;
+    auto& prefix = s.dmtp->prefix;
+    prefix.active = !images && prefix.fits(n);
+    // Return unused backing before the target sizes its own KV pools.
+    const int64_t keep = prefix.active ? std::min<int64_t>(n, prefix.cap) : 0;
+    if (s.end > keep) s.end = -1;
+    s.resize_dmtp(keep);
 }
 
 void DFlash2::State::note(int32_t token) {
@@ -297,9 +357,13 @@ void DFlash2::State::flush_context() {
     context_flushed = context_used;
 }
 
-void DFlash2::begin_request(const int64_t* prompt, int64_t n) {
+void DFlash2::begin_request(const int64_t* prompt, int64_t n, int64_t resume) {
     State& s = *state_;
-    if (!s.draft_rows) return;
+    if (s.dmtp && resume > 0 && s.end != resume) {
+        s.dmtp->prefix.active = false;
+        s.resize_dmtp(0);
+    }
+    if (!active() || !s.draft_rows) return;
     // the pinned ids of the last request's copies are reused; a failure here shows at the next draft
     (void) cudaStreamSynchronize(s.stream);
     for (int i = 0; i < s.context_used; ++i) s.kind[(size_t) s.host_context[i]] = State::kNone;
@@ -322,8 +386,9 @@ void DFlash2::begin_request(const int64_t* prompt, int64_t n) {
     for (int64_t i = from; i < n; ++i) s.note((int32_t) prompt[i]);
 }
 bool DFlash2::uses_mtp() const { return state_->dmtp != nullptr; }
+bool DFlash2::active() const { return !state_->dmtp || state_->dmtp->prefix.active; }
 bool DFlash2::ready(int64_t next) const {
-    return state_->end == next && state_->start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
+    return active() && state_->end == next && state_->start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
 }
 bool DFlash2::wait(std::string& err) {
     const cudaError_t status = cudaStreamSynchronize(state_->stream);

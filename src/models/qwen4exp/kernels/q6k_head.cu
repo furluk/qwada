@@ -748,8 +748,13 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
     }
 }
 
-void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_out, void* stream) {
-    launch_nc<7, 8, true>(weights, x, y, n_out, (cudaStream_t) stream, rows);
+void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_out, int ncols, void* stream) {
+    if (ncols == 6) launch_nc<6, 8, true>(weights, x, y, n_out, (cudaStream_t) stream, rows);
+    else if (ncols == 7) launch_nc<7, 8, true>(weights, x, y, n_out, (cudaStream_t) stream, rows);
+    else {
+        qwada::log::error("qwada", "q6k_draft_head: unsupported column count %d", ncols);
+        std::exit(1);
+    }
 }
 
 bool q6k_proxy_supported(int n_in) { return n_in == 10 * QK || n_in == 8 * QK; }

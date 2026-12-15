@@ -627,7 +627,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     mjobs_ = jobs;
     nfmt_ = &f;
     const int threads = active_.load(std::memory_order_relaxed) + 1;
-    const int tpt = cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2;
+    const bool avx512 = cpu_avx512_ok();
+    const int tpt = avx512 ? kTasksPerThread : kTasksPerThreadAvx2;
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -639,8 +640,12 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     if (dom_n_ > 1) {   // whole parts per L3 share, each share's short tail parts as many as its threads
         const int D = dom_n_;
         fused_gu_parts_ = D * (std::min)((int) f.n_ff / D, (std::max)(1, (int) std::lround((double) fused_gu_parts_ / D)));
-        fused_d_parts_ = D * (std::min)((int) f.n_embd / D, (std::max)(1, (int) std::lround((double) fused_d_parts_ / D)));
         fused_tail_ = (std::max)(1, threads / D);
+        // The byte split can leave only one or two long down tasks in a cache's last expert.
+        // On AVX2 aim for a regular and a short part per thread, up to eight parts per cache
+        // (four of each on Zen 2). Keep the byte split when experts already outnumber threads.
+        const int min_down = !avx512 && nb <= threads ? (std::min)(8, 2 * fused_tail_) : 1;
+        fused_d_parts_ = D * (std::min)((int) f.n_embd / D, (std::max)(min_down, (int) std::lround((double) fused_d_parts_ / D)));
     }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);

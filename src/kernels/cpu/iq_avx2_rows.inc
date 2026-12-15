@@ -167,17 +167,37 @@ template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign byt
     }
 };
 
-template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
+// IQ3_XXS ends each block with eight words, each packing four 7-bit sign indices and a 4-bit scale.
+// Expand all 32 indices once instead of doing four sign-table loads per 32 values. Shift the upper
+// pair from bit 14 to bit 16, then the second index of each pair from bit 7 to bit 8.
+inline __m256i iq3_signs(const uint8_t* packed) {
+    const __m256i x = _mm256_loadu_si256((const __m256i*) packed);
+    const __m256i pairs = _mm256_blend_epi16(x, _mm256_slli_epi32(x, 2), 0xaa);
+    const __m256i bytes = _mm256_blendv_epi8(pairs, _mm256_slli_epi16(pairs, 1), _mm256_set1_epi16(-256));
+    const __m256i signs = _mm256_and_si256(bytes, _mm256_set1_epi8(127));
+    // Bit 7 completes even parity. XOR the nibbles and look up the parity of the low four bits.
+    const __m256i folds = _mm256_xor_si256(signs, _mm256_srli_epi16(signs, 4));
+    const __m128i parity = _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0);
+    const __m256i high = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(parity),
+                                             _mm256_and_si256(folds, _mm256_set1_epi8(15)));
+    return _mm256_or_si256(signs, high);
+}
+
+template <> struct Fmt32<18> {
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        const uint8_t* q = b + 2 + 16 * j + 8 * half;
+    static inline void decode(const uint8_t* b, int h, __m256i signs, __m256i& g, __m256i& sgn, __m256i& sc) {
+        const uint8_t* q = b + 2 + 8 * h;
         g = _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
                              (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
-        const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
-        sgn = _mm256_set_epi64x((long long) even_signs.v[(w >> 21) & 127], (long long) even_signs.v[(w >> 14) & 127],
-                                (long long) even_signs.v[(w >> 7) & 127], (long long) even_signs.v[w & 127]);
-        sc = sc32(2 * (int) (w >> 28) + 1);
+        const __m256i sh = _mm256_setr_epi64x(0, 0x0101010101010101LL, 0x0202020202020202LL, 0x0303030303030303LL);
+        const __m256i word = _mm256_permutevar8x32_epi32(signs, _mm256_set1_epi32(h));
+        const __m256i sb = _mm256_shuffle_epi8(word, sh);
+        const __m256i sel = _mm256_set1_epi64x((long long) 0x8040201008040201ULL);
+        // VPSIGNB only needs the sign. Adding 127 wraps every selected bit to a negative
+        // byte (including 0x80) and leaves each clear bit positive.
+        sgn = _mm256_add_epi8(_mm256_and_si256(sb, sel), _mm256_set1_epi8(127));
+        sc = sc32(2 * (b[69 + 4 * h] >> 4) + 1);
     }
 };
 
@@ -235,10 +255,13 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         rows_ahead(blk + prefetch_ahead);
         __m256i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+        __m256i signs;
+        if constexpr (TY == 18) signs = iq3_signs(blk + 66);
         for (int j = 0; j < 4; ++j) {
             for (int half = 0; half < 2; ++half) {
                 __m256i g, sgn, sc;
-                Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
+                if constexpr (TY == 18) Fmt32<TY>::decode(blk, 2 * j + half, signs, g, sgn, sc);
+                else Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
                 const int off = 64 * j + 32 * half;
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));

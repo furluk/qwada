@@ -2,7 +2,8 @@
 // 256 picking 8, and a count neither warp kernel is built for, which takes the generic top-k kernel): the router against
 // a plain CPU rule (softmax over all experts, the top k with ties to the lower index, renormalized with the 2^-14 clamp),
 // ids exact and weights to 1e-6; the combine (the shape's pick count unrolled, any other count in a loop) against a
-// double-precision sum.  Then both timed at a prompt chunk.  Exit 77 without a CUDA device.
+// double-precision sum.  Check the fused residual write against separate launches and a CPU reference.
+// --bench sweeps prompt sizes and compares repeated inputs with rotations larger than L2.  Exit 77 without CUDA.
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
@@ -12,6 +13,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -43,7 +46,8 @@ void route_case(int ne, int kt, int T, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.f, 2.f);
     std::vector<float> h((size_t) T * ne);
     for (float& x : h) x = nd(rng);
-    for (int e = 0; e < 6; ++e) h[(size_t) 2 * ne + 30 + e] = h[(size_t) 2 * ne + 5];   // ties in row 2
+    const size_t tie_row = (size_t) std::min(2, T - 1) * ne;
+    for (int e = 0; e < 6; ++e) h[tie_row + 30 + e] = h[tie_row + 5];
     float *dl = nullptr, *dw = nullptr;
     int32_t* di = nullptr;
     cudaMalloc((void**) &dl, h.size() * 4);
@@ -85,6 +89,87 @@ void route_case(int ne, int kt, int T, std::mt19937& rng) {
     cudaFree(dl); cudaFree(dw); cudaFree(di);
 }
 
+// The fused write must preserve every residual, inverse RMS and BF16 input to the next projection.
+void check_write(int T, const float* dm, const int32_t* slot, const float* weights, const float* shared,
+                 const float* sg, const float* bo, const std::vector<double>& combined) {
+    constexpr int hc = 4;
+    constexpr float eps = 1e-6f;
+    const int N = Q::active_shape().embd, K = Q::active_shape().top_k, D = hc * N;
+    std::mt19937 rng(37);
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::vector<float> initial(T * D), norm(D), inj(T * hc);
+    for (auto& x : initial) x = u(rng);
+    for (auto& x : norm) x = 1 + u(rng);
+    for (auto& x : inj) x = u(rng);
+    float *r, *g, *w, *rs;
+    uint16_t* xn;
+    cudaMalloc(&r, initial.size() * sizeof(float));
+    cudaMalloc(&g, inj.size() * sizeof(float));
+    cudaMalloc(&w, norm.size() * sizeof(float));
+    cudaMalloc(&rs, inj.size() * sizeof(float));
+    cudaMalloc(&xn, initial.size() * sizeof(uint16_t));
+    cudaMemcpy(g, inj.data(), inj.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(w, norm.data(), norm.size() * sizeof(float), cudaMemcpyHostToDevice);
+    std::vector<float> out[2], scales[2];
+    std::vector<uint16_t> image[2];
+    for (int pass = 0; pass < 3; ++pass) {
+        const int f = pass != 0;
+        cudaMemcpy(r, initial.data(), initial.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(rs, 0xff, inj.size() * sizeof(float));
+        cudaMemset(xn, 0xff, initial.size() * sizeof(uint16_t));
+        if (!f) P::gr_write_norm_rs(r, bo, g, hc, w, eps, rs, xn, T, nullptr);
+        else {
+            // Split the window and submit the last rows first to change their positions.
+            const int width = pass == 1 ? T : 7;
+            for (int end = T; end > 0; end -= width) {
+                const int t = std::max(0, end - width);
+                P::moe_combine_norm(dm, slot + t * K, weights + t * K, shared + t * N, sg + t, r + t * D, g + t * hc,
+                                     w, eps, rs + t * hc, xn + t * D, end - t, nullptr);
+            }
+        }
+        out[f].resize(T * D); scales[f].resize(T * hc); image[f].resize(T * D);
+        if (cudaMemcpy(out[f].data(), r, T * D * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(scales[f].data(), rs, T * hc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(image[f].data(), xn, T * D * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) std::abort();
+        if (f && (std::memcmp(out[0].data(), out[1].data(), T * D * sizeof(float)) ||
+                  std::memcmp(scales[0].data(), scales[1].data(), T * hc * sizeof(float)) || image[0] != image[1])) {
+            std::printf("FAIL: combine+norm T %d pass %d differs from separate launches\n", T, pass);
+            ++g_fail;
+        }
+    }
+    double abs = 0, rel = 0, bf_err = 0;
+    for (int row = 0; row < T * hc; ++row) {
+        const double gate = 2.0 / (1.0 + std::exp(-(double) inj[row] / hc));
+        double sum = 0;
+        for (int d = 0; d < N; ++d) {
+            const int i = row * N + d;
+            const double x = initial[i] + combined[(row / hc) * N + d] * gate;
+            sum += x * x;
+            const double err = std::fabs(out[1][i] - x);
+            abs = std::max(abs, err);
+            rel = std::max(rel, err / (1.0 + std::fabs(x)));
+        }
+        const double scale = 1.0 / std::sqrt(sum / N + eps);
+        const double err = std::fabs(scales[1][row] - scale);
+        abs = std::max(abs, err);
+        rel = std::max(rel, err / scale);
+        for (int d = 0; d < N; ++d) {
+            const int i = row * N + d;
+            const double x = initial[i] + combined[(row / hc) * N + d] * gate;
+            const double ref = x * scale * norm[i % D];
+            const uint32_t bits = (uint32_t) image[1][i] << 16;
+            float got;
+            std::memcpy(&got, &bits, sizeof(got));
+            if (!std::isfinite(got) || !std::isfinite(out[1][i]) || !std::isfinite(scales[1][row])) ++g_fail;
+            bf_err = std::max(bf_err, std::fabs(ref - got) / (1.0 + std::fabs(ref)));
+        }
+    }
+    const bool ok = rel < 1e-5 && bf_err < 0.004;
+    std::printf("combine+norm T %d CPU max abs/rel %.2e/%.2e BF16 rel %.2e%s\n", T, abs, rel, bf_err, ok ? "" : " FAIL");
+    g_fail += !ok;
+    cudaFree(r); cudaFree(g); cudaFree(w); cudaFree(rs); cudaFree(xn);
+}
+
 void combine_case(int kt, int T, std::mt19937& rng) {
     const int N = Q::active_shape().embd;
     const int rows = T * kt;
@@ -111,6 +196,7 @@ void combine_case(int kt, int T, std::mt19937& rng) {
     P::moe_combine(dD, dslot, dw, dsh, dsg, dbo, T, kt, nullptr);
     std::vector<float> bo(shared.size());
     cudaMemcpy(bo.data(), dbo, bo.size() * 4, cudaMemcpyDeviceToHost);
+    std::vector<double> combined(bo.size());
     double err = 0;
     for (int t = 0; t < T; ++t)
         for (int d = 0; d < N; ++d) {
@@ -118,12 +204,14 @@ void combine_case(int kt, int T, std::mt19937& rng) {
             for (int j = 0; j < kt; ++j)
                 s += (double) w[(size_t) t * kt + j] * Dm[(size_t) slot[(size_t) t * kt + j] * N + d];
             s += (double) shared[(size_t) t * N + d] / (1.0 + std::exp(-(double) sg[(size_t) t]));
+            combined[t * N + d] = s;
             err = std::max(err, std::fabs(s - (double) bo[(size_t) t * N + d]) / (1.0 + std::fabs(s)));
         }
     const bool ok = err < 1e-5;
     std::printf("moe_combine hidden %d, %d picks (%s), %d tokens: rel err vs double %.2e%s\n", N, kt,
                 kt == Q::active_shape().top_k ? "unrolled" : "loop", T, err, ok ? "" : "  FAIL");
     g_fail += !ok;
+    if (kt == Q::active_shape().top_k) check_write(T, dD, dslot, dw, dsh, dsg, dbo, combined);
     if (T >= 1024) {
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0); cudaEventCreate(&e1);
@@ -140,11 +228,82 @@ void combine_case(int kt, int T, std::mt19937& rng) {
     cudaFree(dD); cudaFree(dw); cudaFree(dsh); cudaFree(dsg); cudaFree(dbo); cudaFree(dslot);
 }
 
+// Vary the live intermediate while keeping the expert rows shuffled.
+void combine_bench(int T, size_t l2, std::mt19937& rng) {
+    const int N = Q::active_shape().embd, K = Q::active_shape().top_k;
+    const size_t n = (size_t) T * N;
+    // Unique bulk buffers: picks, shared row, four residual streams and their BF16 image.
+    const size_t bytes = (K + 1 + 4 + 2) * n * sizeof(float);
+    const size_t sets = (3 * l2 + bytes - 1) / bytes;
+    std::vector<int32_t> slot(T * K);
+    std::iota(slot.begin(), slot.end(), 0);
+    std::shuffle(slot.begin(), slot.end(), rng);
+    auto alloc = [](size_t count) {
+        float* p = nullptr;
+        if (cudaMalloc(&p, count * sizeof(float)) != cudaSuccess) std::abort();
+        cudaMemset(p, 0x3c, count * sizeof(float));
+        return p;
+    };
+    float *dm = alloc(sets * n * K), *w = alloc(T * K), *shared = alloc(sets * n), *sg = alloc(T), *bo = alloc(n);
+    float *r = alloc(sets * 4 * n), *inj = alloc(T * 4), *norm = alloc(4 * N), *rs = alloc(T * 4);
+    auto* xn = reinterpret_cast<uint16_t*>(alloc(sets * 2 * n));
+    auto* idx = reinterpret_cast<int32_t*>(alloc(T * K));
+    cudaMemcpy(idx, slot.data(), slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    auto run = [&](int tile, int rep) {
+        if (tile <= 0) {
+            const size_t off = tile < 0 ? (rep % sets) * n : 0;
+            P::moe_combine_norm(dm + off * K, idx, w, shared + off, sg, r + off * 4, inj, norm, 1e-6f,
+                                rs, xn + off * 4, T, nullptr);
+            return;
+        }
+        for (int t = 0; t < T; t += tile) {
+            const int B = std::min(tile, T - t);
+            P::moe_combine(dm, idx + t * K, w + t * K, shared + t * N, sg + t, bo, B, K, nullptr);
+            P::gr_write_norm_rs(r + 4 * t * N, bo, inj + 4 * t, 4, norm, 1e-6f, rs + 4 * t, xn + 4 * t * N, B, nullptr);
+        }
+    };
+    cudaEvent_t a, b;
+    cudaEventCreate(&a); cudaEventCreate(&b);
+    const int reps = std::max(3, 32768 / T);
+    const int tiles[] = {T, 512, 2048, 0, -1};
+    const int modes = sets > 1 ? 5 : 4;
+    double times[5][5] = {};
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < modes; ++j) {
+            const int k = (i & 1) ? modes - 1 - j : j;
+            run(tiles[k], 0);
+            cudaEventRecord(a);
+            for (int rep = 1; rep <= reps; ++rep) run(tiles[k], rep);
+            cudaEventRecord(b);
+            float ms = 0;
+            if (cudaEventSynchronize(b) != cudaSuccess || cudaEventElapsedTime(&ms, a, b) != cudaSuccess) std::abort();
+            times[k][i] = 1000.0 * ms / reps;
+        }
+    }
+    for (auto& samples : times) std::sort(samples, samples + 5);
+    std::printf("combine+norm N %d T %d bo %.1f MiB: split %.2f tile512 %.2f tile2048 %.2f fused %.2f us %.1f GB/s",
+                N, T, n * 4. / (1 << 20), times[0][2], times[1][2], times[2][2], times[3][2],
+                (bytes + 4 * n * sizeof(float)) / (1000 * times[3][2]));
+    if (sets > 1) std::printf(" rotating %zu x %.1f MiB %.2f us", sets, bytes / 1048576.0, times[4][2]);
+    std::printf("\n");
+    cudaEventDestroy(a); cudaEventDestroy(b);
+    for (float* p : {dm, w, shared, sg, bo, r, inj, norm, rs}) cudaFree(p);
+    cudaFree(idx); cudaFree(xn);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
+    const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
+    int l2 = 0;
+    if (bench) {
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess ||
+            l2 <= 0) return 1;
+        std::printf("L2 %.1f MiB\n", l2 / 1048576.0);
+    }
     std::mt19937 rng(23);
     for (int i = 0; i < Q::kShapeCount; ++i) {
         Q::active_shape_index_ref() = i;
@@ -154,6 +313,8 @@ int main() {
         route_case(s.n_expert, s.top_k == 10 ? 8 : 10, 37, rng);   // the generic top-k kernel
         for (int T : {1, 37, 1024}) combine_case(s.top_k, T, rng);
         combine_case(s.top_k - 2, 37, rng);
+        if (bench)
+            for (int t : {256, 512, 1024, 2048, 4096, 8192, 16384, 32768}) combine_bench(t, l2, rng);
     }
     std::printf("prefill_route_parity: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;

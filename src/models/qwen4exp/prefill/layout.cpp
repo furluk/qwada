@@ -164,17 +164,20 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
+    a.take<float>(T * K * N, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    // Only the combine inputs are still live when the next half's normalized rows are written.
+    Alloc next = a;
+    next.take<uint16_t>(T * D, ok); next.take<float>(T * HC, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(mb.gu, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * FF, ok);
-    a.take<float>(T * FF, ok); a.take<uint16_t>(T * FF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    a.take<float>(T * FF, ok); a.take<float>(T * FF, ok); a.take<uint16_t>(T * FF, ok);
     if (mp.any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
     }
-    return a.used;
+    return std::max(a.used, next.used);
 }
 
 }
@@ -202,15 +205,6 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         if (!base) return false;
         m.region = base;
         m.region_bytes = region;
-        {
-            // the hyper-connection's rows are only live between one half's end and the next half's mix, when the
-            // region holds no scratch, and the embedding rows before the first layer's: they sit at its start
-            Alloc h;
-            h.base = base; h.cap = region; h.owned = &m.owned;
-            m.gated = h.take<float>(T * D, ok); m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
-            m.xn16 = h.take<uint16_t>(T * D, ok); m.grs = h.take<float>(T * HC, ok);
-            m.emb = m.gated;
-        }
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
         m.qkv = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
@@ -228,13 +222,22 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
+        m.Dm = c.take<float>(T * K * N, ok);
+        m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+        {
+            // The combine writes xn16 and grs while reading Dm, shared and the routing data.
+            Alloc h;
+            h.base = base; h.cap = region; h.owned = &m.owned;
+            m.gated = h.take<float>(T * D, ok); m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
+            h.used = std::max(h.used, c.used);
+            m.xn16 = h.take<uint16_t>(T * D, ok); m.grs = h.take<float>(T * HC, ok);
+            m.emb = m.gated;
+        }
         const MmqPlan& mp = mmq_plan();
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
         m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
-        m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh_h = c.take<uint16_t>(T * FF, ok);
-        m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);

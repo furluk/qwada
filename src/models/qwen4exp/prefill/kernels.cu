@@ -136,6 +136,12 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     if (shape_index() == kA3bShape) return q4_a3b::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
     return q4_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
 }
+void moe_combine_norm(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                      float* R, const float* inj, const float* norm, float eps, float* rs, uint16_t* xn16, int64_t T,
+                      void* stream) {
+    if (shape_index() == kA3bShape) return q4_a3b::moe_combine_norm(Dm, slot, w, shared, sg, R, inj, norm, eps, rs, xn16, T, stream);
+    return q4_flash::moe_combine_norm(Dm, slot, w, shared, sg, R, inj, norm, eps, rs, xn16, T, stream);
+}
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (shape_index() == kA3bShape) return q4_a3b::rms_rows(x, w, rows, cols, ld, eps, stream);
     return q4_flash::rms_rows(x, w, rows, cols, ld, eps, stream);

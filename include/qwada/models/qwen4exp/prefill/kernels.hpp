@@ -83,6 +83,10 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_j w[t, j] * D[slot[t, j], :] over the k picks
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, int64_t k, void* stream);
+/// The shape's expert combine and the next half's residual write and normalization, without materializing bo.
+void moe_combine_norm(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                      float* R, const float* inj, const float* norm, float eps, float* rs, uint16_t* xn16, int64_t T,
+                      void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).

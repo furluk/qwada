@@ -507,6 +507,64 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
     for (int k = 0; k < KT; ++k) s = fmaf(w[t * KT + k], Dm[(int64_t) slot[t * KT + k] * N + d], s);
     bo[i] = s + shared[i] * sigm(sg[t]);
 }
+// One token per block.  The four streams consume the same expert sum and reduce independently.
+__device__ __forceinline__ void moe_combine_norm_block(
+        const float* __restrict__ Dm, const int32_t* __restrict__ slot, const float* __restrict__ w,
+        const float* __restrict__ shared, const float* __restrict__ sg, float* __restrict__ R,
+        const float* __restrict__ inj, const float* __restrict__ norm, float eps, float* __restrict__ rs_out,
+        uint16_t* __restrict__ xn16, int64_t t) {
+    constexpr int KT = Q4_SHAPE.top_k;
+    static_assert(N % 256 == 0 && N / 4 <= HC * 256);
+    const int tid = threadIdx.x, c = tid / 256, lane = tid % 256;
+    const int64_t row = t * HC + c;
+    __shared__ float4 bo[N / 4];
+    __shared__ float sh[HC][8];
+    if (tid < N / 4) {
+        float4 s = {};
+#pragma unroll
+        for (int j = 0; j < KT; ++j) {
+            const float a = w[t * KT + j];
+            const float4 x = reinterpret_cast<const float4*>(Dm)[(int64_t) slot[t * KT + j] * (N / 4) + tid];
+            s.x = fmaf(a, x.x, s.x);
+            s.y = fmaf(a, x.y, s.y);
+            s.z = fmaf(a, x.z, s.z);
+            s.w = fmaf(a, x.w, s.w);
+        }
+        const float4 b = reinterpret_cast<const float4*>(shared)[t * (N / 4) + tid];
+        const float a = sigm(sg[t]);
+        bo[tid] = make_float4(s.x + b.x * a, s.y + b.y * a, s.z + b.z * a, s.w + b.w * a);
+    }
+    const float sc = 2.0f * sigm(inj[row] / (float) HC);
+    float v[GRW_PER];
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) v[k] = R[row * N + lane + 256 * k];
+    __syncthreads();
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = lane + 256 * k;
+        const float x = fmaf(reinterpret_cast<const float*>(bo)[d], sc, v[k]);
+        R[row * N + d] = x;
+        v[k] = x;
+        ss += x * x;
+    }
+    // Match block_sum's eight partials and zero padding separately for each stream.
+    const float sum = warp_sum(ss);
+    if ((lane & 31) == 0) sh[c][lane / 32] = sum;
+    __syncthreads();
+    const float rs = rsqrtf(warp_sum((lane & 31) < 8 ? sh[c][lane & 31] : 0.0f) / (float) N + eps);
+    if (lane == 0) rs_out[row] = rs;
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = lane + 256 * k;
+        xn16[row * N + d] = bf(v[k] * rs * norm[c * N + d]);
+    }
+}
+__global__ void __launch_bounds__(HC * 256) moe_combine_norm_kernel(
+        const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+        float* R, const float* inj, const float* norm, float eps, float* rs, uint16_t* xn16) {
+    moe_combine_norm_block(Dm, slot, w, shared, sg, R, inj, norm, eps, rs, xn16, blockIdx.x);
+}
 // moe_combine_kernel for a pick count other than the shape's
 __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                        const float* __restrict__ w, const float* __restrict__ shared,
@@ -836,6 +894,13 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     else
         moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     check("moe_combine");
+}
+void moe_combine_norm(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                      float* R, const float* inj, const float* norm, float eps, float* rs, uint16_t* xn16, int64_t T,
+                      void* stream) {
+    moe_combine_norm_kernel<<<(unsigned) T, HC * 256, 0, (cudaStream_t) stream>>>(
+        Dm, slot, w, shared, sg, R, inj, norm, eps, rs, xn16);
+    check("moe_combine_norm");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;

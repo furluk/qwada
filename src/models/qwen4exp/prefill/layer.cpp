@@ -5,6 +5,7 @@
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/kernels/cvec.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 #include <algorithm>
 #include <string>
 
@@ -62,6 +63,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
             if (!wnn) return false;
         }
+        if (half == 1 && wnn && K == models::qwen4exp::active_shape().top_k) {
+            moe_combine_norm(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.R, m.inj, (const float*) wnn->data, EPS, m.grs,
+                             m.xn16, T, m.cs);
+            normed = true;
+            continue;
+        }
+        if (half == 1) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
         if (wnn) {
             gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
             normed = true;

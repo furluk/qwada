@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -44,7 +45,7 @@ template <class T> struct Buffer {
 };
 
 template <class Launch>
-void measure(const char* label, size_t bytes, const Launch& launch, cudaStream_t stream = nullptr) {
+void measure(const char* label, size_t bytes, const Launch& launch, cudaStream_t stream = nullptr, int calls = 1) {
     cudaEvent_t start, end;
     check(cudaEventCreate(&start));
     check(cudaEventCreate(&end));
@@ -56,7 +57,7 @@ void measure(const char* label, size_t bytes, const Launch& launch, cudaStream_t
     check(cudaEventSynchronize(end));
     float ms;
     check(cudaEventElapsedTime(&ms, start, end));
-    const double us = 1000.0 * ms / repeats;
+    const double us = 1000.0 * ms / (repeats * calls);
     std::printf("%s: %.2f us, %.2f effective GB/s\n", label, us, bytes / (us * 1000));
     check(cudaEventDestroy(start));
     check(cudaEventDestroy(end));
@@ -960,6 +961,98 @@ void quantized_projection(Check& c, const char* name, int out, int in) {
     check(cudaStreamDestroy(stream));
 }
 
+// The draft reuses the same quantized columns across projections. Measure the matrix product alone.
+void draft_q4_rows(Check& c, int in, std::initializer_list<int> sizes, uint64_t expected) {
+    using namespace qwada::kernels;
+    const int rows = *std::max_element(sizes.begin(), sizes.end());
+    const size_t stride = ggml_row_size(GGML_TYPE_Q4_K, in);
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_Q4_K);
+    Buffer<uint8_t> w(rows * stride), q8(native_q8_1_bytes(in, B));
+    BF x(B * in), out(B * rows);
+    Buffer<float> ref(B * rows);
+    std::mt19937 rng(155);
+    for (auto& v : w.cpu) v = (uint8_t) rng();
+    const uint16_t dm[] = {0x1400, 0x2400};
+    for (size_t i = 0; i < w.cpu.size(); i += ggml_row_size(GGML_TYPE_Q4_K, 256))
+        std::memcpy(w.cpu.data() + i, dm, sizeof(dm));
+    for (auto& v : x.cpu) v = bf16_from_f32((int(rng() % 65537) - 32768) / 32768.f);
+    w.upload();
+    x.upload();
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    native_quantize_q8_1_bf16(x.gpu, q8.gpu, in, B, stream);
+    native_q4_k_mmvq(w.gpu, q8.gpu, ref.gpu, in, rows, B, stream);
+    check(cudaStreamSynchronize(stream));
+    ref.download();
+    q8.download();
+    auto run = [&](int n, int width) {
+        native_q4_k_mmvq_bf16(w.gpu, q8.gpu, out.gpu, in, n, width, stream);
+    };
+    uint64_t hash = 14695981039346656037ull;
+    bool same = true;
+    for (int n : sizes) {
+        for (int width = 1; width <= B; ++width) {
+            run(n, width);
+            check(cudaStreamSynchronize(stream));
+            out.download();
+            for (int j = 0; j < width; ++j)
+                for (int i = 0; i < n; ++i) {
+                    const auto bits = out.cpu[j * n + i];
+                    same &= bits == bf16_from_f32(ref.cpu[j * rows + i]);
+                    hash = (hash ^ bits) * 1099511628211ull;
+                }
+        }
+        if (n % 4) continue;
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        constexpr int calls = 32;
+        for (int i = 0; i < calls; ++i) run(n, B);
+        check(cudaStreamEndCapture(stream, &graph));
+        check(cudaGraphInstantiate(&exec, graph, 0));
+        for (int i = 0; i < 64; ++i) check(cudaGraphLaunch(exec, stream));
+        const auto label = std::string("Q4 draft ") + std::to_string(n) + " x " + std::to_string(in);
+        measure(label.c_str(), n * stride + q8.cpu.size() + 2 * B * n, [&] {
+            check(cudaGraphLaunch(exec, stream));
+        }, stream, calls);
+        check(cudaGraphExecDestroy(exec));
+        check(cudaGraphDestroy(graph));
+    }
+    run(rows, B);
+    check(cudaStreamSynchronize(stream));
+    out.download();
+    for (int j = 0; j < B; ++j)
+        native_q4_k_mmvq_bf16(w.gpu, q8.gpu + j * q8.cpu.size() / B, out.gpu + j * rows, in, rows, 1, stream);
+    check(cudaStreamSynchronize(stream));
+    const auto full = out.cpu;
+    out.download();
+    same &= out.cpu == full;
+    check(cudaStreamDestroy(stream));
+    struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };
+    static_assert(sizeof(Q81) == 36);
+    std::vector<double> input(B * in);
+    for (int i = 0; i < B * in; i += 32) {
+        Q81 block;
+        std::memcpy(&block, q8.cpu.data() + (i / 32) * sizeof(block), sizeof(block));
+        for (int k = 0; k < 32; ++k) input[i + k] = ggml_fp16_to_fp32(block.d) * block.qs[k];
+    }
+    double abs = 0, rel = 0;
+    std::vector<float> row(in);
+    for (int i = 0; i < rows; ++i) {
+        traits->to_float(w.cpu.data() + i * stride, row.data(), in);
+        for (int j = 0; j < B; ++j) {
+            const double dot = std::inner_product(row.begin(), row.end(), input.begin() + j * in, 0.0);
+            const double delta = std::abs(dot - value(out, j * rows + i));
+            abs = std::max(abs, delta);
+            rel = std::max(rel, delta / std::max(1e-4, std::abs(dot)));
+            c.ok &= delta <= 0.004 * std::abs(dot) + 1e-5;
+        }
+    }
+    c.ok &= same && hash == expected;
+    std::printf("Q4 draft %s, hash %016llx, CPU max abs %.7g rel %.7g (floor 1e-4)\n",
+                same ? "bitwise" : "parity failure", (unsigned long long) hash, abs, rel);
+}
+
 void dmtp_parity(Check& c) {
     constexpr int width = dmtp_q + 2 * dmtp_kv;
     constexpr int position = W + 19, cap = position + B;
@@ -1229,6 +1322,10 @@ int main(int argc, char** argv) {
     mapped_selector(c);
     candidates(c);
     draft_vocabulary_head(c);
+    draft_q4_rows(c, H, {conv_coeffs, 2 * dmtp_kv, dmtp_q, dmtp_q + 2 * dmtp_kv, 2 * ff - 1, 2 * ff},
+                  0x58c21b3d84090e52ull);
+    draft_q4_rows(c, dmtp_ff, {H}, 0x084ac3093843cd94ull);
+    draft_q4_rows(c, dmtp_q, {H}, 0xdd6a7f90c091b87full);
     dmtp_parity(c);
     bf16_hc_read<qwada::models::qwen4exp::kFlashShape>(c);
     bf16_hc_read<qwada::models::qwen4exp::kA3bShape>(c);

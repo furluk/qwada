@@ -116,6 +116,10 @@ Q4_K projections convert BF16 inputs directly to Q8_1 and round their outputs to
 The fused SwiGLU conversion keeps the BF16 rounding before quantization. DMTP shares the quantized activations across
 its query/key/value and attention-gate projections, and across the five sets of context key and value projections.
 
+For eight columns with BF16 output, Q4_K projections with 2,048 or 4,096 inputs share Q8_1 loads across four output
+rows when the output has at least 1,024 rows and divides evenly into groups of four. Each warp finishes one row in the
+original FP32 reduction order. A 512-input row fits in a single warp. All three paths match the generic projection bit for bit.
+
 For six and seven columns the Q6_K draft vocabulary head uses one warp per mapped row. Each column matches the generic
 mapped-row kernel bit for bit, including negative infinity for unused rows.
 

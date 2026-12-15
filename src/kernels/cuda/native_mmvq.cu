@@ -1227,6 +1227,51 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
 }
 
+// Share each activation across output rows and let one warp finish each row.
+template<int Tiles>
+__device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                                uint16_t* __restrict__ y, int n_out, int first, int warp, int lane) {
+    constexpr int cols = 8, rows = WARPS, blocks = Tiles * Q4KTraits::BPI;
+    const int tid = warp * WARP + lane, kqs = Q4KTraits::kqs(tid);
+    float sum[cols][rows] = {};
+    pdl_wait();
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+        const int kbx = tile * Q4KTraits::BPI + tid / Q4KTraits::T;
+        Q4KTraits::W weights[rows];
+#pragma unroll
+        for (int i = 0; i < rows; ++i)
+            weights[i] = Q4KTraits::load(w + std::size_t(first + i) * blocks + kbx, kqs);
+#pragma unroll
+        for (int j = 0; j < cols; ++j) {
+            const Q81Block* activation = x + (j * blocks + kbx) * Q4KTraits::KBY;
+#pragma unroll
+            for (int i = 0; i < rows; ++i)
+                sum[j][i] += Q4KTraits::apply(weights[i], activation, kqs);
+        }
+    }
+    __shared__ float partial[rows][WARPS][cols][WARP];
+#pragma unroll
+    for (int j = 0; j < cols; ++j)
+#pragma unroll
+        for (int i = 0; i < rows; ++i) partial[i][warp][j][lane] = sum[j][i];
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < cols; ++j) {
+        float v = partial[warp][0][j][lane];
+#pragma unroll
+        for (int i = 1; i < WARPS; ++i) v += partial[warp][i][j][lane];
+        v = warp_sum(v);
+        if (lane == j) y[std::size_t(j) * n_out + first + warp] = mmvq_result<uint16_t>(v);
+    }
+}
+
+template<int Tiles>
+__global__ void __launch_bounds__(WARPS * WARP) q4_k_draft_kernel(
+    const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
+    q4_k_draft_rows<Tiles>(w, x, y, n_out, blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
+}
+
 // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
 // With few blocks per row the exact layout's one-row block does little work per launch slot and its threads reload the
 // columns' q8_1 words for every row.  Here a block stages the columns once, per lane as {u0, u1, d8_0, d8_1} (the words
@@ -1337,6 +1382,19 @@ void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int
     }
     if constexpr (std::is_same_v<F, Q6KTraits>) {
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
+    if constexpr (std::is_same_v<F, Q4KTraits> && std::is_same_v<T, uint16_t> && NCOLS == 8) {
+        constexpr int tile = F::DIV * F::BPI;
+        if (n_in == tile / WARPS) {
+            launch_pdl(native_mmvq_multi_kernel<F, NCOLS, 1, 1, false, T>, dim3(unsigned(n_out)), dim3(WARP), 0,
+                       s, w, x, y, n_in, n_out, nullptr, nullptr, nullptr);
+            return;
+        }
+        if ((n_in == tile || n_in == 2 * tile) && n_out >= 1024 && n_out % WARPS == 0) {
+            const auto kernel = n_in == tile ? q4_k_draft_kernel<1> : q4_k_draft_kernel<2>;
+            launch_pdl(kernel, dim3(unsigned(n_out / WARPS)), dim3(WARP, WARPS), 0, s, w, x, y, n_out);
+            return;
+        }
     }
     const dim3 threads(WARP, WARPS);
     if (n_in / F::DIV < F::BPI) {

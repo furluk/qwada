@@ -127,6 +127,14 @@ A trace of a pinned conversation session measured 128 µs from layer 0's combine
 
 ### CPU pool L3 shares
 
+The warm-up considers CPU experts among each token's predicted top k. It ranks each expert by its largest margin above the kth score on any token, plus a correction for that layer and expert. Each completed prediction decays the correction by 15/16, subtracts 1/8 for a candidate and adds 1/4 for actual CPU use, counting each expert once per window. Corrections stay within ±1 and reset if the position repeats, rewinds or skips past the previous window. This affects prefetch only. The target router never reads the corrections.
+
+On the RTX 4090 at 450 W and Ryzen 9 3950X, a replay of Flash-Next UD-IQ4_XS MTP traces at 131,072 and 261,632 tokens (INT8 KV, `--ple-io ram`) contained 14,817 predictions with CPU candidates. The first choice was used 9,282 times, up from 8,224. This counts a correct prediction even when the next layer interrupts the read.
+
+The AVX2 warm-up predictor packs activations and scales once per worker and reuses them across its router rows. Interleaving pairs from the two halves of a block preserves the FP32 accumulation order with byte dot products. Each L3 share starts a fresh 32 KiB chunk at each expert boundary so a short last chunk cannot skip the start of the next expert. The GPU still determines the actual routes.
+
+On a Ryzen 9 3950X and RTX 4090 at 450 W, an interleaved Flash-Next UD-IQ4_XS run with INT8 KV and `--ple-io ram` compared the two predictors. For eight-token windows the time from arming the warm-up to selecting experts fell from 92.2 to 65.1 µs (weighted mean of medians for completed predictions matched by layer, window width and CPU expert count). `cpu_warm_test` checks the scores bit for bit against a scalar reference at both model widths for 1–8 tokens.
+
 A Ryzen 9 3950X has four L3 caches with four cores each. In a CPU-only microbenchmark, a core read lines that another core of its cache had just read at 400–556 GB/s, but lines held by another cache at 30–40 GB/s, slower than the 43 GB/s it read from RAM.
 Without the shares, the warm-up runs only when every layer's experts have the same size, which excludes UD-IQ4_XS. Split evenly across the workers instead of by cache, it brought no gain there: most lines a worker read sat in another cache than the computing thread's.
 

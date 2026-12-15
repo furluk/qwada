@@ -333,9 +333,15 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (dm_ != nullptr && dm_->warm != nullptr) {
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
+            if (k == 0) warm_window(w, fl_.pos0, n);
+            else if (w.layer == l) warm_observe(w, dm_->h_ring[k].ids, dm_->h_ring[k].kind, n * (int) ss.k);
+            w.scored = false;
+        }
+        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+            CpuWarm& w = *dm_->warm;
             w.layer = (int) (l + 1);
             w.n_tok = std::min(n, (int) kVerifyMaxT);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;

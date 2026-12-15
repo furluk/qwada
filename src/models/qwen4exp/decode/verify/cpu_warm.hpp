@@ -14,7 +14,7 @@ namespace qwada::core {
 // The CPU tier's cache warm-up.  After layer l's doorbell the parked pool workers score layer l + 1's router on layer
 // l's FFN input (the ring's q8_1 rows; the router in 4-bit with one scale per 32 values, a prediction only: half the
 // bytes of an 8-bit copy, so the scoring leaves more of the gap to the read), take every token's top k, rank the
-// predicted experts only the CPU holds by their summed weight, and read the likeliest ones into their caches.  With
+// CPU-only candidates by their strongest margin and recent prediction errors, and read the likeliest ones into their caches.  With
 // the pool's L3 shares each cache reads the rows its own threads compute (another cache's lines are no faster than
 // RAM); without, each worker an equal part.  The next batch stops the work (with the L3 shares already the next
 // layer's ring); the experts are computed as before.
@@ -37,6 +37,13 @@ struct CpuWarm {
     alignas(64) std::atomic<int> ready{0};
     const uint8_t* blobs[kMaxBlobs] = {};             ///< the experts to read, likeliest first
     int n_blobs = 0;
+    // Per-layer, per-expert correction for prefetch only. A completed prediction
+    // records its CPU candidates until the host sees this layer's actual routes.
+    std::vector<float> bias;
+    float feedback[512]{};
+    bool scored = false;
+    int64_t last_pos = -1;
+    int last_width = 0;
     struct alignas(64) Next {
         std::atomic<uint32_t> v{0};
     };
@@ -50,6 +57,10 @@ struct CpuWarm {
 };
 
 namespace verify_detail {
+void warm_window(CpuWarm& c, int64_t pos, int width);
+int warm_rank(CpuWarm& c, int* best);
+void warm_observe(CpuWarm& c, const int32_t* ids, const int32_t* kind, int count);
+void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop);
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop);
 bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,
                   std::vector<uint8_t>* q4, std::vector<float>* s4);

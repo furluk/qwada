@@ -102,7 +102,7 @@ bool Verifier::dm_init(std::string& err) {
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
     // with the pool's L3 shares every cache reads the rows it computes, so any pack; else one blob size throughout
     const bool l3 = warm_pool_ != nullptr && warm_pool_->domains() > 1;
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 &&
+    const bool cpu_warm = N <= qwada::kernels::cpu::kActMaxWidth && warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 &&
                           (l3 || std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const qwada::kernels::cpu::NativeFmt& f) {
                                return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
                            }));
@@ -198,6 +198,7 @@ bool Verifier::dm_init(std::string& err) {
         w->max_blobs = l3 ? 3 : 1;
         w->row_bytes_per_ns = l3 ? 25 : 0;
         w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
+        w->bias.assign((size_t) g.n_layers * g.n_expert, 0.0f);
         d->warm = w;
     }
     // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied

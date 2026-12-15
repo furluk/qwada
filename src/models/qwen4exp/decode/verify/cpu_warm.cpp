@@ -19,31 +19,47 @@
 namespace qwada::core::verify_detail {
 
 // layer `c.layer`'s router rows [e0, e1) on the job's tokens
-QWADA_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
-    const int NB = c.n_embd / 32, pt = c.n_tok;
+template <int pt>
+QWADA_TARGET_AVX2_FMA_F16C void score_rows(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+    const int NB = c.n_embd / 32;
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
     const __m128i lo4 = _mm_set1_epi8(0x0f), off = _mm_set1_epi8(8);
+    // Interleave the two halves in pairs once per worker. Each accumulator lane
+    // sums the same four products as the two word dot products it replaces.
+    constexpr int max_blocks = qwada::kernels::cpu::MAXC;
+    float scales[pt][max_blocks];
+    __m256i packed[pt][max_blocks];
+    for (int t = 0; t < pt; ++t) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        for (int b = 0; b < NB; ++b) {
+            uint16_t dh;
+            std::memcpy(&dh, c.xq + ((size_t) t * NB + b) * 36, 2);
+            const uint8_t* in = c.xq + ((size_t) t * NB + b) * 36 + 4;
+            const auto lo = _mm_loadu_si128((const __m128i*) in);
+            const auto hi = _mm_loadu_si128((const __m128i*) (in + 16));
+            packed[t][b] = _mm256_set_m128i(_mm_unpackhi_epi16(lo, hi), _mm_unpacklo_epi16(lo, hi));
+            scales[t][b] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)));
+        }
+    }
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
-        __m256 acc[qwada::kernels::kVerifyMaxT];
+        __m256 acc[pt];
         for (int t = 0; t < pt; ++t) acc[t] = _mm256_setzero_ps();
         const uint8_t* row = R + (size_t) e * (c.n_embd / 2);
         for (int b = 0; b < NB; ++b) {
             const __m128i q = _mm_loadu_si128((const __m128i*) (row + b * 16));
             const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
             const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
-            const __m256i wl = _mm256_cvtepi8_epi16(ql);
-            const __m256i wh = _mm256_cvtepi8_epi16(qh);
+            const __m256i w = _mm256_set_m128i(_mm_unpackhi_epi16(ql, qh), _mm_unpacklo_epi16(ql, qh));
             const float sw = S[(size_t) e * NB + b];
             for (int t = 0; t < pt; ++t) {
-                const uint8_t* blk = c.xq + ((size_t) t * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
-                uint16_t dh;
-                std::memcpy(&dh, blk, 2);
-                const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 4));
-                const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wl, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x))),
-                                                   _mm256_madd_epi16(wh, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1))));
-                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)))), acc[t]);
+                const __m256i x = packed[t][b];
+                // Apply the activation sign to the 4-bit weights so even -128
+                // has a representable unsigned magnitude. No pair can saturate.
+                const auto pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(w, x));
+                const auto p = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * scales[t][b]), acc[t]);
             }
         }
         for (int t = 0; t < pt; ++t) {
@@ -55,10 +71,33 @@ QWADA_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const st
     }
 }
 
-// every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
-// max_blobs of them, best first
-void warm_select(CpuWarm& c) {
+void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+    static_assert(qwada::kernels::kVerifyMaxT == 8);
+    switch (c.n_tok) {
+        case 1: score_rows<1>(c, e0, e1, stop); break;
+        case 2: score_rows<2>(c, e0, e1, stop); break;
+        case 3: score_rows<3>(c, e0, e1, stop); break;
+        case 4: score_rows<4>(c, e0, e1, stop); break;
+        case 5: score_rows<5>(c, e0, e1, stop); break;
+        case 6: score_rows<6>(c, e0, e1, stop); break;
+        case 7: score_rows<7>(c, e0, e1, stop); break;
+        case 8: score_rows<8>(c, e0, e1, stop); break;
+    }
+}
+
+void warm_window(CpuWarm& c, int64_t pos, int width) {
+    // A speculative window advances by the number of retained rows.
+    if (pos <= c.last_pos || pos - c.last_pos > c.last_width)
+        std::fill(c.bias.begin(), c.bias.end(), 0.0f);
+    c.last_pos = pos;
+    c.last_width = width;
+}
+
+// One useful read suffices even if several tokens route to the same expert.
+// Rank by the largest margin over a token's last selected expert.
+int warm_rank(CpuWarm& c, int* best) {
     const int NE = c.n_expert, K = std::min(c.k, 16);
+    const float* bias = c.bias.data() + (size_t) c.layer * NE;
     float score[512] = {};
     for (int t = 0; t < c.n_tok; ++t) {
         const float* lg = c.logits.data() + (size_t) t * NE;
@@ -73,23 +112,44 @@ void warm_select(CpuWarm& c) {
             val[j] = v;
             top[j] = e;
         }
-        float w[16], sum = 0.0f;
-        for (int j = 0; j < m; ++j) sum += (w[j] = std::exp(val[j] - val[0]));
         for (int j = 0; j < m; ++j) {
             const int e = top[j];
             if (c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0)) continue;   // a GPU holds it
-            score[e] += w[j] / sum;
+            // Offset by two so a candidate remains positive even at the minimum bias.
+            score[e] = std::max(score[e], (val[j] - val[m - 1]) + 2.0f + bias[e]);
         }
     }
     const int want = std::min(c.max_blobs, (int) CpuWarm::kMaxBlobs);
-    int best[CpuWarm::kMaxBlobs];
     int nb = 0;
     for (int e = 0; e < NE; ++e) {
+        c.feedback[e] = score[e] > 0.0f ? -0.125f : 0.0f;
         if (score[e] <= 0.0f || (nb == want && score[e] <= score[best[want - 1]])) continue;
         int j = nb < want ? nb++ : want - 1;
         while (j > 0 && score[best[j - 1]] < score[e]) { best[j] = best[j - 1]; --j; }
         best[j] = e;
     }
+    c.scored = true;
+    return nb;
+}
+
+// After idle_stop, reward each distinct CPU expert once. A missed expert gets
+// a larger correction than a hit. Age the bias and limit its effect to one logit.
+void warm_observe(CpuWarm& c, const int32_t* ids, const int32_t* kind, int count) {
+    if (!c.scored) return;
+    c.scored = false;
+    for (int i = 0; i < count; ++i) {
+        const int e = ids[i];
+        if (kind[i] < 0 && e >= 0 && e < c.n_expert && c.feedback[e] <= 0.0f)
+            c.feedback[e] += 0.25f;
+    }
+    float* bias = c.bias.data() + (size_t) c.layer * c.n_expert;
+    for (int e = 0; e < c.n_expert; ++e)
+        bias[e] = std::clamp(bias[e] * 0.9375f + c.feedback[e], -1.0f, 1.0f);
+}
+
+void warm_select(CpuWarm& c) {
+    int best[CpuWarm::kMaxBlobs];
+    const int nb = warm_rank(c, best);
     c.n_blobs = 0;
     for (int i = 0; i < nb; ++i)
         if (const uint8_t* b = c.src->resident_blob(c.layer, best[i])) c.blobs[c.n_blobs++] = b;
@@ -140,11 +200,14 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
         const size_t len[3] = {(g1 - g0) * f.gu_row, (g1 - g0) * f.up_row, (d1 - d0) * f.d_row};
         const size_t per_blob = len[0] + len[1] + len[2];
         constexpr size_t kChunk = 32 << 10;
+        // Start each blob on a new chunk so its first rows survive a short
+        // final chunk of the preceding blob.
+        const size_t chunks = (per_blob + kChunk - 1) / kChunk;
         for (;;) {
-            const size_t at = (size_t) c.next[d].v.fetch_add(1, std::memory_order_relaxed) * kChunk;
-            if (at >= per_blob * (size_t) c.n_blobs) break;
-            const size_t bi = at / per_blob;
-            size_t o = at - bi * per_blob, n = std::min(kChunk, per_blob - o);
+            const size_t at = c.next[d].v.fetch_add(1, std::memory_order_relaxed);
+            if (at >= chunks * (size_t) c.n_blobs) break;
+            const size_t bi = at / chunks;
+            size_t o = (at % chunks) * kChunk, n = std::min(kChunk, per_blob - o);
             for (int s = 0; s < 3 && n > 0; ++s) {   // the chunk may straddle the gate, up and down runs
                 if (o >= len[s]) { o -= len[s]; continue; }
                 const size_t take = std::min(n, len[s] - o);

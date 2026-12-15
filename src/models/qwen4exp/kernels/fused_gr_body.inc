@@ -150,6 +150,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
             const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
             r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
             r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+            *reinterpret_cast<float4*>(a.R_out + i) = r;
         }
         const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
         float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
@@ -238,84 +239,65 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
     }
 }
 
-constexpr int UPM_COLS = 8;                       // columns per block (x 4 streams = 32 rows, 4 per warp)
-static_assert(HC * UPM_COLS % WARPS == 0, "every warp of an up block has the same rows");
-constexpr int UPM_BLOCKS = N / UPM_COLS;
-
-// `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
-// sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.  A warp loads
-// all its rows' weights and epilogue inputs before the first dot, so its loads are in flight together (R_out may be R:
-// each element is read and then written by the same thread).
-constexpr int UPM_ROWS = HC * UPM_COLS / WARPS;   // rows per warp
-__global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
-    __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
-    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int d0 = blockIdx.x * UPM_COLS;
-    uint4 wa[UPM_ROWS], wb[UPM_ROWS];
-#pragma unroll
-    for (int j = 0; j < UPM_ROWS; ++j) {
-        const int r = warp + j * WARPS, c = r / UPM_COLS, i = c * N + d0 + r - c * UPM_COLS;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-        wa[j] = __ldg(w4 + lane);
-        wb[j] = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
-    }
-    pdl_wait();   // the weights above are constant; lo and the epilogue inputs are the previous kernels'
-    const int T = m.T;
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
-    // the epilogue inputs of this lane's token
-    float rv[UPM_ROWS], wn[UPM_ROWS], rsc[UPM_ROWS], bo[UPM_ROWS], ip[UPM_ROWS];
-    bool apply = false;
-    float* R_out = nullptr;
-    if (lane < T) {
-        const FusedGrArgs a = m.a[lane];
-        apply = a.apply;
-        R_out = a.R_out;
-#pragma unroll
-        for (int j = 0; j < UPM_ROWS; ++j) {
-            const int r = warp + j * WARPS, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-            rv[j] = a.R[i];
-            wn[j] = a.w_norm[i];
-            rsc[j] = a.rs[c];
-            bo[j] = apply ? a.bo_prev[d0 + dd] : 0.0f;
-            ip[j] = apply ? a.inj_prev[c] : 0.0f;
-        }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < UPM_ROWS; ++j) {
-        const int r = warp + j * WARPS;
-        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-        const uint4 wa_ = wa[j], wb_ = wb[j];
-        float mine = 0.0f;
-#pragma unroll
-        for (int k = 0; k < kFusedGrMaxT; ++k) {
-            if (k >= T) break;
-            float acc = dot8(wa_, lo[k] + lane * 8);
-            if (lane < LR / 8 - 32) acc += dot8(wb_, lo[k] + (32 + lane) * 8);
-            acc = warp_sum(acc);
-            if (lane == k) mine = acc;
-        }
-        if (lane < T) {
-            float x = rv[j];
-            if (apply) {
-                x = fmaf(bo[j], 2.0f * sigmoidf_(ip[j] / (float) HC), x);
-                R_out[i] = x;
-            }
-            x = x * wn[j] * rsc[j];
-            g[lane][c][dd] = x * sigmoidf_(mine);
-        }
-    }
-    __syncthreads();
-    for (int i = t; i < T * UPM_COLS; i += THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
-        float s = 0.0f;
-#pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[k][c][col];
-        m.a[k].mixed[d0 + col] = s / (float) HC;
-    }
+// `dot8` with its 8 activations as two float4: the same eight fmaf in the same order
+__device__ __forceinline__ float dot8v(const uint4 w, const float4 x0, const float4 x1) {
+    float acc = 0.0f;
+    acc = fmaf(__uint_as_float(w.x << 16), x0.x, acc);
+    acc = fmaf(__uint_as_float(w.x & 0xffff0000u), x0.y, acc);
+    acc = fmaf(__uint_as_float(w.y << 16), x0.z, acc);
+    acc = fmaf(__uint_as_float(w.y & 0xffff0000u), x0.w, acc);
+    acc = fmaf(__uint_as_float(w.z << 16), x1.x, acc);
+    acc = fmaf(__uint_as_float(w.z & 0xffff0000u), x1.y, acc);
+    acc = fmaf(__uint_as_float(w.w << 16), x1.z, acc);
+    acc = fmaf(__uint_as_float(w.w & 0xffff0000u), x1.w, acc);
+    return acc;
 }
 
+constexpr int UPM_BLOCKS = N / WARPS;
+
+// One warp owns a column of all streams. The norm already wrote the residual and normalized values.
+__global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
+    // Separate the two halves of each lane's chunk for contiguous shared loads.
+    __shared__ float4 lo[kFusedGrMaxT][2][LR / 8];
+    const int t = threadIdx.x, lane = t & 31, col = blockIdx.x * WARPS + t / 32;
+    uint4 wa[HC], wb[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const uint4* w = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) (c * N + col) * LR);
+        wa[c] = __ldg(w + lane);
+        if (lane < LR / 8 - 32) wb[c] = __ldg(w + 32 + lane);
+    }
+    pdl_wait();
+    const int T = m.T;
+    for (int i = t; i < T * (LR / 4); i += THREADS) {
+        const int k = i / (LR / 4), j = i % (LR / 4);
+        lo[k][j & 1][j >> 1] = reinterpret_cast<const float4*>(m.a[k].lo)[j];
+    }
+    float xn[HC];
+    if (lane < T) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) xn[c] = m.xn[lane * D + c * N + col];
+    }
+    __syncthreads();
+    float mine[HC] = {};
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        if (k >= T) break;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float acc = dot8v(wa[c], lo[k][0][lane], lo[k][1][lane]);
+            if (lane < LR / 8 - 32) acc += dot8v(wb[c], lo[k][0][lane + 32], lo[k][1][lane + 32]);
+            acc = warp_sum(acc);
+            if (lane == k) mine[c] = acc;
+        }
+    }
+    if (lane < T) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) sum += __fmul_rn(xn[c], sigmoidf_(mine[c]));
+        m.a[lane].mixed[col] = sum / (float) HC;
+    }
+}
 
 // ================================ split / staged - the same arithmetic, split differently ==================
 // The multi read's variants beside the plain read.  Every variant computes each output with exactly the plain read's operations in its order (so
@@ -355,15 +337,22 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_kernel(GrMulti m) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
     float ss = 0.0f;
-    for (int i = t * 4; i < D; i += THREADS * 4) {
-        if (i / N != c) continue;                       // another stream's element: another block's
-        const int d = i - c * N;
+    constexpr int step = THREADS * 4, groups = (N + step - 1) / step;
+    // Preserve the original lane assignment when the stream starts partway through a block.
+    const int first = (t * 4 + step - (c * N) % step) % step;
+    float4 saved[groups];
+#pragma unroll
+    for (int j = 0; j < groups; ++j) {
+        const int d = first + j * step, i = c * N + d;
+        if (d >= N) continue;
         float4 r = *reinterpret_cast<const float4*>(a.R + i);
         if (a.apply) {
             const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
             r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
             r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+            *reinterpret_cast<float4*>(a.R_out + i) = r;
         }
+        saved[j] = r;
         const float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
         ss += sq;
     }
@@ -378,15 +367,11 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_kernel(GrMulti m) {
     }
     __syncthreads();
     const float rs = s_rs;
-    for (int i = t * 4; i < D; i += THREADS * 4) {
-        if (i / N != c) continue;
-        const int d = i - c * N;
-        float4 r = *reinterpret_cast<const float4*>(a.R + i);
-        if (a.apply) {
-            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
-            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
-            r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
-        }
+#pragma unroll
+    for (int j = 0; j < groups; ++j) {
+        const int d = first + j * step, i = c * N + d;
+        if (d >= N) continue;
+        const float4 r = saved[j];
         const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
         const float px = r.x * g.x, py = r.y * g.y, pz = r.z * g.z, pw = r.w * g.w;
         *reinterpret_cast<float4*>(xn + i) = make_float4(px * rs, py * rs, pz * rs, pw * rs);
@@ -400,20 +385,6 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 __device__ __forceinline__ void cp_async_wait1() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
 __device__ __forceinline__ void cp_async_wait0() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
-
-// `dot8` with its 8 activations as two float4: the same eight fmaf in the same order
-__device__ __forceinline__ float dot8v(const uint4 w, const float4 x0, const float4 x1) {
-    float acc = 0.0f;
-    acc = fmaf(__uint_as_float(w.x << 16), x0.x, acc);
-    acc = fmaf(__uint_as_float(w.x & 0xffff0000u), x0.y, acc);
-    acc = fmaf(__uint_as_float(w.y << 16), x0.z, acc);
-    acc = fmaf(__uint_as_float(w.y & 0xffff0000u), x0.w, acc);
-    acc = fmaf(__uint_as_float(w.z << 16), x1.x, acc);
-    acc = fmaf(__uint_as_float(w.z & 0xffff0000u), x1.y, acc);
-    acc = fmaf(__uint_as_float(w.w << 16), x1.z, acc);
-    acc = fmaf(__uint_as_float(w.w & 0xffff0000u), x1.w, acc);
-    return acc;
-}
 
 // Stage tile `h` of T tokens' activations `xn` into `buf`: [T][2 planes][160 chunks] float4, plane 0 = floats 0-3 of a
 // chunk.

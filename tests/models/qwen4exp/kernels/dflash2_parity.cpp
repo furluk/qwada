@@ -19,6 +19,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace qwada::core::dflash2;
@@ -559,59 +560,120 @@ void draft_vocabulary_head(Check& c) {
     check(cudaStreamDestroy(stream));
 }
 
-// The DMTP layers' hyper-connection read at the model's widths (bf16 matrices): the eight-token read on the variant
-// this card's check picked, bitwise each token's single-token read, with and without the pending write.
-void dmtp_hc_read(Check& c) {
+// Compare in-place reads of each window width with single-token reads and a double-precision reference.
+template <int Shape>
+void bf16_hc_read(Check& c) {
     using namespace qwada::kernels;
     namespace q4 = qwada::models::qwen4exp;
-    q4::active_shape_index_ref() = q4::kA3bShape;
+    q4::active_shape_index_ref() = Shape;
     fused_gr_check();
-    constexpr int lr = q4::kA3b.lr, D = hc * H;
-    std::normal_distribution<float> normal(0.0f, 1.0f);
+    constexpr int hidden = q4::kShapes[Shape].embd, lr = q4::kShapes[Shape].lr, D = hc * hidden;
+    std::mt19937 rng(502);
+    auto sample = [&] { return (int(rng() % 65537) - 32768) / 16384.f; };
     BF down(lr * D), up(D * lr), inject(hc * D);
-    Buffer<float> norm(D), R(B * D), bo(B * H), inj(B * hc), xn(B * D);
-    for (auto& w : down.cpu) w = bf16_from_f32(0.02f * normal(c.rng));
-    for (auto& w : up.cpu) w = bf16_from_f32(0.05f * normal(c.rng));
-    for (auto& w : inject.cpu) w = bf16_from_f32(0.02f * normal(c.rng));
-    for (auto& x : norm.cpu) x = 1.0f + 0.1f * normal(c.rng);
-    for (auto& x : R.cpu) x = normal(c.rng);
-    for (auto& x : bo.cpu) x = 0.5f * normal(c.rng);
-    for (auto& x : inj.cpu) x = 2.0f * normal(c.rng);
+    Buffer<float> norm(D), R(B * D), bo(B * hidden), inj(B * hc), xn(B * D);
+    for (auto& w : down.cpu) w = bf16_from_f32(0.02f * sample());
+    for (auto& w : up.cpu) w = bf16_from_f32(0.05f * sample());
+    for (auto& w : inject.cpu) w = bf16_from_f32(0.02f * sample());
+    for (auto& x : norm.cpu) x = 1.0f + 0.1f * sample();
+    for (auto& x : R.cpu) x = sample();
+    for (auto& x : bo.cpu) x = 0.5f * sample();
+    for (auto& x : inj.cpu) x = 2.0f * sample();
     down.upload(); up.upload(); inject.upload(); norm.upload(); R.upload(); bo.upload(); inj.upload();
     struct Set {
-        Buffer<float> R_out{B * D}, lo{B * lr}, rs{B * hc}, inject{B * hc}, mixed{B * H};
+        Buffer<float> R_out{B * D}, lo{B * lr}, rs{B * hc}, inject{B * hc}, mixed{B * hidden};
     } multi, single;
     auto args = [&](Set& s, bool apply) {
         std::array<FusedGrArgs, B> a{};
         for (int t = 0; t < B; ++t) {
             FusedGrArgs& x = a[t];
             x.R = R.gpu + (size_t) t * D; x.R_out = s.R_out.gpu + (size_t) t * D; x.apply = apply;
-            x.bo_prev = bo.gpu + (size_t) t * H; x.inj_prev = inj.gpu + (size_t) t * hc;
+            x.bo_prev = bo.gpu + (size_t) t * hidden; x.inj_prev = inj.gpu + (size_t) t * hc;
             x.w_norm = norm.gpu; x.w_down = down.gpu; x.w_up = up.gpu; x.w_inject = inject.gpu;
             x.lo = s.lo.gpu + (size_t) t * lr; x.rs = s.rs.gpu + (size_t) t * hc;
-            x.inject_out = s.inject.gpu + (size_t) t * hc; x.mixed = s.mixed.gpu + (size_t) t * H;
+            x.inject_out = s.inject.gpu + (size_t) t * hc; x.mixed = s.mixed.gpu + (size_t) t * hidden;
         }
         return a;
-    };
-    auto same = [](Buffer<float>& x, Buffer<float>& y) {
-        x.download();
-        y.download();
-        return std::memcmp(x.cpu.data(), y.cpu.data(), x.cpu.size() * sizeof(float)) == 0;
     };
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     bool equal = true;
+    uint64_t hash = 14695981039346656037ull;
+    double abs = 0, rel = 0;
+    auto compare = [&](float got, double expected) {
+        const double delta = std::abs(got - expected);
+        abs = std::max(abs, delta);
+        rel = std::max(rel, delta / std::max(1e-4, std::abs(expected)));
+        c.ok &= delta < 2e-5;
+    };
     for (const bool apply : {false, true}) {
-        const auto m = args(multi, apply), one = args(single, apply);
-        fused_gr_read_multi(m.data(), B, xn.gpu, stream);
+        auto m = args(multi, apply);
+        const auto one = args(single, apply);
         for (const FusedGrArgs& a : one) fused_gr_read(a, stream);
-        check(cudaStreamSynchronize(stream));
-        equal &= same(multi.lo, single.lo) && same(multi.rs, single.rs) && same(multi.inject, single.inject) &&
-                 same(multi.mixed, single.mixed) && (!apply || same(multi.R_out, single.R_out));
+        // Use the same buffer for the residual input and output, as the draft graph does.
+        for (int t = 0; t < B; ++t) m[t].R = m[t].R_out;
+        for (int width = 1; width <= B; ++width) {
+            check(cudaMemcpyAsync(multi.R_out.gpu, R.gpu, R.cpu.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            fused_gr_read_multi(m.data(), width, xn.gpu, stream);
+            check(cudaStreamSynchronize(stream));
+            for (auto [x, y] : {std::pair{&multi.lo, &single.lo}, {&multi.rs, &single.rs},
+                                {&multi.inject, &single.inject}, {&multi.mixed, &single.mixed}, {&multi.R_out, &single.R_out}}) {
+                if (!apply && x == &multi.R_out) continue;
+                x->download();
+                y->download();
+                const size_t n = x->cpu.size() / B * width;
+                equal &= std::memcmp(x->cpu.data(), y->cpu.data(), n * sizeof(float)) == 0;
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &x->cpu[i], sizeof(bits));
+                    hash = (hash ^ bits) * 1099511628211ull;
+                }
+            }
+        }
+        auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+        auto dot = [](const BF& weights, int row, const std::vector<double>& x) {
+            double sum = 0;
+            for (size_t i = 0; i < x.size(); ++i)
+                sum += f32_from_bf16(weights.cpu[row * x.size() + i]) * x[i];
+            return sum;
+        };
+        std::vector<double> normalized(D), low(lr);
+        for (int t = 0; t < B; ++t) {
+            for (int h = 0; h < hc; ++h) {
+                const double scale = apply ? 2 * sigmoid(double(inj.cpu[t * hc + h]) / hc) : 0;
+                double ss = 0;
+                for (int j = 0; j < hidden; ++j) {
+                    const int i = h * hidden + j;
+                    const double x = R.cpu[t * D + i] + scale * bo.cpu[t * hidden + j];
+                    ss += x * x;
+                    normalized[i] = x * norm.cpu[i];
+                    if (apply) compare(multi.R_out.cpu[t * D + i], x);
+                }
+                const double rs = 1.0 / std::sqrt(ss / hidden + 1e-6);
+                compare(multi.rs.cpu[t * hc + h], rs);
+                for (int j = 0; j < hidden; ++j) normalized[h * hidden + j] *= rs;
+            }
+            for (int h = 0; h < hc; ++h) compare(multi.inject.cpu[t * hc + h], dot(inject, h, normalized));
+            for (int i = 0; i < lr; ++i) {
+                const double x = dot(down, i, normalized) / hc;
+                low[i] = x * sigmoid(x);
+                compare(multi.lo.cpu[t * lr + i], low[i]);
+            }
+            for (int j = 0; j < hidden; ++j) {
+                double sum = 0;
+                for (int h = 0; h < hc; ++h) {
+                    const int i = h * hidden + j;
+                    sum += normalized[i] * sigmoid(dot(up, i, low));
+                }
+                compare(multi.mixed.cpu[t * hidden + j], sum / hc);
+            }
+        }
     }
-    c.ok &= equal;
-    std::printf("DMTP hyper-connection read: %s\n", equal ? "every token the single-token read's bits" : "parity failure");
-    // eleven reads per draft, as a graph replays them
+    constexpr uint64_t expected = Shape == q4::kA3bShape ? 0x42040573e8b08991ull : 0x9d89a717b7583d9cull;
+    c.ok &= equal && hash == expected;
+    std::printf("BF16 hyper-connection read, width %d: %s, hash %016llx, CPU max abs %.7g rel %.7g (floor 1e-4)\n",
+                hidden, equal && hash == expected ? "bitwise" : "parity failure", (unsigned long long) hash, abs, rel);
+    // Replay one draft block's worth of reads at each width.
     const auto m = args(multi, true);
     cudaGraph_t graph;
     cudaGraphExec_t exec;
@@ -620,7 +682,9 @@ void dmtp_hc_read(Check& c) {
     check(cudaStreamEndCapture(stream, &graph));
     check(cudaGraphInstantiate(&exec, graph, 0));
     for (int warm = 0; warm < 400; ++warm) check(cudaGraphLaunch(exec, stream));   // clocks up
-    measure("DMTP hyper-connection reads, 11 x 8 tokens", (size_t) 11 * (2 * lr + hc) * D * 2, [&] {
+    const char* label = Shape == q4::kA3bShape ? "DMTP hyper-connection reads, 11 x 8 tokens"
+                                               : "Flash hyper-connection reads, 11 x 8 tokens";
+    measure(label, (size_t) 11 * (2 * lr + hc) * D * 2, [&] {
         check(cudaGraphLaunch(exec, stream));
     }, stream);
     check(cudaGraphExecDestroy(exec));
@@ -1166,7 +1230,8 @@ int main(int argc, char** argv) {
     candidates(c);
     draft_vocabulary_head(c);
     dmtp_parity(c);
-    dmtp_hc_read(c);
+    bf16_hc_read<qwada::models::qwen4exp::kFlashShape>(c);
+    bf16_hc_read<qwada::models::qwen4exp::kA3bShape>(c);
     fused_quantization(c);
     fused_dmtp_inputs(c);
     context_projection(c);

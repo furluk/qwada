@@ -22,8 +22,8 @@
 namespace qwada::kernels {
 
 struct FusedGrArgs {
-    const float* R = nullptr;          ///< (hc, n_embd), read by `down`; `up` updates it in place when apply
-    float* R_out = nullptr;            ///< == R for the in-place update
+    const float* R = nullptr;          ///< (hc, n_embd), updated in place when apply and R_out == R
+    float* R_out = nullptr;            ///< 16-byte aligned, == R for the in-place update
     bool apply = false;                ///< fold the previous half's gr_write
     const float* bo_prev = nullptr;    ///< that half's block output, n_embd
     const float* inj_prev = nullptr;   ///< that half's injection, hc
@@ -32,7 +32,7 @@ struct FusedGrArgs {
     const uint16_t* w_up = nullptr;    ///< bf16 [hc*n_embd][hc_lr]
     const uint16_t* w_inject = nullptr;///< bf16 [hc][hc*n_embd], or null (the final mixer)
     float eps = 1e-6f;
-    float* lo = nullptr;               ///< workspace, hc_lr floats
+    float* lo = nullptr;               ///< 16-byte aligned workspace, hc_lr floats
     float* rs = nullptr;               ///< workspace, hc floats
     float* inject_out = nullptr;       ///< hc floats (when w_inject)
     float* mixed = nullptr;            ///< n_embd
@@ -44,7 +44,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
 /// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
-/// token's outputs are bitwise `fused_gr_read(a[t])`.
+/// token's outputs are bitwise `fused_gr_read(a[t])`. The multi-token norm writes the pending residual before the projections.
 constexpr int kFusedGrMaxT = 8;
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);

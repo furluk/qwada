@@ -9,9 +9,10 @@
 // --shape a3b: Qwen4-35B-A3B's widths (2048, rank 256) and router (256
 // experts, top-8).
 //
-//     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N] [--shape a3b]
+//     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N] [--shape a3b] [--exclusive-cuda]
 //
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/core/diag.hpp"
 #include "qwada/kernels/bf16_gemv.hpp"
 #include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
@@ -60,10 +61,11 @@ int main(int argc, char** argv) {
     bool check_only = false;   // --check-only: stop after the output checks (for the sanitizers)
     int rot = 0, rotpad = 0, stress = 0;   // --rot N: the timing and stamp runs cycle through N weight sets (every read starts with its matrices out of L2)
     std::string block_list = "2:4,2:100,2:165,6:4,6:100,8:169";
-    bool a3b = false;
+    bool a3b = false, exclusive = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--tol") tol = true;
+        if (a == "--exclusive-cuda") exclusive = true;
+        else if (a == "--tol") tol = true;
         else if (a == "--stamp-reps" && i + 1 < argc) stamp_reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--rot" && i + 1 < argc) rot = std::max(0, std::atoi(argv[++i]));
         else if (a == "--rotpad" && i + 1 < argc) rotpad = std::atoi(argv[++i]);
@@ -77,6 +79,7 @@ int main(int argc, char** argv) {
     const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 8;
     namespace Q4 = qwada::models::qwen4exp;
     if (a3b) Q4::active_shape_index_ref() = Q4::kA3bShape;
+    if (exclusive && !qwada::test::claim_cuda()) return 1;
     if (!K::hc_fused_supported()) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");
         return 1;
@@ -255,6 +258,40 @@ int main(int argc, char** argv) {
 
     int failures = 0;
     double rs_abs = 0, rs_rel = 0;
+    // Isolate the up projection. Use the published FP32 inputs, independent of their packed representation.
+    auto check_mix = [&](int T, const std::vector<float>& out) {
+        K::Hc8View up;
+        if (!K::hc8_view(dwu, up) || up.rows != D || up.cols != LR) return false;
+        std::vector<int8_t> codes((size_t) D * LR);
+        std::vector<__half> scales((size_t) D * up.srow);
+        if (cudaMemcpy(codes.data(), up.q, codes.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(scales.data(), up.s, scales.size() * sizeof(__half), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        const float* lo = out.data() + T * D;
+        const float* rs = lo + T * LR;
+        const float* mix = rs + 2 * T * HC;
+        double worst = 0, peak = 0;
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < N; ++j) {
+                double sum = 0;
+                for (int c = 0; c < HC; ++c) {
+                    const int row = c * N + j;
+                    double dot = 0;
+                    for (int k = 0; k < LR; ++k) {
+                        const double scale = __half2float(scales[row * up.srow + k / 32]);
+                        dot += codes[row * LR + k] * scale * lo[t * LR + k];
+                    }
+                    sum += (double) out[t * D + row] * wn[row] * rs[t * HC + c] / (1.0 + std::exp(-dot));
+                }
+                const double ref = sum / HC;
+                const double err = std::fabs(mix[t * N + j] - ref);
+                if (!std::isfinite(err)) return false;
+                peak = std::max(peak, std::fabs(ref));
+                worst = std::max(worst, err);
+            }
+        std::printf("up mix: double max abs/rel %.3g/%.3g\n", worst, worst / peak);
+        return worst <= kRelTol * peak;
+    };
     // Check selection separately from the router projection. Use the fused logits for both references.
     int route_bad = 0;
     double route_abs = 0, route_rel = 0;
@@ -339,6 +376,10 @@ int main(int argc, char** argv) {
                 cudaStreamSynchronize(s);
                 const std::vector<float> v2 = fetch(1, T);
                 if (router) check_route(T, false);
+                if (router && apply && T == t_hi && !check_mix(T, v[1])) {
+                    std::printf("hc_fused_parity: up mix check failed\n");
+                    ++failures;
+                }
                 {
                     double mx[8] = {0}, ref[8] = {0}, sum[8] = {0};
                     size_t cnt[8] = {0};

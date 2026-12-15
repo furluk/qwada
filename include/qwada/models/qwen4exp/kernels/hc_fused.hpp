@@ -11,8 +11,8 @@
 //
 // One CTA per SM; the work is a queue of items in dependency order, handed on through counters in global memory
 // instead of kernel boundaries: the down items (the matrices' 8-bit rows over half-streams of the stream rows, each
-// forming R' and x itself; 88 at Flash-Next's widths), one up item per remaining CTA (its slice of w_up copied into
-// shared memory), the router items and the top-k item.  Built at each shape's widths, experts and picks.  A CTA claims
+// forming R' and x itself), one up item per 32 columns (all four streams), the router items and the top-k item.
+// The up item's warps share the high and low halves of the activation. A CTA claims
 // items in order and waits only on earlier items, so the read finishes even when other work holds some of the SMs.  The matrices are read from their 8-bit copies, so the
 // outputs are not the bf16 kernels' bits; every token's outputs are independent of the window width and its column.
 //
@@ -36,7 +36,7 @@ struct HcFusedArgs {
     const uint16_t* w_up = nullptr;     ///< bf16 [hc * n_embd][hc_lr]
     const uint16_t* w_inject = nullptr; ///< bf16 [hc][hc * n_embd], or null
     float eps = 1e-6f;
-    float* lo = nullptr;                ///< [T][hc_lr]
+    float* lo = nullptr;                ///< [T][hc_lr], 16-byte aligned
     float* rs = nullptr;                ///< [T][hc]
     float* inject_out = nullptr;        ///< [T][hc] (when w_inject)
     float* mixed = nullptr;             ///< [T][n_embd]

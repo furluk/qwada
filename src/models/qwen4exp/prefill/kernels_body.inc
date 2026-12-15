@@ -138,6 +138,7 @@ __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], ui
 // of an ldmatrix read sit in distinct banks
 __device__ __forceinline__ int um_at(int row, int chunk) { return row * UM_BK + ((chunk ^ ((row >> 1) & 3)) << 3); }
 
+template <bool Pack>
 __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ w_up,
                                 const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
@@ -206,6 +207,11 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                     for (int db = 0; db < 2; ++db) um_mma(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
         }
     }
+    // The two warps owning a row share its values in the finished product's staging area.
+    constexpr int pitch = UM_BD + 8;
+    static_assert(UM_BM * pitch * sizeof(float) <= UM_SMEM);
+    float* tile = reinterpret_cast<float*>(smem);
+    if constexpr (Pack) __syncthreads();
     // the mix: a thread holds tokens g and g + 8 of each 16-token tile and columns 2q, 2q + 1 of each 8-column tile,
     // for every stream
     const int g = lane >> 2, q = lane & 3;
@@ -232,7 +238,9 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                 s0 /= (float) HC;
                 s1 /= (float) HC;
                 const int64_t i = t * N + d;
-                if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
+                if constexpr (Pack)
+                    *reinterpret_cast<float2*>(tile + (t - t0) * pitch + d - d0) = make_float2(s0, s1);
+                else if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
                 if (mixed16) {
                     const uint16_t h0 = bf(s0), h1 = bf(s1);
                     *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) h0 | ((uint32_t) h1 << 16);
@@ -243,7 +251,34 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                 if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
             }
         }
+    if constexpr (Pack) {
+        __syncthreads();
+        // Each tile supplies one independent scale and half of the native activation block.
+        static_assert(UM_BD == 32 && N % 64 == 0);
+        struct Activation {
+            int8_t codes[64];
+            float scales[2], padding[2];
+        };
+        static_assert(sizeof(Activation) == 80);
+        const int half = bd & 1;
+#pragma unroll 4
+        for (int r = warp; r < UM_BM; r += 8) {
+            if (t0 + r >= T) break;
+            const float v = tile[r * pitch + lane];
+            float a = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            Activation& block = reinterpret_cast<Activation*>(mixed)[(t0 + r) * (N / 64) + bd / 2];
+            // Match the fast division and constant reciprocal of quant_act_nat_kernel.
+            block.codes[half * 32 + lane] = a > 0.f ? __float2int_rn(v * __fdividef(127.f, a)) : 0;
+            if (lane == 0) {
+                block.scales[half] = a * (1.f / 127.f);
+                block.padding[half] = 0.f;
+            }
+        }
+    }
 }
+template <bool Pack>
 __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __restrict__ lo16,
                                                           const uint16_t* __restrict__ w_up, const float* __restrict__ R,
                                                           const float* __restrict__ rs, const float* __restrict__ w,
@@ -251,8 +286,8 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
                                                           uint16_t* __restrict__ mixed_h,
                                                           uint16_t* __restrict__ mixed16_lo, int64_t T) {
     extern __shared__ __align__(16) uint16_t um_smem[];
-    gr_up_mix_block(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
-                    (int64_t) blockIdx.y, um_smem);
+    gr_up_mix_block<Pack>(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
+                          (int64_t) blockIdx.y, um_smem);
 }
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
@@ -770,15 +805,21 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     check("gr_mix_r");
 }
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-               float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+               float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo,
+               bool pack) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
     if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
         !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
         return false;
     if (T <= 0) return true;
+    if (pack && !mixed) return false;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
-    gr_up_mix_kernel<<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h,
-                                                                    mixed16_lo, T);
+    if (pack)
+        gr_up_mix_kernel<true><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16,
+                                                                            mixed_h, mixed16_lo, T);
+    else
+        gr_up_mix_kernel<false><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16,
+                                                                             mixed_h, mixed16_lo, T);
     check("gr_up_mix");
     return true;
 }

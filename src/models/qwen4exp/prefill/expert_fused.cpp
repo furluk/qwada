@@ -16,7 +16,9 @@ bool Prefill::Run::Chunk::Experts::fused() {
         qwada::log::info("qwada", "prompt experts on the fused int8 kernels");
     }
     // the layer's input to int8 once per token; the rows of each expert from the router's ids
-    if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+    const void* input = m.Xq;
+    if (packed_input) input = m.mixed;
+    else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
     else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
     fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
     // launches over the experts in id order, each at most kMaxBatch experts of which at most a
@@ -50,7 +52,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
         if (fused_nat) {
             const auto& f = lay.fmt[(size_t) l];
             const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, f.up_type, f.up_row};
-            fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+            fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, input, m.src_dev, m.H,
                                   m.Dm, m.cs);
         } else {
             fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);

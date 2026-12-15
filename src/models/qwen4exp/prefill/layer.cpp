@@ -1,4 +1,4 @@
-#include "run.hpp"
+#include "experts.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/progress.hpp"
@@ -21,6 +21,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    Experts experts(*this, l);
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -38,8 +39,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             return false;
         }
         // the attention half reads only the BF16 and FP16 images of the mixed rows
-        up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        experts.packed_input = up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs,
+                                      (const float*) wn->data, half == 0 ? nullptr : m.mixed, m.mixed_bf,
+                                      m.mixed_h, T, m.cs, half != 0 && experts.fused_nat);
         if (half == 0 && owner.dflash2_ &&
             !owner.dflash2_->tap_prefill(l, m.mixed_bf + draft_offset * N, (int) (T - draft_offset), m.cs, err)) return false;
         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
@@ -49,7 +51,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         } else if (half == 0) {
             if (!qsa(v)) return false;
         } else {
-            if (!moe(l, v)) return false;
+            if (!moe(experts, v)) return false;
         }
         // ---- the hyper-connection write of this half; fused with the next half's norm when nothing else
         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a

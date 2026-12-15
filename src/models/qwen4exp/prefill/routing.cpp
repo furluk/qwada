@@ -14,7 +14,8 @@
 namespace qwada::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
+bool Prefill::Run::Chunk::moe(Experts& experts, const core::LayerView& v) {
+    const int64_t l = experts.l;
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                           *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
@@ -35,7 +36,6 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
             guess_for = l + 1;
         }
     }
-    Experts experts(*this, l);
     // Let the host group the picks while the shared expert runs on the same stream.
     if (!experts.fused_l) {
         if (m.grp_host) copy_i32(m.grp_dev, m.ids, T * K, m.cs);

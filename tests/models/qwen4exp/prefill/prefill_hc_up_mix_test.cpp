@@ -11,6 +11,8 @@
 //     build/prefill_hc_up_mix_test [--no-bench]
 #include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
 #include "qwada/models/qwen4exp/prefill/gemm.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
@@ -150,6 +152,46 @@ int run_shape(bool bench) {
         expect(ok, "gr_up_mix launched");
     };
 
+    std::vector<uint8_t> packed;
+    auto native = [&](int64_t T, bool pack, int64_t t0 = 0) {
+        const uint16_t* w = gm.bf16_rows((const uint16_t*) wq, D, LR);
+        Out& o = pack ? b : a;
+        expect(P::gr_up_mix(dlo + t0 * LR, w, dR + t0 * D, drs + t0 * HC, dwn, o.mixed, o.m16, T, st,
+                             o.mh, nullptr, pack), "native mix");
+        if (!pack) P::fused::quantize_act_native(o.mixed, T, N, gated, st);
+    };
+    for (int64_t T : {int64_t{1}, int64_t{127}, int64_t{128}, int64_t{129}, TM}) {
+        native(T, false);
+        native(T, true);
+        expect(cudaStreamSynchronize(st) == cudaSuccess, "native sync");
+        std::vector<uint8_t> x(P::fused::act_bytes(T, N)), y(x.size());
+        cudaMemcpy(x.data(), gated, x.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(y.data(), b.mixed, y.size(), cudaMemcpyDeviceToHost);
+        const auto bad = std::mismatch(x.begin(), x.end(), y.begin());
+        if (bad.first != x.end())
+            std::printf("first byte mismatch at %zu: %u vs %u\n", (size_t) (bad.first - x.begin()), *bad.first, *bad.second);
+        expect(bad.first == x.end(), "native activation bytes T=" + std::to_string(T));
+        if (T == TM) {
+            packed.swap(y);
+            std::printf("native activation hashes: separate %016llx, packed %016llx\n",
+                        (unsigned long long) fnv(x.data(), x.size()), (unsigned long long) fnv(packed.data(), packed.size()));
+        } else {
+            std::vector<uint16_t> u((size_t) T * N), v(u.size());
+            for (int i = 0; i < 2; ++i) {
+                cudaMemcpy(u.data(), i ? a.m16 : a.mh, u.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(v.data(), i ? b.m16 : b.mh, v.size() * 2, cudaMemcpyDeviceToHost);
+                expect(u == v, "native mix half images");
+            }
+        }
+    }
+    {
+        native(129, true, 77);
+        std::vector<uint8_t> shifted(P::fused::act_bytes(129, N));
+        cudaStreamSynchronize(st);
+        cudaMemcpy(shifted.data(), b.mixed, shifted.size(), cudaMemcpyDeviceToHost);
+        expect(std::equal(shifted.begin(), shifted.end(), packed.begin() + P::fused::act_bytes(77, N)),
+               "native width and position independence");
+    }
     // ---------------------------------------------------------------- 1. bitwise vs the two steps
     const int64_t widths[] = {P::kUpMixMinT, 64, 100, 127, 128, 129, 1000, 4099, 16384, TM};
     for (int wsel = 0; wsel < 2; ++wsel) {
@@ -176,7 +218,7 @@ int run_shape(bool bench) {
         std::vector<uint16_t> wd(wu.size());
         const uint16_t* wdev = gm.bf16_rows((const uint16_t*) wq, D, LR);
         cudaMemcpy(wd.data(), wdev, wd.size() * 2, cudaMemcpyDeviceToHost);
-        double ea = 0, eb = 0, ref = 0;
+        double ea = 0, eb = 0, eq = 0, ref = 0;
         for (int s = 0; s < 64; ++s) {
             const int64_t t = s == 0 ? 0 : s == 63 ? T - 1 : (int64_t) (rng() % T);
             for (int d = 0; d < N; ++d) {
@@ -191,12 +233,19 @@ int run_shape(bool bench) {
                 m /= HC;
                 ea = std::max(ea, std::fabs(mk[(size_t) t * N + d] - m));
                 eb = std::max(eb, std::fabs(m2[(size_t) t * N + d] - m));
+                const uint8_t* block = packed.data() + ((size_t) t * N + d) / 64 * 80;
+                float scale;
+                std::memcpy(&scale, block + 64 + (d / 32 % 2) * sizeof(float), sizeof(float));
+                const double decoded = (int8_t) block[d % 64] * (double) scale;
+                eq = std::max(eq, std::fabs(decoded - m));
                 ref = std::max(ref, std::fabs(m));
             }
         }
         std::printf("vs CPU double (64 tokens of T=%lld): gr_up_mix max abs %.3e rel %.3e; two steps max abs %.3e rel %.3e\n",
                     (long long) T, ea, ea / ref, eb, eb / ref);
         expect(ea / ref < 1e-5, "gr_up_mix near the CPU reference");
+        std::printf("native vs CPU double: max abs %.3e rel %.3e\n", eq, eq / ref);
+        expect(eq / ref <= 0.5 / 127 + 1e-5, "native dequantization near CPU mix");
     }
 
     // ---------------------------------------------------------------- 3. width and position independence
@@ -251,6 +300,10 @@ int run_shape(bool bench) {
         };
         const double t2 = time_us([&] { two_steps((const uint16_t*) wq, 0, T, a); });
         const double tf = time_us([&] { fused((const uint16_t*) wq, 0, T, b, 0); });
+        const double tq = time_us([&] { native(T, false); });
+        const double tp = time_us([&] { native(T, true); });
+        std::printf("native T=%lld: separate %.1f us, packed %.1f us (%.0f GB/s)\n",
+                    (long long) T, tq, tp, ((double) T * (D * 4 + N * 4) + P::fused::act_bytes(T, N)) / tp / 1e3);
         const double fl = 2.0 * T * D * LR;
         const double by2 = (double) T * D * 4 * 3 + (double) T * N * (4 + 2 + 2 + 2);   // gate write + read, R, outputs
         const double byf = (double) T * D * 4 + (double) T * N * (4 + 2 + 2 + 2);

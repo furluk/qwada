@@ -25,6 +25,7 @@ Ampere 仍是构建目标。此分支在 Ampere 硬件上的运行验证仍有�
 
 | 操作 | QwAda 实现 | 需要验证的数值后果 |
 |---|---|---|
+| 原生 INT8 提示词专家输入 | 融合的超连接读取内核在共享内存中按每 32 个 FP32 值一组进行量化打包，每组使用独立的缩放因子。路由器和共享专家仍使用原来的 BF16 和 FP16 输入。 | 在功率上限为 450 W 的 RTX 4090 上，`prefill_hc_up_mix_test` 在两种模型形状下均与独立量化内核逐字节一致。以双精度混合结果为参考，反量化后的最大绝对误差除以参考值的绝对峰值，Flash-Next 为 0.003932，Qwen4-35B-A3B 为 0.003911。 |
 | MMQ prompt 专家 | 现有整数 MMA tile，不使用 programmatic dependent launch；保留全部已配置格式 | 不打算改动算术或 tile 选择。不假定跨设备相等。 |
 | NVFP4 prompt 专家 | 所有 prompt 尺寸都走整数 MMQ，而非原生 FP4 tensor 指令 | 长 prompt 下激活改用 MMQ 的 q8_1 舍入，而不是 E2M1/UE4M3 舍入。这使数值相对上游的原生 FP4 路径发生变化。权重字节保持同一格式。 |
 | 融合 prompt 专家，Q5_0 down | 融合 int8 prompt kernel（逐 stage 解码与 v2 两种）读取 Q5_0 down block：高位按 decode 的做法写入权重字节。各层都被覆盖的 pack 只保留这些 kernel 的 MoE 缓冲，其 16,384 token 起的 chunk 与 MMQ pack 一样经 384 槽环流式传输。 | 从每 chunk 6,144 token 起，Q5_0 down 层不再走 MMQ：激活与 H 每 32 值 int8，求和顺序不同。相对 FP64 参考，`prefill_fused_iq_test` 给出与 MMQ 相同的相对 RMS 误差：IQ3_XXS / Q5_0 为 1.43e-2，IQ4_XS / Q5_0 为 1.45e-2。融合与 MMQ 的输出相差 1.5e-4。BF16 质量对比待完成（[详情](#q5_0-down-的融合-prompt-专家)）。 |

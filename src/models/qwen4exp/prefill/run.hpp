@@ -89,7 +89,7 @@ struct Prefill::Run::Chunk {
     bool layer(int64_t l);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
-    bool moe(int64_t l, const core::LayerView& v);
+    bool moe(Experts& experts, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd);
     int finish();

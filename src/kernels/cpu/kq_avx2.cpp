@@ -404,27 +404,39 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
 }
 
 // ---- Q5_0 x Q8_0 (ggml_vec_dot_q5_0_q8_0, __AVX2__)
-template<int NT>
-void q5_0_dot(const block_q5_0* x, int nb, const void* const* act, float* res) {
-    const __m256i mhi = _mm256_set1_epi8((char) 0xF0);
-    __m256 acc[NT];
-    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
-    for (int ib = 0; ib < nb; ++ib) {
-        const float xd = h2f(x[ib].d);
-        __m256i qx = bytes_from_nibbles_32(x[ib].qs);
-        __m256i bxhi = _mm256_andnot_si256(bytes_from_bits_32(x[ib].qh), mhi);
-        qx = _mm256_or_si256(qx, bxhi);
-        const __m256i ax = _mm256_sign_epi8(qx, qx);
-        for (int t = 0; t < NT; ++t) {
-            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
-            const __m256 d = _mm256_set1_ps(xd * h2f(y->d));
-            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
-            const __m256i sy = _mm256_sign_epi8(qy, qx);
-            const __m256 q = mul_sum_us8_pairs_float(ax, sy);
-            acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
-        }
+// The same Q8_0 vectors feed every output row. Expand their scales once per task for short projections.
+// Longer rows use the original in-loop conversion to keep stack space bounded.
+template<int NT, bool Cached>
+void q5_0_rows(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    float scales[kQ5CachedCols / QK5_0 * NT];
+    if constexpr (Cached) {
+        for (int ib = 0; ib < nb; ++ib)
+            for (int t = 0; t < NT; ++t)
+                scales[ib * NT + t] = h2f(((const block_q8_0*) act[t])[ib].d);
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+    for (int r = r0; r < r1; ++r) {
+        const auto* x = (const block_q5_0*) (w + (size_t) r * row_bytes);
+        const __m256i mhi = _mm256_set1_epi8(-16);
+        __m256 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+        for (int ib = 0; ib < nb; ++ib) {
+            const __m256 xd = _mm256_cvtph_ps(_mm_set1_epi16((short) x[ib].d));
+            __m256i qx = bytes_from_nibbles_32(x[ib].qs);
+            __m256i bxhi = _mm256_andnot_si256(bytes_from_bits_32(x[ib].qh), mhi);
+            qx = _mm256_or_si256(qx, bxhi);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            for (int t = 0; t < NT; ++t) {
+                const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+                const float yd = Cached ? scales[ib * NT + t] : h2f(y->d);
+                const __m256 d = _mm256_mul_ps(xd, _mm256_set1_ps(yd));
+                const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+                const __m256i sy = _mm256_sign_epi8(qy, qx);
+                const __m256 q = mul_sum_us8_pairs_float(ax, sy);
+                acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r] = hsum_float_8(acc[t]);
+    }
 }
 
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
@@ -492,7 +504,10 @@ void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* co
         case GGML_TYPE_Q4_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q4k_dot<NT>((const block_q4_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q5_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q5k_dot<NT>((const block_q5_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q6_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q6k_dot<NT>((const block_q6_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
-        case GGML_TYPE_Q5_0: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q5_0_dot<NT>((const block_q5_0*) p, nb, a, s); }, w, row_bytes, n / QK5_0, act, out, r0, r1); break;
+        case GGML_TYPE_Q5_0:
+            if (n <= kQ5CachedCols) q5_0_rows<NT, true>(w, row_bytes, n / QK5_0, act, out, r0, r1);
+            else q5_0_rows<NT, false>(w, row_bytes, n / QK5_0, act, out, r0, r1);
+            break;
         case GGML_TYPE_Q5_1: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q5_1_dot<NT>((const block_q5_1*) p, nb, a, s); }, w, row_bytes, n / QK5_1, act, out, r0, r1); break;
         case GGML_TYPE_Q8_0: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q8_0_dot<NT>((const block_q8_0*) p, nb, a, s); }, w, row_bytes, n / QK8_0, act, out, r0, r1); break;
         default: break;

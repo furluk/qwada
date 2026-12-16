@@ -285,7 +285,9 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512)) {
+    // Short Q5_0 down projections also reuse activation scales across rows for a single token.
+    const bool cached_q5 = nt == 1 && avx2 && !avx512 && f.d_type == GGML_TYPE_Q5_0 && f.n_ff <= kQ5CachedCols;
+    if (f.tail == 0 && (cached_q5 || kq256_use_type(f.d_type, nt, avx2, avx512))) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

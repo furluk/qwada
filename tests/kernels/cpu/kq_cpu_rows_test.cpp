@@ -324,15 +324,16 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
     return failures;
 }
 
-void run_bench() {
-    const int rows = 1024;
-    const int cols = 5120;
+void run_bench(bool flash_down) {
+    const int rows = flash_down ? 2560 : 1024;
+    const int cols = flash_down ? 640 : 5120;
     std::printf("\n=== AVX2 Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
                 rows, cols);
     std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "kq256_us", "kq_GB/s", "speedup");
     const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                                GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
     for (ggml_type type : types) {
+        if (flash_down && type != GGML_TYPE_Q5_0) continue;
         const auto* tc = ggml_get_type_traits_cpu(type);
         const size_t rb = ggml_row_size(type, cols);
         const double weight_bytes = (double) rows * (double) rb;
@@ -358,7 +359,9 @@ void run_bench() {
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it) {
-                    kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    const int step = flash_down ? 128 : rows;
+                    for (int r = 0; r < rows; r += step)
+                        kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, r, r + step);
                 }
                 auto t2 = std::chrono::steady_clock::now();
                 g_ms.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
@@ -394,6 +397,10 @@ int main(int argc, char** argv) {
         failures += test_rows_type(t, 29, 2304, 50 + (uint32_t) t);
     }
 
+    failures += test_rows_type(GGML_TYPE_Q5_0, 38, 640, 197);
+    failures += test_rows_type(GGML_TYPE_Q5_0, 19, 1024, 198);
+    failures += test_rows_type(GGML_TYPE_Q5_0, 19, 1056, 199);
+
     // Plain kq256_gu_rows check on uniform formats
     for (ggml_type t : {GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0})
         failures += test_kq256_gu(t, 25, 512, 300 + (uint32_t) t);
@@ -415,7 +422,8 @@ int main(int argc, char** argv) {
     if (failures != 0) return 1;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0) run_bench();
+        if (std::strcmp(argv[i], "--bench") == 0) run_bench(false);
+        if (std::strcmp(argv[i], "--bench-flash-down") == 0) run_bench(true);
     }
     return 0;
 }

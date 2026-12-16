@@ -154,14 +154,15 @@ int64_t QfnRuntime::kv_committed() const {
     return used;
 }
 
-int64_t QfnRuntime::kv_room() const {
+int64_t QfnRuntime::kv_room(int64_t held) const {
     size_t free = 0, total = 0;
     if (cudaMemGetInfo(&free, &total) != cudaSuccess) return std::min<int64_t>(0, kv_budget.limit - kv_committed());
     uint64_t card = 0;
     int dev = 0;
     const bool measured = o.vram_reserve_mib < 0 && cudaGetDevice(&dev) == cudaSuccess &&
                           qwada::core::device_card_free(dev, card);
-    return kv_budget.room(kv_committed(), (int64_t) free, measured ? (int64_t) card : -1);
+    // Unmapped handles are still charged to the device until the other arena takes them.
+    return kv_budget.room(kv_committed(), (int64_t) free + held, measured ? (int64_t) card + held : -1);
 }
 
 void QfnRuntime::grant_prefix(int64_t bytes) {
@@ -170,12 +171,13 @@ void QfnRuntime::grant_prefix(int64_t bytes) {
 }
 
 // Return only bytes just released, within the shared ceiling. A failed grow leaves the remaining experts in RAM.
-bool QfnRuntime::cache_regrow(int64_t released, std::string& e) {
+bool QfnRuntime::cache_regrow(int64_t released, std::string& e, qwada::core::vmm::Transfer* pages) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
-    const int64_t room = std::min(released, kv_room());
+    const int64_t room = std::min(released, kv_room(pages ? (int64_t) pages->bytes() : 0));
     if (room <= 0) return true;
     std::string gerr;
-    (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
+    (void) xcache.grow(xcache.mapped_bytes() + room, gerr, pages);
+    if (pages) pages->clear();
     const int64_t live = xcache.slots();
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
@@ -377,11 +379,12 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     int64_t displaced = 0, with_home = 0, routed_no_home = 0;   // what this move costs: see the line below
     // The target gets priority. DMTP falls back to native MTP if its prefix cannot be backed.
     const int64_t draft = fits(add + draft_growth()) ? draft_growth() : 0;
-    auto evict = [&](int64_t keep) {
+    qwada::core::vmm::Transfer pages(xcache.segment_bytes(), add);
+    auto evict = [&](int64_t keep, qwada::core::vmm::Transfer* transfer) {
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         // The experts these cells displace with no RAM copy are read from the file until homes_settle has given them
         // one beside the work.
-        if (!xcache.shrink(keep, e)) return false;
+        if (!xcache.shrink(keep, e, transfer)) return false;
         const int64_t live = xcache.slots();
         std::vector<int32_t> off;
         for (size_t i = 0; i < host_res.size(); ++i)
@@ -406,16 +409,17 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
         homes_settle();
         return true;
     };
-    if (add + draft > room && !evict(keep_for(add + draft))) return false;
+    if (add + draft > room && !evict(keep_for(add + draft), &pages)) return false;
     if (add + draft > kv_budget.limit - kv_committed()) {
         kv_short = shrink;
         e = shrink ? "elastic KV: insufficient space within the startup budget" : "";
         return false;
     }
     bool oom = false;
-    if (!qwada::core::session_kv_map(s, cells, e, &oom)) {
+    if (!qwada::core::session_kv_map(s, cells, e, &oom, &pages)) {
         if (!oom) { e = "elastic KV: " + e; return false; }
-        // Mapped extents stay valid. Retry only missing pages, once, after freeing extra segments.
+        // Mapped extents stay valid. Return unused handles before retrying the missing pages.
+        pages.clear();
         const int64_t keep = xcache.shrink_limit(xcache.mapped_bytes() - 64 * ElasticBudget::mib);
         const bool retry = shrink && xcache.segmented() && keep < xcache.mapped_bytes() &&
                            xcache.slots_after_shrink(keep) >= floor;
@@ -423,7 +427,7 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
             qwada::log::warn("qwada serve", "elastic KV: retrying allocation after releasing %lld MiB of experts",
                              (long long) ((xcache.mapped_bytes() - keep) >> 20));
             e.clear();
-            if (!evict(keep)) return false;
+            if (!evict(keep, nullptr)) return false;
             if (!qwada::core::session_kv_map(s, cells, e, &oom) && !oom) { e = "elastic KV: " + e; return false; }
         }
         if (oom) {
@@ -438,6 +442,8 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     const int64_t kv_took = (int64_t) qwada::core::session_kv_mapped_bytes(s) - (int64_t) kv_had;
     const int64_t returned = parked + previous_grant - draft_budget;
     if (returned > 0 && !cache_regrow(returned + (cache_had - xcache.mapped_bytes()) - kv_took, e)) return false;
+    if (pages.reused()) qwada::log::info("qwada serve", "elastic KV: reused %lld MiB of backing",
+                                        (long long) (pages.reused() >> 20));
     ++kv_moves;
     qwada::log::info("qwada serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
                          "slots, %lld experts displaced (%lld with a RAM copy, %lld routed of the rest), in %.1f ms",
@@ -458,12 +464,17 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = qwada::core::session_kv_cells(s);
     const uint64_t mapped = qwada::core::session_kv_mapped_bytes(s);
-    if (!qwada::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
+    const int64_t gap = std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes());
+    // The last segment also backs any padding after the final expert.
+    qwada::core::vmm::Transfer pages(xcache.segment_bytes(), gap ? gap + xcache.segment_bytes() - 1 : 0);
+    if (!qwada::core::session_kv_unmap(s, cells, e, &pages)) { e = "elastic KV: " + e; return false; }
     // the arenas give back whole extents, so a cut inside one frees nothing
     grant_prefix(prefix);
-    if (!cache_regrow(returned + (int64_t) (mapped - qwada::core::session_kv_mapped_bytes(s)), e)) return false;
+    if (!cache_regrow(returned + (int64_t) (mapped - qwada::core::session_kv_mapped_bytes(s)), e, &pages)) return false;
     // the slots are the experts' again: the homes above the loan go (see release_loan_homes), the loan keeps its own
     release_loan_homes("elastic KV");
+    if (pages.reused()) qwada::log::info("qwada serve", "elastic KV: reused %lld MiB of backing",
+                                        (long long) (pages.reused() >> 20));
     ++kv_moves;
     qwada::log::info("qwada serve", "elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld "
                          "slots, in %.1f ms", (long long) had, (long long) qwada::core::session_kv_cells(s),

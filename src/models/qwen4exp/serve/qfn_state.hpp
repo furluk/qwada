@@ -329,7 +329,7 @@ private:
     ElasticBudget kv_budget;
     int64_t draft_budget{};   // includes the prefix's approved but not yet mapped pages
     int64_t kv_committed() const;
-    int64_t kv_room() const;
+    int64_t kv_room(int64_t held = 0) const;
     void grant_prefix(int64_t bytes);
     int64_t kv_moves{};
     bool kv_short{};
@@ -431,7 +431,7 @@ private:
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
     void homes_settle();   // at a quiet point: adopts a finished fill, starts one for homes_want
-    bool cache_regrow(int64_t released, std::string& e);
+    bool cache_regrow(int64_t released, std::string& e, qwada::core::vmm::Transfer* pages = nullptr);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
     bool peer_due_apply(std::string& e);

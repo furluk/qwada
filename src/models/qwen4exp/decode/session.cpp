@@ -167,22 +167,22 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     return b;
 }
 
-bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom) {
+bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom, vmm::Transfer* pages) {
     if (oom) *oom = false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->map(cells, err, oom)) return false;
+            if (!a->map(cells, err, oom, pages)) return false;
     for (KvArena* a : s.kv_extra)
-        if (!a->map(cells, err, oom)) return false;
+        if (!a->map(cells, err, oom, pages)) return false;
     return true;
 }
 
-bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
+bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err, vmm::Transfer* pages) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->unmap(cells, err)) return false;
+            if (!a->unmap(cells, err, pages)) return false;
     for (KvArena* a : s.kv_extra)
-        if (!a->unmap(cells, err)) return false;
+        if (!a->unmap(cells, err, pages)) return false;
     return true;
 }
 

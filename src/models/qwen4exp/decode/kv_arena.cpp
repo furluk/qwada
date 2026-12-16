@@ -88,25 +88,30 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
     return b;
 }
 
-bool KvArena::map(int64_t cells, std::string& err, bool* oom) {
+bool KvArena::map(int64_t cells, std::string& err, bool* oom, vmm::Transfer* pages) {
     if (oom) *oom = false;
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
+        uint64_t cut = a.mapped(), boundary = cut;
         for (uint64_t at = a.mapped(); at < want; at = a.mapped()) {
             // this mapping ends at the first grid line past `at`; lines finer than a page are a page apart
-            uint64_t end = want;
-            const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
-            for (int64_t c = step; c > 0 && c < max_cells(); c += step)
-                if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = vmm::map(a.base + at, end - at, oom);
+            if (at == boundary) {
+                cut = at;
+                boundary = want;
+                const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
+                for (int64_t c = step; c > 0 && c < max_cells(); c += step)
+                    if (need(a, c) > at) { boundary = std::min(boundary, need(a, c)); break; }
+            }
+            const uint64_t end = pages && pages->bytes() ? at + gran_ : boundary;
+            const unsigned long long h = vmm::map(a.base + at, end - at, oom, pages);
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
                 err = "the driver has no VRAM for the KV pools";
                 return false;
             }
-            a.extents.push_back({at, end - at, h});
+            a.extents.push_back({at, end - at, h, cut});
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && cudaMemcpy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
@@ -126,11 +131,11 @@ bool KvArena::map(int64_t cells, std::string& err, bool* oom) {
     return true;
 }
 
-bool KvArena::unmap(int64_t cells, std::string& err) {
+bool KvArena::unmap(int64_t cells, std::string& err, vmm::Transfer* pages) {
     bool synced = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
-        while (!a.extents.empty() && a.extents.back().off >= want) {
+        while (!a.extents.empty() && a.extents.back().cut >= want) {
             if (!synced) {
                 if (cudaDeviceSynchronize() != cudaSuccess) {
                     err = std::string("the device failed before the KV pools shrank: ") +
@@ -140,7 +145,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                 synced = true;
             }
             const Extent x = a.extents.back();
-            if (!vmm::unmap(a.base + x.off, x.bytes, x.handle)) {
+            if (!vmm::unmap(a.base + x.off, x.bytes, x.handle, pages)) {
                 recount();
                 err = "the driver refused to release a KV pool mapping";
                 return false;

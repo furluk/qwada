@@ -96,7 +96,18 @@ void release_range(uint8_t* va, uint64_t bytes) {
     if (v.ok && va != nullptr && bytes > 0) v.address_free(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
 }
 
-unsigned long long map(uint8_t* va, uint64_t bytes, bool* oom) {
+Transfer::Transfer(uint64_t granule, uint64_t limit) : granule_(granule), limit_(limit) {
+    if (granule_ && limit_ >= granule_) device_ = current_device();
+}
+
+Transfer::~Transfer() { clear(); }
+
+void Transfer::clear() {
+    for (auto h : handles_) fns().release(h);
+    handles_.clear();
+}
+
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* oom, Transfer* pages) {
     if (oom) *oom = false;
     const Fns& v = fns();
     if (!v.ok) return 0;
@@ -104,33 +115,50 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* oom) {
     const CUmemAllocationProp prop = device_prop(dev);
     const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
     CUmemGenericAllocationHandle h = 0;
-    const CUresult status = v.create(&h, (size_t) bytes, &prop, 0);
-    if (status != CUDA_SUCCESS) {
-        if (oom) *oom = status == CUDA_ERROR_OUT_OF_MEMORY;
-        return 0;
+    const bool reuse = pages && pages->granule_ == bytes && pages->device_ == dev && !pages->handles_.empty();
+    if (reuse) {
+        h = pages->handles_.back();
+        pages->handles_.pop_back();
+    } else {
+        // A larger mapping cannot use the individual handles. Free them before requesting new backing.
+        if (pages) pages->clear();
+        const CUresult status = v.create(&h, (size_t) bytes, &prop, 0);
+        if (status != CUDA_SUCCESS) {
+            if (oom) *oom = status == CUDA_ERROR_OUT_OF_MEMORY;
+            return 0;
+        }
     }
-    if (v.map(p, (size_t) bytes, 0, h, 0) != CUDA_SUCCESS) {
-        v.release(h);
+    const CUresult mapped = v.map(p, (size_t) bytes, 0, h, 0);
+    if (mapped != CUDA_SUCCESS) {
+        const CUresult released = v.release(h);
+        if (oom) *oom = mapped == CUDA_ERROR_OUT_OF_MEMORY && released == CUDA_SUCCESS;
         return 0;
     }
     CUmemAccessDesc access{};
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = dev;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(p, (size_t) bytes, &access, 1) != CUDA_SUCCESS) {
-        v.unmap(p, (size_t) bytes);
-        v.release(h);
+    const CUresult granted = v.set_access(p, (size_t) bytes, &access, 1);
+    if (granted != CUDA_SUCCESS) {
+        const CUresult unmapped = v.unmap(p, (size_t) bytes);
+        const CUresult released = v.release(h);
+        if (oom) *oom = granted == CUDA_ERROR_OUT_OF_MEMORY && unmapped == CUDA_SUCCESS && released == CUDA_SUCCESS;
         return 0;
     }
+    if (reuse) pages->reused_ += bytes;
     return (unsigned long long) h;
 }
 
-bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle, Transfer* pages) {
     const Fns& v = fns();
     if (!v.ok || handle == 0) return false;
-    const bool a = v.unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes) == CUDA_SUCCESS;
-    const bool b = v.release((CUmemGenericAllocationHandle) handle) == CUDA_SUCCESS;
-    return a && b;
+    if (v.unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes) != CUDA_SUCCESS) return false;
+    if (pages && bytes == pages->granule_ && pages->bytes() + bytes <= pages->limit_ &&
+        current_device() == pages->device_) {
+        pages->handles_.push_back(handle);
+        return true;
+    }
+    return v.release((CUmemGenericAllocationHandle) handle) == CUDA_SUCCESS;
 }
 
 }  // namespace qwada::core::vmm

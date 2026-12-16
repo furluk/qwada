@@ -3,6 +3,8 @@
 // Uniform and sized slots.  Needs a CUDA device with virtual memory management (exits 77 without one).
 #include "../exclusive_cuda.hpp"
 #include "qwada/core/expert_cache.hpp"
+#include "qwada/core/vmm.hpp"
+#include "qwada/models/qwen4exp/decode/kv_arena.hpp"
 
 #include <cuda_runtime.h>
 
@@ -112,6 +114,38 @@ int main(int argc, char** argv) {
         if (c.slots() != c.slots_within(c.mapped_bytes()) || !check(c, c.slots(), kBlob)) return fail("tail kept");
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
+    }
+    // A granule-sized expert tail can back a larger KV extent without changing its release boundary.
+    {
+        using namespace qwada::core;
+        const int64_t g = (int64_t) vmm::granularity();
+        ExpertCache cache;
+        cache.set_elastic_tail(8 * g);
+        KvArena kv;
+        std::string e;
+        if (!cache.open(12, 1, 16, g, e) || !fill(cache, 0, 12, g) ||
+            !kv.open({(uint64_t) g}, 12, 1, e) || !kv.map(4, e)) return fail("transfer setup", e);
+        kv.set_extent_cells(4);
+        const auto first = cache.device_slot(0);
+        auto* const base = kv.array(0);
+        if (cudaMemset(base, 0x5a, 4 * g) != cudaSuccess) return fail("write old KV");
+        for (int64_t count : {8, 5, 0}) {
+            vmm::Transfer to_kv(g, count * g);
+            if (!cache.shrink(4 * g, e, &to_kv) || to_kv.bytes() != (uint64_t) (count * g) ||
+                !kv.map(12, e, nullptr, &to_kv) || to_kv.bytes() || to_kv.reused() != (uint64_t) (count * g))
+                return fail("expert to KV", e);
+            std::vector<uint8_t> data(12 * g);
+            if (kv.array(0) != base || cudaMemcpy(data.data(), base, data.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return fail("read transferred KV");
+            for (int64_t i = 0; i < 12 * g; ++i)
+                if (data[i] != (i < 4 * g ? 0x5a : 0)) return fail("old KV or zeroing");
+            vmm::Transfer back(g, 8 * g);
+            if (!kv.unmap(5, e, &back) || kv.cells() != 8 || !kv.unmap(4, e, &back) || kv.cells() != 4 ||
+                !cache.grow(12 * g, e, &back) || back.bytes() || back.reused() != (uint64_t) (count * g))
+                return fail("KV to expert", e);
+            if (cache.device_slot(0) != first || !fill(cache, 4, 12, g) || !check(cache, 12, g))
+                return fail("expert refill after transfer");
+        }
     }
     // the default (no segment size): one allocation, shrink refused
     qwada::core::ExpertCache d;

@@ -77,7 +77,9 @@ QwAda refuses settings that would leave the machine without memory, and never sh
   The limit includes spare CUDA memory above the larger of 512 MiB and the requested reserve. A negative reserve applies
   only to initial sizing. During growth the engine checks the card's free memory when available and leaves 128 MiB
   with a negative reserve. Other programs can still consume this space.
-- If a physical KV allocation runs out of memory, the engine can release more expert slots and retry once.
+- When elastic KV grows into the expert cache, it reuses matching physical GPU pages from the cache tail.
+  As KV shrinks, those pages can back expert slots again. The engine returns unused pages to the driver after each resize.
+- If allocating or mapping KV pages runs out of memory, the engine can release more expert slots and retry once.
   If there is still too little room, it declines the prompt or ends the reply. A DMTP prefix that exceeds its share
   falls back to native MTP. Changing expert placement can change rounding and the generated tokens.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers

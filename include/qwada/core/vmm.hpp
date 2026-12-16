@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace qwada::core::vmm {
 
@@ -17,10 +18,30 @@ uint64_t granularity();
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);
 void release_range(uint8_t* va, uint64_t bytes);
-/// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
+/// Carries unmapped physical granules between two arenas on one device for a single resize.
+/// Unused allocations are returned to the driver, including on intermediate failures.
+class Transfer {
+public:
+    Transfer(uint64_t granule, uint64_t limit);
+    ~Transfer();
+    Transfer(const Transfer&) = delete;
+    Transfer& operator=(const Transfer&) = delete;
+    uint64_t bytes() const { return handles_.size() * granule_; }
+    uint64_t reused() const { return reused_; }
+    void clear();
+
+private:
+    friend unsigned long long map(uint8_t*, uint64_t, bool*, Transfer*);
+    friend bool unmap(uint8_t*, uint64_t, unsigned long long, Transfer*);
+    uint64_t granule_, limit_, reused_ = 0;
+    int device_ = -1;
+    std::vector<unsigned long long> handles_;
+};
+
+/// Backs the range with a transferred granule when available, otherwise a fresh allocation.
 /// Returns the handle (0 on failure: nothing is left mapped).
-unsigned long long map(uint8_t* va, uint64_t bytes, bool* oom = nullptr);
-/// Unmaps what `map` mapped there and frees its physical memory.  The caller has made sure no work reads it.
-bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* oom = nullptr, Transfer* pages = nullptr);
+/// Unmaps what `map` mapped there and transfers or frees its physical memory.  The caller has made sure no work reads it.
+bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle, Transfer* pages = nullptr);
 
 }  // namespace qwada::core::vmm

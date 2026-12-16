@@ -22,6 +22,7 @@
 #include <vector>
 
 namespace qwada::core {
+namespace vmm { class Transfer; }
 
 /// Where one expert's VRAM lives, or -1.  `int32_t` and not a bool because the slot index is what the kernel
 /// needs, and a table that has to be re-derived from a bitmask is a table that will be re-derived differently
@@ -112,7 +113,7 @@ public:
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
-    bool shrink(int64_t keep_bytes, std::string& err);
+    bool shrink(int64_t keep_bytes, std::string& err, vmm::Transfer* pages = nullptr);
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// Largest mapped segment boundary within the byte limit.
@@ -120,7 +121,7 @@ public:
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
-    bool grow(int64_t want_bytes, std::string& err);
+    bool grow(int64_t want_bytes, std::string& err, vmm::Transfer* pages = nullptr);
     /// The number of leading slots that fit wholly inside the first `bytes` bytes.
     int64_t slots_within(int64_t bytes) const;
     /// The bytes the first `n` slots span.

@@ -231,7 +231,7 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     return slots_within(kept);
 }
 
-bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
+bool ExpertCache::shrink(int64_t keep_bytes, std::string& err, vmm::Transfer* pages) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -244,7 +244,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         return false;
     }
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
-        if (!vmm::unmap(base_ + seg_off_[(size_t) i], (uint64_t) seg_size_[(size_t) i], segs_[(size_t) i])) {
+        if (!vmm::unmap(base_ + seg_off_[(size_t) i], (uint64_t) seg_size_[(size_t) i], segs_[(size_t) i], pages)) {
             err = "the driver refused to release an expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());
             return false;
@@ -256,7 +256,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     return true;
 }
 
-bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
+bool ExpertCache::grow(int64_t want_bytes, std::string& err, vmm::Transfer* pages) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -264,7 +264,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
     while (mapped_segs_ < (int64_t) segs_.size() &&
            seg_off_[(size_t) mapped_segs_] + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
         const size_t i = (size_t) mapped_segs_;
-        segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
+        segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i], nullptr, pages);
         if (segs_[i] == 0) {
             (void) cudaGetLastError();
             err = "the driver has no VRAM for another expert-cache segment";

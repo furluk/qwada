@@ -231,18 +231,26 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
     // becoming a float multiply per sub-block, and the codebook sign is carried the way iq4nl_rows does it.
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        const int H = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
-        const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
-        const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * H));
-        const __m128i m4 = _mm_set1_epi8(0x0f);
-        const __m256i q4 = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits, m4))),
-            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)), 1);
-        g   = _mm256_sign_epi8(q4, q4);                       // |w|, the unsigned operand of maddubs
-        sgn = _mm256_sign_epi8(_mm256_set1_epi8(1), q4);      // w's sign, applied to the activation
-        const int ls = ((b[4 + (H >> 1)] >> (4 * (H & 1))) & 0xf) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
-        sc = _mm256_set1_epi16((short) (ls - 32));
+    static inline __m256i scales(const uint8_t* b) {
+        // Expand all eight sub-scales once. Each lane of the shuffle needs the full table.
+        const __m256i lo = _mm256_srlv_epi32(_mm256_set1_epi32((int) u32(b + 4)),
+                                              _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28));
+        const __m256i hi = _mm256_srlv_epi32(_mm256_set1_epi32(u16(b + 2) << 4),
+                                              _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14));
+        const __m256i ls = _mm256_or_si256(_mm256_and_si256(lo, _mm256_set1_epi32(15)),
+                                          _mm256_and_si256(hi, _mm256_set1_epi32(48)));
+        const __m256i v = _mm256_sub_epi32(ls, _mm256_set1_epi32(32));
+        return _mm256_broadcastsi128_si256(_mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+    }
+    static inline void decode(const uint8_t* b, int h, __m256i table, __m256i& g, __m256i& sgn, __m256i& sc) {
+        const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+        const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (b + 8 + 16 * h)));
+        const __m256i idx = _mm256_blend_epi32(bits, _mm256_srli_epi16(bits, 4), 0xf0);
+        // The signed codebook values already carry the signs needed by vpsignb.
+        sgn = _mm256_shuffle_epi8(values, _mm256_and_si256(idx, _mm256_set1_epi8(15)));
+        g = _mm256_abs_epi8(sgn);
+        // Broadcast bytes 2*h and 2*h+1 as a signed word.
+        sc = _mm256_shuffle_epi8(table, _mm256_set1_epi16((short) (0x0100 + h * 0x0202)));
     }
 };
 
@@ -252,15 +260,16 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
-        rows_ahead(blk + prefetch_ahead);
+        if constexpr (TY != 23) rows_ahead(blk + prefetch_ahead);
         __m256i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
-        __m256i signs;
-        if constexpr (TY == 18) signs = iq3_signs(blk + 66);
+        __m256i table;
+        if constexpr (TY == 18) table = iq3_signs(blk + 66);
+        if constexpr (TY == 23) table = Fmt32<TY>::scales(blk);
         for (int j = 0; j < 4; ++j) {
             for (int half = 0; half < 2; ++half) {
                 __m256i g, sgn, sc;
-                if constexpr (TY == 18) Fmt32<TY>::decode(blk, 2 * j + half, signs, g, sgn, sc);
+                if constexpr (TY == 18 || TY == 23) Fmt32<TY>::decode(blk, 2 * j + half, table, g, sgn, sc);
                 else Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
                 const int off = 64 * j + 32 * half;
                 for (int t = 0; t < NT; ++t) {

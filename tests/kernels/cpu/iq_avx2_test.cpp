@@ -91,6 +91,38 @@ void fnv(uint64_t& h, const float* p, size_t n) {
 using GuFn = void (*)(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int);
 using DotFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
 
+// Isolate each sub-block with two nonzero activation codes, one for each nibble.
+int iq4xs_scales(DotFn dot) {
+    constexpr int n = 2048, stride = 136 * (n / 256);
+    std::vector<uint8_t> weights(64 * stride);
+    for (int r = 0; r < 64; ++r) {
+        uint8_t* b = weights.data() + r * stride;
+        b[1] = 0x3c;   // fp16 1
+        for (int h = 0; h < 8; ++h) {
+            const int code = (r + 13 * h) & 63;
+            b[2 + h / 4] |= (uint8_t) ((code >> 4) << (2 * (h % 4)));
+            b[4 + h / 2] |= (uint8_t) ((code & 15) << (4 * (h % 2)));
+            b[8 + 16 * h] = 0xf0;   // low -127, high 113
+        }
+    }
+    int bad = 0;
+    for (int h = 0; h < 8; ++h) {
+        alignas(32) uint8_t act[292 * (n / 256)]{};
+        const float one = 1.f;
+        std::memcpy(act, &one, sizeof(one));
+        act[4 + 32 * h] = 1;
+        act[4 + 32 * h + 16] = 2;
+        const void* ap[] = {act};
+        float got[64]{};
+        float* out[] = {got};
+        dot(GGML_TYPE_IQ4_XS, weights.data(), stride, n, ap, 1, out, 0, 64);
+        for (int r = 0; r < 64; ++r)
+            bad += got[r] != (float) (((r + 13 * h) % 64 - 32) * (-127 + 2 * 113));
+    }
+    std::printf("  IQ4_XS scale codes: 512 comparisons, %d mismatches\n", bad);
+    return bad;
+}
+
 // One build's rows against the frozen hashes: mode 0 random codes, 1 every code bit set, 2 random codes with saturating
 // activations, 3 every code bit clear; 1 to MAXT tokens over all FF rows. Returns the number of failures.
 int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print) {
@@ -250,6 +282,8 @@ int main(int argc, char** argv) {
     std::printf("iq_avx2_test: %s, AVX-VNNI %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
     int bad = 0, compared = 0;
     bad += q5_down_parity();
+    bad += iq4xs_scales(cpu::iq256_rows_base);
+    if (vnni) bad += iq4xs_scales(cpu::iq256_rows_vnni);
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
 
@@ -614,8 +648,8 @@ int main(int argc, char** argv) {
     }
     std::printf("iq_avx2_test: %d base/vnni comparisons, %d failures\n", compared, bad);
 
-    if (bench) {   // 200 gate/up rows (the pool's task) per call, the arena far larger than the caches
-        for (int type : {22, 18, 21}) {
+    if (bench) {   // 200 gate/up rows per call with the weights in cache
+        for (int type : {22, 18, 21, 23}) {
             cpu::NativeFmt f;
             std::string err;
             cpu::native_fmt(type, 20, H, FF, f, err);

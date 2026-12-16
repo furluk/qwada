@@ -127,6 +127,12 @@ Windows Release development ABBA runs with `--ple-io ram` used UD-IQ4_XS, int8 K
 Each build ran two sessions per mode; the adaptive runs allowed up to 160 swaps per round.
 A trace of a pinned conversation session measured 128 µs from layer 0's combine to the launch of layer 1's experts. Before this change and the prefetch order above, the same span took 242 µs.
 
+### CPU IQ4_XS gate and up projections
+
+The AVX2 row kernel expands the eight signed six-bit scales of each 256-weight block together. A single codebook lookup handles the low and high nibbles in opposite 128-bit lanes. The signed weights supply the activation signs directly. This IQ4_XS loop leaves prefetching to the hardware and the worker pool. Integer products, FP32 accumulation order and the stored weight format stay unchanged.
+
+`iq_avx2_test --bench` includes IQ4_XS (type 23). The test checks all 64 scale codes in each sub-block, compares against a double-precision reference and checks the frozen output hashes for one to eight tokens.
+
 ### CPU pool L3 shares
 
 The warm-up considers CPU experts among each token's predicted top k. It ranks each expert by its largest margin above the kth score on any token, plus a correction for that layer and expert. Each completed prediction decays the correction by 15/16, subtracts 1/8 for a candidate and adds 1/4 for actual CPU use, counting each expert once per window. Corrections stay within ±1 and reset if the position repeats, rewinds or skips past the previous window. This affects prefetch only. The target router never reads the corrections.

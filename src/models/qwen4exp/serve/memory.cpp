@@ -135,7 +135,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     const auto t0 = Clock::now();
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
+    const int64_t want_free = (int64_t) reserve * (1ll << 20), mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
@@ -161,7 +161,9 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         if (!shrunk) return false;
     } else if (mapped < xcache.full_bytes()) {
         std::string gerr;
-        if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
+        int64_t room = (int64_t) free_b - want_free;
+        if (kv_floor > 0) room = std::min(room, std::max<int64_t>(0, kv_room()));
+        if (!xcache.grow(mapped + room, gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;

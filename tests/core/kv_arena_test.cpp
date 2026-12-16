@@ -68,7 +68,12 @@ int main(int argc, char** argv) {
         if (d.cap >= d.limit || cudaMemset(k, 0x5a, keep) != cudaSuccess ||
             cudaMemset(d.arena.array(2), 0, feature_bytes) != cudaSuccess)
             return fail("DMTP initial backing");
-        if (!d.resize(d.initial + 1, err) || d.cap <= d.initial || d.arena.mapped_bytes() <= bytes ||
+        d.budget = bytes;
+        if (d.resize(d.initial + 1, err) || d.arena.mapped_bytes() != bytes || !all(k, keep, 0x5a))
+            return fail("DMTP grew without a grant");
+        err.clear();
+        d.budget = d.backing(d.initial + 1);
+        if (!d.resize(d.initial + 1, err) || d.cap <= d.initial || d.arena.mapped_bytes() != d.budget || d.budget <= bytes ||
             d.arena.array(0) != k || !all(k, keep, 0x5a)) return fail("DMTP grow", err);
         const size_t scratch = attention_workspace(dmtp_dim, d.cap) * sizeof(float);
         if (cudaMemset(d.arena.array(2), 0, scratch) != cudaSuccess ||

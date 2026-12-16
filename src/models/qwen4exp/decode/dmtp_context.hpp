@@ -15,6 +15,11 @@ struct DmtpContext {
     int limit = 0, cap = 0, initial = 0;
     bool active = true;
     KvArena arena;
+    uint64_t budget = UINT64_MAX;
+
+    uint64_t backing(int64_t cells) const {
+        return arena.mapped_bytes() + (active ? arena.grow_bytes(std::min<int64_t>(cells, limit)) : 0);
+    }
 
     // Even a short proposal evaluates all query rows.
     bool fits(int64_t next) const { return next >= 0 && next <= limit - B; }
@@ -41,6 +46,10 @@ struct DmtpContext {
     bool resize(int64_t cells, std::string& err) {
         if (!arena.valid()) return true;
         cells = std::clamp<int64_t>(cells, initial, limit);
+        if (cells > cap && arena.mapped_bytes() + arena.grow_bytes(cells) > budget) {
+            err = "DMTP prefix exceeds its VRAM budget";
+            return false;
+        }
         const bool ok = cells > cap ? arena.map(cells, err) : arena.unmap(cells, err);
         cap = (int) std::min<int64_t>(limit, arena.cells());
         return ok && cap >= cells;

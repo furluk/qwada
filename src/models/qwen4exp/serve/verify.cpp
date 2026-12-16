@@ -201,6 +201,17 @@ int QfnRuntime::capture_windows() {
         return 1;
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
+    if (kv_floor > 0) {
+        size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess) {
+            qwada::log::error("qwada serve", "cannot size the elastic KV budget");
+            return 1;
+        }
+        grant_prefix(dflash2 ? dflash2->prefix_bytes(0) : 0);
+        kv_budget.start(kv_committed(), (int64_t) free, o.vram_reserve_mib);
+        qwada::log::info("qwada serve", "elastic KV: experts and KV limited to %lld MiB",
+                         (long long) (kv_budget.limit >> 20));
+    }
     // the tiers' placement at READY, which PROBE adapt puts back
     res_at_start = host_res;
     peer_at_start = peer.valid() ? peer.residency() : std::vector<int32_t>();

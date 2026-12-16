@@ -360,6 +360,14 @@ void DFlash2::State::block_forward(int32_t anchor, int64_t pos, int count, int32
     check(cudaStreamSynchronize(stream));
 }
 
+uint64_t DFlash2::prefix_bytes(int64_t cells) const {
+    return state_->dmtp ? state_->dmtp->prefix.backing(cells) : 0;
+}
+
+void DFlash2::limit_prefix(uint64_t bytes) {
+    if (state_->dmtp) state_->dmtp->prefix.budget = bytes;
+}
+
 void DFlash2::prepare_request(int64_t n, bool reset, bool images) {
     State& s = *state_;
     if (reset) {

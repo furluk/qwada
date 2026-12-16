@@ -29,6 +29,9 @@ public:
     bool load(const std::string& directory, const NativeHead& head, int64_t vocab, int context_cap,
               const std::vector<int32_t>& draft_vocab, std::string& err, bool flash_next = false);
     bool uses_mtp() const;
+    /// Backing held now plus the extra needed through cells. Only DMTP has a growing prefix.
+    uint64_t prefix_bytes(int64_t cells) const;
+    void limit_prefix(uint64_t bytes);
     void prepare_request(int64_t n, bool reset, bool images);
     /// A request's prompt: its tokens the draft vocabulary lacks get head rows of their own.
     void begin_request(const int64_t* prompt, int64_t n, int64_t resume);

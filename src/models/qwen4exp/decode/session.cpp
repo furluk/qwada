@@ -167,12 +167,13 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     return b;
 }
 
-bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
+bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom) {
+    if (oom) *oom = false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->map(cells, err)) return false;
+            if (!a->map(cells, err, oom)) return false;
     for (KvArena* a : s.kv_extra)
-        if (!a->map(cells, err)) return false;
+        if (!a->map(cells, err, oom)) return false;
     return true;
 }
 

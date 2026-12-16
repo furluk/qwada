@@ -88,7 +88,8 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
     return b;
 }
 
-bool KvArena::map(int64_t cells, std::string& err) {
+bool KvArena::map(int64_t cells, std::string& err, bool* oom) {
+    if (oom) *oom = false;
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -98,7 +99,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = vmm::map(a.base + at, end - at);
+            const unsigned long long h = vmm::map(a.base + at, end - at, oom);
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();

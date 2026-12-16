@@ -217,6 +217,12 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
     return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
 }
 
+int64_t ExpertCache::shrink_limit(int64_t limit) const {
+    if (limit >= mapped_bytes()) return mapped_bytes();
+    const auto end = std::upper_bound(seg_off_.begin(), seg_off_.begin() + mapped_segs_, limit);
+    return end == seg_off_.begin() ? 0 : *(end - 1);
+}
+
 int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     int64_t keep = 0;
     while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;

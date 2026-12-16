@@ -72,6 +72,14 @@ QwAda refuses settings that would leave the machine without memory, and never sh
   reports, which Windows keeps below what the card has. The start log then gives the card's own free VRAM
   (`N MiB free on the card`, a warning below 320 MiB) and the other programs that hold memory on it. What is left is small,
   so another program's allocation moves engine memory to system RAM ([other programs on the GPU](#other-programs-on-the-gpu---exclusive-cuda)).
+- On a single GPU with elastic KV, the engine sets a shared limit for expert slots and growing KV pools at startup.
+  It includes native MTP and the DMTP prefix. Fixed draft weights and buffers are already allocated when the limit is set.
+  The limit includes spare CUDA memory above the larger of 512 MiB and the requested reserve. A negative reserve applies
+  only to initial sizing. During growth the engine checks the card's free memory when available and leaves 128 MiB
+  with a negative reserve. Other programs can still consume this space.
+- If a physical KV allocation runs out of memory, the engine can release more expert slots and retry once.
+  If there is still too little room, it declines the prompt or ends the reply. A DMTP prefix that exceeds its share
+  falls back to native MTP. Changing expert placement can change rounding and the generated tokens.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). When some experts stay in the file, the

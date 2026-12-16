@@ -19,7 +19,7 @@ uint8_t* reserve(uint64_t bytes);
 void release_range(uint8_t* va, uint64_t bytes);
 /// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
 /// Returns the handle (0 on failure: nothing is left mapped).
-unsigned long long map(uint8_t* va, uint64_t bytes);
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* oom = nullptr);
 /// Unmaps what `map` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 

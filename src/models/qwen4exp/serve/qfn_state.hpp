@@ -7,6 +7,7 @@
 #include "qwada/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
+#include "elastic_budget.hpp"
 #include "loan_moves.hpp"
 #include "qwada/models/qwen4exp/options.hpp"
 #include "qwada/program/pcie_balance.hpp"
@@ -325,6 +326,11 @@ private:
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* qwada::kernels::kVerifyMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
+    ElasticBudget kv_budget;
+    int64_t draft_budget{};   // includes the prefix's approved but not yet mapped pages
+    int64_t kv_committed() const;
+    int64_t kv_room() const;
+    void grant_prefix(int64_t bytes);
     int64_t kv_moves{};
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts

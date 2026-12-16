@@ -1,6 +1,7 @@
 // The segmented expert cache (--vram-elastic).  A shrink gives the last segments' VRAM back to the driver and
 // keeps every slot left exactly as it was (same address, same bytes); a grow maps them again at the same addresses.
 // Uniform and sized slots.  Needs a CUDA device with virtual memory management (exits 77 without one).
+#include "../exclusive_cuda.hpp"
 #include "qwada/core/expert_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -44,7 +45,8 @@ bool check(const qwada::core::ExpertCache& c, int64_t to, int64_t blob) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--exclusive-cuda" && !qwada::test::claim_cuda()) return 1;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::puts("no CUDA device: skipped");
@@ -68,6 +70,9 @@ int main() {
         uint8_t* const first = c.device_slot(0);
         if (!fill(c, 0, kSlots, kBlob)) return fail("fill");
         const size_t before = free_vram();
+        if (c.shrink_limit(30ll << 20) != (24ll << 20) || c.shrink_limit(32ll << 20) != (32ll << 20) ||
+            c.shrink_limit(-1) != 0 || c.shrink_limit(c.full_bytes()) != c.mapped_bytes())
+            return fail("round shrink down to a segment");
         // keep 30 MiB: rounded up to whole 8 MiB segments = 32 MiB = 32 slots
         if (!c.shrink(30ll << 20, err)) return fail("shrink", err);
         if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)

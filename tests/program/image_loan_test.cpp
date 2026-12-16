@@ -1,5 +1,6 @@
 // tests/program/image_loan_test.cpp - the room an image encode may borrow and the elastic KV give-back order.
 #include "qwada/program/image_loan.hpp"
+#include "../../src/models/qwen4exp/serve/elastic_budget.hpp"
 
 #include <cstdio>
 
@@ -12,6 +13,23 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
+    {
+        using qwada::models::qwen4exp::serve::ElasticBudget;
+        constexpr int64_t m = ElasticBudget::mib;
+        ElasticBudget b;
+        b.start(18000 * m, 0, -550);
+        CHECK(b.room(18000 * m, 2048 * m) == 0);
+        CHECK(b.room(17800 * m, 0) == 200 * m);
+        CHECK(b.room(17800 * m, 1024 * m, 150 * m) == 22 * m);
+        CHECK(b.room(18000 * m, 0, 100 * m) == -28 * m);
+        b.start(16000 * m, 3500 * m, -550);
+        CHECK(b.room(16000 * m, 4096 * m) == (3500 - 512) * m);
+        CHECK(b.room(16000 * m, 612 * m) == 100 * m);
+        CHECK(b.room(16000 * m, 0) == 0);
+        b.start(16000 * m, 3500 * m, 1024);
+        CHECK(b.room(16000 * m, 1536 * m) == 512 * m);
+        CHECK(b.room(16000 * m, 7000 * m) == (3500 - 1024) * m);
+    }
     // every expert in RAM: the whole cache is lendable
     {
         const std::vector<int32_t> slot_of = {0, 5, -1, 9};

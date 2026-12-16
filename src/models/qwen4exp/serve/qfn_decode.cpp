@@ -22,14 +22,14 @@ FILE* tk_log_file() {
 }
 }  // namespace
 
-// The PCIe share, fitted per layer from what the CPU pool costs there (opt-in via the `pcie_balance` exp flag).
+// Seed matching layers together, then refine each layer from its own CPU pool timings.
 void QfnRequest::pcie_balance_round() {
     auto& d = runtime_.drive.d;
     auto& fits = runtime_.pcie_bal_layer;
     if (!runtime_.pcie_bal_init) {
         runtime_.pcie_bal_init = true;
         // Only the single-card host planner uses this split. Leave the other planners' shares alone.
-        const double mode = qwada::core::exp_flag("pcie_balance", 0);
+        const double mode = qwada::core::exp_flag("pcie_balance", 2);
         if (mode == 0.0 || runtime_.o.pcie_probe_gbps <= 0.0 ||
             runtime_.ver.device_moe() || !runtime_.stages.empty() || d.peer != nullptr) return;
         const size_t layers = (size_t) runtime_.g.n_layers;
@@ -45,7 +45,8 @@ void QfnRequest::pcie_balance_round() {
             fits[l].blob_bytes = (double) layout.blob_bytes((int64_t) l);
         }
         qwada::log::info("qwada serve", "PCIe share: %.2f seeded from the %.1f GB/s link, fitted per layer "
-                          "over the first decode windows", runtime_.o.pcie_frac, runtime_.o.pcie_probe_gbps);
+                          "over the first decode windows%s", runtime_.o.pcie_frac, runtime_.o.pcie_probe_gbps,
+                          runtime_.pcie_groups.empty() ? "" : " (shared initial estimate)");
         return;
     }
     if (fits.empty()) return;

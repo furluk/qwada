@@ -26,3 +26,11 @@ bit-identical run to run.
 `hit=` in the `done` line counts only the main card's VRAM lookups, so a higher `hit` is not always faster. Compare `tg`.
 
 Smaller rounds can win where the card is small, since each round moves fewer experts over the link. [qwada-probe](../probe.md) tries these values on your machine, small rounds included.
+
+## PCIe share during decode
+
+The single-GPU host planner defaults to `--exp pcie_balance=2`. For experts outside VRAM it estimates the CPU and GPU shares
+across layers with matching expert formats and dimensions, then adjusts each layer independently. Device planning, peer GPUs and layer splits skip this estimate. Timing can affect rounding and generated tokens even when adaptive swaps are off.
+
+Use `--exp pcie_balance=0` to keep the fixed share from the startup probe. In JSON, set `"exp": "pcie_balance=0"` in `engine`.
+Use `--exp pcie_balance=1` for per-layer adjustments alone.

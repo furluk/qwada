@@ -19,7 +19,7 @@ QwAda scores a model against a full-precision reference on the same text, throug
 - **Length:** 20 chunks for a quick check. A change to numerics needs 100.
 - **Coverage:** the 256-token prefill halves run the MMQ prompt path. The gate does not reach the long-chunk prompt path or the split
   prompt across cards; those are measured separately ([Flash-Next prefill](qwen38-flash-next.md#prefill)).
-- **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
+- **Determinism:** two runs of one build match row for row, with the tiers pinned and PCIe fitting disabled (see [greedy identity](#greedy-identity)).
 
 ## The BF16 reference
 
@@ -42,7 +42,7 @@ Numerics changes: report PPL, mean KLD and top-1 next to the previous build. Bit
 ## Greedy identity
 
 Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,
-a fixed `--expert-cache N`, and a fixed peer tier.
+a fixed `--expert-cache N`, and a fixed peer tier. Use `--exp pcie_balance=0` to disable timing-based adjustments to the PCIe share.
 
 Forced-window identity (the same window width must give the same rows):
 
@@ -50,7 +50,7 @@ Forced-window identity (the same window width must give the same rows):
 for width in 1 3 7; do
     python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/qwada --base flashnext-bf16-base.kld \
         --chunks 20 --t "$width" --out "gate-t$width" --spec 8 --expert-cache N \
-        --kv int8 --resident-experts --prefill auto --gpu 0
+        --kv int8 --resident-experts --prefill auto --gpu 0 --exp pcie_balance=0
 done
 python3 tools/ppl_gate.py --diff gate-t1/rows.tsv gate-t7/rows.tsv
 ```
@@ -61,7 +61,7 @@ MTP on and off, token by token: one engine session per configuration over `--ser
 spec=0  # repeat with spec=7
 bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill auto --kv int8 \
     --vram-reserve-mib 700 --resident-experts --gpu 0 --max-context 8192 \
-    --adapt-swaps 0 --peer-adapt-swaps 0 --exp concur9_logit_hash=1
+    --adapt-swaps 0 --peer-adapt-swaps 0 --exp pcie_balance=0,concur9_logit_hash=1
 ```
 
 After `READY`, `GEN 256 temperature=0 ID,ID,...` on stdin returns `T ID` lines and ends with `DONE`; `QUIT` ends the session. `LH` hash lines on stderr. Compare per position, matching rows by position.

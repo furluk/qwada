@@ -19,7 +19,7 @@ QwAda 在同一段文本上把模型对照一个全精度参考打分，走的�
 - **长度：** 快速检查用 20 个 chunk。改动了数值就需要 100 个。
 - **覆盖：** 256-token 的 prefill 半段走 MMQ prompt 路径。门槛既不到达长 chunk 的 prompt 路径，也不到达跨卡切分的
   prompt；两者单独测量（[Flash-Next prefill](qwen38-flash-next.md#prefill)）。
-- **确定性：** 层级固定时，同一构建的两次运行逐行一致（见[贪心一致性](#贪心一致性)）。
+- **确定性：** 固定专家层级并关闭 PCIe 动态调整后，同一构建的两次运行逐行一致（见[贪心一致性](#贪心一致性)）。
 
 ## BF16 参考基准
 
@@ -42,7 +42,7 @@ int8 KV、专家常驻、层级固定。
 ## 贪心一致性
 
 先固定放置，否则在 CPU 池与 GPU 之间移动的专家会舍入不同：`--adapt-swaps 0 --peer-adapt-swaps 0`、固定的
-`--expert-cache N`，以及固定的对等层级。
+`--expert-cache N`，以及固定的对等层级。使用 `--exp pcie_balance=0` 关闭根据耗时调整 PCIe 分配比例的功能。
 
 强制窗口一致性（同样的窗口宽度必须给出同样的行）：
 
@@ -50,7 +50,7 @@ int8 KV、专家常驻、层级固定。
 for width in 1 3 7; do
     python3 tools/ppl_gate.py --model PACK.basalt --engine-bin bin/qwada --base flashnext-bf16-base.kld \
         --chunks 20 --t "$width" --out "gate-t$width" --spec 8 --expert-cache N \
-        --kv int8 --resident-experts --prefill auto --gpu 0
+        --kv int8 --resident-experts --prefill auto --gpu 0 --exp pcie_balance=0
 done
 python3 tools/ppl_gate.py --diff gate-t1/rows.tsv gate-t7/rows.tsv
 ```
@@ -61,7 +61,7 @@ MTP 开与关，逐 token：每种配置一个 engine 会话，通过 `--serve`�
 spec=0  # repeat with spec=7
 bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill auto --kv int8 \
     --vram-reserve-mib 700 --resident-experts --gpu 0 --max-context 8192 \
-    --adapt-swaps 0 --peer-adapt-swaps 0 --exp concur9_logit_hash=1
+    --adapt-swaps 0 --peer-adapt-swaps 0 --exp pcie_balance=0,concur9_logit_hash=1
 ```
 
 `READY` 之后，stdin 上的 `GEN 256 temperature=0 ID,ID,...` 返回 `T ID` 行，并以 `DONE` 结束；`QUIT` 结束会话。

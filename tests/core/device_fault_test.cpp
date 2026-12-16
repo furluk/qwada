@@ -1,4 +1,5 @@
 // A card the runtime cannot serve is reported with the call, the error and the card, and leaves no error behind.
+#include "../exclusive_cuda.hpp"
 #include "qwada/core/device.hpp"
 
 #include <cuda_runtime.h>
@@ -17,7 +18,8 @@ void check(bool ok, const char* what) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--exclusive-cuda" && !qwada::test::claim_cuda()) return 1;
     using namespace qwada::core;
     std::string why;
     uint64_t f = 0, t = 0;
@@ -30,6 +32,16 @@ int main() {
     check(devices_allocate({}, why), "no cards, nothing to fail");
     std::string why2;
     check(devices_allocate({-1}, why) == device_memory(-1, f, t, why2), "the current card (-1) is served exactly when it answers a query");
+    // The optional card monitor must not return a previous card's reading on a failed lookup.
+    uint64_t bytes = 0;
+    const bool available = device_card_free(0, bytes);
+    bytes = UINT64_MAX;
+    check(!device_card_free(99, bytes) && bytes == UINT64_MAX, "no stale reading for a missing card");
+    if (available) {
+        check(device_card_free(0, bytes) && bytes != UINT64_MAX, "card monitor still answers after a bad ordinal");
+        check(device_card_free(0, bytes), "repeat card monitor query");
+    }
+    check(cudaGetLastError() == cudaSuccess, "the card monitor leaves no sticky error");
     std::printf(fails == 0 ? "device_fault: ok\n" : "device_fault: %d failures\n", fails);
     return fails == 0 ? 0 : 1;
 }

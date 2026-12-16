@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace qwada::core {
 
@@ -104,23 +105,51 @@ DeviceRates device_rates(int ordinal) {
     return r;
 }
 
+namespace {
+
+// Keep one NVML reference across resizes. Resolve the card and sample its memory on every query.
+class CardMemory {
+    struct Memory { unsigned long long total, free, used; };   // nvmlMemory_t
+    platform::DynLib lib_ = platform::DynLib::open_nvml();
+    int (*init_)() = lib_.sym<decltype(init_)>("nvmlInit_v2");
+    int (*shut_)() = lib_.sym<decltype(shut_)>("nvmlShutdown");
+    int (*by_bus_)(const char*, void**) = lib_.sym<decltype(by_bus_)>("nvmlDeviceGetHandleByPciBusId_v2");
+    int (*mem_)(void*, Memory*) = lib_.sym<decltype(mem_)>("nvmlDeviceGetMemoryInfo");
+    std::mutex mutex_;
+    bool active_ = false;
+
+    void close() {
+        if (active_) shut_();
+        active_ = false;
+    }
+
+public:
+    ~CardMemory() { close(); }
+
+    bool read(const char* bus, uint64_t& free_bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_) {
+            if (!init_ || !shut_ || !by_bus_ || !mem_ || init_() != 0) return false;
+            active_ = true;
+        }
+        void* h = nullptr;
+        Memory m{};
+        if (by_bus_(bus, &h) != 0 || mem_(h, &m) != 0) {
+            close();   // retry initialization on the next query
+            return false;
+        }
+        free_bytes = m.free;
+        return true;
+    }
+};
+
+}  // namespace
+
 bool device_card_free(int ordinal, uint64_t& free_bytes) {
     std::string bus;
     if (!device_pci_bus_id(ordinal, bus)) return false;
-    const platform::DynLib lib = platform::DynLib::open_nvml();
-    if (!lib) return false;
-    struct NvmlMemory { unsigned long long total, free, used; };   // nvmlMemory_t
-    const auto init = lib.sym<int (*)()>("nvmlInit_v2");
-    const auto shut = lib.sym<int (*)()>("nvmlShutdown");
-    const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
-    const auto mem = lib.sym<int (*)(void*, NvmlMemory*)>("nvmlDeviceGetMemoryInfo");
-    if (!init || !by_bus || !mem || init() != 0) return false;
-    void* h = nullptr;
-    NvmlMemory m{};
-    const bool ok = by_bus(bus.c_str(), &h) == 0 && mem(h, &m) == 0;
-    if (shut) shut();
-    if (ok) free_bytes = m.free;
-    return ok;
+    static CardMemory card;
+    return card.read(bus.c_str(), free_bytes);
 }
 
 namespace {

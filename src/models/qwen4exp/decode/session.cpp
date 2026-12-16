@@ -167,23 +167,23 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     return b;
 }
 
-bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom, vmm::Transfer* pages) {
-    if (oom) *oom = false;
+namespace {
+std::vector<KvArena*> session_arenas(SessionState& s) {
+    std::vector<KvArena*> arenas;
+    arenas.reserve((size_t) s.qsa_alloc + s.kv_extra.size());
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->map(cells, err, oom, pages)) return false;
-    for (KvArena* a : s.kv_extra)
-        if (!a->map(cells, err, oom, pages)) return false;
-    return true;
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) arenas.push_back(a);
+    arenas.insert(arenas.end(), s.kv_extra.begin(), s.kv_extra.end());
+    return arenas;
+}
+}  // namespace
+
+bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom, vmm::Transfer* pages) {
+    return KvArena::map_all(session_arenas(s), cells, err, oom, pages);
 }
 
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err, vmm::Transfer* pages) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->unmap(cells, err, pages)) return false;
-    for (KvArena* a : s.kv_extra)
-        if (!a->unmap(cells, err, pages)) return false;
-    return true;
+    return KvArena::unmap_all(session_arenas(s), cells, err, pages);
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {

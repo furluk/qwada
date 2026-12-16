@@ -492,9 +492,10 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     ids.clear();
     imgs.clear();
     cks.clear();
+    std::vector<qwada::core::KvArena*> arenas;
     for (int64_t j = 0; j < u.qsa_alloc; ++j)
-        if (qwada::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena)
-            if (!a->unmap(kv_floor, e)) { e = "elastic KV: " + e; return false; }
+        if (qwada::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena) arenas.push_back(a);
+    if (!qwada::core::KvArena::unmap_all(arenas, kv_floor, e)) { e = "elastic KV: " + e; return false; }
     ++kv_moves;
     char where[64];
     if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);

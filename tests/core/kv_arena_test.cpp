@@ -160,6 +160,33 @@ int main(int argc, char** argv) {
             !one.unmap(2 * kGrid + 1, err) || one.mapped_bytes() != one.bytes_for(8 * kGrid))
             return fail("one mapping per call stays", err);
     }
+    // Session growth can combine existing pools, table data shorter than its mapping and a fresh draft pool.
+    {
+        using qwada::core::KvArena;
+        const uint64_t g = qwada::core::vmm::granularity();
+        KvArena main_kv, draft;
+        if (!main_kv.open({g, g}, 4, 1, err) || !draft.open({g}, 4, 1, err)) return fail("batch open", err);
+        main_kv.set_extent_cells(1);
+        draft.set_extent_cells(1);
+        main_kv.set_contents(1, std::vector<uint8_t>(2 * g + 7, 0x3a));
+        if (!main_kv.map(1, err) || cudaMemset(main_kv.array(0), 0x55, g) != cudaSuccess)
+            return fail("initial KV", err);
+        const std::vector<KvArena*> group{&main_kv, &draft};
+        bool oom = true;
+        if (!KvArena::map_all(group, 4, err, &oom) || oom || cudaStreamQuery(nullptr) != cudaSuccess)
+            return fail("batch map", err);
+        if (!all(main_kv.array(0), g, 0x55) || !all(main_kv.array(0) + g, 3 * g, 0) ||
+            !all(main_kv.array(1), 2 * g + 7, 0x3a) || !all(main_kv.array(1) + 2 * g + 7, 2 * g - 7, 0) ||
+            !all(draft.array(0), 4 * g, 0)) return fail("batch initialization");
+        cudaStream_t other = nullptr;
+        if (cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking) != cudaSuccess) return fail("create stream");
+        const bool trimmed = cudaMemsetAsync(draft.array(0), 0x41, 4 * g, other) == cudaSuccess &&
+                             KvArena::unmap_all(group, 1, err) && cudaStreamQuery(other) == cudaSuccess;
+        cudaStreamDestroy(other);
+        if (!trimmed || main_kv.cells() != 1 || draft.cells() != 1 || !KvArena::map_all(group, 4, err) ||
+            !all(draft.array(0), g, 0x41) || !all(draft.array(0) + g, 3 * g, 0) ||
+            !all(main_kv.array(1), 2 * g + 7, 0x3a)) return fail("batch shrink and regrow", err);
+    }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid");
     return 0;

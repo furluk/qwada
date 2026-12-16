@@ -89,11 +89,56 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
 }
 
 bool KvArena::map(int64_t cells, std::string& err, bool* oom, vmm::Transfer* pages) {
+    return map_all({this}, cells, err, oom, pages);
+}
+
+bool KvArena::map_all(const std::vector<KvArena*>& arenas, int64_t cells, std::string& err,
+                      bool* oom, vmm::Transfer* pages) {
     if (oom) *oom = false;
-    bool any = false;
+    // Finish the virtual memory changes before queuing any writes. Consecutive granules in an array
+    // need only one fill, even when each came from a different expert segment.
+    std::vector<Fill> fills;
+    bool complete = true;
+    for (KvArena* a : arenas) {
+        if (!a->extend(cells, fills, oom, pages)) {
+            complete = false;
+            break;
+        }
+    }
+    cudaError_t status = cudaSuccess;
+    bool queued = false;
+    for (const Fill& f : fills) {
+        const Array& a = *f.array;
+        const uint64_t end = a.mapped();
+        if (end == f.start) continue;
+        const uint64_t copy_end = std::clamp<uint64_t>(a.contents.size(), f.start, end);
+        queued = true;
+        if (copy_end > f.start)
+            status = cudaMemcpyAsync(a.base + f.start, a.contents.data() + f.start, (size_t) (copy_end - f.start),
+                                     cudaMemcpyHostToDevice, nullptr);
+        if (status == cudaSuccess && copy_end < end)
+            status = cudaMemsetAsync(a.base + copy_end, 0, (size_t) (end - copy_end), nullptr);
+        if (status != cudaSuccess) break;
+    }
+    // A retry skips already mapped bytes. They must be ready even when a later allocation failed.
+    if (queued) {
+        const cudaError_t done = cudaStreamSynchronize(nullptr);
+        if (status == cudaSuccess) status = done;
+    }
+    if (status != cudaSuccess) {
+        if (oom) *oom = false;
+        err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(status);
+        return false;
+    }
+    if (!complete) err = "the driver has no VRAM for the KV pools";
+    return complete;
+}
+
+bool KvArena::extend(int64_t cells, std::vector<Fill>& fills, bool* oom, vmm::Transfer* pages) {
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         uint64_t cut = a.mapped(), boundary = cut;
+        if (want > cut) fills.push_back({&a, cut});
         for (uint64_t at = a.mapped(); at < want; at = a.mapped()) {
             // this mapping ends at the first grid line past `at`; lines finer than a page are a page apart
             if (at == boundary) {
@@ -108,31 +153,28 @@ bool KvArena::map(int64_t cells, std::string& err, bool* oom, vmm::Transfer* pag
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
-                err = "the driver has no VRAM for the KV pools";
                 return false;
             }
             a.extents.push_back({at, end - at, h, cut});
-            const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
-            if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
-                (have > 0 && cudaMemcpy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
-                recount();
-                err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-            any = true;
         }
     }
     recount();
-    // the zeroing is ordered before work on any stream that follows
-    if (any && cudaDeviceSynchronize() != cudaSuccess) {
-        err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
     return true;
 }
 
 bool KvArena::unmap(int64_t cells, std::string& err, vmm::Transfer* pages) {
     bool synced = false;
+    return trim(cells, err, pages, synced);
+}
+
+bool KvArena::unmap_all(const std::vector<KvArena*>& arenas, int64_t cells, std::string& err, vmm::Transfer* pages) {
+    bool synced = false;
+    for (KvArena* a : arenas)
+        if (!a->trim(cells, err, pages, synced)) return false;
+    return true;
+}
+
+bool KvArena::trim(int64_t cells, std::string& err, vmm::Transfer* pages, bool& synced) {
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         while (!a.extents.empty() && a.extents.back().cut >= want) {

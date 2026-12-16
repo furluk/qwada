@@ -56,6 +56,13 @@ public:
     /// cells below `cells` stays).  Waits for the device first.
     bool unmap(int64_t cells, std::string& err, vmm::Transfer* pages = nullptr);
 
+    /// Resize arenas on the same device with one wait for the group. A partial map initializes
+    /// every page it acquired before reporting a retryable allocation failure.
+    static bool map_all(const std::vector<KvArena*>& arenas, int64_t cells, std::string& err,
+                        bool* oom = nullptr, vmm::Transfer* pages = nullptr);
+    static bool unmap_all(const std::vector<KvArena*>& arenas, int64_t cells, std::string& err,
+                          vmm::Transfer* pages = nullptr);
+
 private:
     // Granules of a transferred extent share a cut, so shrinking still respects the extent grid.
     struct Extent { uint64_t off, bytes; unsigned long long handle; uint64_t cut; };
@@ -69,6 +76,9 @@ private:
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
     uint64_t need(const Array& a, int64_t cells) const;
+    struct Fill { Array* array; uint64_t start; };
+    bool extend(int64_t cells, std::vector<Fill>& fills, bool* oom, vmm::Transfer* pages);
+    bool trim(int64_t cells, std::string& err, vmm::Transfer* pages, bool& synced);
     void recount();
     std::vector<Array> arrays_;
     int64_t pages_ = 0;

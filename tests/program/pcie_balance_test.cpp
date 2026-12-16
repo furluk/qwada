@@ -31,10 +31,9 @@ int main() {
     b.on = true;
     b.link_gbps = 30.0;
     b.blob_bytes = 1.0e6;
-    b.mark(0.0, 0);
     double tc_us = 0.0, rate = 0.0;
     for (int w = 1; w <= 48; ++w) {
-        const double share = b.window((double) w, (int64_t) w * 10, 0.6, &tc_us, &rate);
+        const double share = b.window(1.0, 10, 0.6, &tc_us, &rate);
         if (w < 48) CHECK(share < 0.0);
         else CHECK(near(share, 0.8));
     }
@@ -42,8 +41,25 @@ int main() {
     CHECK(near(tc_us, 100.0));
     CHECK(near(rate, 10.0));
 
+    // No jobs means no pool sample. A shared expert counts once even if it serves several tokens.
+    CHECK(b.window(1.0, 0, 0.8, &tc_us, &rate) < 0.0);
+    CHECK(b.window(0.0, 3, 0.8, &tc_us, &rate) < 0.0);
+    CHECK(b.acc_win == 0 && b.acc_ms == 0.0 && b.acc_jobs == 0);
+    for (int w = 0; w < 100; ++w) {
+        const int jobs = (w % 2 == 0) ? 1 : 5;
+        const double share = b.window(jobs * 0.05, jobs, 0.8, &tc_us, &rate);
+        if (w < 99) CHECK(share < 0.0);
+        else CHECK(near(share, pcie_share_for(30.0, 20.0)));
+    }
+    CHECK(b.updates == 2 && near(tc_us, 50.0) && near(rate, 20.0));
+
+    PcieBalance idle;
+    idle.on = true;
+    for (int i = 0; i < 1999; ++i) CHECK(idle.window(0.0, 0, 0.6, &tc_us, &rate) < 0.0);
+    CHECK(idle.on && idle.acc_win == 0);
+    CHECK(idle.window(0.0, 0, 0.6, &tc_us, &rate) < 0.0 && !idle.on);
+
     PcieBalance off;
-    off.mark(0.0, 0);
     CHECK(off.window(1.0, 10, 0.6, &tc_us, &rate) < 0.0);
     CHECK(off.acc_win == 0 && off.acc_jobs == 0);
 

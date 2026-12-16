@@ -253,9 +253,6 @@ private:
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};
     std::vector<qwada::program::PcieBalance> pcie_bal_layer{};   // the PCIe share of each layer, fitted on its own
-    std::vector<double> pcie_bal_ms{};                            // the pool's time per layer, cumulative
-    std::vector<int64_t> pcie_bal_jobs{};                         // the CPU entries per layer, cumulative
-    std::vector<int> pcie_num_layer{};                            // the share the window's plan reads, per layer
     bool pcie_bal_init{};
     Clock::time_point profile_saved_at{};
     cudaStream_t adapt_stream{};

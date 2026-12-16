@@ -28,29 +28,26 @@ inline double pcie_share_for(double link_gbps, double pool_gbps) {
 struct PcieBalance {
     bool on = false;
     double link_gbps = 0.0, blob_bytes = 0.0;
-    double mark_ms = 0.0;
-    int64_t mark_jobs = 0;
     double acc_ms = 0.0;
     int64_t acc_jobs = 0;
-    int acc_win = 0, updates = 0;
+    int windows = 0, acc_win = 0, updates = 0;
 
-    void mark(double ms_run, int64_t jobs) {
-        mark_ms = ms_run;
-        mark_jobs = jobs;
-    }
-
-    /// After a decode window: the new share, or -1 while there is nothing to change.  `tc_us`/`rate` get the reading.
+    /// One layer in one window. Jobs count distinct CPU experts, including a repeated expert only once.
+    /// Return the new share or -1 to keep the current one.
     double window(double ms_run, int64_t jobs, double cur, double* tc_us, double* rate) {
         if (!on) return -1.0;
-        acc_ms += ms_run - mark_ms;
-        acc_jobs += jobs - mark_jobs;
-        mark(ms_run, jobs);
-        ++acc_win;
-        if (acc_win < (updates == 0 ? 48 : 96)) return -1.0;   // the first fit over 48 windows, later ones over 96
-        if (acc_jobs < 300) {          // too few missed experts to read the pool's speed (everything hits): look again
-            if (acc_win >= 2000) on = false;
+        ++windows;
+        if (jobs > 0 && ms_run > 0.0) {
+            acc_ms += ms_run;
+            acc_jobs += jobs;
+            ++acc_win;
+        }
+        // Empty windows count toward the timeout, but never toward the pool rate.
+        if (acc_win < (updates == 0 ? 48 : 96) || acc_jobs < 300) {
+            if (windows >= 2000) on = false;
             return -1.0;
         }
+        windows = 0;
         const double tc = acc_ms * 1000.0 / (double) acc_jobs;   // microseconds an expert on the pool
         acc_ms = 0.0;
         acc_jobs = 0;

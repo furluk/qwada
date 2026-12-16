@@ -24,44 +24,42 @@ FILE* tk_log_file() {
 
 // The PCIe share, fitted per layer from what the CPU pool costs there (opt-in via the `pcie_balance` exp flag).
 void QfnRequest::pcie_balance_round() {
-    const size_t L = (size_t) runtime_.g.n_layers;
+    auto& d = runtime_.drive.d;
+    auto& fits = runtime_.pcie_bal_layer;
     if (!runtime_.pcie_bal_init) {
-        const bool on = qwada::core::exp_flag("pcie_balance", 0) != 0 && runtime_.o.pcie_probe_gbps > 0.0;
-        const int seed = std::max(0, std::min(256, (int) (runtime_.o.pcie_frac * 256.0 + 0.5)));
         runtime_.pcie_bal_init = true;
-        runtime_.pcie_bal_layer.assign(L, qwada::program::PcieBalance{});
-        runtime_.pcie_bal_ms.assign(L, 0.0);
-        runtime_.pcie_bal_jobs.assign(L, 0);
-        runtime_.pcie_num_layer.assign(L, seed);
-        for (size_t l = 0; l < L; ++l) {
-            runtime_.pcie_bal_layer[l].on = on;
-            runtime_.pcie_bal_layer[l].link_gbps = runtime_.o.pcie_probe_gbps;
-            runtime_.pcie_bal_layer[l].blob_bytes = (double) qwada::kernels::cpu::expert_layout().blob_bytes((int64_t) l);
-            runtime_.pcie_bal_layer[l].mark(0.0, 0);
+        // Only the single-card host planner uses this split. Leave the other planners' shares alone.
+        if (!qwada::core::exp_flag("pcie_balance", 0) || runtime_.o.pcie_probe_gbps <= 0.0 ||
+            runtime_.ver.device_moe() || !runtime_.stages.empty() || d.peer != nullptr) return;
+        const size_t layers = (size_t) runtime_.g.n_layers;
+        fits.resize(layers);
+        d.pcie_layers.resize(layers);
+        for (size_t l = 0; l < layers; ++l) {
+            d.pcie_layers[l].num = d.pcie_num;
+            fits[l].on = true;
+            fits[l].link_gbps = runtime_.o.pcie_probe_gbps;
+            fits[l].blob_bytes = (double) qwada::kernels::cpu::expert_layout().blob_bytes((int64_t) l);
         }
-        runtime_.drive.d.pcie_num_layer = runtime_.pcie_num_layer.data();
-        runtime_.ver.reset_layer_costs(L);
-        if (on)
-            qwada::log::info("qwada serve", "PCIe share: %.2f seeded from the %.1f GB/s link, fitted per layer "
-                              "over the first decode windows", runtime_.o.pcie_frac, runtime_.o.pcie_probe_gbps);
+        qwada::log::info("qwada serve", "PCIe share: %.2f seeded from the %.1f GB/s link, fitted per layer "
+                          "over the first decode windows", runtime_.o.pcie_frac, runtime_.o.pcie_probe_gbps);
         return;
     }
-    for (size_t l = 0; l < L; ++l) {
-        const int64_t c = l < runtime_.ver.cpu_layer.size() ? runtime_.ver.cpu_layer[l] : 0;
-        if (c <= 0) continue;
-        runtime_.pcie_bal_ms[l] += runtime_.ver.ms_pool_layer[l];
-        runtime_.pcie_bal_jobs[l] += c;
+    if (fits.empty()) return;
+    bool active = false;
+    for (size_t l = 0; l < fits.size(); ++l) {
+        auto& layer = d.pcie_layers[l];
         double tc = 0.0, rate = 0.0;
-        const double cur = (double) runtime_.pcie_num_layer[l] / 256.0;
-        const double f = runtime_.pcie_bal_layer[l].window(runtime_.pcie_bal_ms[l], runtime_.pcie_bal_jobs[l], cur, &tc, &rate);
+        const double cur = (double) layer.num / 256.0;
+        const double f = fits[l].window(layer.ms, layer.jobs, cur, &tc, &rate);
+        layer.jobs = 0;
+        active |= fits[l].on;
         if (f >= 0.0) {
-            runtime_.pcie_num_layer[l] = std::max(0, std::min(256, (int) (f * 256.0 + 0.5)));
+            layer.num = runtime_.pcie_num_of(f);
             qwada::log::info("qwada serve", "PCIe share: layer %zu %.2f from the pool's %.1f GB/s (%.1f us "
-                              "an expert) and the %.1f GB/s link (was %.2f)", l, f, rate, tc,
-                              runtime_.pcie_bal_layer[l].link_gbps, cur);
+                              "an expert) and the %.1f GB/s link (was %.2f)", l, f, rate, tc, fits[l].link_gbps, cur);
         }
     }
-    runtime_.ver.reset_layer_costs(L);
+    if (!active) fits.clear();
 }
 
 QfnRequest::DecSnap QfnRequest::dec_snap() {

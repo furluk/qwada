@@ -114,6 +114,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
+    ExpertDispatch::PcieLayer* sample = nullptr;
     if (ext) {
         for (int64_t i = 0; i < n; ++i) kind[i] = d.plan->ext_kind[i];
     } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
@@ -130,7 +131,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     !(d.peer != nullptr && d.peer->has(d.layers, e))) ++nmiss;
             }
         }
-        const int pcie_n = d.pcie_num_layer != nullptr ? d.pcie_num_layer[d.layers] : d.pcie_num;
+        if ((size_t) d.layers < d.pcie_layers.size()) sample = &d.pcie_layers[(size_t) d.layers];
+        const int pcie_n = sample != nullptr ? sample->num : d.pcie_num;
         const bool pcie_ok = pcie_n > 0 && d.src->pcie_layer(d.layers);
         const int m = pcie_ok ? (nmiss * pcie_n) >> 8 : 0;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
@@ -307,6 +309,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_jobs += ms(c1, c2);
     d.ms_actq += inputs_ms;
     d.ms_run += ms(c2, c3) - inputs_ms;
+    if (sample != nullptr) {
+        // Count grouped jobs, including activation preparation in the cost of the batch.
+        sample->jobs = njobs;
+        sample->ms = njobs > 0 ? ms(c2, c3) : 0.0;
+    }
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;

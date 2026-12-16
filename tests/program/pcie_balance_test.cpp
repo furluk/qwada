@@ -37,14 +37,14 @@ int main() {
         if (w < 48) CHECK(share < 0.0);
         else CHECK(near(share, 0.8));
     }
-    CHECK(b.updates == 1 && b.acc_win == 0);
+    CHECK(b.updates == 1 && b.acc_batches == 0);
     CHECK(near(tc_us, 100.0));
     CHECK(near(rate, 10.0));
 
     // No jobs means no pool sample. A shared expert counts once even if it serves several tokens.
     CHECK(b.window(1.0, 0, 0.8, &tc_us, &rate) < 0.0);
     CHECK(b.window(0.0, 3, 0.8, &tc_us, &rate) < 0.0);
-    CHECK(b.acc_win == 0 && b.acc_ms == 0.0 && b.acc_jobs == 0);
+    CHECK(b.acc_batches == 0 && b.acc_ms == 0.0 && b.acc_jobs == 0);
     for (int w = 0; w < 100; ++w) {
         const int jobs = (w % 2 == 0) ? 1 : 5;
         const double share = b.window(jobs * 0.05, jobs, 0.8, &tc_us, &rate);
@@ -56,12 +56,53 @@ int main() {
     PcieBalance idle;
     idle.on = true;
     for (int i = 0; i < 1999; ++i) CHECK(idle.window(0.0, 0, 0.6, &tc_us, &rate) < 0.0);
-    CHECK(idle.on && idle.acc_win == 0);
+    CHECK(idle.on && idle.acc_batches == 0);
     CHECK(idle.window(0.0, 0, 0.6, &tc_us, &rate) < 0.0 && !idle.on);
+
+    // Equal byte sizes alone do not imply equal CPU cost. Group nonadjacent like formats only.
+    qwada::kernels::cpu::NativeFmt fmt;
+    fmt.gu_type = fmt.up_type = 23;
+    fmt.d_type = 12;
+    fmt.n_embd = 2048;
+    fmt.n_ff = 512;
+    fmt.bytes = 1000000;
+    std::vector<qwada::kernels::cpu::NativeFmt> formats(8, fmt);
+    formats[1].up_type = 18;
+    formats[2].gu_type = 18;
+    formats[3].d_type = 20;
+    formats[4].n_ff = 640;
+    formats[5].swiglu_limit = 7.0f;
+    formats[6].bytes += 16;
+    auto groups = pcie_groups(formats, 30.0);
+    CHECK(groups.size() == 7);
+    auto& group = groups.front();
+    CHECK(group.layers == std::vector<size_t>({0, 7}));
+    for (size_t i = 1; i < groups.size(); ++i) CHECK(!groups[i].fit.on);
+    struct Sample { int jobs; double ms; };
+    std::vector<Sample> samples(8, {100, 1.0});
+    samples[0] = {0, 1.0};
+    samples[7] = {0, 0.0};
+    CHECK(group.seed(samples, 0.55) < 0.0);
+    CHECK(group.fit.acc_batches == 0 && group.fit.acc_jobs == 0);
+    // 48 batches in 24 windows. Weight by jobs, not by the two layers' individual rates.
+    samples[0] = {2, 0.4};
+    samples[7] = {12, 1.0};
+    for (int w = 0; w < 23; ++w) CHECK(group.seed(samples, 0.55) < 0.0);
+    CHECK(near(group.seed(samples, 0.55), 0.8));
+    CHECK(!group.fit.on && group.fit.updates == 1);
+    CHECK(group.seed(samples, 0.55) < 0.0);
+
+    // Many active layers must still supply enough distinct jobs. An unchanged estimate also ends pooling.
+    auto dense = pcie_groups(std::vector<qwada::kernels::cpu::NativeFmt>(40, fmt), 30.0);
+    samples.assign(40, {1, 0.1});
+    for (int w = 0; w < 7; ++w) CHECK(dense.front().seed(samples, 0.8) < 0.0);
+    CHECK(dense.front().fit.on && dense.front().fit.acc_jobs == 280);
+    CHECK(dense.front().seed(samples, 0.8) < 0.0);
+    CHECK(!dense.front().fit.on && dense.front().fit.updates == 1);
 
     PcieBalance off;
     CHECK(off.window(1.0, 10, 0.6, &tc_us, &rate) < 0.0);
-    CHECK(off.acc_win == 0 && off.acc_jobs == 0);
+    CHECK(off.acc_batches == 0 && off.acc_jobs == 0);
 
     std::printf(fails ? "pcie_balance_test: FAILED\n" : "pcie_balance_test: ok\n");
     return fails ? 1 : 0;

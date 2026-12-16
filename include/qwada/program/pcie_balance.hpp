@@ -6,9 +6,12 @@
 // fits the pool's real cost per expert from the windows that have already run and recomputes the share from it.
 #pragma once
 
+#include "qwada/kernels/cpu/native_expert.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace qwada::program {
 
@@ -30,20 +33,20 @@ struct PcieBalance {
     double link_gbps = 0.0, blob_bytes = 0.0;
     double acc_ms = 0.0;
     int64_t acc_jobs = 0;
-    int windows = 0, acc_win = 0, updates = 0;
+    int windows = 0, acc_batches = 0, updates = 0;
 
-    /// One layer in one window. Jobs count distinct CPU experts, including a repeated expert only once.
+    /// One window. Each nonempty layer contributes a batch of distinct CPU experts.
     /// Return the new share or -1 to keep the current one.
-    double window(double ms_run, int64_t jobs, double cur, double* tc_us, double* rate) {
+    double window(double ms_run, int64_t jobs, double cur, double* tc_us, double* rate, int batches = 1) {
         if (!on) return -1.0;
         ++windows;
-        if (jobs > 0 && ms_run > 0.0) {
+        if (batches > 0 && jobs > 0 && ms_run > 0.0) {
             acc_ms += ms_run;
             acc_jobs += jobs;
-            ++acc_win;
+            acc_batches += batches;
         }
         // Empty windows count toward the timeout, but never toward the pool rate.
-        if (acc_win < (updates == 0 ? 48 : 96) || acc_jobs < 300) {
+        if (acc_batches < (updates == 0 ? 48 : 96) || acc_jobs < 300) {
             if (windows >= 2000) on = false;
             return -1.0;
         }
@@ -51,7 +54,7 @@ struct PcieBalance {
         const double tc = acc_ms * 1000.0 / (double) acc_jobs;   // microseconds an expert on the pool
         acc_ms = 0.0;
         acc_jobs = 0;
-        acc_win = 0;
+        acc_batches = 0;
         if (++updates >= 3) on = false;                          // three fits, then it stops
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;         // the pool's bytes a second
@@ -61,5 +64,51 @@ struct PcieBalance {
         return std::fabs(f - cur) < 0.025 ? -1.0 : f;
     }
 };
+
+// Pool only the first estimate. The independent layer fits keep all their samples.
+struct PcieGroup {
+    std::vector<size_t> layers;
+    PcieBalance fit;
+
+    template <class Layer>
+    double seed(const std::vector<Layer>& samples, double cur) {
+        double ms = 0.0;
+        int64_t jobs = 0;
+        int batches = 0;
+        for (size_t l : layers) {
+            const auto& sample = samples[l];
+            if (sample.jobs <= 0 || !(sample.ms > 0.0)) continue;
+            ms += sample.ms;
+            jobs += sample.jobs;
+            ++batches;
+        }
+        double tc = 0.0, rate = 0.0;
+        const double share = fit.window(ms, jobs, cur, &tc, &rate, batches);
+        if (fit.updates) fit.on = false;
+        return share;
+    }
+};
+
+inline std::vector<PcieGroup> pcie_groups(const std::vector<qwada::kernels::cpu::NativeFmt>& formats, double link_gbps) {
+    std::vector<PcieGroup> groups;
+    for (size_t l = 0; l < formats.size(); ++l) {
+        const auto& f = formats[l];
+        auto it = std::find_if(groups.begin(), groups.end(), [&](const PcieGroup& group) {
+            const auto& g = formats[group.layers.front()];
+            return f.gu_type == g.gu_type && f.up_type == g.up_type && f.d_type == g.d_type &&
+                   f.n_embd == g.n_embd && f.n_ff == g.n_ff && f.swiglu_limit == g.swiglu_limit && f.bytes == g.bytes;
+        });
+        if (it == groups.end()) {
+            auto& group = groups.emplace_back();
+            group.layers.push_back(l);
+            group.fit.link_gbps = link_gbps;
+            group.fit.blob_bytes = (double) f.bytes;
+        } else {
+            it->layers.push_back(l);
+            it->fit.on = true;
+        }
+    }
+    return groups;
+}
 
 }  // namespace qwada::program

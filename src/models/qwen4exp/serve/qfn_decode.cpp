@@ -29,22 +29,36 @@ void QfnRequest::pcie_balance_round() {
     if (!runtime_.pcie_bal_init) {
         runtime_.pcie_bal_init = true;
         // Only the single-card host planner uses this split. Leave the other planners' shares alone.
-        if (!qwada::core::exp_flag("pcie_balance", 0) || runtime_.o.pcie_probe_gbps <= 0.0 ||
+        const double mode = qwada::core::exp_flag("pcie_balance", 0);
+        if (mode == 0.0 || runtime_.o.pcie_probe_gbps <= 0.0 ||
             runtime_.ver.device_moe() || !runtime_.stages.empty() || d.peer != nullptr) return;
         const size_t layers = (size_t) runtime_.g.n_layers;
+        const auto& layout = qwada::kernels::cpu::expert_layout();
+        if (mode == 2.0 && layout.native && layout.fmt.size() == layers)
+            runtime_.pcie_groups = qwada::program::pcie_groups(layout.fmt, runtime_.o.pcie_probe_gbps);
         fits.resize(layers);
         d.pcie_layers.resize(layers);
         for (size_t l = 0; l < layers; ++l) {
             d.pcie_layers[l].num = d.pcie_num;
             fits[l].on = true;
             fits[l].link_gbps = runtime_.o.pcie_probe_gbps;
-            fits[l].blob_bytes = (double) qwada::kernels::cpu::expert_layout().blob_bytes((int64_t) l);
+            fits[l].blob_bytes = (double) layout.blob_bytes((int64_t) l);
         }
         qwada::log::info("qwada serve", "PCIe share: %.2f seeded from the %.1f GB/s link, fitted per layer "
                           "over the first decode windows", runtime_.o.pcie_frac, runtime_.o.pcie_probe_gbps);
         return;
     }
     if (fits.empty()) return;
+    // A group reaches the sample threshold no later than any of its members. Seed before the layer updates.
+    for (auto& group : runtime_.pcie_groups) {
+        if (!group.fit.on) continue;
+        const double cur = (double) d.pcie_layers[group.layers.front()].num / 256.0;
+        const double f = group.seed(d.pcie_layers, cur);
+        if (f < 0.0) continue;
+        for (size_t l : group.layers) d.pcie_layers[l].num = runtime_.pcie_num_of(f);
+        qwada::log::info("qwada serve", "PCIe share: %.2f for %zu layers from %d shared windows (was %.2f)",
+                         f, group.layers.size(), fits[group.layers.front()].windows + 1, cur);
+    }
     bool active = false;
     for (size_t l = 0; l < fits.size(); ++l) {
         auto& layer = d.pcie_layers[l];

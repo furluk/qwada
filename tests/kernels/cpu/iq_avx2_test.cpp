@@ -21,6 +21,7 @@
 #include "qwada/kernels/cpu/native_expert.hpp"
 
 #include <algorithm>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -90,6 +91,33 @@ void fnv(uint64_t& h, const float* p, size_t n) {
 
 using GuFn = void (*)(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int);
 using DotFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
+
+// The first packed weight pair is a signaling NaN if interpreted as a half.
+// Only the scale belongs in the conversion. Cover a full pass and the trailing row.
+int iq4nl_scale_only(bool vnni) {
+    constexpr int rows = 5, stride = 18;
+    alignas(32) uint8_t weights[rows * stride]{};
+    for (int i = 0; i < rows; ++i) {
+        uint8_t* row = weights + i * stride;
+        row[1] = 0x3c;   // fp16 1
+        row[2] = 0x01;
+        row[3] = 0x7c;
+    }
+    alignas(32) uint8_t act[34] = {0, 0x3c, 1};   // Q8_0 scale 1, first code 1
+    const void* in[] = {act};
+    float result[rows]{};
+    float* out[] = {result};
+    auto fn = vnni ? cpu::iq4nl256_down_rows_vnni : cpu::iq4nl256_down_rows_base;
+    std::fenv_t saved;
+    if (std::feholdexcept(&saved) != 0) return 1;
+    fn(weights, stride, 32, in, 1, out, 0, rows);
+    const bool invalid = std::fetestexcept(FE_INVALID) != 0;
+    std::fesetenv(&saved);
+    int bad = invalid ? 1 : 0;
+    for (float x : result) bad += x != -104.f;   // IQ4_NL code 1
+    std::printf("  IQ4_NL scale conversion: invalid %d, errors %d\n", (int) invalid, bad);
+    return bad;
+}
 
 // Isolate each sub-block with two nonzero activation codes, one for each nibble.
 int iq4xs_scales(DotFn dot) {
@@ -282,6 +310,8 @@ int main(int argc, char** argv) {
     std::printf("iq_avx2_test: %s, AVX-VNNI %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
     int bad = 0, compared = 0;
     bad += q5_down_parity();
+    bad += iq4nl_scale_only(false);
+    if (vnni) bad += iq4nl_scale_only(true);
     bad += iq4xs_scales(cpu::iq256_rows_base);
     if (vnni) bad += iq4xs_scales(cpu::iq256_rows_vnni);
     std::mt19937 rng(11);

@@ -479,8 +479,8 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
             const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
             const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2)));
             const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
-            // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
-            const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
+            // Broadcast only d. The packed codes after it can encode signaling NaNs as half values.
+            const __m256 dx = _mm256_cvtph_ps(_mm_set1_epi16((short) u16(blk)));
 #if QWADA_IQ_VNNI
             for (int t = 0; t < NT; ++t) {
                 const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);

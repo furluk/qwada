@@ -144,7 +144,8 @@ bool checkpoint_save(ConvCheckpoint& c, const qwada::core::SessionState& ss, con
 bool checkpoint_restore(const ConvCheckpoint& c, qwada::core::SessionState& ss, const qwada::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const qwada::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const qwada::core::PeerExperts& peer);
+                            const std::vector<int32_t>& host_res, int64_t n_expert,
+                            const qwada::core::PeerExperts& peer, size_t limit);
 
 
 class QfnRequest;

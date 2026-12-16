@@ -4,16 +4,13 @@
 
 namespace qwada::models::qwen4exp::serve {
 
-// Seeds the adaptive tier's usage counts from the routing of the prompt just read, so the first adaptation rounds
-// of a request already move the experts the new topic uses toward the GPUs.  The earlier usage decays to kSeedKeep and
-// the prompt adds its routed-entry counts scaled to kSeedTokens tokens of usage.  Resident experts are always seeded;
-// of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kSeedPeerWeight, since it
-// costs less to leave where it is than a CPU one).
+// Mix recent usage with prompt routing frequencies. Keep every resident expert and the top
+// nonresident entries up to the limit. Peer-held experts cost less to leave in place.
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const qwada::core::PeerExperts& peer) {
+                            const std::vector<int32_t>& host_res, int64_t n_expert,
+                            const qwada::core::PeerExperts& peer, size_t limit) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f, kSeedPeerWeight = 0.35f;
-    constexpr size_t kSeedTop = 32;
     if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || host_res.size() != usage.size()) return;
     std::vector<uint8_t> allow(hist.size(), 1);
     std::vector<std::pair<float, size_t>> rank;
@@ -23,7 +20,7 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
         const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
         rank.emplace_back((float) hist[i] * (on_peer ? kSeedPeerWeight : 1.0f), i);
     }
-    const size_t k = std::min(rank.size(), kSeedTop);
+    const size_t k = std::min(rank.size(), limit);
     std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;

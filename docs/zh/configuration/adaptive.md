@@ -33,3 +33,13 @@ Flash-Next 与 Qwen4-35B-A3B。GPU 只持有部分专家时，自适应层统计
 
 使用 `--exp pcie_balance=0` 可保留启动时探测的固定比例。在 JSON 配置的 `engine` 中设置 `"exp": "pcie_balance=0"` 即可。
 使用 `--exp pcie_balance=1` 则只做逐层调整。
+
+## Flash-Next 提示词路由
+
+在单卡 Flash-Next 上可试用 `--exp prompt_seed=1`，也可在 `engine` 中设置 `"exp": "prompt_seed=1"`。
+删除该选项或设置 `--exp prompt_seed=0` 即可恢复默认行为。
+
+启用自适应交换时，提示词路由计数会为最多 32 个非常驻专家增加初始权重。
+如果提示词路由计数与近期专家使用量的余弦相似度低于三分之一，该实验将上限提高到 320。
+没有历史记录时保留原上限。没有路由计数的提示词跳过此步骤。交换调度保持不变。
+专家放置变化可能影响舍入和生成的 token。参见[开发对比测试](../precision/ada.md)。

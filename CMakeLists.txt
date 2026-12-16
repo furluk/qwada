@@ -1106,6 +1106,13 @@ qwada_embed_manifest(probe_derive_test)
 qwada_cpu_test(NAME probe_derive_test COMMAND probe_derive_test)
 set_tests_properties(probe_derive_test PROPERTIES TIMEOUT 60)
 
+add_executable(prompt_seed_test tests/models/qwen4exp/prompt_seed_test.cpp)
+target_include_directories(prompt_seed_test PRIVATE src)
+target_link_libraries(prompt_seed_test PRIVATE warnings)
+qwada_embed_manifest(prompt_seed_test)
+qwada_cpu_test(NAME prompt_seed_test COMMAND prompt_seed_test)
+set_tests_properties(prompt_seed_test PROPERTIES TIMEOUT 60)
+
 # the decode CPU/PCIe miss share's pool-rate rule and window fit (CPU only)
 add_executable(pcie_balance_test tests/program/pcie_balance_test.cpp)
 target_include_directories(pcie_balance_test PRIVATE include)

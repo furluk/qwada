@@ -2,6 +2,7 @@
 #include "qwada/core/spin_wait.hpp"
 #include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "prompt_seed.hpp"
 #include "../../../program/serve/decode_loop.hpp"
 
 namespace qwada::models::qwen4exp::serve {
@@ -100,7 +101,15 @@ void QfnRequest::seed_tiers() {
         if (seeded && runtime_.split_hist.size() == hist.size())
             for (size_t i = 0; i < hist.size(); ++i) hist[i] += runtime_.split_hist[i];
         runtime_.split_hist.clear();
-        if (seeded) seed_usage_from_prompt(runtime_.drive.d.usage, hist, hist_tokens, runtime_.host_res, runtime_.g.n_expert, runtime_.peer);
+        if (seeded) {
+            auto& usage = runtime_.drive.d.usage;
+            const bool adaptive = runtime_.g.n_embd == 2560 && runtime_.g.n_layers == 48 &&
+                                  runtime_.stages.empty() && !runtime_.peer.valid() && runtime_.xpeers.empty() &&
+                                  qwada::core::exp_flag("prompt_seed", 0) == 1;
+            const size_t limit = prompt_seed_limit(adaptive, usage, hist);
+            if (adaptive) qwada::log::info("qwada serve", "prompt seed: nonresident expert limit %zu", limit);
+            seed_usage_from_prompt(usage, hist, hist_tokens, runtime_.host_res, runtime_.g.n_expert, runtime_.peer, limit);
+        }
     }
 }
 

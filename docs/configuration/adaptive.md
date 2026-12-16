@@ -34,3 +34,14 @@ across layers with matching expert formats and dimensions, then adjusts each lay
 
 Use `--exp pcie_balance=0` to keep the fixed share from the startup probe. In JSON, set `"exp": "pcie_balance=0"` in `engine`.
 Use `--exp pcie_balance=1` for per-layer adjustments alone.
+
+## Flash-Next prompt routing
+
+For single-GPU Flash-Next, try `--exp prompt_seed=1` or set `"exp": "prompt_seed=1"` in `engine`.
+Remove the option or set `--exp prompt_seed=0` to restore the default.
+
+When adaptive swaps are enabled, prompt routing counts give up to 32 nonresident experts a head start.
+The experiment raises that limit to 320 if the cosine similarity between the prompt counts and recent
+expert usage falls below one third. Empty histories keep the normal limit. A prompt without routing
+counts skips this step. The swap schedule is unchanged. Placement can change rounding and generated
+tokens. See the [development comparison](../precision/ada.md).

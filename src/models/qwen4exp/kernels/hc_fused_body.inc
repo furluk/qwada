@@ -799,10 +799,10 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
     }
 }
 
-// native_router.cu `route` for token k, on one warp, selecting by candidates instead of KT argmax passes.  The KT
-// passes pick, in order, the largest p with ties to the lower expert - a total order - so the same KT come out of:
-// theta = the KT-th largest of the 32 lane maxima (every expert of the top KT is at least theta), then every expert
-// at least theta ranked by counting.  `cand` is shared memory for 2 * NE + 2 * KT words.
+// One warp reproduces native_router.cu's KT argmax passes for one token. Keep all experts above the
+// KT-th largest lane maximum and ties through the last lane maximum at that value. At least KT experts
+// then precede any discarded expert in (probability descending, ID ascending) order. Rank the retained
+// candidates in that same order. The shared buffer holds 2 * NE + 2 * KT words.
 // `tg` non-null: the logits come as tagged data (settled on `tag`) instead of plain floats from `logits`.
 template <bool DBG>
 __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
@@ -844,19 +844,18 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
 #pragma unroll
     for (int i = 1; i < REG; ++i)
         if (values[i] > bv) { bv = values[i]; be = lane + 32 * i; }
-    // theta: the lane maximum with exactly KT - 1 lane maxima before it
+    // Count strictly larger maxima. The smallest value with fewer than KT
+    // above it is the cutoff. Probabilities are nonnegative and the only
+    // negative value is -FLT_MAX, so signed bit order is sufficient here.
     int rank = 0;
 #pragma unroll
-    for (int m = 0; m < 32; ++m) {
-        const float ov = __shfl_sync(0xffffffffu, bv, m);
-        const int oe = __shfl_sync(0xffffffffu, be, m);
-        rank += before(ov, oe, bv, be) ? 1 : 0;
-    }
-    const unsigned at_k = __ballot_sync(0xffffffffu, rank == KT - 1);
-    const int src = __ffs(at_k) - 1;
-    const float tv = __shfl_sync(0xffffffffu, bv, src);
-    const int te = __shfl_sync(0xffffffffu, be, src);
-    // the candidates (not before theta is false), compacted into shared memory as (value bits, expert)
+    for (int m = 0; m < 32; ++m)
+        rank += __shfl_sync(0xffffffffu, bv, m) > bv;
+    const int bits = __reduce_min_sync(0xffffffffu, rank < KT ? __float_as_int(bv) : __float_as_int(INFINITY));
+    const float tv = __int_as_float(bits);
+    // Keep through the last tied lane maximum. Final ranking settles ties by expert ID.
+    const int te = __reduce_max_sync(0xffffffffu, bv == tv ? be : -1);
+    // Compact candidates into shared memory as (value bits, expert ID).
     unsigned mine = 0;
 #pragma unroll
     for (int i = 0; i < REG; ++i)
@@ -886,7 +885,12 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
         const float v = __uint_as_float(cand[2 * c]);
         const int e = (int) cand[2 * c + 1];
         int r = 0;
-        for (int d = 0; d < total; ++d) r += before(__uint_as_float(cand[2 * d]), (int) cand[2 * d + 1], v, e) ? 1 : 0;
+        // The lane maxima guarantee at least KT candidates.
+#pragma unroll
+        for (int d = 0; d < KT; ++d)
+            r += before(__uint_as_float(cand[2 * d]), (int) cand[2 * d + 1], v, e);
+        for (int d = KT; d < total; ++d)
+            r += before(__uint_as_float(cand[2 * d]), (int) cand[2 * d + 1], v, e);
         if (r < KT) { top_v[r] = v; top_e[r] = e; }
     }
     __syncwarp();

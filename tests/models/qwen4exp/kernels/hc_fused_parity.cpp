@@ -486,14 +486,25 @@ int main(int argc, char** argv) {
         std::printf("hc_fused_parity: %d (token, output) pairs differ when the window's tokens are reversed (must be 0)\n", badc);
         failures += badc ? 1 : 0;
     }
-    // First tie all experts, then repeat opposite rows so the winners share a lane for either sign.
-    for (bool same_lane : {false, true}) {
+    // Exercise all-equal scores, winners in one lane and ties across many lanes.
+    for (int pattern : {0, 1, 2}) {
         std::vector<uint16_t> tied(wr.size(), 0);
-        if (same_lane)
+        if (pattern == 1) {
             for (int e = 0; e < NE; e += 32) {
                 std::copy_n(wr.data(), N, tied.data() + (size_t) e * N);
                 for (int j = 0; j < N; ++j) tied[(size_t) (e + 1) * N + j] = wr[j] ^ 0x8000u;
             }
+        } else if (pattern == 2) {
+            // For either sign, one lane first reaches the tied maximum in the
+            // last group. The cutoff then admits more than a warp of candidates.
+            for (int e = 0; e < NE; ++e) {
+                bool negate = (e & 1) != 0;
+                if (e % 32 == 0) negate = e < NE - 32;
+                if (e % 32 == 1) negate = e >= NE - 32;
+                for (int j = 0; j < N; ++j)
+                    tied[(size_t) e * N + j] = negate ? wr[j] ^ 0x8000u : wr[j];
+            }
+        }
         cudaMemcpy(dwr, tied.data(), tied.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
         reset(1);
         run(1, TM, true, true, true);

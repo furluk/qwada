@@ -366,6 +366,16 @@ void reference_part(const Pair& p, cudaStream_t s) {
     for (int64_t i = 0; i < rows; ++i)
         if (fsrc[(size_t) slot[(size_t) i]] != (int32_t) (i / K)) throw std::runtime_error("group: slot/src disagree");
 
+    // Check the tile offsets after counts, row offsets and placement cursors.
+    // A redundant second tile can produce the right answer while wasting work.
+    const auto table = download_i(fb.scratch, 4 * E + 2);
+    const int32_t* ts = table.data() + 3 * E + 1;
+    const int tile_rows = qwada::models::qwen4exp::shape_is_flash() ? fused::kTileRows : fused::kV2TileRows;
+    if (ts[0] != 0) throw std::runtime_error("group: first tile offset is nonzero");
+    for (int e = 0; e < E; ++e)
+        if (ts[e + 1] - ts[e] != (r.cnt[(size_t) e] + tile_rows - 1) / tile_rows)
+            throw std::runtime_error(std::string(p.name) + ": wrong tile count for expert " + std::to_string(e));
+
     // the reference, an expert at a time on all cores
     std::vector<float> ref((size_t) rows * N);
     std::vector<std::thread> th;

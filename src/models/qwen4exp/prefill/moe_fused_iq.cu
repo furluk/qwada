@@ -633,15 +633,15 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 }
 
 // ---- v2 (see the top of the file).  A work item: 256 weight rows (gate/up: 128 features, the gate and up rows of 8
-// features per m16 tile as above; down: 256 outputs) x up to 128 routed rows of one expert (group()'s 64-row tiles
-// in pairs).  8 warps, warp w: weight rows 32 w.. (two m16 tiles) x all the item's routed rows (16 n8 tiles).  Along
+// features per m16 tile as above; down: 256 outputs) x up to 128 routed rows of one expert (one A3B tile or
+// two Flash-Next tiles).  8 warps, warp w: weight rows 32 w.. (two m16 tiles) x all the item's routed rows (16 n8 tiles).  Along
 // K: chunks of 128 values (the activations: codes and d_x per 32, and S_x for a down with mins; two stages) and units
 // of raw weight bytes (two buffers), one barrier per chunk.  A unit: an IQ3_XXS super-block (two chunks), four IQ4_NL
-// or Q5_0 blocks (one chunk), or one chunk of an IQ4_XS or Q4_K super-block: the 16-byte line that holds the
-// super-block's header (the rows are 16-byte aligned), then the chunk's 64 code bytes.
+// or Q5_0 blocks (one chunk), or an aligned window of an IQ4_XS or Q4_K super-block. The first window reads
+// the header for both chunks. Each window supplies 64 code bytes.
 constexpr int V2_THREADS = 256;
 constexpr int V2_WR = 256;                                  // weight rows per item
-constexpr int V2_NR = 128;                                  // routed rows per item
+constexpr int V2_NR = kV2TileRows;                          // routed rows per item
 constexpr int V2_CSTR = 144;                                // bytes per routed row of a chunk: 128 codes + 16
 constexpr int V2_PF = 2;                                    // raw units into L2 ahead
 static_assert(V2_THREADS == V2_WR, "a thread per weight row for the L2 prefetches");
@@ -652,7 +652,7 @@ template <bool GU, int WT, int SH> struct V2 {
     static constexpr int ROWS = GU ? 2 * kShapes[SH].ff : kShapes[SH].embd;   // an expert's weight rows
     static constexpr int NC = K / 128;                      // chunks
     static constexpr int DB = block_bytes(WT);              // bytes per block
-    static constexpr bool HEAD = WT == T_IQ4_XS || WT == T_Q4_K;   // a unit: the header's line, then 64 code bytes
+    static constexpr bool HEAD = WT == T_IQ4_XS || WT == T_Q4_K;   // two chunks share a header
     static constexpr int HB = WT == T_Q4_K ? 16 : 8;        // HEAD: the header's bytes
     static constexpr bool MN = WT == T_Q4_K;                // a min per 32 values: the extra term - m_w S_x
     static constexpr int RB = WT == T_IQ3_XXS ? DB : HEAD ? 64 : 4 * DB;   // a row's raw (HEAD: code) bytes per unit
@@ -660,7 +660,7 @@ template <bool GU, int WT, int SH> struct V2 {
     static constexpr int NU = NC / CPR;
     // bytes per row of a raw buffer: a multiple of 16 that holds a unit's lines, 20 or 28 words (rows g = 0..7 of a
     // decode load fall in distinct banks)
-    static constexpr int SLOT = MN ? 80 : 112;
+    static constexpr int SLOT = HEAD ? 80 : 112;
     static constexpr int NP = SLOT / 16;
     static constexpr int NFB = ROWS / V2_WR;                // items per routed-row pair of tiles
     static constexpr int ACT_LD = K / 64 * AB;              // bytes per activation row (a token, or a row of H)
@@ -673,7 +673,9 @@ template <bool GU, int WT, int SH> struct V2 {
     static constexpr int OFF_MISC = OFF_GRID + (WT == T_IQ3_XXS ? 1024 : 0);
     static constexpr int SMEM = OFF_MISC + 16;
     static_assert(GU ? WT == T_IQ3_XXS || WT == T_IQ4_XS : WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q4_K, "v2 formats");
-    static_assert(SLOT % 16 == 0 && SLOT >= (HEAD ? 16 + 64 + ((DB | HB) % 16 != 0 ? 16 : 0) : 14 + RB), "v2 layout");
+    static_assert(SLOT % 16 == 0 && SLOT >= (HEAD ? 16 + 64 : 14 + RB), "v2 layout");
+    // Aligned rows end on a full window, even for the alternating 0/8 byte IQ4_XS header offsets.
+    static_assert(!HEAD || (DB == HB + 128 && (K / 256 * DB) % 16 == 0 && SLOT == 80), "paired block layout");
     static_assert(V2_WR * NP % V2_THREADS == 0 && V2_NR * NA % V2_THREADS == 0, "v2 copy loops");
     static_assert(16 * V2_NR * 4 <= ACT, "the H scale and sum exchange fits in a chunk stage");
     static_assert(K % (128 * CPR) == 0 && (!HEAD || K % 256 == 0) && ROWS % V2_WR == 0, "the shape's tiles");
@@ -730,7 +732,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     while (w < nwork) {
         const int2 tl = tb.tiles[t0 + w / C::NFB];
         const int fb = w % C::NFB, e = tl.x, row0 = tl.y;
-        if (((row0 - tb.off[e]) & (V2_NR - 1)) != 0) {         // the second tile of an item: the next one
+        if (SH != kA3bShape && ((row0 - tb.off[e]) & (V2_NR - 1)) != 0) {   // second tile already covered
             __syncthreads();                                    // every thread has read misc[0]
             if (tid == 0) misc[0] = atomicAdd(ctr, 1);
             __syncthreads();
@@ -757,12 +759,11 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
             for (int k = 0; k < V2_WR * C::NP / V2_THREADS; ++k) {
                 const int idx = tid + k * V2_THREADS, r = idx / C::NP, p = idx - r * C::NP;
-                if constexpr (C::HEAD) {                        // line 0 the header's, then the codes'
-                    const uint8_t* hd = row_ptr(blob, fb, r) + C::DB * (u >> 1);
-                    const uint8_t* a = p == 0 ? hd : hd + C::HB + 64 * (u & 1);
-                    const uint32_t mis = (uint32_t) (uintptr_t) a & 15u;
-                    if (p == 0 || p <= (int) ((mis + 64 + 15) >> 4))
-                        cp16(smem + dst + r * C::SLOT + 16 * p, a - mis + 16 * (p == 0 ? 0 : p - 1));
+                if constexpr (C::HEAD) {
+                    // Two overlapping windows cover the block. The second half
+                    // reuses the scales already read from the first window.
+                    const uint8_t* a = row_ptr(blob, fb, r) + (C::DB * (u >> 1) & ~15) + 64 * (u & 1);
+                    cp16(smem + dst + idx * 16, a + 16 * p);
                 } else {
                     const uint8_t* a = row_ptr(blob, fb, r) + u * C::RB;
                     const uint32_t mis = (uint32_t) (uintptr_t) a & 15u;
@@ -799,7 +800,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         uint32_t pr[2][2];                                      // the unit's rows in shared memory (HEAD: their codes)
         [[maybe_unused]] float dd[2][2];                        // IQ3_XXS: the super-block's d / 4; IQ4_XS, Q4_K: d
         [[maybe_unused]] float dn[2][2];                        // Q4_K: - dmin
-        [[maybe_unused]] uint32_t hs[2][2][2];                  // IQ4_XS: the chunk's scale bits; Q4_K: scales, mins
+        [[maybe_unused]] uint32_t hs[2][2][C::MN ? 3 : 2];      // IQ4_XS: the chunk's scale bits; Q4_K: scales, mins
 #pragma unroll 1
         for (int c = 0; c < C::NC; ++c) {
             cp_wait<0>();
@@ -817,7 +818,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 const int wn = misc[1];
                 if (wn < nwork) {
                     const int2 tn = tb.tiles[t0 + wn / C::NFB];
-                    if (((tn.y - tb.off[tn.x]) & (V2_NR - 1)) == 0) {
+                    if (SH == kA3bShape || ((tn.y - tb.off[tn.x]) & (V2_NR - 1)) == 0) {
                         const uint8_t* nrow = row_ptr(b.blob[tn.x - b.e0], wn % C::NFB, tid);
 #pragma unroll
                         for (int u = 0; u < V2_PF; ++u)
@@ -832,21 +833,32 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
                     for (int hh = 0; hh < 2; ++hh) {
                         const uint32_t base = C::OFF_RAW + (u & 1) * C::RAWBUF + (32 * warp + 16 * i + 8 * hh + g) * C::SLOT;
-                        if constexpr (C::HEAD) {
-                            const uint32_t at = lo4[i][hh] + C::DB * (u >> 1);   // the header, from its line's start
-                            const uint32_t ho = base + (at & 15u);
-                            pr[i][hh] = base + 16 + ((at + C::HB + 64 * (u & 1)) & 15u);
-                            const uint32_t w0 = lds32(smem, ho), w1 = lds32(smem, ho + 4);
-                            dd[i][hh] = half_at(w0);
-                            if constexpr (WT == T_IQ4_XS) {     // d, scales_h, scales_l: sub-block 4 (u & 1) + j's
-                                hs[i][hh][0] = w1 >> (16 * (u & 1));
-                                hs[i][hh][1] = w0 >> (16 + 8 * (u & 1));
-                            } else {                            // d, dmin, 6-bit scales and mins (get_scale_min_k4):
-                                const uint32_t w2 = lds32(smem, ho + 8), w3 = lds32(smem, ho + 12);   // a byte each
+                        if constexpr (WT == T_IQ4_XS) {
+                            const uint32_t ho = base + ((C::DB * (u >> 1)) & 15u);
+                            pr[i][hh] = ho + C::HB;
+                            if ((u & 1) == 0) {
+                                const uint32_t w0 = lds32(smem, ho);
+                                dd[i][hh] = half_at(w0);
+                                hs[i][hh][0] = lds32(smem, ho + 4);
+                                hs[i][hh][1] = w0 >> 16;
+                            } else {
+                                hs[i][hh][0] >>= 16;
+                                hs[i][hh][1] >>= 8;
+                            }
+                        } else if constexpr (C::MN) {
+                            pr[i][hh] = base + C::HB;
+                            if ((u & 1) == 0) {
+                                const uint32_t w0 = lds32(smem, base);
+                                dd[i][hh] = half_at(w0);
                                 dn[i][hh] = -half_at(w0 >> 16);
-                                hs[i][hh][0] = (u & 1) ? (w3 & 0x0F0F0F0Fu) | ((w1 >> 2) & 0x30303030u) : w1 & 0x3F3F3F3Fu;
-                                hs[i][hh][1] = (u & 1) ? ((w3 >> 4) & 0x0F0F0F0Fu) | ((w2 >> 2) & 0x30303030u)
-                                                       : w2 & 0x3F3F3F3Fu;
+                                hs[i][hh][0] = lds32(smem, base + 4);
+                                hs[i][hh][1] = lds32(smem, base + 8);
+                                hs[i][hh][2] = lds32(smem, base + 12);
+                            } else {
+                                // Each high pair comes from the first half's scale or min byte.
+                                const uint32_t w3 = hs[i][hh][2];
+                                hs[i][hh][0] = (w3 & 0x0F0F0F0Fu) | ((hs[i][hh][0] >> 2) & 0x30303030u);
+                                hs[i][hh][1] = ((w3 >> 4) & 0x0F0F0F0Fu) | ((hs[i][hh][1] >> 2) & 0x30303030u);
                             }
                         } else {
                             pr[i][hh] = base + ((lo4[i][hh] + u * C::RB) & 15u);
@@ -874,8 +886,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                                       hs[i][hh][1] >> (2 * j), lo, hi, d);
                         } else if constexpr (WT == T_Q4_K) {
                             dec_q4k(smem, pr[i][hh] + 32 * (j >> 1), 4 * (j & 1), t, lo, hi);
-                            d = dd[i][hh] * (float) ((hs[i][hh][0] >> (8 * j)) & 255u);
-                            mw[i][hh] = dn[i][hh] * (float) ((hs[i][hh][1] >> (8 * j)) & 255u);
+                            d = dd[i][hh] * (float) ((hs[i][hh][0] >> (8 * j)) & 63u);
+                            mw[i][hh] = dn[i][hh] * (float) ((hs[i][hh][1] >> (8 * j)) & 63u);
                         } else if constexpr (WT == T_Q5_0) {
                             dec_q5_0(smem, pr[i][hh] + C::DB * j, t, lo, hi, d);
                         } else {

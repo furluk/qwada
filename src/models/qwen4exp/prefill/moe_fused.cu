@@ -138,17 +138,18 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
 }
 
 // one block, a thread per expert (E <= 1024)
+template <int Rows>
 __global__ void scan_kernel(Tables tb, int E) {
     __shared__ int sh[32];
     const int e = threadIdx.x;
-    const int c = e < E ? tb.cnt[e] : 0, nt = (c + kTileRows - 1) / kTileRows;
+    const int c = e < E ? tb.cnt[e] : 0, nt = (c + Rows - 1) / Rows;
     int rows = 0, tiles = 0;
     const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
     if (e < E) {
         tb.off[e] = o;
         tb.fill[e] = o;
         tb.ts[e] = to;
-        for (int i = 0; i < nt; ++i) tb.tiles[to + i] = make_int2(e, o + i * kTileRows);
+        for (int i = 0; i < nt; ++i) tb.tiles[to + i] = make_int2(e, o + i * Rows);
     }
     if (e == 0) {
         tb.off[E] = rows;
@@ -427,7 +428,13 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
         const unsigned nb = std::min<unsigned>(blocks(n, 1024), 4u * (unsigned) std::max(dev_info().sms, 1));
         count_kernel<<<nb, 1024, (size_t) n_expert * 4, s>>>(ids, n, n_expert, tb.cnt);
     }
-    scan_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
+    // A3B always consumes pairs of tiles. Emit one item per pair while keeping
+    // the scratch bound and counter offsets shared with the other paths.
+    const unsigned threads = (unsigned) ((n_expert + 31) / 32 * 32);
+    if (models::qwen4exp::shape_index() == models::qwen4exp::kA3bShape)
+        scan_kernel<kV2TileRows><<<1, threads, 0, s>>>(tb, n_expert);
+    else
+        scan_kernel<kTileRows><<<1, threads, 0, s>>>(tb, n_expert);
     if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
     ck(cudaGetLastError(), "group");
 }

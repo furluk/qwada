@@ -1,4 +1,5 @@
 #include "cpu_warm.hpp"
+#include "qwada/ggml/ggml.h"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 #include "qwada/models/qwen4exp/decode/native_head.hpp"
 #include "qwada/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -192,12 +193,17 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     uint64_t x = 0;
     bool halted = false;
     if (D > 1 && d >= 0) {
-        // the share's gate, up and down rows of each expert, likeliest first, in chunks the share's threads claim: the
-        // rows this cache's threads compute, so the lines they read come from their own L3
+        // Each cache warms its own rows, likeliest expert first. For one
+        // token the IQ3_XXS unpack hides more memory latency than Q5_0,
+        // so read down first. Wider windows reuse the unpacked weights.
         const size_t g0 = (size_t) c.pool->domain_row(d, (int) f.n_ff), g1 = (size_t) c.pool->domain_row(d + 1, (int) f.n_ff);
         const size_t d0 = (size_t) c.pool->domain_row(d, (int) f.n_embd), d1 = (size_t) c.pool->domain_row(d + 1, (int) f.n_embd);
-        const size_t off[3] = {g0 * f.gu_row, f.up_off + g0 * f.up_row, f.down_off + d0 * f.d_row};
-        const size_t len[3] = {(g1 - g0) * f.gu_row, (g1 - g0) * f.up_row, (d1 - d0) * f.d_row};
+        size_t off[3] = {g0 * f.gu_row, f.up_off + g0 * f.up_row, f.down_off + d0 * f.d_row};
+        size_t len[3] = {(g1 - g0) * f.gu_row, (g1 - g0) * f.up_row, (d1 - d0) * f.d_row};
+        if (c.n_tok == 1 && f.gu_type == GGML_TYPE_IQ3_XXS && f.d_type == GGML_TYPE_Q5_0) {
+            std::rotate(off, off + 2, off + 3);
+            std::rotate(len, len + 2, len + 3);
+        }
         const size_t per_blob = len[0] + len[1] + len[2];
         constexpr size_t kChunk = 32 << 10;
         // Start each blob on a new chunk so its first rows survive a short

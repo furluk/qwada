@@ -144,6 +144,8 @@ void QfnRequest::decode_state_begin() {
 }
 
 void QfnRequest::decode_stats_begin() {
+    // The first window's host marks must exclude prefill and time between requests.
+    qwada::core::decode_gaps().mark(-1);
     // --decode-timing: where a request's decode time goes (one line per request)
     dec_timing = qwada::core::diagnostics().decode_timing;
     runtime_.pool.set_timeline(dec_timing);

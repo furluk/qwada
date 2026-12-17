@@ -5,6 +5,7 @@
 // chunk sizes around every threshold (the streamed walk's minimum, the largest chunk), with and without an
 // expert source, a resident and a streamed KV, ring depths and spare memory budgets. Each expert layout runs in
 // its own process. Needs a CUDA device for the MMQ plan (exit 77 without).
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/decode/session.hpp"
@@ -51,6 +52,7 @@ bool load_layout(const std::string& mode, const qwada::core::ModelGeometry& g, s
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::strcmp(argv[2], "--exclusive-cuda") == 0 && !qwada::test::claim_cuda()) return 1;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
@@ -84,7 +86,8 @@ int main(int argc, char** argv) {
             Prefill::set_stream_all_min(stream_min);
             for (int ring : {9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
-                for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 25088, 32768}) {
+                uint64_t previous = 0;
+                for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 6145, 8192, 12288, 16383, 16384, 16385, 25088, 32768}) {
                     for (int layout = 0; layout < 3; ++layout) {
                         const bool src = layout != 0, resident = layout == 2;
                         uint64_t used = 0, cap = 0;
@@ -100,6 +103,15 @@ int main(int argc, char** argv) {
                         }
                     }
                     const uint64_t full = Prefill::bytes_needed(g, ss, T);
+                    // The automatic loan planner bisects on this size.
+                    if (full < previous) {
+                        ++fails;
+                        std::printf("  FAIL layout=%s T=%lld: smaller than previous chunk\n", mode.c_str(), (long long) T);
+                    }
+                    previous = full;
+                    if (stream_min == 6144 && ring == 384 && kv_mode == 0 && T >= 6143)
+                        std::printf("layout %s: %lld tokens, %llu bytes\n", mode.c_str(), (long long) T,
+                                    (unsigned long long) full);
                     for (uint64_t budget : {uint64_t{255}, full / 3, full / 2, full - 1}) {
                         uint64_t spare = budget;
                         const uint64_t loan = Prefill::bytes_needed(g, ss, T, false, &spare);

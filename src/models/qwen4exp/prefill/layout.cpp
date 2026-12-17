@@ -138,46 +138,78 @@ const MmqPlan& mmq_plan() {
 }
 // The scale slots of a group buffer (see MMQ_SCALES)
 float* grp_scales(uint8_t* grp_d) { return (float*) (grp_d + MMQ_GROUP * mmq_plan().d_max + MMQ_TAIL); }
-// A layout whose chunks run the fused experts (a streamed chunk of stream_all_min() tokens or more).  Its GU, H and Xq hold only the fused path's grouping tables, int8 H and per-token
-// int8 activations, and Hq nothing: far less than MMQ's FP32 GU / H and per-slot q8_1 rows, which is what
-// lets a bigger chunk or ring fit in the slots the prompt path borrows.  A last chunk below stream_all_min() still runs
-// MMQ in the same buffers, so each keeps MMQ's size for stream_all_min() - 1 tokens.  `src`: the layout streams experts
-// (Prefill::init got an ExpertSource; without one no chunk takes the streamed walk, so no chunk is fused).
+// Only use the compact layout when every layer of a streamed chunk runs fused.
 bool fused_layout(size_t T, bool src) {
-    return src && fused_ring() && mmq_plan().any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
+    return src && fused_ring() && mmq_plan().any && !mmq_plan().fallback && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
 }
-// The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
-// default): MMQ's, for T tokens.
-struct MoeBufs { size_t gu, h, xq, hq; };
-MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
-    if (!fused) return {T * K * 2 * FF, T * K * FF, mmq::q8_bytes((int64_t) (T * K), N),
-                        mmq::q8_bytes((int64_t) (T * K), FF)};
-    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
-    return {std::max(ts * K * 2 * FF, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
-            std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
-            mmq::q8_bytes((int64_t) (ts * K), FF)};
+// Routed rows of a long chunk and those of a short final chunk are never live together.
+// Both start with the same FP32 down outputs. A short chunk can put its larger MMQ
+// temporaries in the unused tail of the long chunk's outputs.
+struct ExpertRows {
+    float *dm, *gu, *h, *gate, *up;
+    uint16_t* activation;
+    uint16_t *xs, *hh;
+    void *xq, *hq;
+    void *group, *input, *hidden;
+    uint64_t combine_end, end;
+};
+ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool& ok) {
+    const MmqPlan& mp = mmq_plan();
+    ExpertRows r{};
+    // The shared expert finishes on the compute stream before routed rows are written.
+    const uint64_t start = a.used;
+    Alloc shared = a;
+    r.gate = shared.take<float>(T * FF, ok);
+    r.up = shared.take<float>(T * FF, ok);
+    r.activation = shared.take<uint16_t>(T * FF, ok);
+    Alloc full = a;
+    r.dm = full.take<float>(T * K * N, ok);
+    r.combine_end = full.used;
+
+    const size_t small = compact ? (size_t) (stream_all_min() - 1) : T;
+    a.take<float>(small * K * N, ok);
+    const uint64_t short_end = a.used;
+    const size_t gu = small * K * 2 * FF * sizeof(float);
+    const size_t xq = mp.any ? mmq::q8_bytes((int64_t) (small * K), N) : 0;
+    const size_t hidden = small * K * FF * sizeof(float);
+    r.xs = mp.fallback ? a.take<uint16_t>(small * K * N, ok) : nullptr;
+    r.gu = a.take<float>(gu / sizeof(float), ok);
+    r.hh = mp.fallback ? a.take<uint16_t>(small * K * FF, ok) : nullptr;
+    if (mp.any) {
+        r.xq = a.take<uint8_t>(xq, ok);
+        r.h = a.take<float>(hidden / sizeof(float), ok);
+        r.hq = a.take<uint8_t>(mmq::q8_bytes((int64_t) (small * K), FF), ok);
+    }
+    // The PLE projection batch follows the logical buffer capacities. Preserve
+    // its GEMM dimensions even when the physical storage overlaps. A whole
+    // chunk needs at most T rows, regardless of the remaining scratch.
+    uint64_t logical = a.used + (shared.used - start) + (r.combine_end - short_end);
+    if (compact) {
+        auto take = [&](size_t bytes, size_t mmq_bytes) {
+            logical += Alloc::padded(std::max(bytes, mmq_bytes)) - Alloc::padded(mmq_bytes);
+            return full.take<uint8_t>(bytes, ok);
+        };
+        r.group = take(fused::group_bytes((int64_t) (T * K), (int) n_expert), gu);
+        r.input = take(fused::act_bytes((int64_t) T, N), xq);
+        r.hidden = take(fused::act_bytes((int64_t) (T * K), FF), hidden);
+    } else {
+        // Mixed packs already reserve full-size MMQ buffers for every layer.
+        r.group = r.gu;
+        r.input = r.xq;
+        r.hidden = r.h;
+    }
+    r.end = std::max({a.used, full.used, shared.used, std::min(logical, T * ple_row_bytes())});
+    return r;
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
-    const MmqPlan& mp = mmq_plan();
-    const MoeBufs mb = moe_bufs(T, n_expert, fused);
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
-    // Only the combine inputs are still live when the next half's normalized rows are written.
-    Alloc next = a;
-    next.take<uint16_t>(T * D, ok); next.take<float>(T * HC, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
-    a.take<float>(mb.gu, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
-    a.take<float>(T * FF, ok); a.take<float>(T * FF, ok); a.take<uint16_t>(T * FF, ok);
-    if (mp.any) {
-        a.take<uint8_t>(mb.xq, ok);
-        a.take<float>(mb.h, ok);
-        a.take<uint8_t>(mb.hq, ok);
-    }
-    return std::max(a.used, next.used);
+    a.take<float>(T * N, ok); a.take<float>(T, ok);
+    const ExpertRows r = expert_rows(a, T, n_expert, fused, ok);
+    a.used = r.combine_end;
+    a.take<uint16_t>(T * D, ok); a.take<float>(T * HC, ok);
+    return std::max(r.end, a.used);
 }
 
 }
@@ -196,7 +228,6 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
-        const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz);
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz),
                                           hc_set_bytes(T)});
@@ -224,26 +255,20 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
-        m.Dm = c.take<float>(T * K * N, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+        const ExpertRows r = expert_rows(c, T, m.g->n_expert, fz, ok);
+        m.sgate = r.gate; m.sup = r.up; m.sh_h = r.activation;
+        m.Dm = r.dm; m.GU = r.gu; m.Xs = r.xs; m.Hh = r.hh;
+        m.Xq = r.xq; m.H = r.h; m.Hq = r.hq;
+        m.fused_group = r.group; m.fused_input = r.input; m.fused_hidden = r.hidden;
         {
             // The combine writes xn16 and grs while reading Dm, shared and the routing data.
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
             m.gated = h.take<float>(T * D, ok); m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
-            h.used = std::max(h.used, c.used);
+            h.used = std::max(h.used, r.combine_end);
             m.xn16 = h.take<uint16_t>(T * D, ok); m.grs = h.take<float>(T * HC, ok);
             m.emb = m.gated;
-        }
-        const MmqPlan& mp = mmq_plan();
-        m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
-        m.GU = c.take<float>(mb.gu, ok);
-        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
-        m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh_h = c.take<uint16_t>(T * FF, ok);
-        if (mp.any) {
-            m.Xq = c.take<uint8_t>(mb.xq, ok);
-            m.H = c.take<float>(mb.h, ok);
-            m.Hq = c.take<uint8_t>(mb.hq, ok);
         }
     }
     m.R = o.take<float>(T * D, ok);

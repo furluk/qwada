@@ -6,6 +6,7 @@
 #include "qwada/models/qwen4exp/geometry.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/prefill/gemm.hpp"
+#include "qwada/models/qwen4exp/kernels/ngram.hpp"
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -31,6 +32,9 @@ inline void sync_dims(const core::ModelGeometry& g) {
 inline const int64_t &N = g_dims.N, &D = g_dims.D, &C = g_dims.C, &ZV = g_dims.ZV, &HV = g_dims.HV, &FF = g_dims.FF,
                      &NH = g_dims.NH, &LR = g_dims.LR, &K = g_dims.K, &NE = g_dims.NE;
 constexpr int64_t HC = 4;
+inline uint64_t ple_row_bytes() {
+    return (uint64_t) (3 * qwada::kernels::ple_hc_dim() + N + 4) * 4 + (uint64_t) N * 2 + 4096;
+}
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) qwada::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is

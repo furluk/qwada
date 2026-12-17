@@ -66,6 +66,8 @@ struct Prefill::Impl {
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
     float* H = nullptr;
+    // The fused and MMQ paths use different views of the same scratch.
+    void *fused_group = nullptr, *fused_input = nullptr, *fused_hidden = nullptr;
     int32_t* bounds_dev = nullptr;
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     std::vector<int32_t> bounds_host;

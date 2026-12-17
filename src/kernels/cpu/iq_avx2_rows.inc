@@ -197,7 +197,9 @@ template <> struct Fmt32<18> {
         // VPSIGNB only needs the sign. Adding 127 wraps every selected bit to a negative
         // byte (including 0x80) and leaves each clear bit positive.
         sgn = _mm256_add_epi8(_mm256_and_si256(sb, sel), _mm256_set1_epi8(127));
-        sc = sc32(2 * (b[69 + 4 * h] >> 4) + 1);
+        // The high nibble gives the scale. Replace the last sign bit with
+        // the low bit of the odd multiplier.
+        sc = sc32(((unsigned) b[69 + 4 * h] >> 3) | 1);
     }
 };
 
@@ -266,12 +268,16 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         __m256i table;
         if constexpr (TY == 18) table = iq3_signs(blk + 66);
         if constexpr (TY == 23) table = Fmt32<TY>::scales(blk);
-        for (int j = 0; j < 4; ++j) {
-            for (int half = 0; half < 2; ++half) {
+        // A single loop lets the single-token IQ3_XXS dot unroll all eight
+        // groups with constant grid offsets and sign selectors.
+        constexpr int groups = TY == 18 && NT == 1 && !QWADA_IQ_VNNI ? 1 : 2;
+        for (int j = 0; j < 8 / groups; ++j) {
+            for (int half = 0; half < groups; ++half) {
                 __m256i g, sgn, sc;
-                if constexpr (TY == 18 || TY == 23) Fmt32<TY>::decode(blk, 2 * j + half, table, g, sgn, sc);
+                const int h = groups * j + half;
+                if constexpr (TY == 18 || TY == 23) Fmt32<TY>::decode(blk, h, table, g, sgn, sc);
                 else Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
-                const int off = 64 * j + 32 * half;
+                const int off = 32 * h;
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
                     const __m256i ys = _mm256_sign_epi8(yv, sgn);

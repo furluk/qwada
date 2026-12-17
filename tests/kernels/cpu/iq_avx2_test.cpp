@@ -119,6 +119,35 @@ int iq4nl_scale_only(bool vnni) {
     return bad;
 }
 
+// IQ3_XXS packs the last sign bit just below the scale nibble. Grid zero
+// has magnitude 4, so a unit activation on that sign cancels the 1/4 factor.
+int iq3xxs_scales(DotFn dot) {
+    constexpr int rows = 256, stride = 98;
+    std::vector<uint8_t> weights(rows * stride);
+    for (int r = 0; r < rows; ++r) {
+        uint8_t* b = weights.data() + r * stride;
+        b[1] = 0x3c;   // fp16 1
+        for (int h = 0; h < 8; ++h) b[69 + 4 * h] = (uint8_t) (r + 17 * h);
+    }
+    int bad = 0;
+    for (int h = 0; h < 8; ++h) {
+        alignas(32) uint8_t act[292]{};
+        const float one = 1.f;
+        std::memcpy(act, &one, sizeof(one));
+        act[4 + 32 * h + 30] = 1;   // bit 6 of the fourth seven-bit sign index
+        const void* ap[] = {act};
+        float got[rows]{};
+        float* out[] = {got};
+        dot(GGML_TYPE_IQ3_XXS, weights.data(), stride, 256, ap, 1, out, 0, rows);
+        for (int r = 0; r < rows; ++r) {
+            const int code = (r + 17 * h) & 255;
+            bad += got[r] != (float) ((code & 8 ? -1 : 1) * (2 * (code >> 4) + 1));
+        }
+    }
+    std::printf("  IQ3_XXS sign and scale: 2048 comparisons, %d mismatches\n", bad);
+    return bad;
+}
+
 // Isolate each sub-block with two nonzero activation codes, one for each nibble.
 int iq4xs_scales(DotFn dot) {
     constexpr int n = 2048, stride = 136 * (n / 256);
@@ -312,6 +341,8 @@ int main(int argc, char** argv) {
     bad += q5_down_parity();
     bad += iq4nl_scale_only(false);
     if (vnni) bad += iq4nl_scale_only(true);
+    bad += iq3xxs_scales(cpu::iq256_rows_base);
+    if (vnni) bad += iq3xxs_scales(cpu::iq256_rows_vnni);
     bad += iq4xs_scales(cpu::iq256_rows_base);
     if (vnni) bad += iq4xs_scales(cpu::iq256_rows_vnni);
     std::mt19937 rng(11);

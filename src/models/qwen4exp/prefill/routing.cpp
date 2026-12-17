@@ -107,11 +107,15 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         m.off[(size_t) m.g->n_expert] = r;
     }
     std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
-    for (int64_t i = 0; i < T * K; ++i) {
-        const int32_t e = ids_h[(size_t) i];
-        const int32_t p = fill[(size_t) e]++;
-        slot_h[(size_t) i] = p;
-        src_h[(size_t) p] = (int32_t) (i / K);
+    // Walk picks in token order so the source row needs no division per pick.
+    const int64_t picks = K;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t i = t * picks; i < (t + 1) * picks; ++i) {
+            const int32_t e = ids_h[(size_t) i];
+            const int32_t p = fill[(size_t) e]++;
+            slot_h[(size_t) i] = p;
+            src_h[(size_t) p] = (int32_t) t;
+        }
     }
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);

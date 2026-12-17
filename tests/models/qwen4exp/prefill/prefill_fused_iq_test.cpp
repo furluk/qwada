@@ -18,7 +18,8 @@
 // reference as above, within a tenth of the fused path's own error of its outputs, and timed next to it.  Then
 // Qwen4-35B-A3B's pair (IQ4_XS / Q4_K at its widths: 2048, 512, 256 experts, top 8; blobs 16-byte aligned), whose
 // only fused kernels are v2's, in both parts.  --no-ref, --no-timing, --only=NAME, --chunks=A,B.  Exit 77 without a
-// CUDA device with int8 tensor cores.
+// CUDA device with int8 tensor cores. Use --exclusive-cuda to claim the test device.
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/prefill/moe_mmq.hpp"
@@ -33,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -327,7 +329,17 @@ void reference_part(const Pair& p, cudaStream_t s) {
         blob[(size_t) e] = q;
     }
     const std::vector<float> x = make_x(T, rng, ZERO);
-    const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);   // experts 0, 1 hot (several tiles), 60-63 unused
+    // Keep skewed random routes and force partial tiles around the warp and block boundaries.
+    constexpr int counts[] = {1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129};
+    constexpr int first = E - 4 - (int) std::size(counts);
+    std::vector<int32_t> ids = make_ids(T, E, rng, 2, E - first);
+    int pos = 0, expert = first;
+    // Fill one pick across all tokens before using the next pick. No expert repeats in a token.
+    for (int count : counts) {
+        for (int j = 0; j < count; ++j, ++pos)
+            ids[(size_t) (pos % T) * K + K - 1 - pos / T] = expert;
+        ++expert;
+    }
     const int64_t rows = (int64_t) T * K;
     const Routing r = sort_rows(ids, E);
     std::printf("%s - reference part: %d tokens, %d experts, rows per expert: max %d, experts without rows %d\n", p.name,
@@ -620,6 +632,11 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
 
 int main(int argc, char** argv) {
     try {
+        for (int i = 1; i < argc; ++i)
+            if (std::strcmp(argv[i], "--exclusive-cuda") == 0) {
+                if (!qwada::test::claim_cuda()) return 1;
+                break;
+            }
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
         if (!fused::available()) { std::printf("the fused kernels need int8 tensor cores: skipped\n"); return 77; }

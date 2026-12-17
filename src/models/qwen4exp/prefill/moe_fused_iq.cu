@@ -923,12 +923,14 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 
         // columns past nrows hold garbage: they are never written, and no reduction below mixes columns
         if constexpr (GU) {
+            // Skip empty 16-row groups uniformly across the block so every shuffle has a full warp.
             // SwiGLU of feature 128 fb + 16 warp + 8 i + g; H per routed row and 32 features (warps 2k and 2k + 1):
             // each warp's max over its 16, exchanged through the chunk stage the last chunk did not use
             float* sam = (float*) (smem + (C::NC & 1) * C::ACT);   // [warp][routed row]
             [[maybe_unused]] int* ssum = (int*) (sam + 8 * V2_NR);   // SUMS: [warp][routed row] its codes summed
 #pragma unroll
-            for (int n = 0; n < 16; ++n)
+            for (int n = 0; n < 16; ++n) {
+                if (n / 2 >= npairs) break;
 #pragma unroll
                 for (int cc = 0; cc < 2; ++cc) {
                     float am = 0.0f;
@@ -944,11 +946,13 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     acc[0][n][2 + cc] = am;
                     if (g == 0) sam[warp * V2_NR + 8 * n + 2 * t + cc] = am;
                 }
+            }
             __syncthreads();
             const int blk = 4 * fb + (warp >> 1), hh = blk & 1;
             constexpr int H_LD = kShapes[SH].ff / 64 * AB;   // bytes per row of H
 #pragma unroll
-            for (int n = 0; n < 16; ++n)
+            for (int n = 0; n < 16; ++n) {
+                if (n / 2 >= npairs) break;
 #pragma unroll
                 for (int cc = 0; cc < 2; ++cc) {
                     const int r = 8 * n + 2 * (int) t + cc;
@@ -970,6 +974,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                         if ((warp & 1) == 0 && g == 0) *(float*) (o + 64 + 4 * hh) = am / 127.0f;
                     }
                 }
+            }
             if constexpr (SUMS) {                               // S_x: d_x times the 32 features' codes summed
                 __syncthreads();
                 if ((warp & 1) == 0 && g == 0) {

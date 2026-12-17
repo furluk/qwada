@@ -71,7 +71,7 @@ void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
     std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
                     "%u sleeping; mode %d\n", epoch_.load(), (uint32_t) (h >> 32), (uint32_t) h & 0xffffu,
-                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_);
+                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_.load(std::memory_order_relaxed));
     if (dom_n_ > 1) {   // a native batch's tasks are in the shares' lists, not in `head`
         std::fprintf(f, "  expert pool L3 shares (gate/up, down claimed of tasks, epoch):");
         for (int d = 0; d < dom_n_; ++d) {
@@ -84,7 +84,7 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
-        const int32_t s = wstate_[(size_t) i].load();
+        const int32_t s = wstate_[(size_t) i].value.load();
         if (s == kParked) std::fprintf(f, " w%d=parked", i);
         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
         else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
@@ -150,8 +150,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool l3_split)
         qwada::log::info("qwada", "expert pool pinned over %d L3 caches: %s threads, the host on processor %d", D,
                           where.c_str(), host_cpu_);
     }
-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
+    wstate_.reset(new WorkerState[(size_t) n_]);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     qwada::core::diag_pool_fn().store(&diag_active_pool);
@@ -224,13 +223,13 @@ void ExpertPool::worker(int id) {
                 continue;
             }
             std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+            wstate_[(size_t) id].value.store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            wstate_[(size_t) id].value.store(kParked, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
@@ -242,9 +241,9 @@ void ExpertPool::worker(int id) {
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more, with no
         // schedule made ahead.  Only this epoch's jobs: if the host has already moved on, the claims fail and the
         // worker parks again.
-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
+        wstate_[(size_t) id].value.store(kBetween, std::memory_order_relaxed);
         drain(id, seen);
-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+        wstate_[(size_t) id].value.store(kParked, std::memory_order_relaxed);
         parked_.fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
 }
@@ -274,6 +273,8 @@ uint32_t ExpertPool::begin_batch(int n, bool shares) {
     if (shares) {   // the native batch's lists by L3 share; the plain list stays empty
         const uint32_t gu = (uint32_t) (fused_n_ * (fused_gu_parts_ / dom_n_)), dn = (uint32_t) (fused_n_ * (fused_d_parts_ / dom_n_));
         for (int d = 0; d < dom_n_; ++d) {
+            dom_gu_[d].left.store(gu, std::memory_order_relaxed);
+            dom_dn_[d].left.store(dn, std::memory_order_relaxed);
             dom_gu_[d].w.store(pack_head(e, gu, 0), std::memory_order_relaxed);
             dom_dn_[d].w.store(pack_head(e, dn, 0), std::memory_order_relaxed);
         }
@@ -337,7 +338,9 @@ void ExpertPool::wait_ready(int e) {
 }
 
 void ExpertPool::drain(int id, uint32_t epoch) {
-    if (mode_ == 8 && dom_n_ > 1) {
+    // A late worker can see a later mode. Only a claim with its own epoch
+    // lets it read the batch description.
+    if (dom_n_ > 1 && mode_.load(std::memory_order_relaxed) == 8) {
         drain_domains(id, epoch);
         return;
     }
@@ -345,9 +348,9 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const int ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+        if (id >= 0) wstate_[(size_t) id].value.store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 7) {
+        if (mode_.load(std::memory_order_relaxed) == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
@@ -370,30 +373,43 @@ void ExpertPool::drain(int id, uint32_t epoch) {
 
 void ExpertPool::drain_domains(int id, uint32_t epoch) {
     const int D = dom_n_, own = id >= 0 ? dom_of_[(size_t) id] : (t_dom >= 0 ? t_dom : host_dom_);
-    const int pgd = fused_gu_parts_ / D, pdd = fused_d_parts_ / D;
-    const int nff = (int) nfmt_->n_ff, nemb = (int) nfmt_->n_embd;
     // every share's gate/up list before any down list, so a down task still waits only for gate/up tasks already
     // running; the own share first in each, then the others' (a share another cache warmed is read from there)
     for (int phase = 0; phase < 2; ++phase)
         for (int k = 0; k < D; ++k) {
             const int d = (own + k) % D;
-            std::atomic<uint64_t>& head = phase == 0 ? dom_gu_[d].w : dom_dn_[d].w;
-            const int parts = phase == 0 ? pgd : pdd, rows = phase == 0 ? nff : nemb;
+            DomHead& list = phase == 0 ? dom_gu_[d] : dom_dn_[d];
+            auto& head = list.w;
+            int ci = claim_from(head, epoch);
+            if (ci < 0) continue;
+            const int parts = (phase == 0 ? fused_gu_parts_ : fused_d_parts_) / D;
+            const uint32_t count = (uint32_t) (parts * fused_n_);
+            const int rows = (int) (phase == 0 ? nfmt_->n_ff : nfmt_->n_embd);
             const int R0 = domain_row(d, rows), R = domain_row(d + 1, rows) - R0;
-            for (;;) {
-                const int ci = claim_from(head, epoch);
-                if (ci < 0) break;
-                if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+            // Gate/up writes aligned scratch rows. Split on cache lines when
+            // every part can have a whole line without reducing parallelism.
+            constexpr int per_line = 64 / sizeof(float);
+            const bool by_line = phase == 0 && rows % (per_line * D) == 0 && parts <= R / per_line;
+            const auto split = [&](int i) {
+                if (!by_line) return part_row(i, parts, R);
+                const int lines = R / per_line;
+                return per_line * (i * (lines / parts) + (std::min)(i, lines % parts));
+            };
+            do {
+                if (id >= 0) wstate_[(size_t) id].value.store(ci, std::memory_order_relaxed);
                 else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
                 const int e = ci / parts, lp = ci % parts;
-                const int r0 = R0 + part_row(lp, parts, R), r1 = R0 + part_row(lp + 1, parts, R);
+                const int r0 = R0 + split(lp), r1 = R0 + split(lp + 1);
                 Mark* mk = timed_ ? &marks_[(size_t) (id >= 0 ? id : n_)] : nullptr;
                 const int64_t t0 = mk != nullptr ? now_ns() : 0;
                 if (phase == 0) run_gu_task(e, r0, r1, mk);
                 else run_down_task(e, r0, r1, mk);
                 if (mk != nullptr) mark_part(*mk, t0, phase == 0);
-                done_.fetch_add(1, std::memory_order_release);
-            }
+                // The final part acquires all prior results on this list before
+                // publishing them together to the host.
+                if (list.left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    done_.fetch_add(count, std::memory_order_release);
+            } while ((ci = claim_from(head, epoch)) >= 0);
         }
 }
 
@@ -581,7 +597,7 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
-    mode_ = 7;
+    mode_.store(7, std::memory_order_relaxed);
     const int act = active_.load(std::memory_order_relaxed);
     njobs_ = act;
     begin_batch(act);   // the host does not drain it
@@ -605,7 +621,7 @@ void ExpertPool::idle_stop() {
     }
     wait_done((int) claimed);
     idle_live_ = false;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
     if (timeline_on_) {
         ++tl_.stops;
         tl_.stop_us += (double) (now_ns() - t0) / 1e3;
@@ -614,7 +630,7 @@ void ExpertPool::idle_stop() {
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
     idle_stop();
-    mode_ = mode;
+    mode_.store(mode, std::memory_order_relaxed);
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks, mode == 8 && dom_n_ > 1);
     drain(-1, e);
@@ -676,7 +692,7 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_t0_ = std::chrono::steady_clock::now();
     const int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
-    mode_ = 8;
+    mode_.store(8, std::memory_order_relaxed);
     njobs_ = tasks;
     inputs_.store(quantize ? 0 : 1, std::memory_order_relaxed);   // published with the batch
     timed_ = timeline_on_;
@@ -710,7 +726,7 @@ void ExpertPool::finish_split_multi_native() {
         last_inputs_ms = std::chrono::duration<double, std::milli>(at - pend_t0_).count();
         in_ = nullptr;
     }
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
     pend_tasks_ = 0;
 }
 
@@ -729,7 +745,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         ms_multi_down += ms * (1.0 - gu_share);
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace qwada::kernels::cpu

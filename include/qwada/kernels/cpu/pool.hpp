@@ -7,8 +7,8 @@
 // WHY A FLAT BATCH AND NOT A RING.  A lock-free SPMC ring is what you need when jobs arrive while others are still
 // being computed.  Here they cannot: the host must SUM all ten outputs before the next layer starts, so a layer is a
 // barrier by construction and the queue never holds more than one batch.  A ring would add a wrap-around to get
-// wrong and buy nothing.  What is kept is the part that matters: `head`/`done` are single fetch_add counters, one
-// claim per worker, no lock.
+// wrong and buy nothing. Each list uses a single atomic claim word. With L3 shares the last task of each
+// list credits its whole count to the global completion counter.
 //
 // THE COMPLETION PROTOCOL, because this is where a pool usually goes wrong.  `run()` returns once `done == n`; it
 // does not wait for the workers to park again, and the next batch does not wait for them either, because every claim
@@ -221,7 +221,11 @@ private:
     // kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    // A claim updates only its worker's diagnostic line.
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> value{kParked};
+    };
+    std::unique_ptr<WorkerState[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index
@@ -249,7 +253,7 @@ private:
     alignas(64) std::atomic<int> inputs_{1};
     std::atomic<int64_t> inputs_at_{0};
     int njobs_ = 0;
-    int mode_ = 0;   // 7 idle work, 8 the native batch
+    std::atomic<int> mode_{0};   // 7 idle work, 8 the native batch
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
@@ -275,6 +279,7 @@ private:
     int host_cpu_ = -1, host_dom_ = 0;
     struct alignas(64) DomHead {
         std::atomic<uint64_t> w{0};
+        std::atomic<uint32_t> left{0};
     };
     DomHead dom_gu_[kMaxDomains], dom_dn_[kMaxDomains];
     /// Claim from one share's list of batch `epoch`, or -1.

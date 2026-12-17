@@ -10,6 +10,7 @@
 // never be running once a batch or idle_stop has returned.  The active worker count changes at random between batches.  A watchdog thread turns a hang into a failure instead of a
 // frozen test.
 //
+//   Append --bench after all three arguments to measure native batch latency instead of stress testing.
 //   pool_stress [seconds] [workers] [l3]   (default 20 s, one worker per physical core but the host's; l3 = 1: the
 //                                          pool with the L3 shares, one claim list per L3 cache)
 //
@@ -95,6 +96,31 @@ int main(int argc, char** argv) {
                 "run_split_multi_native");
     pool.run_split_multi_native(fmt, mjobs.data(), NJ);
     const std::vector<float> ref = out, ref2 = out2;
+
+    // Optional timing of the same jobs with a small and a streaming working set.
+    if (argc > 4 && std::strcmp(argv[4], "--bench") == 0) {
+        constexpr int copies = 48;
+        blobs.reserve(copies * NJ);
+        for (int i = 1; i < copies; ++i)
+            for (int e = 0; e < NJ; ++e) blobs.emplace_back(blobs[(size_t) e]);
+        for (int size : {1, copies}) {
+            for (int n : {1, 2, 4}) {
+                std::vector<double> times;
+                for (int i = 0; i < 2200; ++i) {
+                    for (int e = 0; e < n; ++e)
+                        mjobs[e].blob = blobs[(i % size) * NJ + e].data();
+                    const auto t = std::chrono::steady_clock::now();
+                    pool.run_split_multi_native(fmt, mjobs.data(), n);
+                    const auto elapsed = std::chrono::steady_clock::now() - t;
+                    if (i >= 200) times.push_back(std::chrono::duration<double, std::micro>(elapsed).count());
+                }
+                std::sort(times.begin(), times.end());
+                std::printf("copies %d jobs %d median %.2f p95 %.2f p99 %.2f us\n", size, n,
+                            times[1000], times[1900], times[1980]);
+            }
+        }
+        return out == ref && out2 == ref2 ? 0 : 1;
+    }
 
     // the idle work: every worker index arrives at a barrier, then spins until stopped
     struct Idle {

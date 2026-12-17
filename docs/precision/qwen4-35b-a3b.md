@@ -18,15 +18,29 @@ path. Base PPL 7.5257 on the scored rows.
 | llama.cpp (`llama-perplexity --kl-divergence`) | 7.5792 | 0.0666 | 89.84% |
 | Adamant pack | 7.5865 | 0.0637 | 89.91% |
 
-Prefill and long-context checks are open.
+Long-context quality beyond the prompt checks below remains unmeasured.
 
 ## Prompt experts
 
 From 6,144 tokens per chunk the routed experts run on the fused int8 kernels (v2) instead of MMQ: int8 activations and H per
 32 values, as on [Flash-Next](qwen38-flash-next.md#where-each-stage-rounds). Q4_K's mins add one term per 32 values: the min
 times d_x and the sum of H's codes there. Against an FP64 reference, `prefill_fused_iq_test` gives the same relative RMS error
-as MMQ, 1.442e-2; fused and MMQ outputs differ by 3.4e-4. Shorter chunks keep MMQ. Greedy output on the bench fixtures is
-unchanged; on a 16K and a 40K read it changes from the fifth token, coherent both ways. BF16 quality comparison is pending.
+as MMQ, 1.442e-2; fused and MMQ outputs differ by 3.4e-4. Rounding can change greedy output.
+
+Shorter chunks use MMQ by default. The tuned example enables `--exp qwen4_early_fusion=1` for Qwen4 only.
+This starts fusion at 2,048 tokens **per prefill chunk** on one GPU with the full 256-expert, top-8 geometry and
+native formats supported by both paths at every layer. The scratch layout and staging capacity stay unchanged.
+Remove the model's `exp` entry or set `qwen4_early_fusion=0` to restore the default threshold.
+
+Development comparison on an RTX 4090 at 450 W, UD-IQ4_XS, int8 KV, 10,240 fixed expert slots and RAM n-grams.
+Each cell shows default / early fusion. The same 20 WikiText-2 passages of 4,096 tokens were scored against BF16
+after each prefix through teacher-forced decode windows of three tokens. The scored suffixes overlap.
+
+| Prefill tokens | Scored rows | PPL | Mean KLD | Same top-1 as BF16 |
+|---|---|---|---|---|
+| 2,048 | 40,940 | 6.1307 / 6.1310 | 0.04278 / 0.04291 | 91.71% / 91.60% |
+| 3,072 | 20,460 | 5.9463 / 5.9551 | 0.04107 / 0.04150 | 92.06% / 91.90% |
+| 3,840 | 5,100 | 5.6837 / 5.6906 | 0.03506 / 0.03417 | 92.24% / 92.51% |
 
 ## The UD-IQ4_XS pack
 

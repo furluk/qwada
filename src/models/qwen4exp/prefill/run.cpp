@@ -62,6 +62,15 @@ bool Prefill::Run::finish() {
     return true;
 }
 
+bool Prefill::Run::Chunk::early_fusion() const {
+    // Change dispatch only. The short layout keeps its ring and MMQ scratch, including
+    // the space used to size PLE projection batches. Every layer must support fusion.
+    using namespace qwada::models::qwen4exp;
+    return T >= 2048 && shape_index() == kA3bShape && g.n_expert == kA3b.n_expert && K == kA3b.top_k &&
+           core::exp_flag("qwen4_early_fusion", 0) == 1 && LB == 0 && LE == g.n_layers &&
+           remote_device < 0 && !m.pp && lay0.native && !mmq_plan().fallback && fused_ring();
+}
+
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;

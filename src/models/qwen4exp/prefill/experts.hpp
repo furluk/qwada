@@ -86,7 +86,7 @@ struct Prefill::Run::Chunk::Experts {
     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
     // the streamed walk, in which every non-resident expert of the layer comes through the ring in id
     // order - and where the MMQ buffers exist: they hold the fused path's own (the per-token int8
-    // activations in Xq, the int8 H in H, the grouping tables in GU).  Chunks below stream_all_min()
+    // activations in Xq, the int8 H in H, the grouping tables in GU).  Chunks outside the streamed walk
     // keep MMQ.  A native pack's layer takes the native kernels
     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
     const qwada::kernels::cpu::ExpertLayout& lay = qwada::kernels::cpu::expert_layout();

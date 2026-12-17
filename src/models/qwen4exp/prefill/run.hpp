@@ -86,6 +86,7 @@ struct Prefill::Run::Chunk {
     bool ple_land();
     bool ple_layer(int64_t l);
     bool ple_read(int64_t l);
+    bool early_fusion() const;
     bool start_stream();
     bool layer(int64_t l);
     bool gdn(const core::LayerView& v);
@@ -139,7 +140,7 @@ struct Prefill::Run::Chunk {
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const qwada::kernels::cpu::ExpertLayout& lay0 = qwada::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool stream_all = m.ring > STAGE && m.src != nullptr && (T >= stream_all_min() || early_fusion());
     // the peer takes the rows of a chunk only up to its buffers' size (the routed-only chunks)
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; const uint8_t* pdev; };

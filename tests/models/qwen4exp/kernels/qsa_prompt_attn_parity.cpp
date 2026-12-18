@@ -13,7 +13,8 @@
 //      gate_attn, and both timed;
 // with a hash of each output (to compare the kernel's bits across builds);
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
-// Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+// Usage: qsa_prompt_attn_parity [--exclusive-cuda] [context=32768] [queries=2048] [reps=5]
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -290,6 +291,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         gated_ok = bad == 0;
         std::printf("  int8 gated ctx %lld: output hash %016llx\n", (long long) ctx,
                     (unsigned long long) fnv(a.data(), a.size() * 2));
+        // Count the logical K/V traffic for selected rows, including per-group scales.
+        int64_t cells = 0;
+        for (int64_t i = 0; i < nq; ++i) cells += steps[i * k::kStepCount + k::kStepWidth];
+        const double bytes = double(cells) * NKV * 2 * (HD + (HD / 64) * sizeof(uint16_t));
         float ms_g = 0, ms_s = 0;
         for (int r = 0; r < 3; ++r) {   // the clocks back up after the host-side comparison
             gated_run();
@@ -306,7 +311,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         ck(cudaEventSynchronize(e1), "time");
         cudaEventElapsedTime(&ms_s, e0, e1);
         std::printf("  int8 gated ctx %lld: %zu of %zu values differ from the output then gate_attn; %.3f -> %.3f "
-                    "ms per chunk (%.2fx)\n", (long long) ctx, bad, a.size(), ms_s / reps, ms_g / reps, ms_s / ms_g);
+                    "ms per chunk (%.2fx, %.0f effective KV GB/s)\n", (long long) ctx, bad, a.size(), ms_s / reps,
+                    ms_g / reps, ms_s / ms_g, bytes * reps / (ms_g * 1e6));
         cudaFree((void*) d_qfull);
         cudaFree(d_g);
         cudaFree(d_ref);
@@ -322,11 +328,18 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
     return ok1 && ok2 ? 0 : 1;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "--exclusive-cuda")) {
+        if (!qwada::test::claim_cuda()) return 1;
+        --argc;
+        ++argv;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

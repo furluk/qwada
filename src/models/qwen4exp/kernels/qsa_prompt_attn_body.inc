@@ -387,6 +387,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 // gathers its own tiles with cp.async into a private stage, one tile at a time.
 constexpr int TILE = 16;                   // cells per warp tile
 constexpr int NWARP = THREADS / 32;
+constexpr int QROWS = G == 8 ? 8 : 16;     // query rows in the MMA fragment
 constexpr int QROW = HD * 2;               // bytes of one FP16 q row
 constexpr int KROW = HD;                   // bytes of one int8 K or V row
 constexpr int STAGE_BYTES = 2 * TILE * KROW + 2 * TILE * 8;   // K codes, V codes, K scales, V scales (4 halves a cell)
@@ -395,7 +396,7 @@ constexpr int OSTRIDE = HD / 2 + 16;       // merge row stride in floats (half o
 // One stage per warp keeps the block small enough that two blocks share a multiprocessor: while a warp waits for its
 // tile's gather, the other block's warps compute.
 struct Smem3 {
-    alignas(16) unsigned char q[16 * QROW];
+    alignas(16) unsigned char q[QROWS * QROW];
     alignas(16) unsigned char stage[NWARP][STAGE_BYTES];
     float qmax[NWARP];
     float mw[NWARP][16];
@@ -467,7 +468,7 @@ __device__ __forceinline__ void widen_codes(uint32_t codes, uint32_t& lo, uint32
 }
 
 // One transposed-ldmatrix lane of an int8 [cell][dim] tile holds {V[k][d], V[k][d+1], V[k+1][d], V[k+1][d+1]}: the
-// FP16 B pairs {V[k][d], V[k+1][d]} (even) and {V[k][d+1], V[k+1][d+1]} (odd), each code widened exactly and
+// FP16 pairs {V[k][d], V[k+1][d]} (even) and {V[k][d+1], V[k+1][d+1]} (odd), each code widened exactly and
 // multiplied once by its cell's scale (scales = {s_k, s_k+1}).
 __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, uint32_t& even, uint32_t& odd) {
     const uint32_t biased = codes ^ 0x80808080u;
@@ -509,7 +510,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
     const int gid = lane >> 2, lid = lane & 3;
 
     // q: power-of-two prescale over all G heads (keeps the FP16 products in range), then FP16 rows in k-step order;
-    // rows 12..15 are zero.
+    // Zero-fill any unused rows in the fragment.
     float qm = 0.0f;
     for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
 #pragma unroll
@@ -520,7 +521,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
-    for (int r = warp; r < 16; r += NWARP) {
+    for (int r = warp; r < QROWS; r += NWARP) {
 #pragma unroll
         for (int k = 0; k < HD / 32; ++k) {
             const int d = lane + 32 * k, e = q_position(d);
@@ -536,14 +537,14 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         const int c = tile * TILE + (lane & 15);
         return c < n ? __ldg(ids + c) : -1;
     };
-    // Gathers a tile's K and V codes and scales into stage s; cells past the list are zero-filled.
-    auto issue = [&](int cell, int s) {
-        long long r = -1;
-        if (cell >= 0) {
-            const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
-        }
-        unsigned char* k_s = stg + s * STAGE_BYTES;
+    // Resolve each page while the preceding tile is in flight.
+    auto row_of = [&](int cell) -> long long {
+        if (cell < 0) return -1;
+        const long long page = (long long) __ldg(p.page_table + cell / page_size);
+        return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+    };
+    auto issue = [&](long long r) {
+        unsigned char* k_s = stg;
         unsigned char* v_s = k_s + TILE * KROW;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -563,24 +564,23 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
                               ok ? (const void*) (p.v_scale + r * 4) : (const void*) p.v_scale, ok);
     };
 
-    float o[16][2][4];
-#pragma unroll
-    for (int b = 0; b < 16; ++b)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) o[b][h][0] = o[b][h][1] = o[b][h][2] = o[b][h][3] = 0.0f;
+    // With eight heads the transposed product V^T P^T fills one 16x8 MMA.
+    // Lane (gid, lid) holds dimensions 2*gid and 2*gid+1 of heads 2*lid and 2*lid+1.
+    constexpr int products = G == 8 ? 1 : 2;
+    float o[16][products][4] = {};
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
-    int cell_a = my_tiles > 0 ? cell_of(warp) : -1;            // this tile's cell for the lane
-    int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;    // the next one's
+    long long row = my_tiles > 0 ? row_of(cell_of(warp)) : -1;
+    int next_cell = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
     for (int j = 0; j < my_tiles; ++j) {
         const int tile = warp + j * NWARP;
-        issue(cell_a, 0);
+        issue(row);
         cp_async_commit();
-        cell_a = cell_b;
-        cell_b = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
+        row = row_of(next_cell);
+        next_cell = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
         cp_async_wait0();
         __syncwarp();
         const unsigned char* k_s = stg;
@@ -588,35 +588,64 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         const __half* ksc = reinterpret_cast<const __half*>(v_s + TILE * KROW);
         const __half* vsc = ksc + TILE * 4;
 
-        // q.k: 16 k steps per cell pair; each 64-dim group's partial is scaled by that group's K scale
-        float score[2][4];
+        // Scale each 64-dimension partial by its cell's K scale.
+        float score[2][4] = {};
+        if constexpr (G == 8) {
+            // K Q^T covers sixteen cells and eight heads per instruction. Keep the same K order.
+            float dot[4] = {};
 #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
+            for (int g = 0; g < 4; ++g) {
+                float acc[4] = {};
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            float acc[2][4];
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int kb = g * 4 + kk;
+                    uint32_t a[4], b[2], codes[2];
+                    ldsm_x2(b, smem_addr(S.q + swz16(lane & 7, QROW, 2 * kb + ((lane >> 3) & 1))));
+                    ldsm_x2(codes, smem_addr(k_s + swz16(lane & 15, KROW, kb)));
+                    widen_codes(codes[0], a[0], a[2]);
+                    widen_codes(codes[1], a[1], a[3]);
+                    mma16816(acc, a, b);
+                }
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
-#pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
-                const int kb = g * 4 + kk;
-                uint32_t a[4], rb[2];
-                ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
-                ldsm_x2(rb, smem_addr(k_s + swz16(lane & 15, KROW, kb)));
-                uint32_t b[2];
-                widen_codes(rb[0], b[0], b[1]);
-                mma16816(acc[0], a, b);
-                widen_codes(rb[1], b[0], b[1]);
-                mma16816(acc[1], a, b);
+                for (int i = 0; i < 4; ++i)
+                    dot[i] = fmaf(__half2float(ksc[(gid + (i / 2) * 8) * 4 + g]), acc[i], dot[i]);
             }
+            // Transpose each 8x8 fragment back to head-major pairs for the softmax.
+            const bool odd = gid & 1;
+            const int src = 8 * lid + (odd ? 4 : 0) + gid / 2;
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                const int key = nt * 8 + 2 * lid;
-                const float ks0 = __half2float(ksc[key * 4 + g]), ks1 = __half2float(ksc[(key + 1) * 4 + g]);
-                score[nt][0] = fmaf(ks0, acc[nt][0], score[nt][0]);
-                score[nt][1] = fmaf(ks1, acc[nt][1], score[nt][1]);
-                score[nt][2] = fmaf(ks0, acc[nt][2], score[nt][2]);
-                score[nt][3] = fmaf(ks1, acc[nt][3], score[nt][3]);
+                const float x = dot[2 * nt], y = dot[2 * nt + 1];
+                const float a = __shfl_sync(0xffffffffu, odd ? y : x, src);
+                const float b = __shfl_sync(0xffffffffu, odd ? x : y, src ^ 4);
+                score[nt][0] = odd ? b : a;
+                score[nt][1] = odd ? a : b;
+            }
+        } else {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float acc[2][4] = {};
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int kb = g * 4 + kk;
+                    uint32_t a[4], rb[2];
+                    ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
+                    ldsm_x2(rb, smem_addr(k_s + swz16(lane & 15, KROW, kb)));
+                    uint32_t b[2];
+                    widen_codes(rb[0], b[0], b[1]);
+                    mma16816(acc[0], a, b);
+                    widen_codes(rb[1], b[0], b[1]);
+                    mma16816(acc[1], a, b);
+                }
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int key = nt * 8 + 2 * lid;
+                    const float ks0 = __half2float(ksc[key * 4 + g]), ks1 = __half2float(ksc[(key + 1) * 4 + g]);
+                    score[nt][0] = fmaf(ks0, acc[nt][0], score[nt][0]);
+                    score[nt][1] = fmaf(ks1, acc[nt][1], score[nt][1]);
+                    score[nt][2] = fmaf(ks0, acc[nt][2], score[nt][2]);
+                    score[nt][3] = fmaf(ks1, acc[nt][3], score[nt][3]);
+                }
             }
         }
 
@@ -653,19 +682,21 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         }
         l0 = fmaf(l0, al0, bl0);
         l1 = fmaf(l1, al1, bl1);
-        if (!__all_sync(0xffffffffu, al0 == 1.0f && al1 == 1.0f)) {
+        if (!__all_sync(0xffffffffu, al0 == 1.0f && (G == 8 || al1 == 1.0f))) {
+            const float a0 = G == 8 ? __shfl_sync(0xffffffffu, al0, 8 * lid) : al0;
+            const float a1 = G == 8 ? __shfl_sync(0xffffffffu, al0, 8 * lid + 4) : al1;
 #pragma unroll
             for (int b = 0; b < 16; ++b)
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    o[b][h][0] *= al0;
-                    o[b][h][1] *= al0;
-                    o[b][h][2] *= al1;
-                    o[b][h][3] *= al1;
+                for (int h = 0; h < products; ++h) {
+                    o[b][h][0] *= a0;
+                    o[b][h][1] *= G == 8 ? a1 : a0;
+                    o[b][h][2] *= G == 8 ? a0 : a1;
+                    o[b][h][3] *= a1;
                 }
         }
 
-        // p.v: B = code * V scale in FP16. A tile whose largest scale exceeds 256 decodes with scales divided by
+        // p.v: V = code * V scale in FP16. A tile whose largest scale exceeds 256 decodes with scales divided by
         // 2^shift and p multiplied by 2^shift (exact), keeping every product finite.
         {
             const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
@@ -695,9 +726,14 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
                     uint32_t e0, o0, e1, o1;
                     decode_v_pair(r[2 * h], s01, e0, o0);
                     decode_v_pair(r[2 * h + 1], s89, e1, o1);
-                    const uint32_t be[2] = {e0, e1}, bo[2] = {o0, o1};
-                    mma16816(o[db + h][0], pa, be);
-                    mma16816(o[db + h][1], pa, bo);
+                    if constexpr (G == 8) {
+                        const uint32_t v[4] = {e0, o0, e1, o1}, prob[2] = {pa[0], pa[2]};
+                        mma16816(o[db + h][0], v, prob);
+                    } else {
+                        const uint32_t be[2] = {e0, e1}, bo[2] = {o0, o1};
+                        mma16816(o[db + h][0], pa, be);
+                        mma16816(o[db + h][1], pa, bo);
+                    }
                 }
             }
         }
@@ -727,6 +763,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         M1 = fmaxf(M1, S.mw[w][gid + 8]);
     }
     const float f0 = m0 == -INFINITY ? 0.0f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.0f : ex2(m1 - M1);
+    const float even = G == 8 ? __shfl_sync(0xffffffffu, f0, 8 * lid) : f0;
+    const float odd = G == 8 ? __shfl_sync(0xffffffffu, f0, 8 * lid + 4) : f1;
     float* mrg = reinterpret_cast<float*>(&S.stage[0][0]);
     // dims [0, 128), then [128, 256): every warp's rows of the half through the stages, then their sum
 #pragma unroll
@@ -734,14 +772,21 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         if (half) __syncthreads();                    // the first half's sums have read the rows
 #pragma unroll
         for (int bb = 0; bb < 8; ++bb) {
-            const int b = 8 * half + bb, d = 16 * bb + 4 * lid;
-            float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE + d;
-            *reinterpret_cast<float4*>(r0) =
-                make_float4(o[b][0][0] * f0, o[b][1][0] * f0, o[b][0][1] * f0, o[b][1][1] * f0);
-            if (gid + 8 < G) {
-                float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE + d;
-                *reinterpret_cast<float4*>(r1) =
-                    make_float4(o[b][0][2] * f1, o[b][1][2] * f1, o[b][0][3] * f1, o[b][1][3] * f1);
+            const int b = 8 * half + bb;
+            if constexpr (G == 8) {
+                float* r = mrg + (warp * G + 2 * lid) * OSTRIDE + 16 * bb + 2 * gid;
+                *reinterpret_cast<float2*>(r) = make_float2(o[b][0][0] * even, o[b][0][2] * even);
+                *reinterpret_cast<float2*>(r + OSTRIDE) = make_float2(o[b][0][1] * odd, o[b][0][3] * odd);
+            } else {
+                const int d = 16 * bb + 4 * lid;
+                float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE + d;
+                *reinterpret_cast<float4*>(r0) =
+                    make_float4(o[b][0][0] * f0, o[b][1][0] * f0, o[b][0][1] * f0, o[b][1][1] * f0);
+                if (gid + 8 < G) {
+                    float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE + d;
+                    *reinterpret_cast<float4*>(r1) =
+                        make_float4(o[b][0][2] * f1, o[b][1][2] * f1, o[b][0][3] * f1, o[b][1][3] * f1);
+                }
             }
         }
         __syncthreads();

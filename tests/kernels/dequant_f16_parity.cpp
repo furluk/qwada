@@ -2,7 +2,8 @@
 // types: bitwise against the FP32 path rounded to half, against the artifact's CPU dequantizers, and a microbench
 // line (us per call, GB/s over the bytes read and written).
 //
-//     dequant_f16_parity [rows cols iters]
+//     dequant_f16_parity [--exclusive-cuda] [rows cols iters]
+#include "../exclusive_cuda.hpp"
 #include "qwada/artifact/dequant.hpp"
 #include "qwada/kernels/dequant_bf16.hpp"
 
@@ -32,6 +33,11 @@ void cpu_q6_k(const uint8_t* b, float* o) { qwada::dequantize_q6_K(b, o); }
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "--exclusive-cuda")) {
+        if (!qwada::test::claim_cuda()) return 1;
+        --argc;
+        ++argv;
+    }
     const int64_t rows = argc > 1 ? std::atoll(argv[1]) : 10240, cols = argc > 2 ? std::atoll(argv[2]) : 2560;
     const int iters = argc > 3 ? std::atoi(argv[3]) : 50;
     const Ty tys[] = {{23, 256, 136, "IQ4_XS", cpu_iq4_xs}, {8, 32, 34, "Q8_0", cpu_q8_0},
@@ -84,10 +90,21 @@ int main(int argc, char** argv) {
                     if (e > 1e-3 * std::fabs((double) v) + 1e-6) ++bad_cpu;
                 }
             }
+        // Slice into the input, including a final partial warp for short Q8_0 rows.
+        if (rows > 1 && (t.type == 8 || t.type == 13)) {
+            const int64_t width = t.type == 8 ? 32 : 256;
+            const int64_t count = (n / width) - 1;
+            qwada::kernels::dequant_f16(t.type, d_b, 1, count, width, d_h2, nullptr);
+            if (cudaMemcpy(h2.data(), d_h2, (n - width) * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                std::memcmp(h.data() + width, h2.data(), (n - width) * 2)) {
+                std::printf("%s: row slice FAIL\n", t.name);
+                ++fails;
+            }
+        }
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
-        for (int i = 0; i < 5; ++i) qwada::kernels::dequant_f16(t.type, d_b, 0, rows, cols, d_h, nullptr);
+        for (int i = 0; i < 100; ++i) qwada::kernels::dequant_f16(t.type, d_b, 0, rows, cols, d_h, nullptr);
         cudaEventRecord(e0);
         for (int i = 0; i < iters; ++i) qwada::kernels::dequant_f16(t.type, d_b, 0, rows, cols, d_h, nullptr);
         cudaEventRecord(e1);
@@ -100,6 +117,7 @@ int main(int argc, char** argv) {
         std::printf("%-7s %lld x %lld: vs f32 path %lld off, vs scalar-store %lld off, vs CPU %lld off (%s); %.1f us, %.0f GB/s\n",
                     t.name, (long long) rows, (long long) cols, (long long) bad_f32, (long long) bad_scalar,
                     (long long) bad_cpu, ok ? "ok" : "FAIL", us, gb);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
         cudaFree(d_b); cudaFree(d_h); cudaFree(d_h2); cudaFree(d_f);
     }
     std::printf("dequant_f16_parity: %s\n", fails ? "FAILED" : "OK");

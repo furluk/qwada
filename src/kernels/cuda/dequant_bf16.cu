@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "qwada/log.hpp"
 
 namespace qwada::kernels {
@@ -230,6 +231,36 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_b
     }
 }
 
+// A lane decodes one aligned store. Four neighbours share a scale and a warp spans a Q5_K block.
+template <int Type>
+__global__ void dense_f16_kernel(const uint8_t* __restrict__ blocks, int64_t count, uint4* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int offset = (threadIdx.x & 3) * 8;
+    alignas(16) H16 v[8];
+    if constexpr (Type == 13) {
+        const uint8_t* b = blocks + (i / 32) * 176;
+        const int g = (threadIdx.x & 31) / 4;
+        int sc, m;
+        scale_min_k4(g, b + 4, sc, m);
+        const float d = h2f(b) * sc, bias = h2f(b + 2) * m;
+        const uint2 hi = *reinterpret_cast<const uint2*>(b + 16 + offset);
+        const uint2 lo = *reinterpret_cast<const uint2*>(b + 48 + 32 * (g / 2) + offset);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int q = ((packed_byte(lo, j) >> ((g & 1) * 4)) & 15) | (((packed_byte(hi, j) >> g) & 1) << 4);
+            put(v, j, d * (float) q - bias);
+        }
+    } else {
+        static_assert(Type == 8);
+        const uint8_t* b = blocks + (i / 4) * 34;
+        const float d = h2f(b);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) put(v, j, (float) (int8_t) b[2 + offset + j] * d);
+    }
+    out[i] = *reinterpret_cast<const uint4*>(v);
+}
+
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 2: block_elems = 32; block_bytes = 18; return true;
@@ -259,7 +290,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
-const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
+    const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
 #define DEQUANT_CASE(TY) \
     if (vec) dequant_kernel<TY, T, true><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); \
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); \
@@ -268,10 +299,23 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 2: DEQUANT_CASE(2);
     case 6: DEQUANT_CASE(6);
     case 7: DEQUANT_CASE(7);
-    case 8: DEQUANT_CASE(8);
+    case 8:
+    case 13:
+        if constexpr (std::is_same_v<T, H16>) {
+            if (vec && (type == 8 || (reinterpret_cast<uintptr_t>(p) & 7) == 0)) {
+                const auto* src = p + row0 * row_bytes;
+                auto* dst = reinterpret_cast<uint4*>(out);
+                const int64_t count = total * 4;
+                const unsigned blocks8 = (unsigned) ((count + 255) / 256);
+                if (type == 8) dense_f16_kernel<8><<<blocks8, 256, 0, st>>>(src, count, dst);
+                else dense_f16_kernel<13><<<blocks8, 256, 0, st>>>(src, count, dst);
+                break;
+            }
+        }
+        if (type == 8) { DEQUANT_CASE(8); }
+        DEQUANT_CASE(13);
     case 11: DEQUANT_CASE(11);
     case 12: DEQUANT_CASE(12);
-    case 13: DEQUANT_CASE(13);
     case 14: DEQUANT_CASE(14);
     case 20: DEQUANT_CASE(20);
     case 23: DEQUANT_CASE(23);

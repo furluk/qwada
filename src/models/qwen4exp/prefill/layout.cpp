@@ -48,6 +48,12 @@ bool fused_ring() {
     return all;
 }
 
+size_t ple_buffer_bytes(size_t T, const core::SessionState& ss) {
+    const auto& ple = ss.ple;
+    if (!ple.ready() || (!ple.w.key_bf16 && !ple.w.key_native_data)) return T * N * sizeof(float);
+    return ple_buffer_bytes(T, ple.table->packed_bytes(1));
+}
+
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 void take_stage(Alloc& o, const core::SessionState& ss, const qwada::kernels::QsaShapes& s,
                 qwada::kernels::KvHostPools& st, bool& ok) {
@@ -319,7 +325,8 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
         m.used_of[i] = i;
     }
-    m.ple_emb = o.take<float>(T * N, ok);
+    m.ple_device_bytes = ple_buffer_bytes(T, ss);
+    m.ple_emb = reinterpret_cast<float*>(o.take<uint8_t>(m.ple_device_bytes, ok));
     m.ple_norm = o.take<float>((size_t) qwada::kernels::ple_hc_dim(), ok);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
@@ -401,7 +408,7 @@ static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionSt
     }
     if (!resident_only)
         for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
-    f(T * N);
+    o.take<uint8_t>(ple_buffer_bytes(T, ss), ok);
     f((size_t) qwada::kernels::ple_hc_dim());
     qwada::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);

@@ -127,11 +127,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
     }
     // the PLE rows' host buffers, for a stage that runs layer 1
+    if (!m.ple_emb_host[0]) m.ple_host_bytes = ple_buffer_bytes(T, ss);
     for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
         if (!m.ple_emb_host[b] &&
-            core::host_alloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
+            core::host_alloc((void**) &m.ple_emb_host[b], m.ple_host_bytes, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
-            m.ple_pageable[b].resize(T * N);          // pageable: the upload is staged before it returns
+            m.ple_pageable[b].resize((m.ple_host_bytes + sizeof(float) - 1) / sizeof(float));
             m.ple_emb_host[b] = m.ple_pageable[b].data();
         }
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)

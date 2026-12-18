@@ -1,3 +1,4 @@
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/artifact/dequant.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/kernels/bf16_bits.hpp"
@@ -100,7 +101,13 @@ bool verify(int type, int cols, std::mt19937& rng) {
         const uint8_t* slice = src - k::PLE_N_HEADS * row_bytes * (first > 0);
         const size_t skip = src - slice;
         check(cudaMemcpy(arena, slice, packed + skip, cudaMemcpyHostToDevice));
-        k::unpack_ple_inputs(type, reinterpret_cast<uint8_t*>(arena) + skip, n, out_bf, out_fp, nullptr);
+        const auto* batch = reinterpret_cast<uint8_t*>(arena) + skip;
+        if (!bf16_input) {
+            k::unpack_ple_inputs(type, batch, n, out_bf, nullptr, nullptr);
+            check(cudaMemcpy(b16.data(), out_bf, n * 2, cudaMemcpyDeviceToHost));
+            ok &= b16 == want_bf;
+        }
+        k::unpack_ple_inputs(type, batch, n, out_bf, out_fp, nullptr);
         check(cudaMemcpy(b16.data(), out_bf, n * 2, cudaMemcpyDeviceToHost));
         check(cudaMemcpy(f16.data(), out_fp, n * 2, cudaMemcpyDeviceToHost));
         ok &= b16 == want_bf && f16 == want_fp;
@@ -122,9 +129,8 @@ bool verify(int type, int cols, std::mt19937& rng) {
         if (pair) p::to_f16(arena, old_fp, count, nullptr);
     };
     const auto packed = [&] {
-        auto* upload = bf16_input ? bf : bf + count;
-        check(cudaMemcpyAsync(upload, raw, bytes, cudaMemcpyHostToDevice));
-        if (!bf16_input) k::unpack_ple_inputs(type, upload, count, bf, nullptr, nullptr);
+        check(cudaMemcpyAsync(arena, raw, bytes, cudaMemcpyHostToDevice));
+        if (!bf16_input) k::unpack_ple_inputs(type, arena, count, out_bf, nullptr, nullptr);
     };
     const auto pair = [&] {
         check(cudaMemcpyAsync(arena, raw, bytes, cudaMemcpyHostToDevice));
@@ -149,7 +155,8 @@ bool verify(int type, int cols, std::mt19937& rng) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--exclusive-cuda") && !qwada::test::claim_cuda()) return 1;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     std::mt19937 rng(31);

@@ -114,6 +114,7 @@ struct Prefill::Impl {
     int64_t ahead_layer[2] = {-1, -1};
     cudaEvent_t ahead_ev = nullptr;          // where on the compute stream the copies ahead may start
     // PLE
+    size_t ple_host_bytes = 0, ple_device_bytes = 0;
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this

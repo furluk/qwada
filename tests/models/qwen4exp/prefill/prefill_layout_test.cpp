@@ -6,6 +6,7 @@
 // expert source, a resident and a streamed KV, ring depths and spare memory budgets. Each expert layout runs in
 // its own process. Needs a CUDA device for the MMQ plan (exit 77 without).
 #include "../../../exclusive_cuda.hpp"
+#include "../../../../src/models/qwen4exp/prefill/layout.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/decode/session.hpp"
@@ -73,6 +74,28 @@ int main(int argc, char** argv) {
         return 1;
     }
     int fails = 0, cases = 0;
+    if (mode == "a3b" || mode == "flash") {
+        namespace P = qwada::prefill::detail;
+        P::sync_dims(g);
+        const size_t width = (size_t) g.n_embd;
+        // Stored bytes per 32 elements for IQ4_NL, Q5_0, Q8_0 and BF16.
+        for (size_t block : {18, 22, 34, 64}) {
+            const size_t row = width / 32 * block;
+            size_t previous = 0;
+            for (size_t n = 1; n <= 32768; ++n) {
+                const size_t bytes = P::ple_buffer_bytes(n, row);
+                const bool scalar = P::hc_set_bytes(n) / P::ple_row_bytes() < P::kPleMinBatch;
+                ++cases;
+                if (bytes < previous || bytes < n * row || (scalar && bytes < n * width * 4) ||
+                    (n == 32768 && bytes != n * row)) {
+                    std::printf("  FAIL PLE layout=%s block=%zu T=%zu\n", mode.c_str(), block, n);
+                    ++fails;
+                    break;
+                }
+                previous = bytes;
+            }
+        }
+    }
     uint64_t worst_headroom = ~0ull;
     for (int kv_mode : {0, 1}) {
         qwada::core::SessionState ss;

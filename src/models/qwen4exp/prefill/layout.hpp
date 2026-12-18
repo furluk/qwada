@@ -70,6 +70,16 @@ struct MmqPlan {
 constexpr int64_t kPeerSlowRows = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
+constexpr size_t kPleMinBatch = 64;
+// A relayout can switch to scalar FP32 gathers. Every scratch region holds at least
+// T * D gate floats, so only smaller chunks can fall below the batch threshold.
+inline size_t ple_buffer_bytes(size_t T, size_t packed_row) {
+    const size_t scalar_limit = (kPleMinBatch * ple_row_bytes() - 1) / (D * sizeof(float));
+    const size_t scalar = std::min(T, scalar_limit) * N * sizeof(float);
+    return std::max(scalar, T * packed_row);
+}
+size_t ple_buffer_bytes(size_t T, const core::SessionState& ss);
+
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const qwada::kernels::QsaShapes& s,
@@ -80,7 +90,6 @@ uint64_t gdn_set_bytes(size_t T);
 uint64_t hc_set_bytes(size_t T);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const qwada::kernels::QsaShapes& s);
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused);
 bool fused_layout(size_t T, bool src);
 
 }  // namespace qwada::prefill::detail

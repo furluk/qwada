@@ -21,6 +21,11 @@ using namespace detail;
 
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
+    const size_t bytes = ple_batch ? ss.ple.table->packed_bytes((size_t) T) : (size_t) T * N * sizeof(float);
+    if (bytes > m.ple_host_bytes || bytes > m.ple_device_bytes) {
+        e = "prefill: PLE rows exceed the staging buffers";
+        return false;
+    }
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
     int32_t pv[2] = {at(c0), at(c0 + 1)};
     for (int64_t t = 0; t < T; ++t) {
@@ -46,19 +51,11 @@ bool Prefill::Run::Chunk::ple_land() {
         err = ple_next_err;
         return false;
     }
-    const auto& table = *ss.ple.table;
-    const bool unpack_bf16 = ple_batch && ss.ple.w.key_bf16 != nullptr && table.ggml_type() != 30;
-    const size_t count = (size_t) T * N;
-    auto* bf16 = reinterpret_cast<uint16_t*>(m.ple_emb);
-    // Both the packed rows and their BF16 output fit in the embedding buffer.
-    void* upload = unpack_bf16 ? static_cast<void*>(bf16 + count) : m.ple_emb;
-    const size_t bytes = ple_batch ? table.packed_bytes((size_t) T) : count * sizeof(float);
+    const size_t bytes = ple_batch ? ss.ple.table->packed_bytes((size_t) T) : (size_t) T * N * sizeof(float);
     cudaError_t status = cudaStreamWaitEvent(m.ple_s, m.ple_free, 0);
-    if (status == cudaSuccess) status = cudaMemcpyAsync(upload, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, m.ple_s);
-    if (status == cudaSuccess) {
-        if (unpack_bf16) qwada::kernels::unpack_ple_inputs(table.ggml_type(), upload, count, bf16, nullptr, m.ple_s);
-        status = cudaEventRecord(m.ple_copied[ple_buf], m.ple_s);
-    }
+    if (status == cudaSuccess)
+        status = cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, m.ple_s);
+    if (status == cudaSuccess) status = cudaEventRecord(m.ple_copied[ple_buf], m.ple_s);
     if (status != cudaSuccess) {
         err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(status);
         return false;
@@ -134,16 +131,18 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
             float* gated = carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
-            const uint16_t* bf16 = reinterpret_cast<const uint16_t*>(m.ple_emb) + s0 * N;
-            if (pw.key_bf16 != nullptr) {
-                m.gemm.bf16(bf16, pw.key_bf16, key, nb, HD, N);
-            } else {
-                const auto* packed = reinterpret_cast<const uint8_t*>(m.ple_emb) + table.packed_bytes((size_t) s0);
-                // Both mix buffers are dead until the attention half begins.
-                qwada::kernels::unpack_ple_inputs(table.ggml_type(), packed, nb * N, m.mixed_bf, m.mixed_h, m.cs);
-                m.gemm.native(m.mixed_h, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
+            const auto* packed = reinterpret_cast<const uint8_t*>(m.ple_emb) + table.packed_bytes((size_t) s0);
+            const uint16_t* bf16 = reinterpret_cast<const uint16_t*>(packed);
+            // Both mix buffers are idle until the attention half begins.
+            if (!pw.key_bf16 || table.ggml_type() != 30) {
+                qwada::kernels::unpack_ple_inputs(table.ggml_type(), packed, nb * N, m.mixed_bf,
+                                                  pw.key_bf16 ? nullptr : m.mixed_h, m.cs);
                 bf16 = m.mixed_bf;
             }
+            if (pw.key_bf16)
+                m.gemm.bf16(bf16, pw.key_bf16, key, nb, HD, N);
+            else
+                m.gemm.native(m.mixed_h, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
             m.gemm.bf16(bf16, pw.value_bf16, val, nb, N, N);
             try {
                 qwada::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,

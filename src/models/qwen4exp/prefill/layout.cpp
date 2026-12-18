@@ -151,7 +151,7 @@ struct ExpertRows {
     uint16_t *xs, *hh;
     void *xq, *hq;
     void *group, *input, *hidden;
-    uint64_t combine_end, end;
+    uint64_t combine_end, live_end, end;
 };
 ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool& ok) {
     const MmqPlan& mp = mmq_plan();
@@ -198,18 +198,35 @@ ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool& 
         r.input = r.xq;
         r.hidden = r.h;
     }
-    r.end = std::max({a.used, full.used, shared.used, std::min(logical, T * ple_row_bytes())});
+    r.live_end = std::max({a.used, full.used, shared.used});
+    r.end = std::max(r.live_end, std::min(logical, T * ple_row_bytes()));
     return r;
 }
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
+struct Scratch {
+    uint64_t region, mixed_offset;
+    bool joined;
+
+    uint64_t bytes(size_t T) const {
+        return joined ? std::max(region, mixed_offset + Alloc::padded(T * N * sizeof(float))) : region;
+    }
+};
+
+Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     a.take<float>(T * N, ok); a.take<float>(T, ok);
     const ExpertRows r = expert_rows(a, T, n_expert, fused, ok);
     a.used = r.combine_end;
-    a.take<uint16_t>(T * D, ok); a.take<float>(T * HC, ok);
-    return std::max(r.end, a.used);
+    // The mix reads the scales after both projections have consumed xn16. Keep
+    // the scales before xn16 so the mixed expert inputs can reuse its tail.
+    a.take<float>(T * HC, ok);
+    const uint64_t offset = std::max(a.used, r.live_end);
+    a.take<uint16_t>(T * D, ok);
+    const uint64_t region = std::max({attention, hc_set_bytes(T), r.end, a.used});
+    // Preserve the logical capacity for PLE and draft batches. Only join
+    // the buffers when their lifetimes allow some storage to be reused.
+    return {region, offset, offset < region};
 }
 
 }
@@ -225,14 +242,14 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     s.idx_dim = g.idx_key_dim;
     m.cap = qwada::kernels::qsa_selection_width(qwada::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    const uint64_t attention = std::max(gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
+                                                                        m.attn_batch, s));
+    const bool fz = fused_layout(T, m.src != nullptr);
+    const Scratch plan = scratch_plan(T, g.n_expert, fz, attention);
     {
-        // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
-        const bool fz = fused_layout(T, m.src != nullptr);
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz),
-                                          hc_set_bytes(T)});
+        const uint64_t region = plan.region;
         // Place the largest contiguous buffer before the smaller rows can crowd it out of spare memory.
-        uint8_t* base = o.take<uint8_t>((size_t) region, ok);
+        uint8_t* base = o.take<uint8_t>(plan.bytes(T), ok);
         if (!base) return false;
         m.region = base;
         m.region_bytes = region;
@@ -267,13 +284,18 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
             h.base = base; h.cap = region; h.owned = &m.owned;
             m.gated = h.take<float>(T * D, ok); m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
             h.used = std::max(h.used, r.combine_end);
-            m.xn16 = h.take<uint16_t>(T * D, ok); m.grs = h.take<float>(T * HC, ok);
+            m.grs = h.take<float>(T * HC, ok);
+            if (plan.joined) {
+                if (plan.mixed_offset < std::max(h.used, r.live_end)) return false;
+                m.mixed = reinterpret_cast<float*>(base + plan.mixed_offset);
+            }
+            m.xn16 = h.take<uint16_t>(T * D, ok);
             m.emb = m.gated;
         }
     }
     m.R = o.take<float>(T * D, ok);
     m.inj = o.take<float>(T * HC, ok);
-    m.mixed = o.take<float>(T * N, ok);
+    if (!plan.joined) m.mixed = o.take<float>(T * N, ok);
     // The output projection or expert combine follows the last read of both half images.
     m.bo = o.take<float>(T * N, ok);
     m.mixed_bf = reinterpret_cast<uint16_t*>(m.bo);
@@ -362,11 +384,13 @@ static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionSt
     s.idx_dim = g.idx_key_dim;
     const int64_t cap = qwada::kernels::qsa_selection_width(qwada::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, with_source)),
-                                       hc_set_bytes(T)}), ok);
+    const uint64_t attention = std::max(gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s));
+    const Scratch plan = scratch_plan(T, g.n_expert, fused_layout(T, with_source), attention);
+    o.take<uint8_t>(plan.bytes(T), ok);
     f(T * D);
-    f(T * HC); f(T * N); f(T * N);
+    f(T * HC);
+    if (!plan.joined) f(T * N);
+    f(T * N);
     o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {

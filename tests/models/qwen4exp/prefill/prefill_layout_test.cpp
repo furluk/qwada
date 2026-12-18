@@ -127,6 +127,28 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // Check every step where the fixed short-chunk temporaries give way
+        // to long-chunk rows and the mixed inputs start sharing storage.
+        if (kv_mode == 0 && (mode == "flash" || mode == "a3b")) {
+            Prefill::set_stream_all_min(6144);
+            Prefill::set_ring_depth(384);
+            uint64_t previous = 0;
+            for (int64_t T = 6143; T <= 32768; ++T) {
+                const uint64_t full = Prefill::bytes_needed(g, ss, T);
+                const uint64_t budget = full / 2;
+                uint64_t spare = budget;
+                const uint64_t loan = Prefill::bytes_needed(g, ss, T, false, &spare);
+                ++cases;
+                if (full < previous || spare > budget || loan + spare != full ||
+                    !Prefill::layout_fits(g, ss, T, true, nullptr, nullptr, false, spare)) {
+                    ++fails;
+                    std::printf("  FAIL mixed rows layout=%s T=%lld, previous=%llu now=%llu\n",
+                                mode.c_str(), (long long) T, (unsigned long long) previous, (unsigned long long) full);
+                    break;
+                }
+                previous = full;
+            }
+        }
         ss.qsa_states = nullptr;
     }
     std::printf("layout %s: %d cases, %d failed, least headroom %llu B\n", mode.c_str(), cases, fails,

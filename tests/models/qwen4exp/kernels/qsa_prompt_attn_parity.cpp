@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -54,7 +55,7 @@ uint64_t fnv(const void* p, size_t n) {   // FNV-1a: an output's bits, to compar
 }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
+int run(int fmt, int64_t ctx, int64_t nq, int reps, bool large_v = false) {   // fmt 1 int8, 0 fp16, 2 q4_0
     if (fmt == 2) {   // mode 4 (Q4_0 KV) needs int8 tensor cores: without them the dispatcher keeps the old kernel
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
@@ -67,6 +68,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     }
     k::QsaShapes s = k::qsa_real_shapes();
     s.n_head = qwada::models::qwen4exp::active_shape().heads;
+    if (large_v) s.page_size = 512;
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);
@@ -97,6 +99,14 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         for (auto& x : vq) x = (int8_t) code(rng);
         for (auto& x : ks) x = f2h(sc(rng));
         for (auto& x : vs) x = f2h(sc(rng));
+        if (large_v) {
+            // Mix unscaled tiles with groups on either side of the V rescaling threshold.
+            for (int64_t row = 0; row < rows; row += 37) {
+                vs[row * 4] = f2h(256.f);
+                vs[row * 4 + 1] = f2h(256.25f);
+                vs[row * 4 + 2] = f2h(513.f);   // needs two shifts, but 127 * 513 still fits FP16
+            }
+        }
     } else {
         kh.resize(rows * HD); vh.resize(rows * HD);
         for (auto& x : kh) x = f2h(nd(rng) * 1.5f);
@@ -221,6 +231,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     // 2. new vs old everywhere
     double diff = 0, scale = 0;
     for (size_t i = 0; i < o.size(); ++i) {
+        if (!std::isfinite(nw[i])) { diff = std::numeric_limits<double>::infinity(); break; }
         diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
         scale = std::max(scale, (double) std::fabs(o[i]));
     }
@@ -288,7 +299,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         ck(cudaMemcpy(b.data(), d_ref, b.size() * 2, cudaMemcpyDeviceToHost), "down");
         size_t bad = 0;
         for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
-        gated_ok = bad == 0;
+        gated_ok = bad == 0 && std::all_of(a.begin(), a.end(), [](uint16_t x) { return std::isfinite(h2f(x)); });
         std::printf("  int8 gated ctx %lld: output hash %016llx\n", (long long) ctx,
                     (unsigned long long) fnv(a.data(), a.size() * 2));
         // Count the logical K/V traffic for selected rows, including per-group scales.
@@ -357,6 +368,7 @@ int main(int argc, char** argv) {
         fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
         fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
         fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
+        fails += run(1, 1031, 73, reps, true);   // wide pages, large V scales and partial tiles
         fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
     }
     std::printf("FAILURES: %d\n", fails);

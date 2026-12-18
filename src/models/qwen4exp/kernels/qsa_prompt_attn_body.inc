@@ -537,31 +537,33 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         const int c = tile * TILE + (lane & 15);
         return c < n ? __ldg(ids + c) : -1;
     };
-    // Resolve each page while the preceding tile is in flight.
-    auto row_of = [&](int cell) -> long long {
+    // Shuffle one word per physical row. Even a single INT8 pool would need 512 GiB
+    // to reach 2^31 rows. Widen the row before converting it to a byte or scale offset.
+    auto row_of = [&](int cell) -> int {
         if (cell < 0) return -1;
-        const long long page = (long long) __ldg(p.page_table + cell / page_size);
+        if (page_size == 4) return (__ldg(p.page_table + (cell >> 2)) * n_kv_heads + kvh) * 4 + (cell & 3);
+        const int page = __ldg(p.page_table + cell / page_size);
         return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
     };
-    auto issue = [&](long long r) {
+    auto issue = [&](int r) {
         unsigned char* k_s = stg;
         unsigned char* v_s = k_s + TILE * KROW;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int row = 2 * j + (lane >> 4), c = lane & 15;
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const int rr = __shfl_sync(0xffffffffu, r, row);
             const bool ok = rr >= 0;
             const size_t off = ok ? (size_t) rr * HD + c * 16 : 0;
             cp_async_zfill<16>(k_s + swz16(row, KROW, c), p.k_q + off, ok);
             cp_async_zfill<16>(v_s + swz16(row, KROW, c), p.v_q + off, ok);
         }
         const bool ok = r >= 0;
+        const size_t scale_off = ok ? (size_t) r * 4 : 0;
         const int row = lane & 15;
         if (lane < 16)
-            cp_async_zfill<8>(v_s + TILE * KROW + row * 8, ok ? (const void*) (p.k_scale + r * 4) : (const void*) p.k_scale, ok);
+            cp_async_zfill<8>(v_s + TILE * KROW + row * 8, p.k_scale + scale_off, ok);
         else
-            cp_async_zfill<8>(v_s + TILE * KROW + TILE * 8 + row * 8,
-                              ok ? (const void*) (p.v_scale + r * 4) : (const void*) p.v_scale, ok);
+            cp_async_zfill<8>(v_s + TILE * KROW + TILE * 8 + row * 8, p.v_scale + scale_off, ok);
     };
 
     // With eight heads the transposed product V^T P^T fills one 16x8 MMA.
@@ -571,7 +573,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
-    long long row = my_tiles > 0 ? row_of(cell_of(warp)) : -1;
+    int row = my_tiles > 0 ? row_of(cell_of(warp)) : -1;
     int next_cell = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
@@ -585,8 +587,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         __syncwarp();
         const unsigned char* k_s = stg;
         const unsigned char* v_s = k_s + TILE * KROW;
-        const __half* ksc = reinterpret_cast<const __half*>(v_s + TILE * KROW);
-        const __half* vsc = ksc + TILE * 4;
+        auto* ksc = reinterpret_cast<__half*>(stg + 2 * TILE * KROW);
+        auto* vsc = ksc + TILE * 4;
 
         // Scale each 64-dimension partial by its cell's K scale.
         float score[2][4] = {};
@@ -700,18 +702,23 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
         // 2^shift and p multiplied by 2^shift (exact), keeping every product finite.
         {
             const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
-            float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+            const float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+            if (__any_sync(0xffffffffu, vmax > 256.0f)) {
+                // Scale the tile once, before its four groups are reused across dimensions.
+                const float peak = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(vmax)));
+                int shift = 1;
+                while (shift < 14 && ldexpf(peak, -shift) > 256.0f) ++shift;
+                const __half2 down = __float2half2_rn(ldexpf(1.0f, -shift));
+                *reinterpret_cast<__half2*>(vsc + 2 * lane) = __hmul2(pair, down);
+                __syncwarp();
+                const float up = ldexpf(1.0f, shift);
 #pragma unroll
-            for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, x));
-            int shift = 0;
-            while (shift < 14 && ldexpf(vmax, -shift) > 256.0f) ++shift;
-            const float up = ldexpf(1.0f, shift);
-            uint32_t pa[4];
-            pa[0] = pack_h2(pr[0][0] * up, pr[0][1] * up);
-            pa[1] = pack_h2(pr[0][2] * up, pr[0][3] * up);
-            pa[2] = pack_h2(pr[1][0] * up, pr[1][1] * up);
-            pa[3] = pack_h2(pr[1][2] * up, pr[1][3] * up);
-            const __half2 down = __float2half2_rn(ldexpf(1.0f, -shift));
+                for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) pr[nt][i] *= up;
+            }
+            const uint32_t pa[4] = {pack_h2(pr[0][0], pr[0][1]), pack_h2(pr[0][2], pr[0][3]),
+                                    pack_h2(pr[1][0], pr[1][1]), pack_h2(pr[1][2], pr[1][3])};
             const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_mat2 = lane >> 4;
             const int key = 2 * lid;
 #pragma unroll
@@ -721,8 +728,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int g = (db + h) >> 2;
-                    const __half2 s01 = __hmul2(__halves2half2(vsc[key * 4 + g], vsc[(key + 1) * 4 + g]), down);
-                    const __half2 s89 = __hmul2(__halves2half2(vsc[(key + 8) * 4 + g], vsc[(key + 9) * 4 + g]), down);
+                    const __half2 s01 = __halves2half2(vsc[key * 4 + g], vsc[(key + 1) * 4 + g]);
+                    const __half2 s89 = __halves2half2(vsc[(key + 8) * 4 + g], vsc[(key + 9) * 4 + g]);
                     uint32_t e0, o0, e1, o1;
                     decode_v_pair(r[2 * h], s01, e0, o0);
                     decode_v_pair(r[2 * h + 1], s89, e1, o1);
@@ -744,7 +751,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
     // merge the four partial softmaxes: row max and sum through smem, then every warp's rows, rescaled
     if (lid == 0) {
         S.mw[warp][gid] = m0;
-        S.mw[warp][gid + 8] = m1;
+        if constexpr (G > 8) S.mw[warp][gid + 8] = m1;
     }
 #pragma unroll
     for (int x = 1; x < 4; x <<= 1) {
@@ -753,14 +760,14 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float*
     }
     if (lid == 0) {
         S.lw[warp][gid] = l0;
-        S.lw[warp][gid + 8] = l1;
+        if constexpr (G > 8) S.lw[warp][gid + 8] = l1;
     }
     __syncthreads();
     float M0 = -INFINITY, M1 = -INFINITY;
 #pragma unroll
     for (int w = 0; w < NWARP; ++w) {
         M0 = fmaxf(M0, S.mw[w][gid]);
-        M1 = fmaxf(M1, S.mw[w][gid + 8]);
+        if constexpr (G > 8) M1 = fmaxf(M1, S.mw[w][gid + 8]);
     }
     const float f0 = m0 == -INFINITY ? 0.0f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.0f : ex2(m1 - M1);
     const float even = G == 8 ? __shfl_sync(0xffffffffu, f0, 8 * lid) : f0;

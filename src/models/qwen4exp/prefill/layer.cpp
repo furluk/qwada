@@ -33,6 +33,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
         normed = false;
         if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+        // Both projections consume the same normalized rows. Read them before the mix streams R.
+        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
         gr_silu(m.lo, m.lo16, T, m.cs);
         if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
@@ -45,7 +47,6 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         if (half == 0 && run.draft &&
             !run.draft->tap_prefill(l, m.mixed_bf + draft_offset * N, (int) (T - draft_offset), m.cs, err,
                                     m.R + draft_offset * D)) return false;
-        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;

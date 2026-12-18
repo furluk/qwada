@@ -299,7 +299,8 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
                                                                float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                                uint16_t* __restrict__ xn16_lo) {
     __shared__ float sh[32];
-    const int64_t row = blockIdx.x;                 // t * 4 + c
+    // Finish on the first normalized rows, which the next projection reads first.
+    const int64_t row = gridDim.x - 1 - blockIdx.x;
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
     float* r = R + row * N;
@@ -598,7 +599,7 @@ __device__ __forceinline__ void moe_combine_norm_block(
 __global__ void __launch_bounds__(HC * 256) moe_combine_norm_kernel(
         const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
         float* R, const float* inj, const float* norm, float eps, float* rs, uint16_t* xn16) {
-    moe_combine_norm_block(Dm, slot, w, shared, sg, R, inj, norm, eps, rs, xn16, blockIdx.x);
+    moe_combine_norm_block(Dm, slot, w, shared, sg, R, inj, norm, eps, rs, xn16, gridDim.x - 1 - blockIdx.x);
 }
 // moe_combine_kernel for a pick count other than the shape's
 __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,

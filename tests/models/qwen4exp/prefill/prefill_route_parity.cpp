@@ -4,6 +4,7 @@
 // ids exact and weights to 1e-6; the combine (the shape's pick count unrolled, any other count in a loop) against a
 // double-precision sum.  Check the fused residual write against separate launches and a CPU reference.
 // --bench sweeps prompt sizes and compares repeated inputs with rotations larger than L2.  Exit 77 without CUDA.
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
@@ -137,6 +138,13 @@ void check_write(int T, const float* dm, const int32_t* slot, const float* weigh
             ++g_fail;
         }
     }
+    uint64_t hash = 14695981039346656037ull;
+    auto mix = [&](const auto& values) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(values.data());
+        for (size_t i = 0; i < values.size() * sizeof(values[0]); ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    };
+    mix(out[1]); mix(scales[1]); mix(image[1]);
+    std::printf("combine+norm N %d T %d hash %016llx\n", N, T, (unsigned long long) hash);
     double abs = 0, rel = 0, bf_err = 0;
     for (int row = 0; row < T * hc; ++row) {
         const double gate = 2.0 / (1.0 + std::exp(-(double) inj[row] / hc));
@@ -295,9 +303,15 @@ void combine_bench(int T, size_t l2, std::mt19937& rng) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        else if (std::strcmp(argv[i], "--exclusive-cuda") == 0) {
+            if (!qwada::test::claim_cuda()) return 1;
+        } else return 1;
+    }
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
-    const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
     int l2 = 0;
     if (bench) {
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess ||

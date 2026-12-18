@@ -1,4 +1,6 @@
 #include "run.hpp"
+#include "layout.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/progress.hpp"
@@ -65,7 +67,14 @@ bool Prefill::Run::Chunk::start_stream() {
     if (threaded_issue) {
         issuer = std::thread([this] {
             const core::OnDevice od(m.device);
-            for (size_t idx = 0; idx < seq.size(); ++idx) {
+            // With a full pinned mirror, consecutive blobs can share one pitched transfer.
+            // On longer chunks compute already hides the individual copies.
+            const auto* file = dynamic_cast<const core::FileExpertSource*>(m.src);
+            const bool group = models::qwen4exp::shape_is_flash() && T <= kDeepRingTokens && m.borrowed &&
+                               LB == 0 && LE == g.n_layers && !m.pp && !m.ring_peer && remote_device < 0 &&
+                               file && file->complement_ready() && file->pinned_bytes() == file->expert_bytes();
+            const size_t pitch = Alloc::padded((size_t) MAXBLOB());
+            for (size_t idx = 0; idx < seq.size();) {
                 while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                     if (a_stop.load(std::memory_order_acquire)) return;
                     std::this_thread::yield();
@@ -74,24 +83,47 @@ bool Prefill::Run::Chunk::start_stream() {
                 const int sl = (int) (idx % (size_t) m.ring);
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                int count = 1;
+                if (group && !en.pdev && en.job < 0) {
+                    // Stay within released slots, one layer and one contiguous stretch of the ring.
+                    const size_t end = std::min(seq.size(), a_consumed.load(std::memory_order_acquire) + (size_t) m.ring);
+                    for (; count < 8 && sl + count < m.ring && idx + count < end; ++count) {
+                        const auto& next = seq[idx + count];
+                        if (next.l != en.l || next.job >= 0 || next.pdev ||
+                            (uintptr_t) next.blob != (uintptr_t) en.blob + count * bytes ||
+                            (uintptr_t) m.stage_dev[sl + count] != (uintptr_t) m.stage_dev[sl] + count * pitch) break;
+                    }
+                }
+                int prev = -1;
+                for (int i = sl; i < sl + count; ++i) {
+                    if (!m.stage_live[i] || m.used_of[i] == prev) continue;
+                    prev = m.used_of[i];
+                    cudaStreamWaitEvent(m.copy, m.used[prev], 0);
+                }
                 if (en.pdev != nullptr) {
                     if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
                     else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, remote_device, bytes, m.copy);
                     ++iss_dma;
                 } else if (en.job < 0) {
-                    cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
-                    ++iss_dma;
+                    if (count == 1 || cudaMemcpy2DAsync(m.stage_dev[sl], pitch, en.blob, bytes, bytes, count,
+                                                        cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                        for (int j = 0; j < count; ++j)
+                            cudaMemcpyAsync(m.stage_dev[sl + j], seq[idx + j].blob, bytes, cudaMemcpyHostToDevice, m.copy);
+                    }
+                    iss_dma += count;
                 } else {
                     const uint8_t* hb = m.stager->wait(en.job);
                     cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                     m.stager->issued_one(en.job, m.copy);
                 }
-                cudaEventRecord(m.copied[sl], m.copy);
-                m.stage_live[sl] = true;
+                for (int i = sl; i < sl + count; ++i) {
+                    cudaEventRecord(m.copied[i], m.copy);
+                    m.stage_live[i] = true;
+                }
                 iss_ms += ms_since(th);
-                ++iss_streamed;
-                a_issued.store(idx + 1, std::memory_order_release);
+                iss_streamed += count;
+                idx += count;
+                a_issued.store(idx, std::memory_order_release);
             }
         });
     }

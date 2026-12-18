@@ -1,0 +1,81 @@
+# Full expert mirror performance plan
+
+[简体中文](../zh/benchmarks/full-mirror.md)
+
+Use the tuned configuration on a Ryzen 9 3950X and an RTX 4090 at 450 W. Verify the full pinned mirror at startup,
+keep exclusive CUDA and RAM n-grams, and use separate temporary conversation storage. Keep the current precision
+and the −550 MiB reserve. Defer FP8 and DMTP contexts beyond 262,144 positions.
+
+## Work in order
+
+1. **Expert transfers.** Measure host-to-device bytes, copy count, PCIe rate, GPU activity and copy/compute overlap.
+   Test combining adjacent transfers where the pinned source and GPU destination are both contiguous.
+   Separate prefill staging, adaptive promotions and refilling slots on context shrink.
+2. **CPU experts.** Measure the longest gate/up and down tasks, worker stalls and work crossing L3 groups
+   on both CCDs. Revisit prefetch handoff and task sizes for the slowest batches.
+3. **Adaptive placement.** Replay switches, related follow-ups and repeats with fixed inputs. Track expert hits,
+   promotions, CPU time, draft acceptance and changes in rounding before testing live generation.
+4. **GPU kernels.** Revisit attention and routed experts where traces show exposed GPU time.
+   Check L2 hit rates and DRAM traffic by shape. Keep profiler runs separate from throughput measurements.
+5. **Qwen4 dense prefill.** Profile input projections and surrounding memory traffic. Recheck candidate
+   tiling or fusion only with output parity and full-prompt timings.
+
+## Baseline and acceptance
+
+Measure 8,192 and 1,048,064 tokens on Qwen4 with DFlash2, and 8,192 and 261,632 on Flash-Next
+with native MTP. Leave space for generation. Include a long continuation and a fresh short prompt after shrink.
+Report prefill and decode tokens/s, ms per verification window, first-token and total latency.
+Use repeated alternating runs for decisions. Compare identical token sequences and placements where possible.
+Check greedy identity for arithmetic-preserving changes and use the [quality gate](../precision/quality.md)
+if arithmetic or expert assignment changes. A faster individual step alone is insufficient.
+
+## Development baseline · RTX 4090, 450 W
+
+Single observations at `24f05c13` after an 8K warm-up, with the tuned placement and hybrid cache.
+Generate 192 greedy tokens at 8K and 384 at long context. CPU time is included in the verification
+window and can overlap GPU work. First token and total are wall times at the client.
+
+| Model | Input | Prefill tok/s | Decode tok/s | ms/window | CPU ms/window | First token ms | Total ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4 | 8,192 | 15,369.6 | 380.4 | 5.80 | 0.00 | 575 | 1,075 |
+| Qwen4 | 1,048,064 | 13,156.8 | 224.6 | 12.04 | 3.80 | 79,924 | 81,611 |
+| Flash-Next | 8,192 | 4,142.8 | 127.0 | 14.97 | 7.52 | 2,083 | 3,567 |
+| Flash-Next | 261,632 | 8,137.8 | 112.9 | 17.62 | 9.36 | 32,280 | 35,631 |
+
+At long context Qwen4 held 4,615 of 10,240 GPU slots and recorded 3,930 adaptive promotions.
+Flash-Next held 6,090 of 7,541 and recorded 6,361 promotions. Returning to 8K took 986 and 352 ms
+respectively for KV shrink and slot recovery combined. Both models had pinned copies of all displaced experts.
+
+An immediate edit to the long prompt forced completion of the outgoing disk snapshot. This accounted for
+16.29 of 19.64 s of Qwen4 prefill and 4.74 of 8.93 s on Flash-Next. Track this separately from an append
+to the current conversation. Neither timing measures expert file reads.
+
+## Step 1 · Flash-Next staging · RTX 4090, 450 W
+
+In a separate CUDA trace, grouping reduced the 8K staging calls from 18,177 to 5,204 for the same 44.65 GB.
+The grouped copies averaged 25.69 GB/s over the staging interval. Of 1,708 ms copying, 905 ms overlapped kernels.
+At 16K, 1,676 of 1,769 ms overlapped kernels. The remaining opportunity falls as compute grows.
+
+Development A/B with the profiler off, fixed placement, no cache reuse, no adaptive swaps or suffix drafting.
+Alternate single and grouped copies in ABBA/BAAB order after four warm-ups. Use the same prompt per pair
+and generate 24 greedy tokens. Rates use mean prefill duration. Each row had identical output IDs.
+
+| Fixture | Input | Runs per arm | Single tok/s | Grouped tok/s | Change |
+|---|---:|---:|---:|---:|---:|
+| conv | 8,192 | 4 | 4,362.2 | 4,410.5 | +1.11% |
+| conv | 16,384 | 4 | 7,672.1 | 7,724.4 | +0.68% |
+| struct | 6,400 | 2 | 3,456.0 | 3,481.7 | +0.74% |
+| struct | 8,192 | 2 | 4,351.9 | 4,409.6 | +1.33% |
+| struct | 10,240 | 2 | 5,353.8 | 5,413.1 | +1.11% |
+| struct | 13,520 | 2 | 6,483.5 | 5,360.3 | −17.32% |
+| struct | 13,520¹ | 4 | 6,537.1 | 6,571.3 | +0.52% |
+| struct | 32,768 | 2 | 8,088.9 | 8,076.9 | −0.15% |
+
+¹ Repeat after one 2,987 ms grouped request. The delay did not recur in four trials (2,056–2,058 ms).
+Its cause is unknown. Keep the original observation.
+
+Group at most eight pinned blobs in a layer, only on the single-GPU full mirror with borrowed staging
+and streamed Flash-Next chunks through 16,384 tokens. Preserve slot readiness events and skip gaps,
+wraps and unreleased slots. Leave longer chunks and Qwen4 unchanged. At 8K, mean prefill plus generation time fell from 2,115 to 2,096 ms on conv and from 2,221 to 2,201 ms
+on struct. No decode speedup is assumed. The rebuilt release binary matched all 288 greedy token IDs
+across 12 requests, including the 32K fallback.

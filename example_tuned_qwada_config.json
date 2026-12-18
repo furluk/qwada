@@ -16,7 +16,7 @@
       "gpu": "0",
       "vision": "dynamic",
       "kv": "int8",
-      "exp": "qwen4_early_fusion=1",
+      "exp": "qwen4_early_fusion=1,prefill_reuse_mib=2048",
       "max-context": 1048576,
       "fit-max-tokens": true
     }

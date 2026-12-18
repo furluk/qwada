@@ -182,6 +182,9 @@ private:
     using Context::grammar_vocab;
     friend class Request;
     qwada::prefill::Prefill sp{};
+    // Idle prompt scratch never owns an expert slot. Drop it before changing the memory budget.
+    std::unique_ptr<void, decltype(&cudaFree)> idle_prompt{nullptr, cudaFree};
+    uint64_t idle_bytes{};
     void* borrow{};
     uint64_t borrow_bytes{};
     int32_t lend_first{};

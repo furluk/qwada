@@ -5,6 +5,12 @@
 
 namespace qwada::models::qwen4exp::serve {
 
+// Idle scratch must leave room for decode as well as respect the configured reserve.
+inline bool can_keep_prompt(uint64_t bytes, double limit_mib, uint64_t free, int reserve_mib) {
+    constexpr uint64_t mib = 1ull << 20;
+    return bytes > 0 && bytes <= limit_mib * mib && free >= (uint64_t) std::max(1024, reserve_mib) * mib;
+}
+
 // The negative reserve is spent once, at load. The driver can report zero free even after a release.
 struct ElasticBudget {
     static constexpr int64_t mib = 1ll << 20;

@@ -16,6 +16,13 @@ int main() {
     {
         using qwada::models::qwen4exp::serve::ElasticBudget;
         constexpr int64_t m = ElasticBudget::mib;
+        using qwada::models::qwen4exp::serve::can_keep_prompt;
+        CHECK(can_keep_prompt(512 * m, 512, 1024 * m, -550));
+        CHECK(!can_keep_prompt(512 * m, 0, 2048 * m, -550));
+        CHECK(!can_keep_prompt(512 * m + 1, 512, 2048 * m, -550));
+        CHECK(!can_keep_prompt(512 * m, 512, 1024 * m - 1, -550));
+        CHECK(!can_keep_prompt(512 * m, 512, 1024 * m, 1536));
+        CHECK(can_keep_prompt(512 * m, 512, 1536 * m, 1536));
         ElasticBudget b;
         b.start(18000 * m, 0, -550);
         CHECK(b.room(18000 * m, 2048 * m) == 0);

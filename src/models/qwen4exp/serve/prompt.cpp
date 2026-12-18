@@ -99,14 +99,28 @@ bool QfnRequest::refill_one(PfPart& p, std::string& e) {
     return refill_issue(p, e) && refill_wait(p, e);
 }
 
+static bool keep_prompt(uint64_t bytes, int reserve_mib) {
+    static const double limit = qwada::core::exp_flag("prefill_reuse_mib");
+    if (limit <= 0) return false;
+    size_t free = 0, total = 0;
+    return cudaMemGetInfo(&free, &total) == cudaSuccess && can_keep_prompt(bytes, limit, free, reserve_mib);
+}
+
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool QfnRequest::refill(std::string& e) {
-    prompt_space.reset();
-    prompt_bytes = 0;
     int64_t n_parts = 0;
     for (PfPart& p : runtime_.pf_parts)
         if (!p.lent.empty()) ++n_parts;
+    // Only a complete allocation from spare VRAM can survive the return of the loan.
+    if (prompt_space && whole_prompt_space && !n_parts && runtime_.o.exclusive_cuda &&
+        keep_prompt(prompt_bytes, runtime_.o.vram_reserve_mib) &&
+        (!runtime_.dflash2 || !runtime_.dflash2->prefix_bytes(runtime_.ss.max_cells))) {
+        runtime_.idle_prompt = std::move(prompt_space);
+        runtime_.idle_bytes = prompt_bytes;
+    }
+    prompt_space.reset();
+    prompt_bytes = 0;
     if (n_parts > 1) {
         for (PfPart& p : runtime_.pf_parts)
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -128,6 +142,15 @@ bool QfnRequest::reserve_prompt(const PfPart& p, int64_t chunk, uint64_t& loan_b
     if (need <= prompt_bytes) return true;
     prompt_space.reset();
     prompt_bytes = 0;
+    if (runtime_.idle_prompt) {
+        if (need <= runtime_.idle_bytes && keep_prompt(runtime_.idle_bytes, runtime_.o.vram_reserve_mib)) {
+            prompt_space = std::move(runtime_.idle_prompt);
+            prompt_bytes = runtime_.idle_bytes;
+            whole_prompt_space = true;
+            return true;
+        }
+        runtime_.idle_prompt.reset();
+    }
     const uint64_t reserve = (uint64_t) std::max(512, runtime_.o.vram_reserve_mib) << 20;
     size_t avail = 0, total = 0;
     auto status = cudaMemGetInfo(&avail, &total);
@@ -152,6 +175,7 @@ bool QfnRequest::reserve_prompt(const PfPart& p, int64_t chunk, uint64_t& loan_b
         if (status == cudaSuccess) {
             prompt_space.reset(ptr);
             prompt_bytes = need;
+            whole_prompt_space = remaining == 0;
             loan_bytes = remaining;
             return true;
         }

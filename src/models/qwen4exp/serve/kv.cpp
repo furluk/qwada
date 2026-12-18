@@ -317,6 +317,7 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
         return dflash2 ? (int64_t) dflash2->prefix_bytes(cells) - prefix : 0;
     };
     if (add <= 0 && draft_growth() <= draft_budget - prefix) return true;
+    idle_prompt.reset();
     const auto t0 = Clock::now();
     const int64_t had = qwada::core::session_kv_cells(s);
     if (shrink && !kv_drain(e)) return false;
@@ -460,6 +461,7 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     const int64_t returned = draft_budget - prefix;
     if (returned == 0 && qwada::core::session_kv_bytes_for(s, qwada::core::session_kv_cells(s)) <=
         qwada::core::session_kv_bytes_for(s, cells)) return true;
+    idle_prompt.reset();
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = qwada::core::session_kv_cells(s);

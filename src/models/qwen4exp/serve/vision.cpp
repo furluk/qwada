@@ -10,6 +10,7 @@ namespace qwada::models::qwen4exp::serve {
 // image on its own stream, and the slots get their experts back from RAM before anything else reads the cache.
 // One reply line per image: `ENC OK <n> <nx> <ny> <ms>`, or a single `ENC ERR <message>`.
 void QfnRuntime::enc_command(const std::string& cmd) {
+    idle_prompt.reset();
     auto reply_err = [&](const std::string& m, bool logged = false) {
         if (!logged) qwada::log::warn("qwada serve", "image encoder: refused: %s", m.c_str());
         std::printf("ENC ERR %s\n", m.c_str());

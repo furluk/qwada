@@ -373,7 +373,8 @@ bool conversation_stream_target(ConversationKvStream& stream, const SessionState
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
                                 const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, std::string& error,
-                                ConversationKvReuse reuse, size_t* reused_bytes, ConversationKvStream* stream) {
+                                ConversationKvReuse reuse, size_t* reused_bytes, ConversationKvStream* stream,
+                                const std::function<bool()>& yield) {
     if (stream && !reuse.kv.empty()) return fail(error, "stream cannot borrow retained K/V");
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
@@ -396,9 +397,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     }
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     const int64_t upto = (int64_t) view.ids.size();
-    for (size_t j = 0; j < layers; ++j)
+    for (size_t j = 0; j < layers; ++j) {
+        if (yield && yield()) return false;
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
                                   unchanged, reused_bytes, stream ? &stream->layers[j] : nullptr)) return false;
+    }
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,

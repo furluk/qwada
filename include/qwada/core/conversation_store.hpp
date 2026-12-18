@@ -76,13 +76,21 @@ public:
     bool load(const Match& m, SavedConversation& out, std::string& error,
               const ConversationKvStream* target = nullptr);
 
+    // An idle capture waits for the writer, yielding at whole K/V blocks.
+    // Return an owned image intact for RAM parking, including RAM-only checkpoints.
+    struct IdleCapture {
+        std::function<bool()> requested;
+        SavedConversation retained;
+        bool paused = false;
+    };
+
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
     /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).
     // With a borrowed source, wait for the writer before returning to its owner.
     // A prefix tracks unchanged cells in the source session. On success it
     // follows the new entry. Pending or missing entries never authorize reuse.
     bool put(SavedConversation&& image, uint64_t queue_cap, const ConversationKvStream* source = nullptr,
-             ConversationDiskPrefix* prefix = nullptr);
+             ConversationDiskPrefix* prefix = nullptr, IdleCapture* idle = nullptr);
 
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
@@ -114,6 +122,7 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_, idle_;
     std::vector<std::unique_ptr<Entry>> entries_;
+    std::unique_ptr<Entry> partial_;   ///< completed blocks only, never a restore candidate
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     std::deque<std::shared_ptr<Job>> queue_;
     uint64_t queue_bytes_ = 0, clock_ = 0;

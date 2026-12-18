@@ -409,8 +409,9 @@ private:
     void ckd_finish() override;
     bool capture_admit(uint64_t need, uint64_t floor) override;
     bool park_current(size_t held, int64_t kept) override;
+    void capture_idle() override;
     bool stream_to_disk(const qwada::core::ConversationView& view, const qwada::core::SessionState& session,
-                        qwada::core::ConversationDiskPrefix& prefix);
+                        qwada::core::ConversationDiskPrefix& prefix, bool interruptible = false);
     bool gpu_sync_ok();
     bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
                        ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic);

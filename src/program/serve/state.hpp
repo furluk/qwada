@@ -146,6 +146,9 @@ public:
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
+    bool capture_due = false;
+    bool capture_interrupted();
+    virtual void capture_idle() {}
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     qwada::program::CommonOptions& o;

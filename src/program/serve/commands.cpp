@@ -35,19 +35,30 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
 
 bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
 
+// The reader owns input framing. Leave the command queued until the writer
+// returns its borrowed buffers. A model swap must drain instead of yielding.
+bool Runtime::capture_interrupted() {
+    std::lock_guard<std::mutex> lk(in_mu);
+    return !in_lines.empty() && in_lines.front() != "QUIT";
+}
+
 Flow Runtime::dispatch() {
     if (batch_on() || windows_in_flight()) {
         if (!try_next_line(line)) {
             const BusyClock busy(busy_s, busy_on, busy_from);
             if (!next_batch_window()) return Flow::error;
+            capture_due = true;
             return Flow::next;
         }
         if (line.rfind("BSTOP ", 0) != 0 && !drain_windows()) return Flow::error;
     } else {
-        // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
-        // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
-        // waits
         bool got = false, parking = true;
+        if (capture_due && o.conversation_cache_dynamic) {
+            capture_due = false;
+            got = try_next_line(line);
+            if (!got) capture_idle();
+        }
+        // After a second, service other idle slots and the VRAM timeout.
         std::string pe;
         while (!got && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);
@@ -161,6 +172,7 @@ Flow Runtime::dispatch() {
         ~BusyScope() { qwada::core::progress().busy.store(false); qwada::core::progress_at("idle"); }
     } busy_scope;
     const BusyClock busy(busy_s, busy_on, busy_from);
+    capture_due = true;
     return run_request();
 }
 

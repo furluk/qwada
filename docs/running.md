@@ -63,8 +63,16 @@ desired available RAM. The higher of that target and the system reserve applies,
 disk caching. The engine checks between requests and while idle, releasing reusable buffers and then dropping the
 oldest parked conversations. Other allocations can temporarily push available memory below the target.
 With disk caching enabled, large snapshots can transfer K/V in chunks. Checkpoints and transfer buffers still need RAM.
-The session stays unchanged until the write finishes, so switching can take time. A failed direct restore resets the
-partial session and reads the prompt again.
+A failed direct restore resets the partial session and reads the prompt again.
+
+With dynamic caching, the engine starts capture after a reply when no request is waiting. A solo session can
+keep a complete snapshot in spare RAM and park it without another copy. A new prompt can interrupt RAM capture between layers or
+pause a disk save after a whole block. Continuing the conversation can reuse completed disk blocks. Switching
+conversations may wait for the outgoing save. Only published snapshots can be restored.
+
+Switching models unloads the old engine first. It finishes outstanding disk writes before releasing the GPU.
+RAM buffers are process-local. Returning to a model can restore its eligible disk snapshots from that model's
+cache directory. A new model must still load its weights and process its own prompt.
 
 As a conversation grows, a streamed save can reuse complete 4,096-cell K/V blocks from the same saved state.
 It skips copying and hashing unchanged blocks, refreshes the mutable tail and writes new checkpoints. Rewinding

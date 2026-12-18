@@ -23,6 +23,33 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 
 int main() {
     {
+        auto make = [] {
+            auto s = image({1,2,3,4});
+            s.kv.resize(1);
+            s.kv[0].k.resize(256, 3);
+            s.checkpoints.push_back(image({1,2}).live);
+            return s;
+        };
+        const auto bytes = make().bytes();
+        ConversationCache cache(bytes, 1);
+        int owner = 0, other = 0;
+        check(cache.retain_ready(make(), &owner), "capture fits exactly");
+        check(cache.bytes() == bytes && cache.size() == 0, "warm state is charged but not parked");
+        auto warm = cache.take_reuse(&owner);
+        check(warm.ready.live.ids.size() == 4 && warm.ready.checkpoints.size() == 1, "ready state is complete");
+        check(warm.kv[0].k.size() == 256 && !cache.bytes(), "active owner takes the warm buffers");
+        check(cache.retain_ready(make(), &owner), "warm again");
+        cache.limit_reuse(3);
+        auto continuation = cache.take_reuse(&owner);
+        check(continuation.ready.live.ids.empty() && continuation.unchanged_tokens == 3 &&
+              continuation.kv.size() == 1, "continuing invalidates the running state but keeps the prefix");
+        check(cache.retain_ready(make(), &owner), "warm before a slot change");
+        check(cache.take_reuse(&other).kv.empty() && !cache.bytes(), "slot change invalidates the whole capture");
+        check(cache.retain_ready(make(), &owner) && cache.trim_to_floor(1, 2) == bytes, "shed a ready snapshot first");
+        ConversationCache tight(bytes - 1, 1);
+        check(!tight.retain_ready(make(), &owner) && !tight.bytes(), "no partial admission");
+    }
+    {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;
         const size_t peak = bytes.allocation_peak(first);

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <type_traits>
@@ -158,20 +159,6 @@ struct ConversationKvStream {
     bool (*copy)(void*, const void*, size_t) = nullptr;
 };
 
-struct ConversationKvReuse {
-    std::vector<ConversationKv> kv;
-    // Original image extent for validation, and the earliest subsequent rewrite.
-    int64_t captured_tokens = 0, unchanged_tokens = 0;
-    // With a layer split: the later stages' own retained K/V, one per stage, same extents (empty: none)
-    std::vector<ConversationKvReuse> stages;
-    size_t bytes() const {
-        size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse);
-        for (const auto& layer : kv) n += layer.bytes();
-        for (const auto& s : stages) n += s.bytes();
-        return n;
-    }
-};
-
 /// Layer-split parking: each running checkpoint holds the first stage's state and, in `stage_parts`, one part per
 /// later stage; a parked conversation keeps them in one image per stage.  `split` MOVES the checkpoints apart (no
 /// running state is copied): the complete ones (a part for each of `stages` stages) into `stage0` and `parts[k]`,
@@ -234,6 +221,7 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
 struct ConversationDiskPrefix {
     uint64_t generation = 0;
     int64_t tokens = 0;
+    bool paused = false;
 
     void limit(int64_t first_dirty) {
         tokens = std::min(tokens, first_dirty);
@@ -263,6 +251,22 @@ struct SavedConversation {
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
         return n;
+    }
+};
+
+struct ConversationKvReuse {
+    std::vector<ConversationKv> kv;
+    // Original image extent for validation, and the earliest subsequent rewrite.
+    int64_t captured_tokens = 0, unchanged_tokens = 0;
+    // With a layer split: the later stages' own retained K/V, one per stage, same extents (empty: none)
+    std::vector<ConversationKvReuse> stages;
+    // Before the session changes, the remaining state can be parked by move.
+    SavedConversation ready{};
+    size_t bytes() const {
+        size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse);
+        for (const auto& layer : kv) n += layer.bytes();
+        for (const auto& s : stages) n += s.bytes();
+        return n + ready.bytes();
     }
 };
 
@@ -327,7 +331,15 @@ public:
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
         if (enabled() && candidate.bytes() <= budget_ - (bytes_ - slot_bytes_)) reuse_ = std::move(candidate);
     }
+    bool retain_ready(SavedConversation&& image, const void* owner) {
+        if (!image.stage_images.empty() || image.live.ids.empty() || !can_fit(image.bytes(), slot_bytes_)) return false;
+        const auto n = (int64_t) image.live.ids.size();
+        reuse_ = {std::move(image.kv), n, n, {}, std::move(image)};
+        reuse_owner_ = owner;
+        return true;
+    }
     void limit_reuse(int64_t first_dirty) {
+        reuse_.ready = {};
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
         for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
         if (reuse_.unchanged_tokens <= 0) reuse_ = {};

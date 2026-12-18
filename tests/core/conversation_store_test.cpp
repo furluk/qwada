@@ -336,6 +336,35 @@ int main() {
                     }
             };
             check_bytes();
+            // A pause is private. Repeated interruptions retain completed blocks,
+            // while the previous generation stays readable until commit.
+            ConversationStore::IdleCapture idle;
+            idle.requested = [] { return true; };
+            ConversationDiskPrefix pending;
+            auto pending_image = next;
+            pending_image.live.ids.back() ^= 1;
+            auto probe = pending_image.live.ids;
+            probe.push_back(-1);
+            for (int i = 0; i < 2; ++i) {
+                before = st.stats();
+                CHECK(!st.put(SavedConversation(pending_image), 20ull << 20, &stream, &pending, &idle));
+                CHECK(pending.paused && idle.paused && st.queued_bytes() == 0);
+                CHECK(st.stats().reused_blocks - before.reused_blocks == (uint64_t) i);
+                CHECK(st.stats().streamed_kv_bytes - before.streamed_kv_bytes == block_bytes);
+                CHECK(st.stats().files == 1 && st.stats().dropped == before.dropped);
+                CHECK(!st.holds(pending_image.live.ids, {}, true));
+                CHECK(st.best(probe.data(), probe.size(), {}, true).tokens < 15000);
+                check_bytes();
+            }
+            // A same-session continuation can publish the new tail with no
+            // borrowed pointers left in the writer after the interruption.
+            before = st.stats();
+            CHECK(st.put(SavedConversation(next), 20ull << 20, &stream, &pending));
+            CHECK(!pending.paused && st.stats().reused_blocks - before.reused_blocks == 2);
+            CHECK(st.stats().streamed_kv_bytes - before.streamed_kv_bytes == full - 2 * block_bytes);
+            history = pending;
+            check_bytes();
+
             // A rewind and regeneration of identical IDs can change their K/V.
             const auto previous = history;
             history.limit(5000);
@@ -369,6 +398,50 @@ int main() {
             CHECK(st.put(SavedConversation(next), 20ull << 20, &stream, &history));
             CHECK(st.stats().reused_blocks - before.reused_blocks == 1);
             check_bytes();
+        }
+        remove_dir(folder);
+    }
+    {
+        const auto folder = dir + "-idle";
+        std::string err;
+        ConversationDiskPrefix proof;
+        auto full = image(ids, {2048, 4096, 9500});
+        full.checkpoints[0].source = ConversationCheckpoint::kRoot;
+        full.checkpoints[1].source = ConversationCheckpoint::kPeriodic;
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(folder, id, 1ull << 30, err));
+            ConversationStore::IdleCapture idle;
+            idle.requested = [] { return true; };
+            CHECK(!st.put(SavedConversation(full), 1ull << 30, nullptr, &proof, &idle));
+            CHECK(idle.paused && proof.paused && st.stats().files == 0);
+            CHECK(idle.retained.kv.size() == full.kv.size());
+            auto live = std::move(idle.retained);
+            CHECK(live.checkpoints.size() == full.checkpoints.size() && same_state(live.live, full.live));
+            CHECK(live.kv.front().k.size() == full.kv.front().k.size());
+            // A model swap drains even with input queued. No new read of the first block.
+            idle.requested = [] { return false; };
+            CHECK(st.put(std::move(live), 1ull << 30, nullptr, &proof, &idle));
+            CHECK(!idle.paused && !proof.paused && st.stats().reused_blocks == 1);
+            CHECK(idle.retained.kv.size() == full.kv.size());
+            CHECK(idle.retained.live.ids == full.live.ids && same_state(idle.retained.live, full.live));
+            CHECK(idle.retained.checkpoints.size() == full.checkpoints.size());
+            for (size_t i = 0; i < full.checkpoints.size(); ++i) {
+                CHECK(idle.retained.checkpoints[i].ids == full.checkpoints[i].ids);
+                CHECK(same_state(idle.retained.checkpoints[i], full.checkpoints[i]));
+            }
+            st.flush();
+        }
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(folder, id, 1ull << 30, err));
+            auto query = ids;
+            query.push_back(42);
+            SavedConversation got;
+            CHECK(st.load(st.best(query.data(), query.size(), {}, true), got, err));
+            check_cut(got, full, 9500, full.checkpoints.back());
         }
         remove_dir(folder);
     }

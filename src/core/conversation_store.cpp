@@ -330,6 +330,8 @@ static std::atomic<uint64_t> next_generation{1};
 
 struct ConversationStore::Job {
     ConversationDiskPrefix prefix;
+    IdleCapture* idle = nullptr;
+    std::vector<Section> shape;
     std::string pending;
     uint64_t streamed = 0, reused = 0;
     const ConversationKvStream* source = nullptr;
@@ -515,6 +517,10 @@ ConversationStore::~ConversationStore() {
     }
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (partial_) {
+        release_locked(partial_->refs);
+        gc_locked(0);
+    }
 }
 
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {
@@ -1093,7 +1099,8 @@ namespace {
 
 // The disk keeps a chat's root and the states of its last kTurnStates turn ends; the other checkpoints (a stride inside
 // a long prompt, older turn ends) live in RAM only, and a cut at one goes back to the nearest stored state before it.
-void keep_stored_checkpoints(std::vector<ConversationCheckpoint>& v) {
+void keep_stored_checkpoints(std::vector<ConversationCheckpoint>& v, std::vector<size_t>* selected,
+                             std::vector<ConversationCheckpoint>& original) {
     std::vector<size_t> turns;
     for (size_t j = 0; j < v.size(); ++j)
         if (v[j].source == ConversationCheckpoint::kTurnEnd) turns.push_back(j);
@@ -1101,17 +1108,28 @@ void keep_stored_checkpoints(std::vector<ConversationCheckpoint>& v) {
     if (turns.size() > (size_t) kTurnStates) turns.resize((size_t) kTurnStates);
     std::vector<ConversationCheckpoint> kept;
     for (size_t j = 0; j < v.size(); ++j)
-        if (v[j].source == ConversationCheckpoint::kRoot || std::find(turns.begin(), turns.end(), j) != turns.end())
+        if (v[j].source == ConversationCheckpoint::kRoot || std::find(turns.begin(), turns.end(), j) != turns.end()) {
+            if (selected) selected->push_back(j);
             kept.push_back(std::move(v[j]));
+        }
+    if (selected) original = std::move(v);
     v = std::move(kept);
 }
 
 }  // namespace
 
 bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap, const ConversationKvStream* source,
-                            ConversationDiskPrefix* prefix) {
+                            ConversationDiskPrefix* prefix, IdleCapture* idle) {
     if (!open_ || image.live.ids.empty() || !image.stage_images.empty()) return false;
-    keep_stored_checkpoints(image.checkpoints);
+    const bool warm = idle && !source;
+    std::vector<size_t> selected;
+    std::vector<ConversationCheckpoint> original;
+    ConversationCheckpoint live;
+    if (idle) {
+        idle->paused = false;
+        idle->retained = {};
+    }
+    keep_stored_checkpoints(image.checkpoints, warm ? &selected : nullptr, original);
     for (const auto& c : image.checkpoints)
         if (c.ids.size() > image.live.ids.size() || !std::equal(c.ids.begin(), c.ids.end(), image.live.ids.begin()) ||
             c.imgs != imgs_below(image.live.imgs, (int64_t) c.ids.size()) || !c.stage_parts.empty())
@@ -1121,13 +1139,19 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap, const
     size_t deepest = 0;
     for (const auto& c : image.checkpoints) deepest = std::max(deepest, c.ids.size());
     if (deepest >= 2 && deepest < image.live.ids.size() && image.live.ids.size() - deepest <= (size_t) kLiveSlack) {
-        image.live.ids.resize(deepest);
-        image.live.imgs = imgs_below(image.live.imgs, (int64_t) deepest);
-        image.live.state_a = {};
-        image.live.state_b = {};
-        image.live.state_c = {};
-        image.live.state_d = {};
-        image.live.state_e = {};
+        if (warm) {
+            live = std::move(image.live);
+            image.live.ids.assign(live.ids.begin(), live.ids.begin() + deepest);
+            image.live.imgs = imgs_below(live.imgs, (int64_t) deepest);
+        } else {
+            image.live.ids.resize(deepest);
+            image.live.imgs = imgs_below(image.live.imgs, (int64_t) deepest);
+            image.live.state_a = {};
+            image.live.state_b = {};
+            image.live.state_c = {};
+            image.live.state_d = {};
+            image.live.state_e = {};
+        }
     }
     const uint64_t bytes = image.bytes();
     uint64_t payload = bytes;
@@ -1143,6 +1167,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap, const
     if (bytes > queue_cap || queue_bytes_ > queue_cap - bytes) return false;
     auto job = std::make_shared<Job>();
     job->source = source;
+    job->idle = idle;
     job->payload = payload;
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
@@ -1168,8 +1193,18 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap, const
     queue_.push_back(job);
     queue_bytes_ += bytes;
     cv_.notify_all();
-    if (source) {
+    if (source || idle) {
         idle_.wait(lk, [&] { return queue_.empty() && !busy_; });
+        if (warm) {
+            idle->retained = std::move(job->image);
+            auto& saved = idle->retained;
+            if (!live.ids.empty()) saved.live = std::move(live);
+            for (size_t j = 0; j < selected.size(); ++j)
+                original[selected[j]] = std::move(saved.checkpoints[j]);
+            saved.checkpoints = std::move(original);
+        }
+        if (idle && idle->paused && prefix && partial_ && partial_->generation == next.generation)
+            *prefix = {next.generation, next.tokens, true};
         if (!job->committed) return false;
     }
     if (prefix) *prefix = next;
@@ -1222,6 +1257,12 @@ void ConversationStore::evict_locked() {
         gc_locked(0);
         have = total();
     }
+    if (have > budget_ && partial_) {
+        release_locked(partial_->refs);
+        partial_.reset();
+        gc_locked(0);
+        have = total();
+    }
     while (have > budget_) {
         size_t victim = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -1252,7 +1293,8 @@ void ConversationStore::writer() {
         } catch (const std::bad_alloc&) {
             why = "writer allocation failed";
         }
-        if (!ok) qwada::log::warn("qwada serve", "conversation cache: %s", why.c_str());
+        const bool paused = job->idle && job->idle->paused;
+        if (!ok && !paused) qwada::log::warn("qwada serve", "conversation cache: %s", why.c_str());
         std::lock_guard<std::mutex> lk(mu_);
         if (!queue_.empty() && queue_.front() == job) {
             queue_.pop_front();
@@ -1276,7 +1318,30 @@ void ConversationStore::writer() {
             if (ok) ok = qwada::platform::rename_replace(job->pending, dir_ + "/" + job->name);
             if (!ok) qwada::log::warn("qwada serve", "conversation cache: could not publish %s", job->name.c_str());
         } else ok = false;
-        if (!ok) {
+        if (partial_ && ((paused && mine) || (ok && partial_->generation == job->prefix.generation))) {
+            release_locked(partial_->refs);
+            partial_.reset();
+        }
+        if (paused && mine) {
+            // Preserve only the completed blocks and their shape. Never retain
+            // a session pointer, a checkpoint or a partially published index.
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->get() != mine) continue;
+                partial_ = std::move(*it);
+                entries_.erase(it);
+                break;
+            }
+            mine->job.reset();
+            mine->blocks = std::move(job->blocks);
+            mine->refs = std::move(job->held);
+            mine->table = std::move(job->shape);
+            const auto& img = job->image;
+            mine->head.block_cells = kBlockCells;
+            mine->head.n_kv = (int64_t) img.kv.size();
+            mine->head.layer_lo = img.layer_lo;
+            mine->head.layer_hi = img.layer_hi;
+            std::copy(img.geometry.begin(), img.geometry.end(), mine->head.geometry);
+        } else if (!ok) {
             qwada::platform::remove_file(job->pending);
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
@@ -1354,8 +1419,8 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     job.blocks.clear();
     if (nb && job.prefix.generation && job.prefix.tokens > 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        for (const auto& ptr : entries_) {
-            const Entry& e = *ptr;
+        for (size_t i = 0; i < entries_.size() + (partial_ ? 1 : 0); ++i) {
+            const Entry& e = i < entries_.size() ? *entries_[i] : *partial_;
             if (e.generation != job.prefix.generation || e.job || !e.mine || e.cvec != img.cvec ||
                 e.head.block_cells != kBlockCells || e.head.n_kv != (int64_t) img.kv.size() ||
                 e.head.layer_lo != img.layer_lo || e.head.layer_hi != img.layer_hi ||
@@ -1475,6 +1540,16 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
             [p](uint64_t o, uint64_t) { return p + o; });
         return true;
     };
+    auto add_shape = [&](Srcs& srcs, size_t i) {
+        const ConversationKv& kv = img.kv[i];
+        Section& s = add(srcs, kKvHead, (uint32_t) i, 0, nullptr);
+        const int64_t meta[7] = {kv.format, kv.cells, kv.heads, kv.head_dim, kv.page_size, kv.pooled_rows, kv.idx_dim};
+        std::copy(meta, meta + 7, s.meta);
+        Section& r = add(srcs, kKvRate, (uint32_t) i, 0, nullptr);
+        for (int k = 0; k < 4; ++k) r.meta[k] = (int64_t) rates[i].cell[k];
+        r.meta[4] = (int64_t) rates[i].row;
+        r.meta[5] = kv.cells;
+    };
     for (int64_t b = (int64_t) job.blocks.size(); b < nb; ++b) {
         Srcs srcs;
         used = 0;
@@ -1500,6 +1575,13 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         uint64_t key = 0;
         if (!part('b', srcs, h, key)) return false;
         job.blocks.push_back(key);
+        if (job.idle && job.idle->requested && job.idle->requested()) {
+            Srcs shape;
+            for (size_t i = 0; i < img.kv.size(); ++i) add_shape(shape, i);
+            job.shape = table_of(shape);
+            job.idle->paused = true;
+            return false;
+        }
     }
     // the checkpoints' states
     job.check_keys.clear();
@@ -1536,13 +1618,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     }
     for (size_t i = 0; i < img.kv.size(); ++i) {
         const ConversationKv& kv = img.kv[i];
-        Section& s = add(srcs, kKvHead, (uint32_t) i, 0, nullptr);
-        const int64_t meta[7] = {kv.format, kv.cells, kv.heads, kv.head_dim, kv.page_size, kv.pooled_rows, kv.idx_dim};
-        std::copy(meta, meta + 7, s.meta);
-        Section& r = add(srcs, kKvRate, (uint32_t) i, 0, nullptr);
-        for (int k = 0; k < 4; ++k) r.meta[k] = (int64_t) rates[i].cell[k];
-        r.meta[4] = (int64_t) rates[i].row;
-        r.meta[5] = kv.cells;
+        add_shape(srcs, i);
         const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
         for (int k = 0; k < 5; ++k) {
             const ConversationBuffer* buf = bufs[k];

@@ -458,6 +458,20 @@ void reference_part(const Pair& p, cudaStream_t s) {
     fused::native_v2_override(-1);
 }
 
+uint64_t output_hash(const std::vector<float>& y, const std::vector<int32_t>& slot) {
+    // Hash in pick order so grouping and work scheduling cannot obscure output changes.
+    uint64_t hash = 14695981039346656037ull;
+    for (int32_t row : slot) {
+        if ((size_t) row >= slot.size()) throw std::runtime_error("invalid expert slot");
+        for (int j = 0; j < N; ++j) {
+            uint32_t bits;
+            std::memcpy(&bits, &y[(size_t) row * N + j], sizeof(bits));
+            hash = (hash ^ bits) * 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
 // part 2: one layer at a real chunk, timed
 void timing_part(const Pair& p, int T, cudaStream_t s) {
     const int E = NE;
@@ -534,6 +548,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
                 tf2[0], tf[0], tm[0]);
     const std::vector<float> y_mmq = download(mb.dm, (size_t) rows * N), y_f = download(fb.dm, (size_t) rows * N);
     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
+    std::printf("  fused output hash %016llx\n", (unsigned long long) output_hash(y_f, slot));
     const Err efm = compare(y_f, [&](size_t i) { return (int64_t) slot[i]; }, y_mmq,
                             [&](size_t i) { return (int64_t) r.row_of[i]; }, (size_t) rows);
     std::printf("%s - timing part: %d tokens x top %d over %d experts, one layer: MMQ path %.3f ms, fused %.3f ms "
@@ -623,6 +638,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             std::sort(t2.begin(), t2.end());
             const std::vector<float> y_2 = download(fb.dm, (size_t) rows * N);
             const std::vector<int32_t> slot2 = download_i(fb.slot, (size_t) rows);
+            std::printf("  v2 output hash %016llx\n", (unsigned long long) output_hash(y_2, slot2));
             const Err e21 = compare(y_2, [&](size_t i) { return (int64_t) slot2[i]; }, y_f,
                                     [&](size_t i) { return (int64_t) slot[i]; }, (size_t) rows);
             std::printf("  v2: median %.3f ms, min %.3f (fused back to back %.3f: %.2fx); v2 vs fused rel RMS %.3e "

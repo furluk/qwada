@@ -677,7 +677,7 @@ template <bool GU, int WT, int SH> struct V2 {
     // Aligned rows end on a full window, even for the alternating 0/8 byte IQ4_XS header offsets.
     static_assert(!HEAD || (DB == HB + 128 && (K / 256 * DB) % 16 == 0 && SLOT == 80), "paired block layout");
     static_assert(V2_WR * NP % V2_THREADS == 0 && V2_NR * NA % V2_THREADS == 0, "v2 copy loops");
-    static_assert(16 * V2_NR * 4 <= ACT, "the H scale and sum exchange fits in a chunk stage");
+    static_assert(V2_NR * V2_CSTR <= ACT, "packed H codes fit in a chunk stage");
     static_assert(K % (128 * CPR) == 0 && (!HEAD || K % 256 == 0) && ROWS % V2_WR == 0, "the shape's tiles");
 };
 
@@ -773,14 +773,21 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         };
         auto load_act = [&](int c) {                            // chunk c of every routed row into stage c & 1
             const int so = (c & 1) * C::ACT;
+            // Issue codes and scale planes separately, with one copy size per warp.
 #pragma unroll
-            for (int k = 0; k < V2_NR * C::NA / V2_THREADS; ++k) {
-                const int idx = tid + k * V2_THREADS, r = idx / C::NA, p = idx - r * C::NA;
+            for (int k = 0; k < V2_NR * 8 / V2_THREADS; ++k) {
+                const int r = tid / 8 + k * (V2_THREADS / 8), p = tid & 7;
                 if (r >= nrows) break;
-                const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (size_t) (2 * c) * AB;
-                if (p < 8) cp16(smem + so + r * V2_CSTR + 16 * p, s + (p >> 2) * AB + 16 * (p & 3));
-                else cp4(smem + so + V2_NR * V2_CSTR + 4 * ((p - 8) * V2_NR + r),
-                         s + (((p - 8) >> 1) & 1) * AB + (p < 12 ? 64 : 72) + 4 * (p & 1));
+                const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (2 * c + (p >> 2)) * AB;
+                cp16(smem + so + r * V2_CSTR + 16 * p, s + 16 * (p & 3));
+            }
+#pragma unroll
+            for (int k = 0; k < V2_NR * (C::NA - 8) / V2_THREADS; ++k) {
+                const int idx = tid + k * V2_THREADS, r = idx / (C::NA - 8), p = idx % (C::NA - 8);
+                if (r >= nrows) break;
+                const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (2 * c + ((p >> 1) & 1)) * AB;
+                cp4(smem + so + V2_NR * V2_CSTR + 4 * (p * V2_NR + r),
+                    s + 64 + 8 * (p >> 2) + 4 * (p & 1));
             }
         };
         load_raw(0);
@@ -939,7 +946,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
             // SwiGLU of feature 128 fb + 16 warp + 8 i + g; H per routed row and 32 features (warps 2k and 2k + 1):
             // each warp's max over its 16, exchanged through the chunk stage the last chunk did not use
             float* sam = (float*) (smem + (C::NC & 1) * C::ACT);   // [warp][routed row]
-            [[maybe_unused]] int* ssum = (int*) (sam + 8 * V2_NR);   // SUMS: [warp][routed row] its codes summed
+            [[maybe_unused]] uint8_t* codes = smem + ((C::NC + 1) & 1) * C::ACT;
 #pragma unroll
             for (int n = 0; n < 16; ++n) {
                 if (n / 2 >= npairs) break;
@@ -974,12 +981,9 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
                     for (int i = 0; i < 2; ++i) q[i] = __float2int_rn(acc[i][n][cc] * inv);
                     if constexpr (SUMS) {
-                        int qs = q[0] + q[1];
 #pragma unroll
-                        for (int o = 4; o < 32; o <<= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
-                        if (g == 0) ssum[warp * V2_NR + r] = qs;
-                    }
-                    if (r < nrows) {
+                        for (int i = 0; i < 2; ++i) codes[r * V2_CSTR + 16 * warp + 8 * i + g] = (uint8_t) (int8_t) q[i];
+                    } else if (r < nrows) {
                         uint8_t* o = out + (size_t) (row0 + r) * H_LD + (blk >> 1) * AB;
 #pragma unroll
                         for (int i = 0; i < 2; ++i) o[32 * hh + 16 * (warp & 1) + 8 * i + g] = (uint8_t) (int8_t) q[i];
@@ -987,20 +991,27 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     }
                 }
             }
-            if constexpr (SUMS) {                               // S_x: d_x times the 32 features' codes summed
+            if constexpr (SUMS) {
+                // A pair of lanes writes the 32 codes of one scale group and sums their signed bytes.
                 __syncthreads();
-                if ((warp & 1) == 0 && g == 0) {
+                const int col = tid & 7;
 #pragma unroll
-                    for (int n = 0; n < 16; ++n)
-#pragma unroll
-                        for (int cc = 0; cc < 2; ++cc) {
-                            const int r = 8 * n + 2 * (int) t + cc;
-                            if (r < nrows) {
-                                const float am = fmaxf(acc[0][n][2 + cc], sam[(warp ^ 1) * V2_NR + r]);
-                                *(float*) (out + (size_t) (row0 + r) * H_LD + (blk >> 1) * AB + 72 + 4 * hh) =
-                                    am / 127.0f * (float) (ssum[warp * V2_NR + r] + ssum[(warp ^ 1) * V2_NR + r]);
-                            }
-                        }
+                for (int r = tid / 8; r < V2_NR; r += V2_THREADS / 8) {
+                    if (r >= npairs * 16) break;
+                    const int4 q = *reinterpret_cast<const int4*>(codes + r * V2_CSTR + col * 16);
+                    constexpr int ones = 0x01010101;
+                    const int s0 = __dp4a(q.x, ones, __dp4a(q.y, ones, 0));
+                    const int s1 = __dp4a(q.z, ones, __dp4a(q.w, ones, 0));
+                    const int sum = s0 + s1;
+                    const int other = __shfl_xor_sync(0xffffffffu, sum, 1);
+                    if (r >= nrows) continue;
+                    auto* o = out + (size_t) (row0 + r) * H_LD + (2 * fb + col / 4) * AB;
+                    *reinterpret_cast<int4*>(o + (col & 3) * 16) = q;
+                    if ((col & 1) == 0) {
+                        const float d = fmaxf(sam[col * V2_NR + r], sam[(col + 1) * V2_NR + r]) / 127.0f;
+                        *(float*) (o + 64 + 2 * (col & 2)) = d;
+                        *(float*) (o + 72 + 2 * (col & 2)) = d * (float) (sum + other);
+                    }
                 }
             }
         } else {

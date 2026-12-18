@@ -74,8 +74,21 @@ and generate 24 greedy tokens. Rates use mean prefill duration. Each row had ide
 ¹ Repeat after one 2,987 ms grouped request. The delay did not recur in four trials (2,056–2,058 ms).
 Its cause is unknown. Keep the original observation.
 
-Group at most eight pinned blobs in a layer, only on the single-GPU full mirror with borrowed staging
-and streamed Flash-Next chunks through 16,384 tokens. Preserve slot readiness events and skip gaps,
-wraps and unreleased slots. Leave longer chunks and Qwen4 unchanged. At 8K, mean prefill plus generation time fell from 2,115 to 2,096 ms on conv and from 2,221 to 2,201 ms
+At 8K, mean prefill plus generation time fell from 2,115 to 2,096 ms on conv and from 2,221 to 2,201 ms
 on struct. No decode speedup is assumed. The rebuilt release binary matched all 288 greedy token IDs
 across 12 requests, including the 32K fallback.
+
+## Step 1 · Qwen4 staging · RTX 4090, 450 W
+
+The shared policy groups up to eight adjacent pinned blobs in one layer on either model. It requires
+single-GPU streaming, a full pinned mirror, borrowed staging and at most 16,384 tokens **per chunk**.
+Each slot keeps its own readiness event. Gaps, wraparound and unreleased slots end a group.
+
+The development experiment allowed grouping even above 16K. Three runs per arm with DFlash2 and
+adaptive swaps disabled averaged 13,192 → 13,182 tok/s on a cold 1,023,488-token prompt. A matched
+pair transferred 475.68 GB each in 279,168 → 59,074 calls. Larger chunks retain individual copies.
+
+With a fixed CPU/GPU split, replaying two branches from the same 1,023,483-token checkpoint four
+times per arm gave 9,268 → 9,316 tok/s for 8K and 9,837 → 9,837 for 16K. At 8K all greedy IDs
+matched per prompt. One 16K prompt varied between two single-copy runs. Live continuations also
+varied as placement and history changed. No consistent Qwen4 speedup or full-run identity claim.

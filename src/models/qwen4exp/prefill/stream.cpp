@@ -1,6 +1,5 @@
 #include "run.hpp"
 #include "layout.hpp"
-#include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/progress.hpp"
@@ -70,7 +69,7 @@ bool Prefill::Run::Chunk::start_stream() {
             // With a full pinned mirror, consecutive blobs can share one pitched transfer.
             // On longer chunks compute already hides the individual copies.
             const auto* file = dynamic_cast<const core::FileExpertSource*>(m.src);
-            const bool group = models::qwen4exp::shape_is_flash() && T <= kDeepRingTokens && m.borrowed &&
+            const bool group = T <= kDeepRingTokens && m.borrowed &&
                                LB == 0 && LE == g.n_layers && !m.pp && !m.ring_peer && remote_device < 0 &&
                                file && file->complement_ready() && file->pinned_bytes() == file->expert_bytes();
             const size_t pitch = Alloc::padded((size_t) MAXBLOB());

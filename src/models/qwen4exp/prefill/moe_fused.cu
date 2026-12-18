@@ -139,13 +139,14 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
 
 // one block, a thread per expert (E <= 1024)
 template <int Rows>
-__global__ void scan_kernel(Tables tb, int E) {
+__global__ void scan_kernel(Tables tb, int E, uint32_t* hist) {
     __shared__ int sh[32];
     const int e = threadIdx.x;
     const int c = e < E ? tb.cnt[e] : 0, nt = (c + Rows - 1) / Rows;
     int rows = 0, tiles = 0;
     const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
     if (e < E) {
+        if (hist) hist[e] += (uint32_t) c;
         tb.off[e] = o;
         tb.fill[e] = o;
         tb.ts[e] = to;
@@ -416,7 +417,7 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 }
 
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
-           void* stream) {
+           void* stream, uint32_t* hist) {
     if (n_expert < 1 || n_expert > 1024) {
         qwada::log::error("qwada", "prefill fused experts: %d experts (the grouping takes 1 to 1024)", n_expert);
         std::exit(1);
@@ -432,9 +433,9 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
     // the scratch bound and counter offsets shared with the other paths.
     const unsigned threads = (unsigned) ((n_expert + 31) / 32 * 32);
     if (models::qwen4exp::shape_index() == models::qwen4exp::kA3bShape)
-        scan_kernel<kV2TileRows><<<1, threads, 0, s>>>(tb, n_expert);
+        scan_kernel<kV2TileRows><<<1, threads, 0, s>>>(tb, n_expert, hist);
     else
-        scan_kernel<kTileRows><<<1, threads, 0, s>>>(tb, n_expert);
+        scan_kernel<kTileRows><<<1, threads, 0, s>>>(tb, n_expert, hist);
     if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
     ck(cudaGetLastError(), "group");
 }

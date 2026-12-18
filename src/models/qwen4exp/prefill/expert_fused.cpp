@@ -20,7 +20,8 @@ bool Prefill::Run::Chunk::Experts::fused() {
     if (packed_input) input = m.mixed;
     else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.fused_input, m.cs);
     else fused::quantize_act(m.mixed, T, N, m.fused_input, m.cs);
-    fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.fused_group, m.slot_dev, m.src_dev, m.cs);
+    uint32_t* hist = m.hist_on ? m.hist + l * m.g->n_expert : nullptr;
+    fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.fused_group, m.slot_dev, m.src_dev, m.cs, hist);
     // launches over the experts in id order, each at most kMaxBatch experts of which at most a
     // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
     // the routing did not pick has no tiles; its ring slot is given back with its batch.

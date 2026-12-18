@@ -25,7 +25,6 @@ bool Prefill::Run::Chunk::moe(Experts& experts, const core::LayerView& v) {
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs);
-    if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
@@ -38,6 +37,8 @@ bool Prefill::Run::Chunk::moe(Experts& experts, const core::LayerView& v) {
     }
     // Let the host group the picks while the shared expert runs on the same stream.
     if (!experts.fused_l) {
+        // The fused path records the same counts during grouping.
+        if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
         if (m.grp_host) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
         else cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
         if (cudaEventRecord(m.picks_ready, m.cs) != cudaSuccess) {

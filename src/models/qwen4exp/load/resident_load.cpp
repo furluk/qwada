@@ -43,17 +43,39 @@ int resident_load(Context& context) {
                 "cannot determine the available RAM (no MemAvailable in /proc/meminfo, or a malformed cgroup memory "
                 "limit or memory.stat), which the resident RAM mode (--resident-experts) sizes its copy of the "
                 "experts from");
-        // --peer-exclusive: peer swaps take places too (an evicted peer expert goes to one)
-        if (adapt_fast_on)
-            src.set_spares(o.peer_exclusive ? o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)
-                                            : o.adapt_swaps * kSatBoost);
         // the copy leaves the reserve free (or the legacy headroom, when larger), and the driver's tracking of the
         // buffers whose RAM is held for them
         const uint64_t reserve = qwada::platform::ram_reserve();
         uint64_t resident_headroom =
             std::max(o.resident_headroom, reserve) + qwada::core::pin_tracking_bytes(qwada::core::host_plan_bytes());
-        // the adaptive swaps' exchange buffers, before the copy reads the free memory
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !adapt_fast_on &&
+        src.set_file_cache(*context.file_cache);
+        bool mirrored = false;
+        if (o.expert_mirror != ExpertMirror::compact) {
+            // The prompt and checkpoint buffers are already held. Conversation snapshots grow on demand.
+            const uint64_t conversations = o.serve && o.conversation_cache_mib > 0
+                ? (uint64_t) o.conversation_cache_mib << 20 : 0;
+            std::string why;
+            if (!stages.empty() || o.peer_exclusive || srcp != &src)
+                why = "incompatible expert placement";
+            else if (o.resident_budget && o.resident_budget < expert_total_bytes)
+                why = "all experts exceed --resident-budget-gib";
+            else
+                mirrored = src.pin_cache_complement(xcache, why, true, {}, 0, resident_headroom + conversations,
+                                                    0, nullptr, true);
+            if (!mirrored) {
+                if (o.expert_mirror == ExpertMirror::full)
+                    return fatal_start_error("--expert-mirror full: " + why);
+                qwada::log::info("qwada generate", "expert mirror: compact (%s)", why.c_str());
+            } else {
+                qwada::log::info("qwada generate", "expert mirror: full, %lld experts, %.2f GiB pinned",
+                                 (long long) (g.n_layers * g.n_expert), (double) src.pinned_bytes() / 1073741824.0);
+            }
+        }
+        // A full mirror never has to copy a GPU eviction back into a spare RAM slot.
+        if (!mirrored && adapt_fast_on)
+            src.set_spares(o.peer_exclusive ? o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)
+                                            : o.adapt_swaps * kSatBoost);
+        if (!mirrored && o.adapt_every > 0 && o.adapt_swaps > 0 && !adapt_fast_on &&
             !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
             qwada::log::error("qwada", "CPU expert residency: %s", err.c_str());
             return 1;
@@ -62,8 +84,7 @@ int resident_load(Context& context) {
         // are read from the file through the OS file cache, which keeps its floor free beside the reserve.  Every
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
-        src.set_file_cache(*context.file_cache);
-        {
+        if (!mirrored) {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
             qwada::core::detail::HostMemory hm;
@@ -93,8 +114,9 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
-        bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, gpu_only, lend_from, resident_headroom,
-                                                    o.resident_budget, &rank);
+        bool resident_ok = mirrored ||
+            src.pin_cache_complement(xcache, err, o.resident_pin, gpu_only, lend_from, resident_headroom,
+                                     o.resident_budget, &rank);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             // the whole complement does not fit - keep what does, the hottest by the profile, through the budget
@@ -127,8 +149,8 @@ int resident_load(Context& context) {
                          (double) src.resident_bytes() / 1073741824.0,
                          src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                          (long long) xcache.resident(),
-                         o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
-                                                                : "off");
+                         o.adapt_every <= 0 || o.adapt_swaps <= 0 ? "off" :
+                         mirrored ? "load from the pinned mirror" : "exchange them with the GPU cache (no file reads)");
             measure_pinned_share();   // the loans sized from here on see the pinned complement
             auto_lend_pct = lend_pct_for_share();
             if (o.prefill_auto)

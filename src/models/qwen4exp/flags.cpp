@@ -174,6 +174,17 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--mmap-experts") o.mmap_experts = true;
     else if (a == "--shared-expert-arena") o.shared_expert_arena = args.next("--shared-expert-arena");
     else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
+    else if (a == "--expert-mirror") {
+        const std::string mode = args.next("--expert-mirror");
+        if (mode == "compact") o.expert_mirror = ExpertMirror::compact;
+        else if (mode == "auto") o.expert_mirror = ExpertMirror::automatic;
+        else if (mode == "full") o.expert_mirror = ExpertMirror::full;
+        else {
+            qwada::log::error("qwada", "--expert-mirror expects compact, auto or full, got '%s'", mode.c_str());
+            code = 2;
+            return true;
+        }
+    }
     else if (a == "--resident-experts") {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
@@ -201,6 +212,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (o.expert_mirror != ExpertMirror::compact) {
+        o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
+        o.resident_headroom = 0;
+    }
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;

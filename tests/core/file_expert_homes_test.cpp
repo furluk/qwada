@@ -75,6 +75,36 @@ int run() {
             const int32_t slot = cache.admit(l, e);
             require(slot >= 0 && cache.fill_slot_blocking(slot, src.blob(l, e), err, (int64_t) blob), "cache fill " + err);
         }
+    // A refused full mirror must leave the source ready for a compact retry.
+    {
+        FileExpertSource retry;
+        require(retry.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err), err);
+        require(!retry.pin_cache_complement(cache, err, true, {}, 0, UINT64_MAX, 0, nullptr, true),
+                "full mirror respects the RAM reserve");
+        require(!retry.complement_ready(), "no partial publication");
+        require(retry.pin_cache_complement(cache, err, true, {}, -1, 0), err);
+        require(!retry.has_resident(0, 0) && retry.has_resident(0, held), "compact fallback");
+    }
+    {
+        FileExpertSource mirror;
+        require(mirror.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err), err);
+        require(mirror.pin_cache_complement(cache, err, true, {}, 0, 0, 0, nullptr, true), err);
+        require(mirror.pinned_bytes() == layer_bytes * layers && mirror.spares_free() == 0,
+                "full mirror without spare places");
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e) {
+                const auto* p = mirror.blob(l, e);
+                const auto* alias = mirror.device_alias(l, e);
+                require(p && mirror.pinned(l, e) && alias, "all experts are CUDA pinned");
+                require(mirror.equals_file(l, e, p), "mirror bytes");
+                if (e == 0 || e == held) {
+                    std::vector<uint8_t> copy((size_t) blob);
+                    require(cudaMemcpy(copy.data(), alias, (size_t) blob, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                            mirror.equals_file(l, e, copy.data()), "GPU reads the same bytes through the mirror");
+                }
+            }
+        require(mirror.file_reads() == 0, "no file fallback");
+    }
     require(src.pin_cache_complement(cache, err, false, {}, -1, 0), err);
     require(src.reserve_exchanges(4, err), err);
 

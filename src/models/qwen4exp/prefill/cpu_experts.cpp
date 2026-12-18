@@ -52,6 +52,12 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
                 (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
                 continue;
             ++n_stream;
+            // A promotion into a GPU-only slot loses its host copy in compact mode. A permanent
+            // copy must not move that expert to the CPU and change how its rows are rounded.
+            if (m.cpu_excluded_slots && m.host_res) {
+                const int32_t slot = m.host_res[(size_t) l * m.g->n_expert + e];
+                if (slot >= 0 && slot < m.cpu_excluded_slots) continue;
+            }
             int fd = -1;
             uint64_t fo = 0;
             if (c <= qwada::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))

@@ -104,6 +104,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | --- | --- | --- | --- | --- |
 | `vram-reserve-mib` | engine | MiB：`0`、至少 256（Linux 上 128），或负数（Windows，单 GPU） | 700（卡上槽位太少时降到 300） | 主卡上除引擎自身分配外保留的空闲 VRAM。`0` 不额外保留空闲 VRAM；缓存定容仍计入随后发生的分配。负值让专家缓存的定容超出驱动报告的空闲 VRAM 那么多 MiB（[运行](../running.md)）。卡已满时，其他程序的分配会让引擎内存被移到系统 RAM，直到重启。 |
 | `resident-experts` | engine | 开关 | 有 profile 时开启 | 把 GPU 不持有的专家放进页锁定 RAM。RAM 不够时退回文件映射。 |
+| `expert-mirror` | engine | 模式 | `compact` | `compact` 使用常规 RAM 层。`full` 要求在 CUDA 页锁定内存中保存每个专家的副本，GPU 淘汰专家时无需回写。`auto` 在加载时尝试 `full`，如果内存预算、专家布局或页锁定条件不允许，则退回 `compact`。两者均启用 `resident-experts`，并在计算完整镜像的内存需求时为配置的会话缓存和 RAM 保留量留出空间。 |
 | `resident-budget-gib` | engine | GiB | auto | 最多 N GiB 的专家放进 RAM，最热的优先。 |
 | `mmap-experts` | engine | 开关 | 关闭 | 用文件映射代替 RAM 副本。 |
 | `shared-expert-arena` | engine | 文件路径 | 关闭 | 让多个进程共用一份常驻 arena 文件（放在 `/dev/shm`）。 |

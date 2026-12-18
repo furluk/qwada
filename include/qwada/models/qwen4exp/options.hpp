@@ -8,7 +8,10 @@ namespace qwada::models::qwen4exp {
 
 inline constexpr int kDFlash2VerifyDefault = 8;
 
+enum class ExpertMirror { compact, automatic, full };
+
 struct Options : CommonOptions {
+    ExpertMirror expert_mirror = ExpertMirror::compact;
     /// THE CONTEXT EXTENSION (rope scaling, rope_scaling.hpp).  These knobs resolve to ONE process config,
     /// set once before `session_init` builds the rope table and the graphs capture the kernels.  There is
     /// deliberately no per-request form: K sits in the cache POST-RoPE, so one cache must never mix two

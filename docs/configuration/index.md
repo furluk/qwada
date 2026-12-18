@@ -107,6 +107,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `vram-reserve-mib` | engine | MiB: `0`, at least 256 (128 on Linux), or negative (Windows, one GPU) | 700 (lowered to 300 on a card with too few slots) | VRAM kept free on the main card beyond the engine's own allocations. `0` leaves no extra free VRAM; cache sizing still budgets allocations made after it. A negative value sizes the expert cache that many MiB past the free VRAM the driver reports ([running](../running.md)). On a full card, another program's allocation moves engine memory to system RAM until a restart. |
 | `resident-experts` | engine | switch | on with a profile | Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
+| `expert-mirror` | engine | mode | `compact` | `compact` uses the usual RAM tier. `full` requires a CUDA-pinned copy of every expert so GPU evictions need no copy back. `auto` tries `full` at load time and falls back to `compact` if the budget, placement or pinning prevents it. Both enable `resident-experts` and leave room for the configured conversation cache and RAM reserve when sizing the mirror. |
 | `resident-budget-gib` | engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
 | `mmap-experts` | engine | switch | off | Use a file mapping instead of the RAM copy. |
 | `shared-expert-arena` | engine | file path | off | One shared file for the resident arena across processes (put it on `/dev/shm`). |

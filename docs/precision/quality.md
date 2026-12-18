@@ -66,6 +66,20 @@ bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill
 
 After `READY`, `GEN 256 temperature=0 ID,ID,...` on stdin returns `T ID` lines and ends with `DONE`; `QUIT` ends the session. `LH` hash lines on stderr. Compare per position, matching rows by position.
 
+### Expert mirror check
+
+A development comparison on an RTX 4090 at 450 W used 20 WikiText-2 chunks, three-token verify windows,
+INT8 KV, RAM n-grams and adaptive expert swaps. Each model scored 5,100 targets. The compact and full modes of
+[`expert-mirror`](../configuration/index.md) produced identical score files under the following conditions.
+
+- Qwen4 UD-IQ4_XS used 4,615 GPU expert slots and `--exp pcie_balance=0` to keep the CPU/GPU split fixed.
+  PPL was 7.4568, mean KL divergence was 0.06250 and top-1 agreement with BF16 was 89.84%.
+- Flash-Next UD-IQ4_XS used 7,587 GPU slots. Text PPL was 2.267426. Only the target log probabilities
+  and top predictions were compared because the Flash-Next BF16 logits were unavailable.
+
+With automatic PCIe balancing, measured bandwidth can change which device computes an expert.
+The devices round differently, so greedy output can vary even when weight bytes match.
+
 ## Reproduce the reference
 
 Flash-Next base (the model does not fit in RAM and VRAM, so the experts stream from disk):

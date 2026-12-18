@@ -162,6 +162,8 @@ public:
     /// The share, 0 to 1 (default 0.6), of the streamed experts the CPU computes; 0 leaves them all to the GPU. Fixed
     /// for the run, so the output does not depend on timing.
     void set_cpu_share(double share);
+    /// Preserve CPU eligibility when the RAM mirror also covers the cache's GPU-only prefix.
+    void set_cpu_excluded_slots(int64_t count);
 
     /// Called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its

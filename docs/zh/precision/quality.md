@@ -67,6 +67,20 @@ bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill
 `READY` 之后，stdin 上的 `GEN 256 temperature=0 ID,ID,...` 返回 `T ID` 行，并以 `DONE` 结束；`QUIT` 结束会话。
 stderr 上的 `LH` 行是哈希行。按位置比较，并按位置匹配行。
 
+### 专家镜像检查
+
+在 450 W 的 RTX 4090 上进行的开发对比使用 20 个 WikiText-2 分块、每次验证 3 个 token、
+INT8 KV、常驻 RAM 的 n-gram 表和自适应专家交换。每个模型对 5,100 个目标 token 打分。
+在以下条件下，[`expert-mirror`](../configuration/index.md) 的 compact 和 full 模式生成了完全相同的评分文件。
+
+- Qwen4 UD-IQ4_XS 使用 4,615 个 GPU 专家槽位，通过 `--exp pcie_balance=0` 固定 CPU/GPU 分工。
+  PPL 为 7.4568，平均 KL 散度为 0.06250，与 BF16 的 top-1 一致率为 89.84%。
+- Flash-Next UD-IQ4_XS 使用 7,587 个 GPU 专家槽位。文本 PPL 为 2.267426。由于缺少 Flash-Next 的 BF16 logits，
+  仅比较目标 token 的对数概率和首选预测。
+
+开启自动 PCIe 均衡后，测得的带宽会影响专家在哪个设备上计算。不同设备的舍入方式不同，
+因此即使权重字节完全相同，贪心生成的结果也可能有所不同。
+
 ## 复现参考基准
 
 Flash-Next 基准（模型放不进 RAM 与 VRAM，所以专家从磁盘流式读取）：

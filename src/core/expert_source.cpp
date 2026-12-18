@@ -781,9 +781,17 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    bool require_full) {
     err.clear();
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
+    if (require_full) {
+        if (!pin || !additional_gpu_pairs.empty() || budget_bytes || spares_want_) {
+            err = "full mirror requires a pinned, unpartitioned expert arena";
+            return false;
+        }
+        lend_from_slot = 0;
+    }
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
@@ -931,6 +939,10 @@ bool FileExpertSource::pin_cache_complement(
         }
     }
 
+    if (require_full && (keep_from != 0 || bytes != expert_bytes())) {
+        err = "insufficient RAM for the full expert mirror above the reserve";
+        return false;
+    }
     const uint64_t spare_at = bytes;
     if (bytes == 0 || bytes + spare_bytes > budget) spare_sizes.clear();   // no room: swaps use exchange buffers
     else bytes += spare_bytes;
@@ -1086,6 +1098,11 @@ bool FileExpertSource::pin_cache_complement(
             note += "; " + rp.lock_note;
         }
     }
+    if (require_full && device == nullptr) {
+        err = "cannot pin the full expert mirror: " + note;
+        release();
+        return false;
+    }
     progress.finish();
     {
         const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count();
@@ -1117,14 +1134,14 @@ bool FileExpertSource::pin_cache_complement(
                          (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
     }
     complement_ready_ = true;
-    // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
+    // Compact copies can still need the mapping when a prompt borrows more slots.
     qwada::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
     qwada::log::info("qwada", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
-    if (lend)
+    if (lend && !require_full)
         qwada::log::info("qwada", "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
                              "too%s", (long long) complement_lent_slots_, (long long) (n_slots - lend_from_slot),
                      complement_lent_slots_ < n_slots - lend_from_slot

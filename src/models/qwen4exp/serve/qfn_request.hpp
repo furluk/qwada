@@ -80,8 +80,12 @@ public:
         qwada::core::decode_gaps().mark(16);
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
-        runtime_.policy->observe(from_sfx, T, a, sfx_match,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+        // On a cold restore the first two timed windows can include CUDA startup.
+        // Charging that to a larger block can suppress all further verification.
+        // Round one folds the prompt and is already excluded by the decode loop.
+        const bool warming = runtime_.rounds <= 3 && runtime_.dflash2 && !runtime_.dflash2->uses_mtp();
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+        runtime_.policy->observe(from_sfx, T, a, sfx_match, warming ? 0.0 : ms);
         if (sfx_offer > 0) runtime_.policy->observe_declined(sbuf.data(), sfx_offer, outv.data(), a + 1, sfx_match);
     }
     void mark_loop_end() { qwada::core::decode_gaps().mark(17); }
@@ -91,6 +95,7 @@ public:
 
 private:
     QfnRuntime& runtime_;
+    bool reset_dflash = false;
     bool try_pair{};
     bool do_adapt{};
     bool adapt_ok{true};

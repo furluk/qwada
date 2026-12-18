@@ -66,6 +66,18 @@ bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill
 
 After `READY`, `GEN 256 temperature=0 ID,ID,...` on stdin returns `T ID` lines and ends with `DONE`; `QUIT` ends the session. `LH` hash lines on stderr. Compare per position, matching rows by position.
 
+### DFlash2 conversation restore
+
+To isolate the drafter, restore the same target checkpoint, alternating draft restore off/on/on/off twice.
+The control skips the draft upload. Compare greedy token IDs and target logit hashes at shared positions.
+A development check on an RTX 4090 at 450 W used RAM n-grams, fixed expert placement and 96 output tokens
+per request. All eight runs agreed on every output token and every shared hash for each prompt
+(Qwen4 at 106,496 tokens and Flash-Next at 40,960). This checks resumed decode only.
+
+Separately, after switching away and back through RAM, Flash-Next differed from fresh prefill on the
+last two of 24 tokens in one case. The same difference occurred with draft restore disabled. All 144
+tokens across that six-request sequence matched between the two builds.
+
 ### Expert mirror check
 
 A development comparison on an RTX 4090 at 450 W used 20 WikiText-2 chunks, three-token verify windows,

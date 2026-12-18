@@ -10,7 +10,11 @@
 #include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 
+#include "qwada/core/conversation_cache.hpp"
+
 #include <algorithm>
+#include <cstring>
+#include <type_traits>
 #include <stdexcept>
 
 namespace qwada::core {
@@ -431,6 +435,80 @@ bool DFlash2::active() const { return !state_->dmtp || state_->dmtp->prefix.acti
 bool DFlash2::ready(int64_t next) const {
     return active() && state_->end == next && state_->start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
 }
+namespace {
+// The newest token is the anchor. Attention reads at most W-1 older
+// positions, stored at their absolute positions modulo W.
+struct ContextHeader {
+    uint64_t key;
+    int64_t end;
+};
+
+template<class State, class Byte>
+bool transfer_context(State& s, Byte* host, int64_t end) {
+    const int64_t start = std::max<int64_t>(0, end - W + 1);
+    const size_t stride = s.shape.kv_width() * sizeof(uint16_t);
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) return false;
+    for (const auto& layer : s.layers) {
+        for (auto* base : {layer.context_k, layer.context_v}) {
+            for (int64_t at = start; at < end;) {
+                const int64_t cell = at % W;
+                const int64_t rows = std::min(end - at, W - cell);
+                const size_t bytes = rows * stride;
+                auto* gpu = reinterpret_cast<uint8_t*>(base) + cell * stride;
+                cudaError_t status;
+                if constexpr (std::is_const_v<Byte>) status = cudaMemcpy(gpu, host, bytes, cudaMemcpyHostToDevice);
+                else status = cudaMemcpy(host, gpu, bytes, cudaMemcpyDeviceToHost);
+                if (status != cudaSuccess) return false;
+                host += bytes;
+                at += rows;
+            }
+        }
+    }
+    // The next prompt can run on a nonblocking stream. Finish the last
+    // pageable host upload on the default stream before releasing its source.
+    if constexpr (std::is_const_v<Byte>) return cudaStreamSynchronize(nullptr) == cudaSuccess;
+    return true;
+}
+}  // namespace
+
+size_t DFlash2::context_bytes(int64_t pos) const {
+    if (uses_mtp() || pos <= 0) return 0;
+    return sizeof(ContextHeader) + (size_t) std::min<int64_t>(pos, W - 1) *
+           state_->shape.kv_width() * sizeof(uint16_t) * 2 * taps;
+}
+
+void DFlash2::save_context(ConversationCheckpoint& checkpoint) const {
+    const auto end = (int64_t) checkpoint.ids.size();
+    const size_t bytes = context_bytes(end);
+    if (!bytes || !ready(end)) return;
+    const ContextHeader h{state_->context_key, end};
+    try {
+        checkpoint.draft.resize(bytes);
+        std::memcpy(checkpoint.draft.data(), &h, sizeof h);
+        if (transfer_context(*state_, checkpoint.draft.data() + sizeof h, end)) return;
+    } catch (const std::bad_alloc&) {}
+    checkpoint.draft = {};
+    log::warn("qwada dflash2", "could not capture draft context");
+}
+
+bool DFlash2::restore_context(const ConversationCheckpoint& checkpoint) {
+    const auto end = (int64_t) checkpoint.ids.size();
+    const auto& bytes = checkpoint.draft;
+    if (bytes.empty() || bytes.size() != context_bytes(end)) return false;
+    ContextHeader h;
+    std::memcpy(&h, bytes.data(), sizeof h);
+    if (h.end != end || h.key != state_->context_key) return false;
+    auto& s = *state_;
+    s.end = -1;
+    if (!transfer_context(s, bytes.data() + sizeof h, end)) {
+        log::warn("qwada dflash2", "could not restore draft context");
+        return false;
+    }
+    s.start = std::max<int64_t>(0, end - W + 1);
+    s.end = end;
+    return true;
+}
+
 bool DFlash2::wait(std::string& err) {
     const cudaError_t status = cudaStreamSynchronize(state_->stream);
     if (status == cudaSuccess) return true;

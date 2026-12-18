@@ -79,6 +79,7 @@ struct DFlash2::State {
     std::vector<void*> allocations;
     cudaStream_t stream = nullptr;
     int64_t start = 0, end = -1;
+    uint64_t context_key = 0;
     std::array<Layer, dflash2::taps> layers{};
     std::unique_ptr<Dmtp> dmtp;
     bool flash_next = false;

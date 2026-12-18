@@ -83,8 +83,14 @@ void QfnRequest::validate_incoming() {
         incoming.reset();
         runtime_.err.clear();
     }
-    if (runtime_.dflash2)
-        runtime_.dflash2->prepare_request(n, !from_live || incoming || stream_disk || slot_source >= 0, !runtime_.req_imgs.empty());
+    if (runtime_.dflash2) {
+        const bool reset = !from_live || incoming || stream_disk || slot_source >= 0;
+        // DMTP sizes its full-prefix arena before making room. The fixed
+        // window stays valid until the outgoing target session is parked.
+        if (runtime_.dflash2->uses_mtp())
+            runtime_.dflash2->prepare_request(n, reset, !runtime_.req_imgs.empty());
+        else reset_dflash = reset;
+    }
 }
 
 Flow QfnRequest::make_room() {
@@ -216,6 +222,12 @@ Flow QfnRequest::restore_image() {
             }
             if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return Flow::error; }
         }
+        if (restored && runtime_.dflash2 && !runtime_.dflash2->uses_mtp() && in_live) {
+            runtime_.dflash2->prepare_request(n, true, !runtime_.req_imgs.empty());
+            reset_dflash = false;
+            if (runtime_.dflash2->restore_context(incoming->live))
+                qwada::log::info("qwada dflash2", "restored live context at %lld", (long long) in_tokens);
+        }
         if (!restored) {
             qwada::log::warn("qwada serve", "conversation cache: restoring a parked conversation failed%s "
                          "(%s); reading the prompt from the start",
@@ -273,8 +285,18 @@ void QfnRequest::draft_begin() {
         runtime_.mtp.set_prompt_len(n);
         runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
     }
-    if (runtime_.dflash2)
+    if (runtime_.dflash2) {
+        if (reset_dflash || (!resume && !runtime_.dflash2->uses_mtp())) {
+            runtime_.dflash2->prepare_request(n, true, !runtime_.req_imgs.empty());
+            if (resume > 0 && !from_live)
+                for (const auto& c : runtime_.checks)
+                    if ((int64_t) c.ids.size() == resume && runtime_.dflash2->restore_context(c)) {
+                        qwada::log::info("qwada dflash2", "restored checkpoint context at %lld", (long long) resume);
+                        break;
+                    }
+        }
         runtime_.dflash2->begin_request(ids.data(), (int64_t) ids.size(), resume);
+    }
 }
 
 void QfnRequest::prompt_parts_reset() {

@@ -97,7 +97,8 @@ uint64_t dir_bytes(const std::string& dir, size_t* count = nullptr) {
 }
 
 bool same_state(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
-    return a.state_a == b.state_a && a.state_b == b.state_b && a.state_c == b.state_c && a.state_d == b.state_d && a.state_e == b.state_e;
+    return a.state_a == b.state_a && a.state_b == b.state_b && a.state_c == b.state_c && a.state_d == b.state_d && a.state_e == b.state_e &&
+           a.draft == b.draft;
 }
 
 // the checks every cut image passes: live = the state at `at`, K/V the prefix up to it
@@ -406,6 +407,8 @@ int main() {
         std::string err;
         ConversationDiskPrefix proof;
         auto full = image(ids, {2048, 4096, 9500});
+        fill(full.live.draft, 127);
+        fill(full.checkpoints.back().draft, (1u << 20) + 91);
         full.checkpoints[0].source = ConversationCheckpoint::kRoot;
         full.checkpoints[1].source = ConversationCheckpoint::kPeriodic;
         {
@@ -442,6 +445,24 @@ int main() {
             SavedConversation got;
             CHECK(st.load(st.best(query.data(), query.size(), {}, true), got, err));
             check_cut(got, full, 9500, full.checkpoints.back());
+            CHECK(got.live.draft == full.checkpoints.back().draft);
+            CHECK(got.checkpoints.back().draft == got.live.draft);
+            CHECK(got.checkpoints.front().draft.empty());
+
+            // With a long reply, the current window belongs to the live end,
+            // not the preceding turn. Exercise queued and published reads.
+            auto later = src;
+            fill(later.live.draft, 257);
+            fill(later.checkpoints.back().draft, 91);
+            CHECK(st.put(SavedConversation(later), 1ull << 30));
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass) st.flush();
+                CHECK(st.load(st.best(query.data(), query.size(), {}, true), got, err));
+                check_cut(got, later, 10000, later.live);
+                CHECK(got.live.draft == later.live.draft);
+                CHECK(st.load(st.best(query.data(), 5001, {}, true), got, err));
+                CHECK(got.live.draft == later.checkpoints.back().draft);
+            }
         }
         remove_dir(folder);
     }

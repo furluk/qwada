@@ -134,7 +134,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     bool disk_wants = disk.enabled() && !continuing && !disk_has(live, live_imgs, checks, cvec_cached);
     if (o.conversation_cache_dynamic && disk_prefix.paused) {
         if (disk_wants) {
-            const qwada::core::ConversationView outgoing{live, live_imgs, checks, cvec_cached};
+            const qwada::core::ConversationView outgoing{live, live_imgs, checks, cvec_cached, dflash2};
             if (stream_to_disk(outgoing, *rsp, disk_prefix)) {
                 if (to_disk || !conversations->retained_bytes()) return true;
                 disk_wants = false;
@@ -159,7 +159,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         qwada::core::ConversationCheckpointSplit& cs; std::vector<ConvCheckpoint>& checks; bool on;
         ~MergeBack() { if (on && !qwada::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
     } merge_back{cs, checks, n_st > 0};
-    const qwada::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
+    const qwada::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached, dflash2};
     auto reuse = conversations->take_reuse(rsp);
     if (!reuse.ready.live.ids.empty() && reuse.ready.live.ids == live && reuse.ready.live.imgs == live_imgs &&
         reuse.ready.cvec == cvec_cached && !n_st && !disk_wants && capture_admit(0, conversation_floor()) &&
@@ -336,6 +336,9 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
             c.stage_parts.push_back(std::move(part));
         }
     }
+    if (dflash2 && source != ConvCheckpoint::kPeriodic && !dflash2->uses_mtp() &&
+        capture_admit(dflash2->context_bytes(L), conversation_floor()))
+        dflash2->save_context(c);
     c.used = ++check_clock;
     checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {
@@ -363,7 +366,7 @@ void QfnRuntime::capture_idle() {
     std::string why;
     if (mtp_on && !mtp.use_main(why)) return;
     const bool save = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
-    const qwada::core::ConversationView view{live, live_imgs, checks, cvec_cached};
+    const qwada::core::ConversationView view{live, live_imgs, checks, cvec_cached, dflash2};
     const auto start = Clock::now();
     try {
         auto reuse = conversations->take_reuse(&ss);
@@ -422,7 +425,8 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     auto spill = [&](const qwada::core::SessionState& s, const std::vector<int32_t>& ids,
                      const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec,
                      qwada::core::ConversationDiskPrefix& prefix) {
-        const qwada::core::ConversationView view{ids, imgs, cks, cvec};
+        // Batch slots do not own the solo drafter, even at the same token count.
+        const qwada::core::ConversationView view{ids, imgs, cks, cvec, &s == &ss ? dflash2 : nullptr};
         size_t bytes = 0;
         std::string se;
         if (!qwada::core::conversation_snapshot_bytes(view, s, g, mtp_kv, bytes, se)) {

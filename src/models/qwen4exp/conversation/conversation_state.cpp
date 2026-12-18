@@ -1,5 +1,6 @@
 #include "qwada/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "conversation_checked.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "qwada/core/host_plan.hpp"
 #include "qwada/log.hpp"
 
@@ -100,7 +101,7 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
     size_t ids = 0, images = 0;
     if (!product(ids, {c.ids.size(), sizeof(int32_t)}) ||
         !product(images, {c.imgs.size(), sizeof(ConversationImageKey)})) return false;
-    for (size_t n : {ids, images, c.state_a.size(), c.state_b.size(), c.state_c.size(), c.state_d.size(), c.state_e.size()})
+    for (size_t n : {ids, images, c.state_a.size(), c.state_b.size(), c.state_c.size(), c.state_d.size(), c.state_e.size(), c.draft.size()})
         if (!add(total, n)) return false;
     return true;
 }
@@ -317,6 +318,8 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     for (const auto& c : view.checkpoints)
         if ((!metadata_only || c.source != ConversationCheckpoint::kPeriodic) && !metadata_bytes(c, bytes))
             return fail(error, "checkpoint byte count overflow");
+    if (view.drafter && !add(bytes, view.drafter->context_bytes((int64_t) view.ids.size())))
+        return fail(error, "draft context byte count overflow");
     if (metadata_only) return true;
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
@@ -396,6 +399,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         stream->layers.resize(captured.kv.size());
     }
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+    if (view.drafter) view.drafter->save_context(captured.live);
     const int64_t upto = (int64_t) view.ids.size();
     for (size_t j = 0; j < layers; ++j) {
         if (yield && yield()) return false;

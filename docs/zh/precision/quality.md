@@ -67,6 +67,17 @@ bin/qwada --serve --model MODEL.basalt --spec "$spec" --expert-cache N --prefill
 `READY` 之后，stdin 上的 `GEN 256 temperature=0 ID,ID,...` 返回 `T ID` 行，并以 `DONE` 结束；`QUIT` 结束会话。
 stderr 上的 `LH` 行是哈希行。按位置比较，并按位置匹配行。
 
+### DFlash2 对话恢复
+
+为了单独检查草稿模型，恢复同一个目标模型检查点，按关、开、开、关的顺序切换草稿恢复，重复两轮。
+对照组跳过草稿缓存上传。比较贪心解码输出的 token ID 和相同位置上目标模型的 logits 哈希值。
+开发测试使用功率上限为 450 W 的 RTX 4090，将 n-gram 表放在内存中，固定专家分布，每次生成 96 个 token。
+Qwen4 的提示词长度为 106,496，Flash-Next 为 40,960。每个提示词的八次输出完全一致，
+所有共有位置的哈希值也一致。这项检查仅覆盖恢复后的解码。
+
+另一次测试中，切换对话后从内存恢复 Flash-Next，与重新预填相比，24 个输出 token 中最后两个不同。
+禁用草稿恢复后也出现了相同差异。两个版本在这六次请求中生成的 144 个 token 逐一相同。
+
 ### 专家镜像检查
 
 在 450 W 的 RTX 4090 上进行的开发对比使用 20 个 WikiText-2 分块、每次验证 3 个 token、

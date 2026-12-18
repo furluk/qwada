@@ -10,6 +10,7 @@
 namespace qwada::core {
 
 class NativeHead;
+struct ConversationCheckpoint;
 
 class DFlash2 {
 public:
@@ -37,6 +38,9 @@ public:
     void begin_request(const int64_t* prompt, int64_t n, int64_t resume);
     bool active() const;
     bool ready(int64_t next) const;
+    size_t context_bytes(int64_t pos) const;
+    void save_context(ConversationCheckpoint& checkpoint) const;
+    bool restore_context(const ConversationCheckpoint& checkpoint);
     bool wait(std::string& err);
 
     bool tap_prefill(int64_t layer, const uint16_t* rows, int count, void* stream, std::string& err,

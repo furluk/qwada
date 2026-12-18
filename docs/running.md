@@ -80,6 +80,11 @@ shortens the reusable prefix. If the source snapshot has been evicted, normal co
 the previous snapshot only after checking and publishing the new index. It can defer a save when the disk
 checkpoint is within 4,096 tokens of the current checkpoint.
 
+DFlash2 can save its recent attention window with the live session and turn checkpoints. It adds up to about
+10 MiB per captured state on Qwen4 or 40 MiB on Flash-Next. The window is optional. If it is absent, or the
+drafter weights, quantization or position differ, the target can still resume and the drafter rebuilds its window
+as tokens are processed. DMTP needs the full prefix in its final layer and keeps its existing MTP fallback.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

@@ -1,6 +1,7 @@
 #include "dflash2_state.hpp"
 
 #include "qwada/core/model_file.hpp"
+#include "qwada/core/conversation_store.hpp"
 #include "qwada/core/diag.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/kernels/bf16_bits.hpp"
@@ -238,6 +239,12 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             file.upload_q4_k(name, out, in, dst);
             return dst;
         };
+        if (!dmtp) {
+            // Include the projection mode and the exact weights. A changed
+            // drafter can still use the saved target model state.
+            const uint64_t mode = 0x4446320100000000ull | ((uint64_t) flash_next << 8) | (uint64_t) quant;
+            next->context_key = conversation_store_hash(file.file.data(), file.file.size(), mode);
+        }
         next->shape = shape;
         next->flash_next = flash_next;
         next->q4_ffn = quant >= 1;

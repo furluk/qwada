@@ -9,8 +9,9 @@
 // Gates come in two mixes: the regular one (decay per token in e^-0.82..e^-0.02) and an extreme one (a tenth of the value
 // heads at g in [-30, -5], a tenth at g = -1e-6), at T up to 32768 (a whole production chunk in one call); every output
 // and state must be finite.
-//   gdn_chunk_parity [seed]          the checks
-//   gdn_chunk_parity --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
+//   gdn_chunk_parity [--exclusive-cuda] [seed]          the checks
+//   gdn_chunk_parity [--exclusive-cuda] --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
@@ -387,6 +388,39 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
     return fails;
 }
 
+// Check the raw recurrence, final state and half-precision projection input across a tile boundary.
+int check_tiles() {
+    constexpr int T = 257, split = 128;
+    constexpr size_t count = T * HV * S, states = S * HV * S;
+    Inputs in(T, 764);
+    Bufs b(T);
+    auto read = [&] {
+        std::vector<uint8_t> bytes;
+        bytes.reserve(states * sizeof(float) + count * (sizeof(float) + sizeof(uint16_t)));
+        auto append = [&](auto* data, size_t size) {
+            const auto v = down(reinterpret_cast<const uint8_t*>(data), size);
+            bytes.insert(bytes.end(), v.begin(), v.end());
+        };
+        append(b.state, states * sizeof(float));
+        append(b.y, count * sizeof(float));
+        append(b.y16, count * sizeof(uint16_t));
+        return bytes;
+    };
+    run_new(in, b, T);
+    const auto full = read();
+    uint64_t hash = 14695981039346656037ull;
+    for (uint8_t byte : full) hash = (hash ^ byte) * 1099511628211ull;
+    ck(cudaMemset(b.y, 0xff, count * sizeof(float)), "clear y");
+    ck(cudaMemset(b.y16, 0xff, count * sizeof(uint16_t)), "clear y16");
+    run_new(in, b, split);
+    qwada::prefill::gdn_recurrence(b.state, in.h + split * C, in.gate + split * HV, in.beta + split * HV,
+                                    in.z + split * HV * S, in.gamma, EPS, b.work, b.y + split * HV * S,
+                                    b.y16 + split * HV * S, T - split, nullptr);
+    const bool ok = read() == full;
+    std::printf("Recurrence hash %016llx, aligned split %s\n", (unsigned long long) hash, ok ? "matches" : "FAIL");
+    return !ok;
+}
+
 float median(std::vector<float> v) {
     std::sort(v.begin(), v.end());
     return v.empty() ? 0.0f : v[v.size() / 2];
@@ -394,6 +428,7 @@ float median(std::vector<float> v) {
 void bench(int64_t T) {
     Inputs in(T, 0xB3);
     Bufs b(T);
+    run_new(in, b, T);
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
     ck(cudaEventCreate(&e1), "event");
@@ -422,8 +457,8 @@ void bench(int64_t T) {
     // the chunked form's tensor-core work per layer: HV heads x T x (K S, Q S, K^T Delta: 3 x 2 x 128 x 128)
     const double tf = (double) HV * (double) T * 3 * 2 * 128 * 128 * 1e-12;
     std::printf("  T = %6lld one layer: old (l2 + recurrence + norm) %7.2f ms, new (prepare + chunks + norm) %7.2f ms  "
-                "%.2fx; x36 layers: %.0f -> %.0f ms (%.1f TFLOP/s on the state products)\n",
-                (long long) T, r0, r1, r0 / r1, 36 * r0, 36 * r1, tf / (r1 * 1e-3));
+                "%.2fx (%.1f TFLOP/s on the state products)\n",
+                (long long) T, r0, r1, r0 / r1, tf / (r1 * 1e-3));
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
 }
@@ -431,12 +466,15 @@ void bench(int64_t T) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
+    bool do_bench = false, exclusive = false;
     uint64_t seed = 0x5EED;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) do_bench = true;
-        else seed = std::strtoull(argv[i], nullptr, 0);
+        else if (!std::strcmp(argv[i], "--exclusive-cuda")) {
+            exclusive = true;
+        } else seed = std::strtoull(argv[i], nullptr, 0);
     }
+    if (exclusive && !qwada::test::claim_cuda()) return 1;
     cudaDeviceProp p{};
     ck(cudaGetDeviceProperties(&p, 0), "props");
     namespace Q = qwada::models::qwen4exp;
@@ -444,6 +482,7 @@ int main(int argc, char** argv) {
     std::printf("gdn_chunk_parity on %s (sm_%d%d), %d value heads, seed %llu\n", p.name, p.major, p.minor, HV,
                 (unsigned long long) seed);
     int fails = 0;
+    fails += check_tiles();
     if (do_bench) {
         for (int64_t T : {4096, 16384, 32768}) bench(T);
     } else {
@@ -453,8 +492,7 @@ int main(int argc, char** argv) {
         fails += check(32768, seed + 32768);
         fails += check(32768, seed + 32769, 1);
         int ndev = 0;
-        ck(cudaGetDeviceCount(&ndev), "devices");
-        // the launch's shared-memory opt-in is per device: every other device must run it too
+        if (!exclusive) ck(cudaGetDeviceCount(&ndev), "devices");
         for (int d = 1; d < ndev; ++d) {
             ck(cudaSetDevice(d), "set device");
             std::printf("device %d\n", d);

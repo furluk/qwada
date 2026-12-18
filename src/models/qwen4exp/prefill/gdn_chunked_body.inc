@@ -5,8 +5,10 @@ namespace {
 
 constexpr int S = 128, HK = 16, HV = Q4_SHAPE.gdn_v, C = Q4_SHAPE.conv();
 constexpr int CK = 16;     // tokens per chunk
-constexpr int DV = 64;     // value columns per recurrence block
-constexpr int NTH = 256;   // threads of both kernels
+constexpr int DV = 32;     // value columns per recurrence block
+constexpr int NTH = 256;   // one thread per entry of the preparation matrix
+constexpr int REC_THREADS = (DV / 8) * 32;
+static_assert(REC_THREADS * 4 == CK * DV && DV % 32 == 0 && S % DV == 0);
 constexpr float kLog2E = 1.4426950408889634f;
 
 // q/k of one key head and chunk; shared by the key head's value heads
@@ -204,10 +206,10 @@ __device__ __forceinline__ void load_stage(Stage& st, const float* __restrict__ 
     const uint4* qs = reinterpret_cast<const uint4*>(qk + (int64_t) (head % HK) * chunks + chunk);
     uint4* qd = reinterpret_cast<uint4*>(&st.qk);
 #pragma unroll
-    for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) cp16(qd + i, qs + i, 16);
+    for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += REC_THREADS) cp16(qd + i, qs + i, 16);
     const uint4* cs = reinterpret_cast<const uint4*>(ctl + (int64_t) head * chunks + chunk);
     uint4* cd = reinterpret_cast<uint4*>(&st.control);
-    for (int i = tid; i < (int) (sizeof(Control) / 16); i += NTH) cp16(cd + i, cs + i, 16);
+    for (int i = tid; i < (int) (sizeof(Control) / 16); i += REC_THREADS) cp16(cd + i, cs + i, 16);
     // CK x DV values, four per thread
     const int row = tid / (DV / 4), col = (tid % (DV / 4)) * 4;
     const int t = chunk * CK + row;
@@ -347,11 +349,12 @@ __device__ __forceinline__ void gdn_chunk(int bid, float* __restrict__ state, co
         *reinterpret_cast<float2*>(state + (key + 8) * rs + v) = make_float2(st[m][2], st[m][3]);
     }
 }
-__global__ void __launch_bounds__(NTH, 2) gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h,
+__global__ void __launch_bounds__(REC_THREADS, 2) gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                            const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
                                                            float* __restrict__ y, int T) {
-    extern __shared__ __align__(256) unsigned char backing[];
-    gdn_chunk(blockIdx.x, state, h, qk, ctl, y, T, *reinterpret_cast<ChunkShared*>(backing));
+    static_assert(sizeof(ChunkShared) <= 48 * 1024);
+    __shared__ ChunkShared sm;
+    gdn_chunk(blockIdx.x, state, h, qk, ctl, y, T, sm);
 }
 
 // the output norm over a head's 128 columns, into the FP16 copy the out projection reads
@@ -360,9 +363,8 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
                                                          float eps, const float* __restrict__ y,
                                                          uint16_t* __restrict__ y16) {
     __shared__ float wsum[4];
-    const int64_t t = blockIdx.x;
-    const int head = blockIdx.y, col = threadIdx.x;
-    const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
+    const int col = threadIdx.x;
+    const size_t at = (size_t) blockIdx.x * S + col;
     const float oc = y[at];
     float sp = oc * oc;
 #pragma unroll
@@ -370,7 +372,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
+    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[at]);
     y16[at] = __half_as_ushort(__float2half_rn(v));
 }
 
@@ -397,21 +399,8 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
         QkChunk* qk = static_cast<QkChunk*>(work);
         Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
         gdn_prepare_kernel<<<(unsigned) (HV * chunks), NTH, 0, s>>>(h, gate, beta, eps, (int) T, qk, ctl);
-        // the shared-memory opt-in is per device (a layer split runs this on several, from different threads)
-        static std::atomic<bool> attr[64];
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev < 0 || dev >= 64) { qwada::log::error("qwada", "gdn_recurrence: device %d out of range", dev); std::abort(); }
-        if (!attr[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(gdn_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     (int) sizeof(ChunkShared)) != cudaSuccess) {
-                qwada::log::error("qwada", "gdn_recurrence: shared-memory opt-in failed");
-                std::abort();
-            }
-            attr[dev].store(true, std::memory_order_release);
-        }
-        gdn_chunk_kernel<<<HV * (S / DV), NTH, sizeof(ChunkShared), s>>>(state, h, qk, ctl, y, (int) T);
-        gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16);
+        gdn_chunk_kernel<<<HV * (S / DV), REC_THREADS, 0, s>>>(state, h, qk, ctl, y, (int) T);
+        gdn_out_norm_kernel<<<(unsigned) (T * HV), S, 0, s>>>(z, gamma, eps, y, y16);
     }
     check("gdn_recurrence");
 }

@@ -250,6 +250,14 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(cudaGetLastError(), "quantize");
 }
 
+void swiglu_quantize(const float* gu, void* hq, int type, int64_t rows, int64_t n_ff, void* stream) {
+    if (rows <= 0) return;
+    const int64_t ld = 2 * n_ff;
+    quantize_mmq_q8_1_cuda(gu, nullptr, hq, (ggml_type) type, n_ff, ld, rows * ld, rows * ld, pad512(n_ff),
+                           rows, 1, 1, (cudaStream_t) stream, true);
+    ck(cudaGetLastError(), "swiglu_quantize");
+}
+
 Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);

@@ -4,11 +4,12 @@
 // ggml/src/ggml-cuda/quantize.cu.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
 #include "quantize.cuh"
 #include <cstdint>
+#include <type_traits>
 
 // One thread quantizes 4 consecutive floats; the 8 threads of a 32-value block share one scale (and, for DS4, the
 // sum of its rounded values times the scale); for D2S6 the 16 threads of 64 values share one scale, and each 16 values
 // keep the sum of their rounded values times it.  Row i of the output is row ids[i] of the input (row i without `ids`).
-template <mmq_q8_1_ds_layout ds_layout>
+template <mmq_q8_1_ds_layout ds_layout, bool swiglu>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -37,7 +38,17 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
 
     // Load 4 floats per thread and calculate max. abs. value between them:
-    const float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < ne00) {
+        xi = x4[(base_idx + i00)/4];
+        if constexpr (swiglu) {
+            const float4 up = x4[(base_idx + i00 + ne00)/4];
+            xi.x = xi.x / (1.0f + __expf(-xi.x)) * up.x;
+            xi.y = xi.y / (1.0f + __expf(-xi.y)) * up.y;
+            xi.z = xi.z / (1.0f + __expf(-xi.z)) * up.z;
+            xi.w = xi.w / (1.0f + __expf(-xi.w)) * up.w;
+        }
+    }
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -94,7 +105,7 @@ static __global__ void quantize_mmq_q8_1(
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_x,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, bool swiglu) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 
@@ -102,18 +113,23 @@ void quantize_mmq_q8_1_cuda(
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_x)) {
-        case MMQ_Q8_1_DS_LAYOUT_D4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_DS4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
-            break;
-    }
+    const auto launch = [&](auto fused) {
+        constexpr bool fuse = decltype(fused)::value;
+        switch (mmq_get_q8_1_ds_layout(type_x)) {
+            case MMQ_Q8_1_DS_LAYOUT_D4:
+                quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, fuse><<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                break;
+            case MMQ_Q8_1_DS_LAYOUT_DS4:
+                quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, fuse><<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                break;
+            case MMQ_Q8_1_DS_LAYOUT_D2S6:
+                quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, fuse><<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                break;
+        }
+    };
+    if (swiglu) launch(std::true_type{});
+    else launch(std::false_type{});
 }

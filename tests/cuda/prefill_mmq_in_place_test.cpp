@@ -285,6 +285,94 @@ int parity(const Fmt& f0, cudaStream_t s) {
     return bad + !ok;
 }
 
+// Compare the entire packed row, including padding and the partial sums used by asymmetric weights.
+void packed_swiglu(int width, ggml_type type, cudaStream_t s, bool time) {
+    constexpr int rows = 137, probe = 73;
+    const int blocks = (int) mmq::q8_blocks(width);
+    constexpr size_t bytes = 144;   // scale header and 128 signed codes
+    std::mt19937 rng(81);
+    std::vector<float> gu((size_t) rows * 2 * width);
+    for (float& val : gu) val = (int(rng() % 4097) - 2048) / 512.0f;
+    std::fill_n(gu.begin(), 2 * width, 0.0f);
+    Dev input(gu.size() * sizeof(float)), h(gu.size() / 2 * sizeof(float)), packed(mmq::q8_bytes(rows, width));
+    ck(cudaMemcpyAsync(input.p, gu.data(), gu.size() * sizeof(float), cudaMemcpyHostToDevice, s), "gate/up");
+    const auto split = [&] {
+        mmq::swiglu(input.as<float>(), h.as<float>(), rows, width, false, s);
+        mmq::quantize(h.as<float>(), nullptr, packed.p, type, width, width, rows, s);
+    };
+    const auto fused = [&] { mmq::swiglu_quantize(input.as<float>(), packed.p, type, rows, width, s); };
+    const auto read = [&](int count) {
+        std::vector<uint8_t> result(bytes * blocks * count);
+        ck(cudaStreamSynchronize(s), "pack");
+        ck(cudaMemcpy(result.data(), packed.p, result.size(), cudaMemcpyDeviceToHost), "packed rows");
+        return result;
+    };
+    split();
+    const auto ref = read(rows);
+    ck(cudaMemsetAsync(packed.p, 0xa5, ref.size(), s), "poison");
+    fused();
+    const auto got = read(rows);
+    if (got != ref) throw std::runtime_error("SwiGLU pack differs from separate kernels");
+    mmq::swiglu_quantize(input.as<float>() + probe * 2 * width, packed.p, type, 1, width, s);
+    const auto alone = read(1);
+    for (int j = 0; j < blocks; ++j)
+        if (std::memcmp(alone.data() + bytes * j, got.data() + bytes * (j * rows + probe), bytes))
+            throw std::runtime_error("SwiGLU pack depends on row position");
+
+    // Compare unpacked codes to double SwiGLU in units of each scale group's peak.
+    const int span = type == GGML_TYPE_Q2_K ? 64 : 32;
+    double abs_max = 0, rel_max = 0;
+    for (int r = 0; r < rows; ++r) {
+        const float* x = gu.data() + r * 2 * width;
+        for (int j = 0; j < width; j += span) {
+            const uint8_t* block = got.data() + bytes * ((j / 128) * rows + r);
+            const int lane = j % 128 / span;
+            float scale;
+            if (type == GGML_TYPE_IQ4_XS) {
+                std::memcpy(&scale, block + lane * 4, 4);
+            } else {
+                ggml_fp16_t bits;
+                std::memcpy(&bits, block + lane * (span == 64 ? 2 : 4), 2);
+                scale = ggml_fp16_to_fp32(bits);
+            }
+            if (!std::isfinite(scale)) throw std::runtime_error("nonfinite packed scale");
+            double peak = 0, error = 0;
+            for (int i = j; i < j + span; ++i) {
+                const double val = x[i] / (1.0 + std::exp(-double(x[i]))) * x[width + i];
+                const int8_t code = (int8_t) block[16 + i % 128];
+                error = std::max(error, std::abs(val - code * double(scale)));
+                peak = std::max(peak, std::abs(val));
+            }
+            abs_max = std::max(abs_max, error);
+            rel_max = std::max(rel_max, error / std::max(peak, 1e-30));
+        }
+    }
+    if (rel_max > 0.0045) throw std::runtime_error("packed SwiGLU exceeds rounding tolerance");
+    std::printf("ok   SwiGLU %d %s bitwise, double max abs %.6g, max relative to group peak %.6g\n",
+                width, ggml_type_name(type), abs_max, rel_max);
+    if (!time) return;
+    cudaEvent_t start, end;
+    ck(cudaEventCreate(&start), "start");
+    ck(cudaEventCreate(&end), "end");
+    const auto measure = [&](auto call) {
+        constexpr int iters = 2000;
+        for (int i = 0; i < 100; ++i) call();
+        ck(cudaEventRecord(start, s), "start");
+        for (int i = 0; i < iters; ++i) call();
+        ck(cudaEventRecord(end, s), "end");
+        ck(cudaEventSynchronize(end), "sync");
+        float ms;
+        ck(cudaEventElapsedTime(&ms, start, end), "elapsed");
+        return ms * 1000 / iters;
+    };
+    const double before = measure(split), after = measure(fused);
+    const double kb = (gu.size() * sizeof(float) + got.size()) / 1000.0;
+    std::printf("bench SwiGLU %d x %d %s split %.3f us (%.1f GB/s), fused %.3f us (%.1f GB/s)\n",
+                rows, width, ggml_type_name(type), before, kb / before, after, kb / after);
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+}
+
 void bench(const Fmt& f0, cudaStream_t s) {
     Fmt f = f0;
     f.layout();
@@ -354,6 +442,9 @@ int main(int argc, char** argv) {
                             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ3_S + IQ4_XS up / Q4_K"}};
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+        for (int width : {Q4::kA3b.ff, Q4::kFlash.ff})
+            for (auto type : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K})
+                packed_swiglu(width, type, s, do_bench);
         for (const Fmt& f : fmts) bad += parity(f, s);
         if (do_bench) bench(fmts[0], s);
         cudaStreamDestroy(s);

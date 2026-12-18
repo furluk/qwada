@@ -119,6 +119,9 @@ void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0);
 
+/// Pack silu(gate) * up directly into q8_1 for down weights of this type. Each row is [gate | up].
+void swiglu_quantize(const float* gu, void* hq, int type, int64_t rows, int64_t n_ff, void* stream);
+
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
 

@@ -62,6 +62,11 @@ uint64_t gdn_work_bytes(int64_t T);
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream);
 
+/// Convolution through output norm. qkv has room for max(T*C floats, gdn_work_bytes(T) bytes) and is consumed.
+/// h holds T*C floats and receives the FP16 projection input at its start. y is scratch for T*HV*128 floats.
+void gdn_scan(float* state, float* history, float* qkv, const float* conv_w, const float* gate, const float* beta,
+              const float* z, const float* gamma, float eps, float* h, float* y, int64_t T, void* stream);
+
 // ---- MoE
 /// softmax over the n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router).
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream);

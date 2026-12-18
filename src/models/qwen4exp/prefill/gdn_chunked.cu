@@ -48,4 +48,22 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     return q4_flash::gdn_recurrence(state, h, gate, beta, z, gamma, eps, work, y, y16, T, stream);
 }
 
+void gdn_scan(float* state, float* history, float* qkv, const float* conv_w, const float* gate, const float* beta,
+              const float* z, const float* gamma, float eps, float* h, float* y, int64_t T, void* stream) {
+    const auto& shape = models::qwen4exp::active_shape();
+    const int64_t heads = shape.gdn_v, width = shape.value();
+    // Keep conv rows and recurrence scratch hot. Split only between complete 16-token state updates.
+    constexpr int batch = 1024;
+    for (int64_t t = 0; t < T;) {
+        const int64_t n = T - t < batch + 256 ? T - t : batch;
+        // Start after the completed half rows. Once the convolution consumes its inputs,
+        // the first batch's qkv space can hold every batch's recurrence packets.
+        float* rows = h + t * width / 2;
+        gdn_conv(history, qkv + t * shape.conv(), conv_w, rows, n, stream);
+        gdn_recurrence(state, rows, gate + t * heads, beta + t * heads, z + t * width, gamma, eps,
+                       qkv, y, reinterpret_cast<uint16_t*>(rows), n, stream);
+        t += n;
+    }
+}
+
 }  // namespace qwada::prefill

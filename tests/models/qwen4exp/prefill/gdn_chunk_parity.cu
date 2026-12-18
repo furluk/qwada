@@ -425,6 +425,67 @@ float median(std::vector<float> v) {
     std::sort(v.begin(), v.end());
     return v.empty() ? 0.0f : v[v.size() / 2];
 }
+
+// Exercise the production scratch aliases and compare all values that survive the scan.
+int check_scan(int64_t T, bool timing) {
+    namespace P = qwada::prefill;
+    Inputs in(T, 111, 1);
+    Bufs b(T);
+    float* w = dalloc<float>(4 * C);
+    float* history = dalloc<float>(3 * C);
+    float* qkv = dalloc<float>(std::max<size_t>(T * C, P::gdn_work_bytes(T) / sizeof(float)));
+    fill_gauss<<<256, 128>>>(w, 4 * C, 0.25f, 33);
+    cudaEvent_t start, end;
+    ck(cudaEventCreate(&start), "start");
+    ck(cudaEventCreate(&end), "end");
+    std::vector<float> times[2];
+    std::vector<uint16_t> reference;
+    std::vector<uint8_t> state, hist;
+    bool ok = true;
+    for (int rep = 0; rep < (timing ? 13 : 1); ++rep) {
+        for (int j = 0; j < 2; ++j) {
+            const int tiled = j ^ (rep & 1);
+            ck(cudaMemcpy(b.state, in.state0, S * HV * S * sizeof(float), cudaMemcpyDeviceToDevice), "state");
+            fill_gauss<<<256, 128>>>(history, 3 * C, 0.5f, 22);
+            ck(cudaMemcpy(qkv, in.h, T * C * sizeof(float), cudaMemcpyDeviceToDevice), "qkv");
+            auto* out = reinterpret_cast<uint16_t*>(in.hn);
+            ck(cudaEventRecord(start), "scan start");
+            if (tiled) {
+                P::gdn_scan(b.state, history, qkv, w, in.gate, in.beta, in.z, in.gamma, EPS, in.hn, b.y, T, nullptr);
+            } else {
+                P::gdn_conv(history, qkv, w, in.hn, T, nullptr);
+                P::gdn_recurrence(b.state, in.hn, in.gate, in.beta, in.z, in.gamma, EPS, qkv, b.y, out, T, nullptr);
+            }
+            ck(cudaEventRecord(end), "scan end");
+            ck(cudaEventSynchronize(end), "scan sync");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, start, end), "scan time");
+            if (rep >= 3) times[tiled].push_back(ms);
+            if (rep == 0) {
+                const auto y = down(out, T * HV * S);
+                const auto s = down(reinterpret_cast<uint8_t*>(b.state), S * HV * S * sizeof(float));
+                const auto h = down(reinterpret_cast<uint8_t*>(history), 3 * C * sizeof(float));
+                if (tiled) ok = reference == y && state == s && hist == h;
+                else {
+                    reference = y;
+                    state = s;
+                    hist = h;
+                    ck(cudaMemset(in.hn, 0xff, T * C * sizeof(float)), "clear");
+                }
+            }
+        }
+    }
+    std::printf("GDN scan T=%lld: output, state and history %s", (long long) T, ok ? "match" : "FAIL");
+    if (timing) std::printf(", full %.3f ms, tiled %.3f ms", median(times[0]), median(times[1]));
+    std::printf("\n");
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    cudaFree(qkv);
+    cudaFree(history);
+    cudaFree(w);
+    return !ok;
+}
+
 void bench(int64_t T) {
     Inputs in(T, 0xB3);
     Bufs b(T);
@@ -483,7 +544,9 @@ int main(int argc, char** argv) {
                 (unsigned long long) seed);
     int fails = 0;
     fails += check_tiles();
+    for (int64_t T : {1, 1279, 1280, 2048, 2055, 4099}) fails += check_scan(T, false);
     if (do_bench) {
+        for (int64_t T : {2048, 6144, 16384}) fails += check_scan(T, true);
         for (int64_t T : {4096, 16384, 32768}) bench(T);
     } else {
         for (int64_t T : {1, 5, 16, 17, 100, 1000, 4099}) fails += check(T, seed + (uint64_t) T);

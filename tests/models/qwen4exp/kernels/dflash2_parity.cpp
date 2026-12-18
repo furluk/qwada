@@ -758,34 +758,43 @@ void context_projection(Check& c) {
     };
     const size_t bytes = 2 * (taps * (n * H + dim + B * n) + B * H);
     measure("Context KV, separate", bytes, separate);
-    // The first token repeats as the first row of a second tile.
+    // Repeat the same inputs through a full prompt tile and its partial successor.
     for (int i = 0; i < taps; ++i)
-        qkv(projected.gpu + i * B * n, nullptr, norms.gpu + i * dim, nullptr, keys.gpu + i * W * kv,
-            values.gpu + i * W * kv, 1, pos + B, nullptr);
+        for (int r = B; r <= 2 * B; r += B)
+            qkv(projected.gpu + i * B * n, nullptr, norms.gpu + i * dim, nullptr, keys.gpu + i * W * kv,
+                values.gpu + i * W * kv, r == B ? B : 1, pos + r, nullptr);
     projected.download(); keys.download(); values.download();
     uint64_t hash = 14695981039346656037ull;
     for (uint16_t u : projected.cpu) hash = (hash ^ u) * 1099511628211ull;
     c.ok &= hash == 0x640e2163f2bf5436ull;
 
     ContextLayers layers;
-    BF input(2 * B * H), scratch(taps * 2 * B * n), k(taps * W * kv), v(taps * W * kv);
+    BF input(W * H), scratch(taps * W * n), k(taps * W * kv), v(taps * W * kv);
     for (int i = 0; i < taps; ++i)
         layers.layer[i] = {w.gpu + i * n * H, norms.gpu + i * dim, k.gpu + i * W * kv, v.gpu + i * W * kv};
-    std::copy(x.cpu.begin(), x.cpu.end(), input.cpu.begin());
-    std::copy(x.cpu.begin(), x.cpu.end(), input.cpu.begin() + B * H);
+    for (int r = 0; r < W / B; ++r)
+        std::copy(x.cpu.begin(), x.cpu.end(), input.cpu.begin() + r * B * H);
     input.upload();
     auto batch = [&](int start, int rows) {
         append_context(layers, input.gpu + start * H, scratch.gpu, rows, pos + start, nullptr);
     };
     measure("Context KV, batched", bytes, [&] { batch(0, B); });
+    const size_t prompt_bytes = 2 * (taps * (n * H + dim + W * n) + W * H);
+    measure("Context KV, prompt", prompt_bytes, [&] { batch(0, W); });
+    scratch.download();
+    for (int i = 0; i < taps; ++i)
+        for (int r = 0; r < W; r += B)
+            c.ok &= std::equal(projected.cpu.begin() + i * B * n, projected.cpu.begin() + (i + 1) * B * n,
+                               scratch.cpu.begin() + (i * W + r) * n);
     // Slide the last token through the window, then cross a tile boundary and the cache wrap.
     int mismatches = 0;
-    for (int rows = 1; rows <= B + 1; ++rows) {
+    for (int rows = 1; rows <= 2 * B + 1; ++rows) {
         const int start = std::max(0, B - rows);
         check(cudaMemset(k.gpu, 0, k.cpu.size() * sizeof(uint16_t)));
         check(cudaMemset(v.gpu, 0, v.cpu.size() * sizeof(uint16_t)));
         batch(start, rows);
-        scratch.download(); k.download(); v.download();
+        check(cudaMemcpy(scratch.cpu.data(), scratch.gpu, taps * rows * n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        k.download(); v.download();
         for (int i = 0; i < taps; ++i) {
             for (int r = 0; r < rows; ++r) {
                 const int a = (i * rows + r) * n, b = (i * B + (start + r) % B) * n;
@@ -837,6 +846,49 @@ void context_projection(Check& c) {
     }
     std::printf("Context KV vs CPU: max abs %.7g rel %.7g (floor 1e-4)\n", max_abs, max_rel);
     c.ok &= max_abs < 0.03;
+}
+
+// Compare the prompt tiles with the same rows projected one decode block at a time.
+void prompt_projection(Check& c, int n, int in, uint64_t expected_hash) {
+    constexpr int rows = W;
+    static_assert(rows % B == 0);
+    BF x(rows * in), weight(n * in), y(rows * n), reference(rows * n);
+    std::mt19937 rng(297);
+    for (auto& a : x.cpu) a = bf16_from_f32((int(rng() % 65537) - 32768) / 32768.f);
+    for (auto& a : weight.cpu) a = bf16_from_f32((int(rng() % 65537) - 32768) / 1048576.f);
+    x.upload();
+    weight.upload();
+    for (int r = 0; r < rows; r += B)
+        project(weight.gpu, x.gpu + r * in, reference.gpu + r * n, B, n, in, nullptr);
+    reference.download();
+    uint64_t hash = 14695981039346656037ull;
+    for (auto a : reference.cpu) hash = (hash ^ a) * 1099511628211ull;
+    c.ok &= hash == expected_hash;
+    auto run = [&](int offset, int count) {
+        project(weight.gpu, x.gpu + offset * in, y.gpu, count, n, in, nullptr);
+    };
+    measure("Prompt projection", 2 * (x.cpu.size() + weight.cpu.size() + y.cpu.size()), [&] { run(0, rows); });
+    y.download();
+    c.ok &= y.cpu == reference.cpu;
+    double max_abs = 0, max_rel = 0;
+    for (int i = 0; i < 256; ++i) {
+        const int r = rng() % rows, j = rng() % n;
+        double sum = 0;
+        for (int k = 0; k < in; ++k) sum += value(x, r * in + k) * value(weight, j * in + k);
+        const double delta = std::abs(value(y, r * n + j) - sum);
+        max_abs = std::max(max_abs, delta);
+        max_rel = std::max(max_rel, delta / std::max(1.e-4, std::abs(sum)));
+    }
+    c.ok &= max_abs < 0.03;
+    for (int count : {B + 1, 15, 16, 17, 31, 32, 33, rows - 7}) {
+        check(cudaMemset(y.gpu, 0xff, y.cpu.size() * sizeof(uint16_t)));
+        run(7, count);
+        y.download();
+        c.ok &= std::equal(y.cpu.begin(), y.cpu.begin() + count * n, reference.cpu.begin() + 7 * n);
+        c.ok &= std::all_of(y.cpu.begin() + count * n, y.cpu.end(), [](uint16_t a) { return a == 0xffff; });
+    }
+    std::printf("Prompt %d x %d x %d hash %016llx, CPU max abs %.7g rel %.7g (floor 1e-4)\n",
+                rows, n, in, (unsigned long long) hash, max_abs, max_rel);
 }
 
 void projection(Check& c) {
@@ -1378,6 +1430,9 @@ int main(int argc, char** argv) {
     fused_quantization(c);
     fused_dmtp_inputs(c);
     context_projection(c);
+    prompt_projection(c, H, taps * H, 0x41169b3c2d34944full);
+    prompt_projection(c, 2 * kv, H, 0xbf00c7b3e99eaa95ull);
+    prompt_projection(c, flash.width, taps * flash.width, 0x7b3f3e6db31cb16bull);
     // Keep the seeded fixtures above stable when adding new geometries.
     for (const int width : {ff, flash.intermediate}) {
         BF gate(B * 2 * width), reference(B * width), result(B * width);

@@ -192,12 +192,13 @@ __global__ void select_kernel(const float* logits, const int* ids, const int32_t
     }
 }
 
-// m16n8k16 with BF16 inputs and FP32 sums; A's rows 8-15 are zero.
-__device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a2, uint32_t b0, uint32_t b1) {
+// The decode block leaves the second eight rows of the MMA empty.
+__device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a2, uint32_t b0, uint32_t b1,
+                                          uint32_t a1 = 0, uint32_t a3 = 0) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 constexpr int kProjWarps = 8;   // warps per block, splitting K
@@ -259,6 +260,62 @@ __global__ void __launch_bounds__(32 * kProjWarps) project_kernel(const Bf16* __
 __host__ __device__ const Bf16* bf(const uint16_t* x) { return reinterpret_cast<const Bf16*>(x); }
 __host__ __device__ Bf16* bf(uint16_t* x) { return reinterpret_cast<Bf16*>(x); }
 
+// A prompt block computes 16 tokens by 32 channels. Each warp owns the same K slice as
+// project_tile, with both halves of the MMA populated and the inputs reused across channels.
+constexpr int kPromptRows = 16, kPromptCols = 32;
+__device__ __forceinline__ void prompt_tile(const Bf16* w, const Bf16* x, Bf16* y, int rows, int n, int in) {
+    constexpr int groups = kPromptCols / 8;
+    static_assert(kProjWarps == 2 * groups && kPromptRows == 16);
+    __shared__ float2 part[kProjWarps][groups][2][32];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int row = blockIdx.y * kPromptRows + g, col = blockIdx.x * kPromptCols;
+    const int per = in / (32 * kProjWarps);
+    float acc[groups][4] = {};
+    for (int i = 0; i < per; ++i) {
+        const int offset = (warp * per + i) * 32 + 8 * t;
+        auto input = [&](int r) {
+            return r < rows ? __ldg(reinterpret_cast<const uint4*>(x + r * in + offset)) : make_uint4(0, 0, 0, 0);
+        };
+        const uint4 a = input(row), b = input(row + 8);
+#pragma unroll
+        for (int j = 0; j < groups; ++j) {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(w + (col + j * 8 + g) * in + offset));
+            mma_bf16(acc[j], a.x, a.y, v.x, v.y, b.x, b.y);
+            mma_bf16(acc[j], a.z, a.w, v.z, v.w, b.z, b.w);
+        }
+    }
+    // Keep adjacent lanes together in shared memory. Each thread reduces one output pair.
+#pragma unroll
+    for (int j = 0; j < groups; ++j) {
+        part[warp][j][0][lane] = make_float2(acc[j][0], acc[j][1]);
+        part[warp][j][1][lane] = make_float2(acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+    const int r = row + (warp & 1) * 8;
+    if (r < rows) {
+        float2 sum = {};
+#pragma unroll
+        for (int i = 0; i < kProjWarps; ++i) {
+            const float2 p = part[i][warp / 2][warp & 1][lane];
+            sum.x += p.x;
+            sum.y += p.y;
+        }
+        const int at = r * n + col + (warp / 2) * 8 + t * 2;
+        y[at] = __float2bfloat16_rn(sum.x);
+        y[at + 1] = __float2bfloat16_rn(sum.y);
+    }
+}
+
+__global__ void project_prompt(const Bf16* w, const Bf16* x, Bf16* y, int rows, int n, int in) {
+    prompt_tile(w, x, y, rows, n, in);
+}
+
+__global__ void project_prompt_context(ContextLayers layers, const Bf16* x, Bf16* y, int rows) {
+    const int i = blockIdx.z;
+    prompt_tile(bf(layers.layer[i].projection), x, y + i * rows * 2 * kv, rows, 2 * kv, H);
+}
+
 // The layers read the same hidden rows, with disjoint projection buffers and cache rings.
 __global__ void project_context(ContextLayers layers, const Bf16* x, Bf16* y, int rows) {
     const int i = blockIdx.z;
@@ -274,8 +331,14 @@ __global__ void store_context(ContextLayers layers, const Bf16* y, int64_t pos) 
 
 void append_context(const ContextLayers& layers, const uint16_t* x, uint16_t* scratch, int rows, int64_t pos,
                     cudaStream_t s) {
-    const dim3 grid(2 * kv / 8, (rows + B - 1) / B, taps);
-    project_context<<<grid, 32 * kProjWarps, 0, s>>>(layers, bf(x), bf(scratch), rows);
+    static_assert((2 * kv) % kPromptCols == 0 && H % (32 * kProjWarps) == 0);
+    if (rows >= kPromptRows) {
+        const dim3 grid(2 * kv / kPromptCols, (rows + kPromptRows - 1) / kPromptRows, taps);
+        project_prompt_context<<<grid, 32 * kProjWarps, 0, s>>>(layers, bf(x), bf(scratch), rows);
+    } else {
+        const dim3 grid(2 * kv / 8, (rows + B - 1) / B, taps);
+        project_context<<<grid, 32 * kProjWarps, 0, s>>>(layers, bf(x), bf(scratch), rows);
+    }
     store_context<<<dim3(rows, kv_heads, taps), 32, 0, s>>>(layers, bf(scratch), pos);
 }
 
@@ -283,6 +346,11 @@ void project(const uint16_t* w, const uint16_t* x, uint16_t* y, int rows, int n,
     if (n % 8 != 0 || in % 32 != 0) {
         qwada::log::error("qwada", "dflash2 project: %d outputs and %d inputs need multiples of 8 and 32", n, in);
         std::exit(1);
+    }
+    if (rows >= kPromptRows && n % kPromptCols == 0 && in % (32 * kProjWarps) == 0) {
+        const dim3 grid(n / kPromptCols, (rows + kPromptRows - 1) / kPromptRows);
+        project_prompt<<<grid, 32 * kProjWarps, 0, s>>>(bf(w), bf(x), bf(y), rows, n, in);
+        return;
     }
     project_kernel<<<dim3(n / 8, (rows + B - 1) / B), 32 * kProjWarps, 0, s>>>(bf(w), bf(x), bf(y), rows, n, in);
 }

@@ -335,6 +335,8 @@ bool QfnRequest::park_read(int64_t q, int ys, std::string& ye, int64_t chunk) {
     BSlot& sl = runtime_.bs[(size_t) ys];
     sl = BSlot{};
     sl.ids = std::move(pre);
+    sl.disk_prefix = runtime_.disk_prefix;
+    sl.disk_prefix.limit(q);
     sl.cached = true;
     sl.partial = true;
     sl.partial_from0 = read_from == 0 || resumed_from0;

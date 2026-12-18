@@ -69,6 +69,40 @@ bool QfnRuntime::capture_admit(uint64_t need, uint64_t floor) {
            qwada::core::conversation_memory_admit(qwada::core::conversation_available_memory(), need, floor);
 }
 
+// The writer borrows the synchronized session only until put returns.
+bool QfnRuntime::stream_to_disk(const qwada::core::ConversationView& view, const qwada::core::SessionState& session,
+                                qwada::core::ConversationDiskPrefix& prefix) {
+    std::string why;
+    size_t meta = 0;
+    const auto start = Clock::now();
+    try {
+        qwada::core::SavedConversation image;
+        qwada::core::ConversationKvStream stream;
+        if (!qwada::core::conversation_snapshot_bytes(view, session, g, mtp_kv, meta, why, true) ||
+            !capture_admit(meta + disk.stream_scratch, conversation_floor())) {
+            qwada::log::info("qwada serve", "conversation cache: skip streaming %zu tokens (RAM admission or shape)",
+                             view.ids.size());
+            return false;
+        }
+        const auto before = disk.stats();
+        if ((!mtp_kv || mtp.snapshot_main(why)) &&
+            qwada::core::conversation_snapshot_save(image, view, session, g, mtp_kv, why, {}, nullptr, &stream) &&
+            disk.put(std::move(image), kDiskQueueCap, &stream, &prefix)) {
+            const auto after = disk.stats();
+            qwada::log::info("qwada serve", "conversation cache: streamed %zu tokens to disk in %.1f ms, "
+                             "%llu blocks reused, %llu K/V bytes copied",
+                             view.ids.size(), std::chrono::duration<double, std::milli>(Clock::now() - start).count(),
+                             (unsigned long long) (after.reused_blocks - before.reused_blocks),
+                             (unsigned long long) (after.streamed_kv_bytes - before.streamed_kv_bytes));
+            return true;
+        }
+    } catch (const std::bad_alloc&) {
+        why = "allocation failed";
+    }
+    qwada::log::warn("qwada serve", "conversation cache: stream skipped (%s)", why.empty() ? "writer or budget" : why.c_str());
+    return false;
+}
+
 // Save only on a switch/rewind, not on each continuing request. No graph
 // addresses change: all parked images live in ordinary host vectors.
 // `kept`: the tokens of the outgoing conversation the session goes on holding (the request continues from its
@@ -159,8 +193,24 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     // estimate must stay uncapped: it counts the retained buffers'
     // capacity and directories, and put() charges that same true size -
     // a capped figure would under-evict and overfill the budget.
-    const bool ram_room = !to_disk && conversations->make_room(estimate, held);
-    if (!to_disk && !ram_room && disk_wants) to_disk = true;   // larger than the RAM tier: the disk tier takes it
+    const uint64_t floor = conversation_floor();
+    const size_t retained = reuse.bytes() + stage_retained;
+    const size_t additional = estimate > retained ? estimate - retained : 0;
+    const bool dynamic = o.conversation_cache_dynamic;
+    const uint64_t ceiling = (uint64_t) o.conversation_cache_mib << 20;
+    // Fixed budgets exclude idle batch slots. A dynamic ceiling includes them.
+    if (dynamic) held += conversations->slot_bytes();
+    const bool ram_room = !to_disk && (!dynamic || capture_admit(additional, floor)) &&
+                          conversations->make_room(estimate, held);
+    // Do not strand evictions if admission or the following capture fails.
+    for (auto& s : conversations->take_spilled()) spill_parked(std::move(s));
+    if (!ram_room && disk_wants) to_disk = true;
+    if (dynamic && to_disk && (disk_prefix.generation || estimate > std::min(ceiling, kDiskQueueCap) ||
+                               disk.queued_bytes() > kDiskQueueCap - estimate || !capture_admit(additional, floor))) {
+        reuse = {};
+        stream_to_disk(view, *rsp, disk_prefix);
+        return true;
+    }
     if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) {
         qwada::log::info("qwada serve", "conversation cache: skip parking (snapshot %zu MiB exceeds available budget)",
                      estimate >> 20);
@@ -168,10 +218,6 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     }
     const auto t0 = Clock::now();
     try {
-        const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024,
-                                                  disk.enabled() ? disk_floor : 0);
-        const size_t retained = reuse.bytes() + stage_retained;
-        const size_t additional = estimate > retained ? estimate - retained : 0;
         if (!capture_admit(additional, floor)) {
             qwada::log::info("qwada serve", "conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, or telemetry unavailable, or RAM below the guard)",
                          additional >> 20, (long long) o.conversation_cache_min_free_mib);
@@ -198,16 +244,14 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
             return true;
         }
         const size_t snapshot_bytes = image.bytes();
-        const bool stored = to_disk ? disk.put(std::move(image), kDiskQueueCap)
+        image.disk_prefix = disk_prefix;
+        const bool stored = to_disk ? disk.put(std::move(image), kDiskQueueCap, nullptr, &disk_prefix)
                                     : conversations->put(std::move(image), held);
         qwada::log::info("qwada serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s",
                      stored ? "parked" : "skipped", live.size(),
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                      conversations->size(), conversations->bytes(), conversations->evictions(), snapshot_bytes, reused_bytes,
                      to_disk ? " (to disk)" : "");
-        // what the RAM tier evicted to make room goes to the disk tier
-        for (auto& s : conversations->take_spilled())
-            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
     } catch (const std::bad_alloc&) {
         // The active state has not been touched. Continue with normal
         // prompt processing rather than killing a serving process.
@@ -288,11 +332,11 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (at_exit)
         while (conversations->size() > 0) {
             qwada::core::SavedConversation s = conversations->take(conversations->size() - 1);
-            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec) && disk.put(std::move(s), kDiskQueueCap))
-                ++written;
+            if (spill_parked(std::move(s))) ++written;
         }
     auto spill = [&](const qwada::core::SessionState& s, const std::vector<int32_t>& ids,
-                     const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+                     const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec,
+                     qwada::core::ConversationDiskPrefix& prefix) {
         const qwada::core::ConversationView view{ids, imgs, cks, cvec};
         size_t bytes = 0;
         std::string se;
@@ -301,6 +345,12 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
             return;
         }
         if (at_exit) disk.flush();   // one image in RAM at a time
+        const uint64_t ceiling = (uint64_t) o.conversation_cache_mib << 20;
+        if (o.conversation_cache_dynamic &&
+            (prefix.generation || bytes > std::min(ceiling, kDiskQueueCap) || !capture_admit(bytes, floor))) {
+            if (stream_to_disk(view, s, prefix)) ++written;
+            return;
+        }
         if (!capture_admit(bytes, floor)) {
             qwada::log::info("qwada serve", "conversation cache: %zu tokens not written to disk (physical RAM "
                               "admission)", ids.size());
@@ -314,7 +364,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
                 qwada::log::warn("qwada serve", "conversation cache: not written to disk (%s)", se.c_str());
                 return;
             }
-            if (disk.put(std::move(image), kDiskQueueCap)) {
+            if (disk.put(std::move(image), kDiskQueueCap, nullptr, &prefix)) {
                 ++written;
                 if (!at_exit)
                     qwada::log::info("qwada serve", "conversation cache: %zu tokens to disk between requests "
@@ -329,7 +379,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (mtp_on && !mtp.use_main(se)) se.clear();
     const bool slot0_cached = slot0_is_solo && !bs.empty() && bs[0].cached;
     const bool solo_holds = live_ok && !live.empty() && !slot0_cached;
-    if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached);
+    if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached, disk_prefix);
     if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
@@ -339,7 +389,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
             continue;
         }
         make_view(rviews[(size_t) b], b);
-        spill(rviews[(size_t) b], sl.ids, sl.imgs, sl.checks, sl.cvec);
+        spill(rviews[(size_t) b], sl.ids, sl.imgs, sl.checks, sl.cvec, sl.disk_prefix);
     }
     if (at_exit) disk.flush();
     return written;
@@ -446,6 +496,10 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     const bool keep = o.conversation_cache_min_tokens <= 0 ||
                       (int64_t) ids.size() >= o.conversation_cache_min_tokens;
     bool to_ram = keep && capture_admit(est > moved ? est - moved : 0, floor);
+    if (o.conversation_cache_dynamic && to_ram) {
+        const uint64_t cap = (uint64_t) o.conversation_cache_mib << 20;
+        to_ram = est <= cap && conversations->bytes() <= cap - est;
+    }
     const bool on_disk = keep && !to_ram && disk.enabled() && (int64_t) ids.size() >= disk_min_tokens() &&
                          disk_has(ids, imgs, cks, cvec);
     if (!to_ram && !on_disk && keep) {   // said once per idle stretch
@@ -476,10 +530,10 @@ bool QfnRuntime::park_one(int b, std::string& e) {
                 return false;
             }
             image.checkpoints = std::move(cks);
+            image.disk_prefix = b >= 0 ? bs[(size_t) b].disk_prefix : solo_out ? solo_out->disk_prefix : disk_prefix;
             bytes = image.bytes();
             conversations->put_slot(std::move(image), bs.size());
-            for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), kDiskQueueCap);
+            for (auto& sc : conversations->take_spilled()) spill_parked(std::move(sc));
         } catch (const std::bad_alloc&) {
             qwada::log::warn("qwada serve", "%s's idle conversation stays in VRAM: allocation failed", who.c_str());
             return false;

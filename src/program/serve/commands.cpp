@@ -59,6 +59,12 @@ Flow Runtime::dispatch() {
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
         }
+        while (!got && o.conversation_cache_dynamic && conversations && conversations->bytes()) {
+            trim_conversations();
+            const int r = next_line_within(line, 1000);
+            if (r < 0) return Flow::quit;
+            got = r == 1;
+        }
         if (!got && !next_line(line)) return Flow::quit;
     }
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the

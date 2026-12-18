@@ -17,14 +17,17 @@ size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int6
 // Equal token IDs alone do not establish that its K/V bytes are unchanged.
 bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
-                          int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr);
+                          int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr,
+                          ConversationKvStream::Layer* ranges = nullptr);
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                              int64_t upto, bool include_index, std::string& error);
+                              int64_t upto, bool include_index, std::string& error,
+                              const ConversationKvStream::Layer* ranges = nullptr);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                             int64_t upto, bool include_index, std::string& error);
+                             int64_t upto, bool include_index, std::string& error,
+                              const ConversationKvStream::Layer* ranges = nullptr);
 // The K/V up to `upto` of `from` into `to` (the same layout) without a host copy: what a save of `from` and a
 // restore of it into `to` leave there.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto,
@@ -121,16 +124,23 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
 // An image is validated and restored with the same kind of call it was saved with (a K/V layer count mismatch is
 // rejected as invalid).
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session, const ModelGeometry& g,
-                                 const QsaState* draft, size_t& bytes, std::string& error);
+                                 const QsaState* draft, size_t& bytes, std::string& error,
+                                 bool metadata_only = false);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
                                          const SessionState& session, const ModelGeometry& g, const QsaState* draft,
                                          size_t& bytes, std::string& error);
+// Bind a checked, backed prefix for the store's direct restore, after parking the outgoing session.
+bool conversation_stream_target(ConversationKvStream& stream, const SessionState& ss, const ModelGeometry& g,
+                                const QsaState* draft, int64_t upto, std::string& error);
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
                                 const ModelGeometry& g, const QsaState* draft, std::string& error,
-                                ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr);
+                                ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
+                                ConversationKvStream* stream = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
-                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
+                                    const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                    const ConversationKvStream* stream = nullptr);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
-                                                   const ModelGeometry& g, const QsaState* draft, std::string& error);
+                                                   const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                                   const ConversationKvStream* stream = nullptr);
 
 } // namespace qwada::core

@@ -37,7 +37,8 @@ Flow Request::restore() {
     own_partial_chunk = 0;
     if (in_slot) {
         slot_draft_out();
-        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks)};
+        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks),
+                     runtime_.disk_prefix};
         runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         BSlot& sb = runtime_.bs[(size_t) slot_b];
         runtime_.live.clear();
@@ -45,12 +46,16 @@ Flow Request::restore() {
         runtime_.checks.clear();
         runtime_.live_ok = false;
         runtime_.cvec_cached = sb.cvec;
+        runtime_.disk_prefix = sb.cached ? sb.disk_prefix : qwada::core::ConversationDiskPrefix{};
         if (sb.cached) {
             runtime_.live = sb.ids;
             runtime_.live_imgs = sb.imgs;
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
             runtime_.checks = std::move(sb.checks);
-            if (!slot_draft_in(slot_b)) runtime_.live_ok = false;
+            if (!slot_draft_in(slot_b)) {
+                runtime_.live_ok = false;
+                runtime_.disk_prefix = {};
+            }
             own_partial = sb.partial;
             own_partial_from0 = sb.partial_from0;
             own_partial_chunk = sb.partial_chunk;
@@ -69,10 +74,14 @@ Flow Request::restore() {
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
         runtime_.cvec_cached = s0.cvec;
+        runtime_.disk_prefix = s0.disk_prefix;
         for (ConvCheckpoint& c : s0.checks) runtime_.checks.push_back(std::move(c));
         s0.checks.clear();
         s0.cached = false;
-        if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
+        if (!slot_draft_in(0)) {
+            runtime_.live_ok = false;
+            runtime_.disk_prefix = {};
+        }
     }
     resume = 0;
     from_live = false;
@@ -130,6 +139,7 @@ Flow Request::restore() {
                        : qwada::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    runtime_.trim_conversations();
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
@@ -180,18 +190,32 @@ Flow Request::restore() {
         }
     }
     if (from_disk) {
+        // Trimming may enqueue an eviction and reorder the disk index.
+        if (runtime_.o.conversation_cache_dynamic)
+            on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
         const uint64_t need = runtime_.disk.load_bytes(on_disk);
         const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
         const auto t0 = Clock::now();
         qwada::core::SavedConversation image;
         std::string de;
-        if (!runtime_.capture_admit(need, floor)) {
+        // A direct read must wait until the outgoing session has been parked.
+        const uint64_t bounded = runtime_.o.conversation_cache_dynamic && can_stream_disk()
+            ? runtime_.disk.load_bytes(on_disk, true) : UINT64_MAX;
+        if (on_disk.tokens <= std::max({resume, slot_tokens, parked.tokens})) {
+            // The original match disappeared during the wait. Recheck RAM below.
+        } else if (bounded < need && runtime_.capture_admit(bounded, floor)) {
+            stream_disk = true;
+            in_tokens = on_disk.tokens;
+            in_live = true;
+        } else if (!runtime_.capture_admit(need, floor)) {
             qwada::log::info("qwada serve", "conversation cache: %lld tokens on disk not read (physical RAM "
                               "admission; need %llu MiB)", (long long) on_disk.tokens,
                               (unsigned long long) (need >> 20));
         } else if (!runtime_.disk.load(on_disk, image, de)) {
             qwada::log::warn("qwada serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
+        } else if (image.cvec != want_cvec || !starts_with(image.live.ids, image.live.imgs)) {
+            qwada::log::warn("qwada serve", "conversation cache: disk match changed during read");
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             qwada::log::info("qwada serve", "conversation cache: read %lld tokens from disk in %.1f ms "
@@ -200,7 +224,7 @@ Flow Request::restore() {
             in_tokens = on_disk.tokens;
             in_live = true;
         }
-        if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+        if (!incoming && !stream_disk) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming.emplace(runtime_.conversations->take(again.index));
@@ -209,9 +233,9 @@ Flow Request::restore() {
             }
         }
     }
-    if (incoming) slot_source = -1;
+    if (incoming || stream_disk) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
-    if (own_partial && from_live && !incoming && slot_source < 0) {
+    if (own_partial && from_live && !incoming && !stream_disk && slot_source < 0) {
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
     }
@@ -221,12 +245,13 @@ Flow Request::restore() {
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
-    if ((!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+    if ((!from_live || incoming || stream_disk || slot_source >= 0) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || stream_disk || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
     if (slot_source >= 0) {
+        runtime_.disk_prefix = {};
         const auto t0 = Clock::now();
         if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start
@@ -268,7 +293,8 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     restore_t0 = Clock::now();
-    if (incoming) {
+    if (incoming || stream_disk) {
+        runtime_.disk_prefix = {};
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
     if (incoming) {
@@ -276,9 +302,10 @@ Flow Request::restore() {
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
         runtime_.cvec_cached = incoming->cvec;
+        runtime_.disk_prefix = incoming->disk_prefix;
         resume = in_tokens;
         from_live = in_live;
-        retain_image();
+        if (!stream_disk) retain_image();
         incoming.reset();   // its running state and checkpoints are in the session now
         qwada::log::info("qwada serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
                      (long long) resume, from_live ? "live" : "checkpoint",
@@ -314,6 +341,7 @@ Flow Request::restore() {
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
+    runtime_.disk_prefix.limit(read_from);
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;

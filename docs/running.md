@@ -57,6 +57,21 @@ RAM, a session, or at exit. Only the system prompt's and the last three turns' s
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 
+With `--conversation-cache-dynamic`, `--conversation-cache-mib` caps parked RAM (0 still disables the RAM tier).
+The full expert mirror can start without budgeting for the entire cap. Set `--conversation-cache-min-free-mib` to the
+desired available RAM. The higher of that target and the system reserve applies, with 1 GiB added to the reserve for
+disk caching. The engine checks between requests and while idle, releasing reusable buffers and then dropping the
+oldest parked conversations. Other allocations can temporarily push available memory below the target.
+With disk caching enabled, large snapshots can transfer K/V in chunks. Checkpoints and transfer buffers still need RAM.
+The session stays unchanged until the write finishes, so switching can take time. A failed direct restore resets the
+partial session and reads the prompt again.
+
+As a conversation grows, a streamed save can reuse complete 4,096-cell K/V blocks from the same saved state.
+It skips copying and hashing unchanged blocks, refreshes the mutable tail and writes new checkpoints. Rewinding
+shortens the reusable prefix. If the source snapshot has been evicted, normal copying resumes. The store retires
+the previous snapshot only after checking and publishing the new index. It can defer a save when the disk
+checkpoint is within 4,096 tokens of the current checkpoint.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

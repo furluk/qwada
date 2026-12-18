@@ -324,7 +324,17 @@ uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed) {
 
 // ------------------------------------------------------------------------------------------------ index entries
 
+// A file name is a token key and can be replaced with different state.
+// Give each incarnation a distinct in-process identity, even across stores.
+static std::atomic<uint64_t> next_generation{1};
+
 struct ConversationStore::Job {
+    ConversationDiskPrefix prefix;
+    std::string pending;
+    uint64_t streamed = 0, reused = 0;
+    const ConversationKvStream* source = nullptr;
+    uint64_t payload = 0;
+    bool committed = false;
     SavedConversation image;
     std::string name;
     uint64_t key = 0, bytes = 0;
@@ -333,6 +343,7 @@ struct ConversationStore::Job {
 };
 
 struct ConversationStore::Entry {
+    const uint64_t generation = next_generation.fetch_add(1);
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
     bool mine = true;                         ///< written under this identity (others count for the budget only)
@@ -709,15 +720,15 @@ uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cells, int
 
 }  // namespace
 
-uint64_t ConversationStore::load_bytes(const Match& m) const {
+uint64_t ConversationStore::load_bytes(const Match& m, bool streamed) const {
     std::lock_guard<std::mutex> lk(mu_);
     if (m.index >= entries_.size()) return 0;
     const Entry& e = *entries_[m.index];
-    if (e.job) return e.job->image.bytes();   // an upper bound for a copy out of the queue
+    if (e.job) return streamed ? UINT64_MAX : e.job->image.bytes();   // an upper bound for a copy out of the queue
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
     for (const Section& s : e.table) {
         if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
-        if (s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
+        if (!streamed && s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
             const int64_t cells = std::min<int64_t>(m.tokens + 4, s.meta[5]);
             n += (s.meta[0] + s.meta[1] + s.meta[2] + s.meta[3]) * (uint64_t) cells +
                  (uint64_t) s.meta[4] * (uint64_t) (cells / std::max<int64_t>(1, row_cells_) + 1);
@@ -728,13 +739,15 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
             auto it = parts_.find(part_name(identity_, 's', k));
             if (it != parts_.end()) state = std::max(state, it->second.bytes);
         }
-    return n + state * 3;   // the state at the match, once more as its checkpoint, and the root
+    return n + state * 3 + (streamed ? stream_scratch : 0);   // the state at the match, once more as its checkpoint, and the root
 }
 
-bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error) {
+bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error,
+                             const ConversationKvStream* target) {
     std::shared_ptr<Job> job;
     std::string name;
     Header head{};
+    uint64_t generation = 0;
     std::vector<Section> table;
     std::vector<int32_t> all_ids, ids;
     std::vector<ConversationImageKey> all_imgs, imgs;
@@ -747,6 +760,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         Entry& e = *entries_[m.index];
         e.used = ++clock_;
         job = e.job;
+        generation = e.generation;
         name = e.name;
         head = e.head;
         table = e.table;
@@ -762,9 +776,11 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     const int64_t P = m.tokens;
     if ((size_t) P != ids.size()) { error = "conversation store: the match is longer than the image"; return false; }
     SavedConversation img;
+    img.disk_prefix = {generation, P};
     img.live.ids = ids;
     img.live.imgs = imgs;
     if (job) {
+        if (target || job->source) { error = "conversation store: stream still queued"; return false; }
         // still queued: the parts come out of the image in RAM (the writer only reads it too)
         const SavedConversation& src = job->image;
         const int64_t n_ids = (int64_t) src.live.ids.size();
@@ -837,7 +853,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             error += " (" + opened[bad].name + ")";
         }
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i]->name == name && !entries_[i]->job) { drop_locked(i); break; }
+            if (entries_[i]->generation == generation && !entries_[i]->job) { drop_locked(i); break; }
         ++stats_.dropped;
         return false;
     };
@@ -948,14 +964,29 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     if (B <= 0 && h.n_blocks > 0) return fail("blocks of no size", SIZE_MAX);
     if (h.n_blocks > 0 && (B % row_cells_ != 0 || (int64_t) blocks.size() != h.n_blocks))
         return fail("inconsistent blocks", SIZE_MAX);
-    // the destination of each layer's buffer, sized for the match
-    std::vector<std::array<ConversationBuffer*, 5>> dsts((size_t) h.n_kv);
-    for (int64_t i = 0; i < h.n_kv; ++i) {
-        ConversationKv& k = img.kv[(size_t) i];
-        const Rate& r = rates[(size_t) i];
-        dsts[(size_t) i] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-        for (int b = 0; b < 4; ++b) dsts[(size_t) i][(size_t) b]->resize_for_overwrite(r.cell[b] * (uint64_t) k.cells);
-        k.pooled.resize_for_overwrite(r.row * (uint64_t) k.pooled_rows);
+    // Validate all ranges before a reader can touch the disposable session.
+    if (target && (!target->copy || target->layers.size() != img.kv.size())) {
+        error = "conversation store: incompatible K/V stream";
+        return false;
+    }
+    std::atomic<bool> copy_failed{false};
+    std::vector<std::array<uint64_t, 5>> filled(img.kv.size());
+    std::vector<std::array<ConversationBuffer*, 5>> dsts(img.kv.size());
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        ConversationKv& k = img.kv[i];
+        dsts[i] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        for (int b = 0; b < 5; ++b) {
+            const uint64_t unit = b == 4 ? rates[i].row : rates[i].cell[b];
+            const uint64_t count = b == 4 ? k.pooled_rows : k.cells;
+            if (count && unit > SIZE_MAX / count) return fail("K/V size overflow", SIZE_MAX);
+            if (target) {
+                const auto& region = target->layers[i][b];
+                if (region.bytes != unit * count || (region.bytes && !region.data)) {
+                    error = "conversation store: incompatible K/V stream extent";
+                    return false;
+                }
+            } else dsts[i][b]->resize_for_overwrite(unit * count);
+        }
     }
     // `kind`'s bytes of layer `i` in [from_unit, to_unit) (cells, or pooled rows) of the destination: the start of a
     // section of `file` that begins at unit `from_unit`
@@ -967,6 +998,16 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (need > s.bytes) return false;
         ConversationBuffer* d = dsts[(size_t) i][(size_t) kind];
         const uint64_t base = (uint64_t) from_unit * unit;
+        if (target) {
+            const auto region = target->layers[i][kind];
+            auto& next = filled[i][kind];
+            if (base != next || need > region.bytes - next) return false;
+            next += need;
+            parts.push_back({file, &s, need, [&, region, base](uint64_t o, const uint8_t* p, uint64_t c) {
+                if (!copy_failed && !target->copy(region.data + base + o, p, c)) copy_failed = true;
+            }});
+            return true;
+        }
         parts.push_back({file, &s, need, [d, base](uint64_t o, const uint8_t* p, uint64_t c) {
                              d->visit(base + o, c, [&](uint8_t* q, size_t m2, size_t at) {
                                  std::memcpy(q, p + (at - base - o), m2);
@@ -1015,7 +1056,12 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
+    if (target)
+        for (size_t i = 0; i < filled.size(); ++i)
+            for (size_t b = 0; b < 5; ++b)
+                if (filled[i][b] != target->layers[i][b].bytes) return fail("incomplete K/V stream", SIZE_MAX);
     if (!read_parts(sources, parts, read, error, bad, read_bufs_)) return fail(error, bad);
+    if (copy_failed) { error = "conversation store: K/V transfer failed"; return false; }
     auto source_of = [&](int j) {
         return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
                                                       : ConversationCheckpoint::kTurnEnd;
@@ -1062,7 +1108,8 @@ void keep_stored_checkpoints(std::vector<ConversationCheckpoint>& v) {
 
 }  // namespace
 
-bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
+bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap, const ConversationKvStream* source,
+                            ConversationDiskPrefix* prefix) {
     if (!open_ || image.live.ids.empty() || !image.stage_images.empty()) return false;
     keep_stored_checkpoints(image.checkpoints);
     for (const auto& c : image.checkpoints)
@@ -1083,34 +1130,25 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         image.live.state_e = {};
     }
     const uint64_t bytes = image.bytes();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (queue_bytes_ + bytes > queue_cap) return false;
+    uint64_t payload = bytes;
+    if (source) {
+        if (!source->copy || source->layers.size() != image.kv.size() || payload > budget_) return false;
+        for (const auto& layer : source->layers)
+            for (const auto& r : layer) {
+                if ((r.bytes && !r.data) || r.bytes > budget_ - payload) return false;
+                payload += r.bytes;
+            }
+    }
+    std::unique_lock<std::mutex> lk(mu_);
+    if (bytes > queue_cap || queue_bytes_ > queue_cap - bytes) return false;
     auto job = std::make_shared<Job>();
+    job->source = source;
+    job->payload = payload;
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
     job->bytes = bytes;
-    // the same conversation a turn back: its deepest checkpoint is one this chain holds
-    auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
-        if ((size_t) len > image.live.ids.size() ||
-            std::memcmp(eids.data(), image.live.ids.data(), (size_t) len * 4) != 0) return false;
-        if ((size_t) len == image.live.ids.size()) return true;
-        for (const auto& c : image.checkpoints) if ((int64_t) c.ids.size() == len) return true;
-        return false;
-    };
-    for (size_t i = 0; i < entries_.size();) {
-        Entry& e = *entries_[i];
-        int64_t deepest = 0;
-        for (int64_t c : e.checks) deepest = std::max(deepest, c);
-        const bool same = e.mine && e.key == job->key;
-        const bool superseded = e.mine && e.cvec == image.cvec && deepest > 0 && held(e.ids, deepest) &&
-                                imgs_below(e.imgs, deepest) == imgs_below(image.live.imgs, deepest);
-        if (same || superseded) {
-            if (!same) ++stats_.dropped;
-            drop_locked(i);   // its block and state files stay until the writer has used them for this one
-            continue;
-        }
-        ++i;
-    }
+    if (prefix) job->prefix = *prefix;
+    job->pending = dir_ + "/" + job->name + "." + std::to_string((long long) qwada::platform::process_id()) + ".tmp";
     job->image = std::move(image);
     auto e = std::make_unique<Entry>();
     e->name = job->name;
@@ -1124,11 +1162,17 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         e->checks.push_back((int64_t) c.ids.size());
         e->sources.push_back((uint8_t) c.source);
     }
+    const ConversationDiskPrefix next{e->generation, (int64_t) e->ids.size()};
     e->job = job;
     entries_.push_back(std::move(e));
     queue_.push_back(job);
     queue_bytes_ += bytes;
     cv_.notify_all();
+    if (source) {
+        idle_.wait(lk, [&] { return queue_.empty() && !busy_; });
+        if (!job->committed) return false;
+    }
+    if (prefix) *prefix = next;
     return true;
 }
 
@@ -1169,7 +1213,7 @@ void ConversationStore::gc_locked(int64_t min_age) {
 void ConversationStore::evict_locked() {
     auto total = [&]() {
         uint64_t t = 0;
-        for (const auto& e : entries_) t += e->bytes;
+        for (const auto& e : entries_) if (!e->job) t += e->bytes;
         for (const auto& [n, p] : parts_) t += p.bytes;
         return t;
     };
@@ -1202,15 +1246,13 @@ void ConversationStore::writer() {
         }
         std::string why;
         uint64_t wrote = 0, whole = 0;
-        const uint64_t free_bytes = qwada::platform::disk_free_bytes(dir_);
-        const bool room = free_bytes >= job->bytes + kSpaceFloor;
-        const bool ok = room && write_job(*job, wrote, whole, why);
-        if (!room)
-            qwada::log::warn("qwada serve", "conversation cache: %s has %.1f GiB free, not written (%.1f GiB "
-                              "image, %.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
-                              (double) job->bytes / 1073741824.0, (double) kSpaceFloor / 1073741824.0);
-        else if (!ok)
-            qwada::log::warn("qwada serve", "conversation cache: %s", why.c_str());
+        bool ok = false;
+        try {
+            ok = write_job(*job, wrote, whole, why);
+        } catch (const std::bad_alloc&) {
+            why = "writer allocation failed";
+        }
+        if (!ok) qwada::log::warn("qwada serve", "conversation cache: %s", why.c_str());
         std::lock_guard<std::mutex> lk(mu_);
         if (!queue_.empty() && queue_.front() == job) {
             queue_.pop_front();
@@ -1218,39 +1260,56 @@ void ConversationStore::writer() {
         }
         busy_ = false;
         stats_.written_bytes += wrote;
+        stats_.streamed_kv_bytes += job->streamed;
+        stats_.reused_blocks += job->reused;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
-        if (mine == nullptr) {
-            // dropped while it was being written: the file is nobody's
-            if (ok) qwada::platform::remove_file(dir_ + "/" + job->name);
-            release_locked(job->held);
-        } else if (!ok) {
+        // Check the new index before replacing even a same-name snapshot.
+        // The previous entry owns its parts until the rename succeeds.
+        uint64_t file_bytes = 0;
+        if (ok && mine && whole <= budget_) {
+            ReadFd rf(job->pending);
+            std::vector<uint64_t> hashes;
+            ok = rf.fd >= 0 && qwada::platform::file_size(job->pending, file_bytes) &&
+                 read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why);
+            rf.close();
+            if (ok) ok = qwada::platform::rename_replace(job->pending, dir_ + "/" + job->name);
+            if (!ok) qwada::log::warn("qwada serve", "conversation cache: could not publish %s", job->name.c_str());
+        } else ok = false;
+        if (!ok) {
+            qwada::platform::remove_file(job->pending);
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
             release_locked(job->held);
             ++stats_.dropped;
         } else {
-            // the index switches to the file: header and table as written
-            std::string why2;
-            ReadFd rf(dir_ + "/" + job->name);
-            uint64_t file_bytes = 0;
-            std::vector<uint64_t> hashes;
-            if (rf.fd >= 0 && qwada::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
-                read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
-                mine->bytes = file_bytes;
-                mine->blocks = job->blocks;
-                mine->check_keys = job->check_keys;
-                mine->refs = std::move(job->held);
-                mine->job.reset();
-                ++stats_.written;
-                stats_.whole_bytes += whole;
-            } else {
-                for (size_t i = 0; i < entries_.size(); ++i)
-                    if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
-                rf.close();
-                qwada::platform::remove_file(dir_ + "/" + job->name);
-                release_locked(job->held);
-                ++stats_.dropped;
+            mine->bytes = file_bytes;
+            mine->blocks = std::move(job->blocks);
+            mine->check_keys = std::move(job->check_keys);
+            mine->refs = std::move(job->held);
+            mine->job.reset();
+            job->committed = true;
+            ++stats_.written;
+            stats_.whole_bytes += whole;
+            for (size_t i = entries_.size(); i-- > 0;) {
+                Entry& e = *entries_[i];
+                if (!e.mine || e.job || &e == mine) continue;
+                if (e.key == mine->key) {
+                    // Its path already names the new file.
+                    release_locked(e.refs);
+                    entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+                    continue;
+                }
+                if (e.cvec != mine->cvec || e.checks.empty()) continue;
+                const int64_t last = *std::max_element(e.checks.begin(), e.checks.end());
+                if (last <= 0 || (size_t) last > e.ids.size() || (size_t) last > mine->ids.size() ||
+                    ((size_t) last != mine->ids.size() &&
+                     std::find(mine->checks.begin(), mine->checks.end(), last) == mine->checks.end())) continue;
+                if (std::equal(e.ids.begin(), e.ids.begin() + last, mine->ids.begin()) &&
+                    imgs_below(e.imgs, last) == imgs_below(mine->imgs, last)) {
+                    ++stats_.dropped;
+                    drop_locked(i);
+                }
             }
         }
         if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
@@ -1264,18 +1323,22 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     const int64_t n_ids = (int64_t) img.live.ids.size();
     const int64_t ib = std::max<int64_t>(1, row_cells_);
     // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
+    const auto* source = job.source;
+    auto length = [&](size_t i, int k, const ConversationBuffer* buf) {
+        return source ? source->layers[i][k].bytes : buf->size();
+    };
     std::vector<Rate> rates(img.kv.size());
     bool blocky = !img.kv.empty() && kBlockCells % ib == 0;
     for (size_t i = 0; i < img.kv.size(); ++i) {
         const ConversationKv& kv = img.kv[i];
         const ConversationBuffer* b[4] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale};
         for (int k = 0; k < 4; ++k) {
-            rates[i].cell[k] = kv.cells > 0 ? b[k]->size() / (uint64_t) kv.cells : 0;
-            if (kv.cells <= 0 || b[k]->size() % (uint64_t) kv.cells) blocky = false;
+            rates[i].cell[k] = kv.cells > 0 ? length(i, k, b[k]) / (uint64_t) kv.cells : 0;
+            if (kv.cells <= 0 || length(i, k, b[k]) % (uint64_t) kv.cells) blocky = false;
         }
-        rates[i].row = kv.pooled_rows > 0 ? kv.pooled.size() / (uint64_t) kv.pooled_rows : 0;
-        if ((kv.pooled_rows > 0 && kv.pooled.size() % (uint64_t) kv.pooled_rows) ||
-            (kv.pooled_rows == 0 && kv.pooled.size() != 0))
+        rates[i].row = kv.pooled_rows > 0 ? length(i, 4, &kv.pooled) / (uint64_t) kv.pooled_rows : 0;
+        if ((kv.pooled_rows > 0 && length(i, 4, &kv.pooled) % (uint64_t) kv.pooled_rows) ||
+            (kv.pooled_rows == 0 && length(i, 4, &kv.pooled) != 0))
             blocky = false;
         if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids ||
             (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib))
@@ -1285,6 +1348,65 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     const int64_t tail_from = nb * kBlockCells;
     Aligned stage(kStage);
     if (!stage.p) { error = "no write buffer"; return false; }
+    // Only reuse blocks from the actual restored/saved session. A rewind
+    // shortens the proof even if a later prompt repeats the very same IDs.
+    // Leave the last cell mutable for the draft layer and moving index row.
+    job.blocks.clear();
+    if (nb && job.prefix.generation && job.prefix.tokens > 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& ptr : entries_) {
+            const Entry& e = *ptr;
+            if (e.generation != job.prefix.generation || e.job || !e.mine || e.cvec != img.cvec ||
+                e.head.block_cells != kBlockCells || e.head.n_kv != (int64_t) img.kv.size() ||
+                e.head.layer_lo != img.layer_lo || e.head.layer_hi != img.layer_hi ||
+                !std::equal(img.geometry.begin(), img.geometry.end(), e.head.geometry)) continue;
+            const int64_t count = std::min({nb, (int64_t) e.blocks.size(), (job.prefix.tokens - 1) / kBlockCells});
+            const int64_t end = count * kBlockCells;
+            if (!count || (size_t) end > e.ids.size() ||
+                !std::equal(e.ids.begin(), e.ids.begin() + end, img.live.ids.begin()) ||
+                imgs_below(e.imgs, end) != imgs_below(img.live.imgs, end)) break;
+            // Geometry alone does not specify the K/V encoding or strides.
+            size_t shapes = 0;
+            for (const Section& s : e.table) {
+                if (s.index >= img.kv.size()) continue;
+                const auto& k = img.kv[s.index];
+                const auto& r = rates[s.index];
+                if (s.kind == kKvHead && s.meta[0] == k.format && s.meta[2] == k.heads &&
+                    s.meta[3] == k.head_dim && s.meta[4] == k.page_size && s.meta[6] == k.idx_dim) ++shapes;
+                if (s.kind == kKvRate && s.meta[4] == (int64_t) r.row &&
+                    std::equal(std::begin(r.cell), std::end(r.cell), s.meta)) ++shapes;
+            }
+            if (shapes != img.kv.size() * 2) break;
+            for (int64_t b = 0; b < count; ++b) {
+                const uint64_t key = e.blocks[(size_t) b];
+                const std::string name = part_name(identity_, 'b', key);
+                auto it = parts_.find(name);
+                uint64_t size = 0;
+                if (it == parts_.end() || !qwada::platform::file_size(dir_ + "/" + name, size) ||
+                    size != it->second.bytes) break;
+                job.held.push_back(name);
+                ++it->second.refs;
+                job.blocks.push_back(key);
+                whole += size;
+                ++job.reused;
+            }
+            break;
+        }
+    }
+    // The old files already occupy disk space. Charge only the remaining
+    // payload against free space, leaving the volume floor in place.
+    uint64_t need = job.payload;
+    const uint64_t cells = job.blocks.size() * kBlockCells;
+    for (const auto& r : rates) {
+        for (uint64_t unit : r.cell) need -= unit * cells;
+        need -= r.row * (cells / ib);
+    }
+    const uint64_t free_bytes = qwada::platform::disk_free_bytes(dir_);
+    if (free_bytes < kSpaceFloor || need > free_bytes - kSpaceFloor) {
+        error = dir_ + " has " + std::to_string(free_bytes >> 20) + " MiB free, need " +
+                std::to_string(need >> 20) + " MiB plus " + std::to_string(kSpaceFloor >> 20) + " MiB floor";
+        return false;
+    }
     // A part file (block or state): named by its prefix and bytes; written unless it is there already.
     auto part = [&](char kind, Srcs& srcs, Header h, uint64_t& key) -> bool {
         number_blocks(srcs);
@@ -1295,14 +1417,16 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = parts_.find(name);
-            if (it != parts_.end()) {   // there (or being written by this job): one more reference
+            uint64_t existing = 0;
+            if (it != parts_.end() && qwada::platform::file_size(dir_ + "/" + name, existing) &&
+                existing == it->second.bytes) {
                 ++it->second.refs;
                 job.held.push_back(name);
                 whole += it->second.bytes;
                 return true;
             }
             PartFile& p = parts_[name];
-            p.refs = 1;
+            ++p.refs;
             p.mtime = qwada::platform::file_time_now();
             job.held.push_back(name);
         }
@@ -1315,7 +1439,8 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         uint64_t file_bytes = 0;
         if (!write_container(dir_ + "/" + name, h, srcs, &hashes, stage, file_bytes, error)) {
             std::lock_guard<std::mutex> lk(mu_);
-            parts_.erase(name);
+            auto it = parts_.find(name);
+            if (it != parts_.end() && --it->second.refs == 0) parts_.erase(it);
             job.held.pop_back();
             return false;
         }
@@ -1326,9 +1451,33 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         return true;
     };
     // the K/V blocks below the tail
-    job.blocks.clear();
-    for (int64_t b = 0; b < nb; ++b) {
+    // Keep one block until both hashing and writing finish.
+    std::unique_ptr<Aligned> slab;
+    constexpr size_t cap = stream_scratch - kStage;
+    size_t used = 0;
+    if (source) {
+        slab = std::make_unique<Aligned>(cap);
+        if (!slab->p) { error = "no K/V stream buffer"; return false; }
+    }
+    auto append = [&](Srcs& dst, size_t i, int k, const ConversationBuffer* buf, uint64_t base, uint64_t n) {
+        if (!source) { add_kv(dst, kK + k, (uint32_t) i, n, buf, base); return true; }
+        const auto& region = source->layers[i][k];
+        if (base > region.bytes || n > region.bytes - base || n > cap - used) {
+            error = "K/V block exceeds staging capacity";
+            return false;
+        }
+        uint8_t* p = slab->data() + used;
+        if (n && !source->copy(p, region.data + base, n)) { error = "K/V capture failed"; return false; }
+        used += n;
+        job.streamed += n;
+        add(dst, kK + k, (uint32_t) i, n,
+            [p](uint64_t o, uint8_t* d, uint64_t c) { std::memcpy(d, p + o, c); },
+            [p](uint64_t o, uint64_t) { return p + o; });
+        return true;
+    };
+    for (int64_t b = (int64_t) job.blocks.size(); b < nb; ++b) {
         Srcs srcs;
+        used = 0;
         const int64_t c0 = b * kBlockCells;
         for (size_t i = 0; i < img.kv.size(); ++i) {
             const ConversationKv& kv = img.kv[i];
@@ -1338,7 +1487,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
                 const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
                 const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
                 const uint64_t n = unit * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
-                add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
+                if (!append(srcs, i, k, buf, base, n)) return false;
             }
         }
         Header h;
@@ -1367,6 +1516,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         if (!part('s', srcs, h, key)) return false;
         job.check_keys.push_back(key);
     }
+    used = 0;
     // the conversation file: tokens, pictures, the live state, the checkpoints, the K/V shapes and its tail
     Srcs srcs;
     srcs.reserve(16 + img.checkpoints.size() + img.kv.size() * 7);
@@ -1399,8 +1549,8 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
             // with no blocks the rates are not needed: the whole buffer is the tail
             const uint64_t base = nb == 0 ? 0 : (k < 4 ? rates[i].cell[k] * (uint64_t) tail_from
                                                        : rates[i].row * (uint64_t) (tail_from / ib));
-            const uint64_t n = buf->size() > base ? buf->size() - base : 0;
-            add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
+            const uint64_t n = length(i, k, buf) > base ? length(i, k, buf) - base : 0;
+            if (!append(srcs, i, k, buf, base, n)) return false;
         }
     }
     add(srcs, kRefs, 0, job.blocks.size() * 8, [&](uint64_t o, uint8_t* d, uint64_t n) {
@@ -1421,7 +1571,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     h.block_cells = nb > 0 ? kBlockCells : 0;
     h.n_blocks = nb;
     uint64_t conv_bytes = 0;
-    if (!write_container(dir_ + "/" + job.name, h, srcs, nullptr, stage, conv_bytes, error)) return false;
+    if (!write_container(job.pending, h, srcs, nullptr, stage, conv_bytes, error)) return false;
     wrote += conv_bytes;
     whole += conv_bytes;
     return true;

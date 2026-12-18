@@ -75,6 +75,8 @@ protected:
     bool in_live{};
     qwada::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool stream_disk{};
+    virtual bool can_stream_disk() const { return false; }
     Clock::time_point restore_t0{};
     int64_t read_from{};
 

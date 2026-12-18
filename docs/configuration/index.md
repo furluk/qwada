@@ -168,6 +168,7 @@ With exact verification, drafting checks proposals against the target model. Kee
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
 | `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations. |
+| `conversation-cache-dynamic` | engine | switch | off | Treat the RAM budget as a ceiling, trim parked conversations under pressure and stream large snapshots to and from the disk tier. |
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |

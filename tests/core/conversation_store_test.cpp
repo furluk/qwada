@@ -241,6 +241,138 @@ int main() {
     }();
     const uint64_t id = 42;
     {
+        const auto folder = dir + "-stream";
+        auto shape = src;
+        ConversationKvStream stream;
+        stream.copy = [](void* to, const void* from, size_t n) { std::memcpy(to, from, n); return true; };
+        stream.layers.resize(shape.kv.size());
+        std::vector<std::vector<uint8_t>> buffers;
+        for (size_t i = 0; i < shape.kv.size(); ++i) {
+            auto& k = shape.kv[i];
+            size_t j = 0;
+            for (auto* b : {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled}) {
+                auto& v = buffers.emplace_back(b->size());
+                CHECK(b->read(v.data(), 0, v.size()));
+                stream.layers[i][j++] = {v.data(), v.size()};
+                *b = {};
+            }
+        }
+        const auto expected = buffers;
+        std::string err;
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(folder, id, 1ull << 30, err));
+            CHECK(st.put(std::move(shape), 20ull << 20, &stream));
+            CHECK(st.stats().written == 1 && st.queued_bytes() == 0);
+        }
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(folder, id, 1ull << 30, err));
+            auto p = ids;
+            p.push_back(0);
+            auto m = st.best(p.data(), p.size(), {}, true);
+            SavedConversation got;
+            CHECK(st.load(m, got, err));
+            check_cut(got, src, 10000, src.live);
+            for (auto& v : buffers) std::fill(v.begin(), v.end(), 0);
+            SavedConversation direct;
+            --stream.layers.back()[0].bytes;
+            CHECK(!st.load(m, direct, err, &stream) && direct.kv.empty());
+            CHECK(std::all_of(buffers[0].begin(), buffers[0].end(), [](uint8_t x) { return !x; }));
+            ++stream.layers.back()[0].bytes;
+            auto bad = stream;
+            bad.copy = [](void*, const void*, size_t) { return false; };
+            CHECK(!st.load(m, direct, err, &bad) && direct.kv.empty());
+            CHECK(st.load(m, direct, err, &stream));
+            CHECK(buffers == expected && same_state(direct.live, src.live));
+            CHECK(direct.kv.size() == src.kv.size() && direct.kv[0].k.empty());
+
+            // Grow a restored conversation across the next block boundary.
+            auto history = direct.disk_prefix;
+            CHECK(history.tokens == 10000 && history.generation != 0);
+            auto next_ids = ids;
+            next_ids.resize(15000, 42);
+            auto next = image(next_ids, {2048, 5000});
+            next.checkpoints.front() = src.checkpoints.front();
+            next.checkpoints.back() = src.checkpoints.back();
+            for (size_t i = 0; i < next.kv.size(); ++i) {
+                auto& k = next.kv[i];
+                size_t j = 0;
+                for (auto* b : {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled}) {
+                    auto& v = buffers[5 * i + j];
+                    v.resize(b->size(), 17);
+                    stream.layers[i][j++] = {v.data(), v.size()};
+                    *b = {};
+                }
+            }
+            // A failed transfer must not retire the preceding generation.
+            const auto first = history;
+            CHECK(!st.put(SavedConversation(next), 20ull << 20, &bad, &history));
+            CHECK(history.generation == first.generation && st.stats().files == 1);
+            CHECK(st.load(st.best(p.data(), p.size(), {}, true), got, err));
+            check_cut(got, src, 10000, src.live);
+            auto before = st.stats();
+            CHECK(st.put(SavedConversation(next), 20ull << 20, &stream, &history));
+            CHECK(history.tokens == 15000 && history.generation != first.generation);
+            CHECK(st.stats().reused_blocks - before.reused_blocks == 2);
+            size_t full = 0;
+            for (const auto& v : buffers) full += v.size();
+            const size_t block_bytes = 4096 * (3 * 2 * (kHeads * kDim + kHeads * 4) + 2 * kIdx);
+            CHECK(st.stats().streamed_kv_bytes - before.streamed_kv_bytes == full - 2 * block_bytes);
+            auto check_bytes = [&] {
+                auto query = next.live.ids;
+                query.push_back(-1);
+                auto hit = st.best(query.data(), query.size(), {}, true);
+                CHECK(hit.tokens == 15000 && st.load(hit, got, err));
+                CHECK(same_state(got.live, next.live));
+                size_t j = 0;
+                for (const auto& k : got.kv)
+                    for (const auto* b : {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled}) {
+                        std::vector<uint8_t> v(b->size());
+                        CHECK(b->read(v.data(), 0, v.size()));
+                        CHECK(v == buffers[j++]);
+                    }
+            };
+            check_bytes();
+            // A rewind and regeneration of identical IDs can change their K/V.
+            const auto previous = history;
+            history.limit(5000);
+            history.limit(15000);
+            CHECK(!st.put(SavedConversation(next), 20ull << 20, &bad, &history));
+            CHECK(st.stats().files == 1 && history.tokens == 5000);
+            check_bytes();
+            buffers.front()[6000 * kHeads * kDim] ^= 1;
+            before = st.stats();
+            CHECK(st.put(SavedConversation(next), 20ull << 20, &stream, &history));
+            CHECK(st.stats().reused_blocks - before.reused_blocks == 1);
+            check_bytes();
+            // A stale generation cannot borrow from a same-name replacement.
+            auto stale = previous;
+            before = st.stats();
+            CHECK(st.put(SavedConversation(next), 20ull << 20, &stream, &stale));
+            CHECK(st.stats().reused_blocks == before.reused_blocks);
+            check_bytes();
+            history = stale;
+            // Even an overlong claim cannot reuse a different token prefix.
+            next.live.ids[5500] ^= 1;
+            buffers.front()[5500 * kHeads * kDim] ^= 1;
+            before = st.stats();
+            CHECK(st.put(SavedConversation(next), 20ull << 20, &stream, &history));
+            CHECK(st.stats().reused_blocks == before.reused_blocks);
+            check_bytes();
+            // At an exact boundary the last block can still contain a mutable draft cell.
+            history.limit(8192);
+            buffers[10][8191 * kHeads * kDim] ^= 1;
+            before = st.stats();
+            CHECK(st.put(SavedConversation(next), 20ull << 20, &stream, &history));
+            CHECK(st.stats().reused_blocks - before.reused_blocks == 1);
+            check_bytes();
+        }
+        remove_dir(folder);
+    }
+    {
         ConversationStore st;
         st.set_row_cells(4);
         std::string err;

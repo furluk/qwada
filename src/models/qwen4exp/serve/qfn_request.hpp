@@ -229,6 +229,7 @@ private:
     Flow slot_bind() override;
     void validate_incoming() override;
     Flow make_room() override;
+    bool can_stream_disk() const override { return true; }
     Flow restore_image() override;
     void adopt_checkpoints() override;
     void retain_image() override;

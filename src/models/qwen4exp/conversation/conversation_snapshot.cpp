@@ -151,7 +151,7 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
-                          int64_t unchanged_tokens, size_t* reused_bytes) {
+                          int64_t unchanged_tokens, size_t* reused_bytes, ConversationKvStream::Layer* ranges) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
@@ -171,6 +171,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < dst.size(); ++i) {
+        if (ranges) {
+            if (sizes[i] && !src[i]) { error = "missing K/V stream source"; return false; }
+            (*ranges)[i] = {static_cast<uint8_t*>(src[i]), sizes[i]};
+            continue;
+        }
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / qwada::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
@@ -186,7 +191,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
 }
 
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                              int64_t upto, bool index, std::string& error) {
+                              int64_t upto, bool index, std::string& error,
+                              const ConversationKvStream::Layer* ranges) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
@@ -199,7 +205,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
         return false;
     }
     for (size_t i = 0; i < src.size(); ++i)
-        if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
+        if ((ranges ? (*ranges)[i].bytes : src[i]->size()) != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
@@ -227,10 +233,12 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
 }  // namespace
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t upto, bool index, std::string& error) {
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+                             int64_t upto, bool index, std::string& error,
+                              const ConversationKvStream::Layer* ranges) {
+    if (!conversation_kv_validate(image, st, g, upto, index, error, ranges)) return false;
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
+    if (ranges) return settle_resident(st, g, upto, error);
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)

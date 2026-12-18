@@ -14,6 +14,42 @@ void Runtime::start_guard() {
     shed_drop = 0;
 }
 
+uint64_t Runtime::conversation_floor() const {
+    const uint64_t policy = disk.enabled() ? disk_floor : (o.conversation_cache_dynamic ? guard_floor : 0);
+    return std::max<uint64_t>(policy, (uint64_t) o.conversation_cache_min_free_mib << 20);
+}
+
+// An eviction already owns all its bytes. Serialize an oversized handoff
+// instead of retaining another queued image or allocating a second copy.
+bool Runtime::spill_parked(qwada::core::SavedConversation&& image) {
+    if (!disk.enabled() || disk_has(image.live.ids, image.live.imgs, image.checkpoints, image.cvec)) return false;
+    auto prefix = image.disk_prefix;
+    const uint64_t bytes = image.bytes();
+    if (!o.conversation_cache_dynamic || bytes <= kDiskQueueCap)
+        return disk.put(std::move(image), kDiskQueueCap, nullptr, &prefix);
+    if (!capture_admit(0, disk_floor) || bytes > ((uint64_t) o.conversation_cache_disk_mib << 20)) return false;
+    disk.flush();
+    const bool queued = disk.put(std::move(image), bytes, nullptr, &prefix);
+    disk.flush();
+    return queued;
+}
+
+void Runtime::trim_conversations() {
+    if (!o.conversation_cache_dynamic || !conversations || !conversations->bytes()) return;
+    const auto avail = qwada::core::conversation_available_memory();
+    if (!avail) return;
+    const uint64_t floor = conversation_floor();
+    const size_t freed = conversations->trim_to_floor(*avail, floor);
+    if (!freed) return;
+    // Above the guard, hand owned images to the writer without copying them.
+    // Below it, release RAM immediately, even when no disk copy exists.
+    for (auto& image : conversations->take_spilled())
+        if (capture_admit(0, disk_floor)) spill_parked(std::move(image));
+    qwada::core::CheckpointBytes::allocator_type::release_pooled();
+    qwada::log::info("qwada serve", "conversation cache: trimmed %zu MiB (%llu MiB available, %llu MiB floor)",
+                     freed >> 20, (unsigned long long) (*avail >> 20), (unsigned long long) (floor >> 20));
+}
+
 void Runtime::shed_if_low() {
     if (qwada::platform::ram_guard_level() == qwada::platform::RamLevel::Ok) return;
     const uint64_t drop = qwada::platform::ram_guard_drops();
@@ -125,6 +161,7 @@ int Runtime::run_requests() {
 // kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
 // from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
 bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+    if (o.conversation_cache_dynamic && disk.holds(ids, imgs, cvec)) return true;
     if ((int64_t) ids.size() < std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens)) return true;
     int64_t deepest = 0;
     for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());

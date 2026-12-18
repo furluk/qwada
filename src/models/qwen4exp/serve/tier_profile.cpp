@@ -273,6 +273,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     live.clear();
     live_imgs.clear();
     live_ok = false;
+    disk_prefix = {};
     checks.clear();
     for (BSlot& sl : bs)
         if (!sl.active) sl.cached = false;

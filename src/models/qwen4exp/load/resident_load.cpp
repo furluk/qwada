@@ -46,13 +46,15 @@ int resident_load(Context& context) {
         // the copy leaves the reserve free (or the legacy headroom, when larger), and the driver's tracking of the
         // buffers whose RAM is held for them
         const uint64_t reserve = qwada::platform::ram_reserve();
+        const uint64_t floor = o.serve && o.conversation_cache_dynamic
+            ? std::max<uint64_t>(reserve, (uint64_t) o.conversation_cache_min_free_mib << 20) : reserve;
         uint64_t resident_headroom =
-            std::max(o.resident_headroom, reserve) + qwada::core::pin_tracking_bytes(qwada::core::host_plan_bytes());
+            std::max(o.resident_headroom, floor) + qwada::core::pin_tracking_bytes(qwada::core::host_plan_bytes());
         src.set_file_cache(*context.file_cache);
         bool mirrored = false;
         if (o.expert_mirror != ExpertMirror::compact) {
             // The prompt and checkpoint buffers are already held. Conversation snapshots grow on demand.
-            const uint64_t conversations = o.serve && o.conversation_cache_mib > 0
+            const uint64_t conversations = o.serve && !o.conversation_cache_dynamic && o.conversation_cache_mib > 0
                 ? (uint64_t) o.conversation_cache_mib << 20 : 0;
             std::string why;
             if (!stages.empty() || o.peer_exclusive || srcp != &src)

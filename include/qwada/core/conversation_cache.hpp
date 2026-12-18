@@ -149,6 +149,15 @@ struct ConversationKv {
     }
 };
 
+// Non-owning ranges in the authoritative session pools. The caller keeps the
+// session idle until the store finishes transferring the last piece.
+struct ConversationKvStream {
+    struct Region { uint8_t* data = nullptr; size_t bytes = 0; };
+    using Layer = std::array<Region, 5>;
+    std::vector<Layer> layers;
+    bool (*copy)(void*, const void*, size_t) = nullptr;
+};
+
 struct ConversationKvReuse {
     std::vector<ConversationKv> kv;
     // Original image extent for validation, and the earliest subsequent rewrite.
@@ -219,7 +228,21 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
+// A session may reference only cells that have not been rewritten since
+// this specific store entry was saved or restored. Token equality alone
+// does not imply identical K/V bytes.
+struct ConversationDiskPrefix {
+    uint64_t generation = 0;
+    int64_t tokens = 0;
+
+    void limit(int64_t first_dirty) {
+        tokens = std::min(tokens, first_dirty);
+        if (tokens <= 0) *this = {};
+    }
+};
+
 struct SavedConversation {
+    ConversationDiskPrefix disk_prefix;
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
     // The session's layer carve the image was captured from ([0, n_layers) on one GPU); restore requires the same.
@@ -437,6 +460,17 @@ public:
         return false;
     }
     size_t superseded() const { return superseded_; }
+
+    // Give back reusable buffers first, then whole conversations, oldest first.
+    size_t trim_to_floor(uint64_t available, uint64_t floor) {
+        if (available >= floor) return 0;
+        const uint64_t deficit = floor - available;
+        const size_t before = bytes();
+        reuse_ = {};
+        while (before - bytes() < deficit && !entries_.empty())
+            evict_oldest(entries_.front().from_slot);
+        return before - bytes();
+    }
 
     // Drop every parked conversation and the retained K/V buffers, to give their RAM back; returns their bytes.  With
     // spilling on, the conversations wait in take_spilled() for the tier below, as make_room's evictions do.

@@ -105,6 +105,7 @@ Flow Request::complete() {
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
             sl.ids = runtime_.live;
+            sl.disk_prefix = runtime_.disk_prefix;
             sl.cvec = runtime_.cvec_cached;
             sl.imgs = runtime_.live_imgs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
@@ -133,6 +134,7 @@ Flow Request::complete() {
             BSlot& sb = runtime_.bs[(size_t) slot_b];
             sb = BSlot{};
             sb.ids = runtime_.live;
+            sb.disk_prefix = runtime_.disk_prefix;
             sb.cvec = runtime_.cvec_cached;
             sb.imgs = runtime_.live_imgs;
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
@@ -155,6 +157,7 @@ Flow Request::complete() {
         runtime_.live_ok = solo_book.live_ok;
         runtime_.cvec_cached = solo_book.cvec;
         runtime_.checks = std::move(solo_book.checks);
+        runtime_.disk_prefix = solo_book.disk_prefix;
         if (solo_moved) {   // its cells went to this request (hold_slot)
             runtime_.live.clear();
             runtime_.live_imgs.clear();

@@ -299,7 +299,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
 }
 
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
-                                 const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
+                                 const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error, bool metadata_only) {
     bytes = 0;
     if (!view_validate(view, ss, g, error)) return false;
     ConversationStateSizes z;
@@ -315,7 +315,9 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, z.gdn, ss.ple_hist ? z.ple : 0})
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
-        if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
+        if ((!metadata_only || c.source != ConversationCheckpoint::kPeriodic) && !metadata_bytes(c, bytes))
+            return fail(error, "checkpoint byte count overflow");
+    if (metadata_only) return true;
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
         const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);
@@ -350,10 +352,29 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
     return true;
 }
 
+static bool stream_copy(void* dst, const void* src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyDefault) == cudaSuccess;
+}
+
+bool conversation_stream_target(ConversationKvStream& stream, const SessionState& ss, const ModelGeometry& g,
+                                const QsaState* draft, int64_t upto, std::string& error) {
+    if (!sync(error)) return false;
+    const size_t layers = owned_qsa(ss);
+    stream.copy = stream_copy;
+    stream.layers.resize(layers + (draft ? 1 : 0));
+    for (size_t i = 0; i < stream.layers.size(); ++i) {
+        ConversationKv shape;
+        if (!conversation_kv_save(shape, i == layers ? *draft : owned(ss, i), g, upto, i != layers, error,
+                                  0, nullptr, &stream.layers[i])) return false;
+    }
+    return true;
+}
+
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
                                 const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, std::string& error,
-                                ConversationKvReuse reuse, size_t* reused_bytes) {
+                                ConversationKvReuse reuse, size_t* reused_bytes, ConversationKvStream* stream) {
+    if (stream && !reuse.kv.empty()) return fail(error, "stream cannot borrow retained K/V");
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
     // Build into a new object so a failure cannot publish a partial snapshot.
@@ -361,26 +382,35 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-    captured.cvec = view.cvec; captured.checkpoints = view.checkpoints;
+    captured.cvec = view.cvec;
+    captured.checkpoints.reserve(view.checkpoints.size());
+    for (const auto& c : view.checkpoints)
+        if (!stream || c.source != ConversationCheckpoint::kPeriodic) captured.checkpoints.push_back(c);
     const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
     captured.kv = std::move(reuse.kv);
     const size_t layers = owned_qsa(ss);
     captured.kv.resize(layers + (draft ? 1 : 0));
+    if (stream) {
+        stream->copy = stream_copy;
+        stream->layers.resize(captured.kv.size());
+    }
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     const int64_t upto = (int64_t) view.ids.size();
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
-                                  unchanged, reused_bytes)) return false;
+                                  unchanged, reused_bytes, stream ? &stream->layers[j] : nullptr)) return false;
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
-                                       std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
+                                       std::max<int64_t>(0, unchanged - 1), reused_bytes,
+                                       stream ? &stream->layers.back() : nullptr)) return false;
     image = std::move(captured);
     return true;
 }
 
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& ss,
-                                    const ModelGeometry& g, const QsaState* draft, std::string& error) {
+                                    const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                    const ConversationKvStream* stream) {
     if (!image.live.stage_parts.empty())
         return fail(error, "a running checkpoint's stage parts belong in the stage images, not in live.stage_parts");
     if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
@@ -390,22 +420,28 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
+    if (stream && stream->layers.size() != image.kv.size()) return fail(error, "invalid K/V stream count");
     if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < layers; ++j)
-        if (!conversation_kv_validate(image.kv[j], owned(ss, j), g, upto, true, error)) return false;
-    return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
+        if (!conversation_kv_validate(image.kv[j], owned(ss, j), g, upto, true, error,
+                                     stream ? &stream->layers[j] : nullptr)) return false;
+    return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error,
+                                              stream ? &stream->layers.back() : nullptr);
 }
 
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
-                                                   const ModelGeometry& g, const QsaState* draft, std::string& error) {
-    if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+                                                   const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                                   const ConversationKvStream* stream) {
+    if (!conversation_snapshot_validate(image, ss, g, draft, error, stream)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < owned_qsa(ss); ++j)
-        if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
+        if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error,
+                                     stream ? &stream->layers[j] : nullptr))
             return ConversationRestore::transfer_failed;
-    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
+    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error,
+                                              stream ? &stream->layers.back() : nullptr)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }

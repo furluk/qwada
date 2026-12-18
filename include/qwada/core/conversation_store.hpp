@@ -47,6 +47,7 @@ public:
     struct Stats {
         size_t files = 0, written = 0, restored = 0, evicted = 0, dropped = 0;
         uint64_t bytes = 0, written_bytes = 0, read_bytes = 0;
+        uint64_t streamed_kv_bytes = 0, reused_blocks = 0;
         uint64_t whole_bytes = 0;   ///< what the written conversations hold, their shared files counted in full
     };
 
@@ -65,16 +66,23 @@ public:
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure).
-    uint64_t load_bytes(const Match& m) const;
+    uint64_t load_bytes(const Match& m, bool streamed = false) const;
+    static constexpr uint64_t stream_scratch = 160ull << 20;
 
     /// The image of `m` cut at m.tokens: `out.live` is the state there, `out.kv` the K/V up to it, `out.checkpoints`
     /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it).
-    bool load(const Match& m, SavedConversation& out, std::string& error);
+    /// A target receives verified pieces directly. Discard its contents after any failure.
+    bool load(const Match& m, SavedConversation& out, std::string& error,
+              const ConversationKvStream* target = nullptr);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
     /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).
-    bool put(SavedConversation&& image, uint64_t queue_cap);
+    // With a borrowed source, wait for the writer before returning to its owner.
+    // A prefix tracks unchanged cells in the source session. On success it
+    // follows the new entry. Pending or missing entries never authorize reuse.
+    bool put(SavedConversation&& image, uint64_t queue_cap, const ConversationKvStream* source = nullptr,
+             ConversationDiskPrefix* prefix = nullptr);
 
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;

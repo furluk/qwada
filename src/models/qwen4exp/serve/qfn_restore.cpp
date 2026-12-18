@@ -84,7 +84,7 @@ void QfnRequest::validate_incoming() {
         runtime_.err.clear();
     }
     if (runtime_.dflash2)
-        runtime_.dflash2->prepare_request(n, !from_live || incoming || slot_source >= 0, !runtime_.req_imgs.empty());
+        runtime_.dflash2->prepare_request(n, !from_live || incoming || stream_disk || slot_source >= 0, !runtime_.req_imgs.empty());
 }
 
 Flow QfnRequest::make_room() {
@@ -154,6 +154,7 @@ Flow QfnRequest::make_room() {
             runtime_.live_ok = solo_book.live_ok;
             runtime_.cvec_cached = solo_book.cvec;
             runtime_.checks = std::move(solo_book.checks);
+            runtime_.disk_prefix = solo_book.disk_prefix;
             if (solo_moved) {
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
@@ -179,8 +180,29 @@ Flow QfnRequest::restore_image() {
             return Flow::error;
         }
         // a snapshot that cannot be restored is dropped and the prompt read from the start
-        bool restored = qwada::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
-                runtime_.g, runtime_.mtp_kv, runtime_.err) == qwada::core::ConversationRestore::restored;
+        qwada::core::ConversationKvStream target;
+        bool restored = true;
+        if (stream_disk) {
+            // Parking may have changed the store index. Re-match before writing any cells.
+            incoming.emplace();
+            runtime_.conversations->limit_reuse(0);
+            const auto match = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
+            try {
+                restored = match.tokens == in_tokens &&
+                    runtime_.capture_admit(runtime_.disk.load_bytes(match, true), runtime_.conversation_floor()) &&
+                    qwada::core::conversation_stream_target(target, *runtime_.rsp, runtime_.g,
+                                                            runtime_.mtp_kv, in_tokens, runtime_.err) &&
+                    runtime_.disk.load(match, *incoming, runtime_.err, &target) &&
+                    incoming->cvec == want_cvec && starts_with(incoming->live.ids, incoming->live.imgs);
+            } catch (const std::bad_alloc&) {
+                restored = false;
+                runtime_.err = "stream allocation failed";
+            }
+            if (!restored && runtime_.err.empty()) runtime_.err = "disk match or available memory changed";
+        }
+        restored = restored && qwada::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
+                runtime_.g, runtime_.mtp_kv, runtime_.err, stream_disk ? &target : nullptr) ==
+                qwada::core::ConversationRestore::restored;
         if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) incoming->live.ids.size());
         int failed_stage = -1;
         for (size_t i = 0; restored && i < runtime_.stages.size(); ++i) {   // the later stages' parts
@@ -226,7 +248,10 @@ void QfnRequest::adopt_checkpoints() {
 void QfnRequest::retain_image() {
         std::vector<std::vector<qwada::core::ConversationKv>> stage_kv;   // every stage's, for its next park
         for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
-        runtime_.conversations->retain(std::move(incoming->kv), int64_t(runtime_.live.size()), std::move(stage_kv), runtime_.rsp);
+        auto& cache = *runtime_.conversations;
+        cache.retain(std::move(incoming->kv), int64_t(runtime_.live.size()), std::move(stage_kv), runtime_.rsp);
+        if (runtime_.o.conversation_cache_dynamic && cache.bytes() > ((uint64_t) runtime_.o.conversation_cache_mib << 20))
+            cache.limit_reuse(0);
 }
 
 bool QfnRequest::session_reset() {

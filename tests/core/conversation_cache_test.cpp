@@ -480,5 +480,22 @@ int main() {
             check(conversation_prefix(c, exact, {}) == 0, "a prompt as long as the key cannot consume its last token");
         }
     }
+    {
+        ConversationCache cache(4096, 3);
+        const size_t first = image({1, 2}).bytes();
+        check(cache.put(image({1, 2})) && cache.put(image({3, 4})), "park two conversations");
+        std::vector<ConversationKv> kv(1);
+        kv[0].k.resize(32);
+        cache.retain(std::move(kv), 2);
+        const auto reusable = cache.retained_bytes();
+        check(reusable > 0 && !cache.trim_to_floor(100, 100), "no trim at the floor");
+        check(cache.trim_to_floor(99, 100) == reusable && cache.size() == 2, "trim reusable bytes first");
+        check(cache.trim_to_floor(100 - first, 100) == first && cache.size() == 1, "trim one entry");
+        check(cache.best(std::vector<int>{3, 4, 5}, {}, true).tokens == 2, "keep the newer entry");
+        cache.put_slot(image({5, 6}), 1);
+        check(cache.trim_to_floor(0, UINT64_MAX) && !cache.size() && !cache.bytes() && !cache.slot_size(),
+              "severe pressure frees slot snapshots too");
+        check(cache.put(image({7, 8})), "grow again after pressure clears");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

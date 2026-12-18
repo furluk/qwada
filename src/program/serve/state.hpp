@@ -134,6 +134,9 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    uint64_t conversation_floor() const;
+    void trim_conversations();
+    bool spill_parked(qwada::core::SavedConversation&& image);
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
@@ -157,6 +160,7 @@ public:
     // deepest point every request so far shared (the end of the system prompt, in practice); the retention policy
     // pins it and rotates the rest LRU (conv_cache.hpp), so a new chat that shares that prefix mounts through it
     // instead of reading it again.
+    qwada::core::ConversationDiskPrefix disk_prefix{};
     std::vector<int32_t> live{};
     std::vector<ImgKey> live_imgs{};
     std::vector<ImgKey> req_imgs{};
@@ -213,6 +217,7 @@ public:
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
         std::vector<int32_t> ids;
+        qwada::core::ConversationDiskPrefix disk_prefix{};
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
@@ -267,6 +272,7 @@ public:
         std::vector<ImgKey> live_imgs;
         bool live_ok = false, cvec = true;
         std::vector<ConvCheckpoint> checks;
+        qwada::core::ConversationDiskPrefix disk_prefix{};
     };
     SoloBook* solo_out{};
     bool solo_busy{};                    ///< a request reads or decodes in the solo session

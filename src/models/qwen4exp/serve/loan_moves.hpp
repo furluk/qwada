@@ -16,6 +16,15 @@ namespace qwada::models::qwen4exp::serve {
 /// A residency-table entry the prompt path borrowed: (layer * n_expert + expert, cache slot).
 using LentEntry = std::pair<int32_t, int32_t>;
 
+// A returned slot prefers its own expert, then a routed miss of the same layer.
+// A file-only source can restore its original slot on wake but cannot replace another expert.
+enum class RefillSource : uint8_t { unavailable, original_only, available };
+struct CacheRefill {
+    std::vector<LentEntry> fills, pending;
+};
+CacheRefill plan_cache_refill(const std::vector<LentEntry>& evicted, int64_t live, int64_t n_expert,
+                              bool across, std::vector<RefillSource> sources, const std::vector<float>& use);
+
 /// A loan that does not cover the next one, laid out from slot `first`: `again` holds the entries the next loan takes
 /// again (their slots still hold the prompt path's buffers), `back` the ones it gives back (refilled now).
 struct LoanSplit {

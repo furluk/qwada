@@ -179,37 +179,27 @@ bool QfnRuntime::cache_regrow(int64_t released, std::string& e, qwada::core::vmm
     (void) xcache.grow(xcache.mapped_bytes() + room, gerr, pages);
     if (pages) pages->clear();
     const int64_t live = xcache.slots();
-    auto usable = [&](int64_t j) {
-        const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
-               !(peer.valid() && peer.has(l, ex));
-    };
-    std::vector<std::pair<int32_t, int32_t>> keep_out;
+    std::vector<RefillSource> sources(host_res.size(), RefillSource::unavailable);
+    for (size_t j = 0; j < host_res.size(); ++j) {
+        if (host_res[j] >= 0) continue;
+        const int64_t l = (int64_t) j / g.n_expert, ex = (int64_t) j % g.n_expert;
+        if ((!src.complement_ready() || src.has_resident(l, ex)) && !(peer.valid() && peer.has(l, ex)))
+            sources[j] = RefillSource::available;
+    }
+    auto plan = plan_cache_refill(vram_evicted, live, g.n_expert, xq_across, std::move(sources), drive.d.usage);
     std::string ferr;
-    for (const auto& [i, slot] : vram_evicted) {
-        if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
-        const int64_t layer = i / g.n_expert;
-        int64_t pick = usable(i) ? i : -1;
-        if (pick < 0) {
-            float best = -1.0f;
-            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                const int64_t j = layer * g.n_expert + ex;
-                if (!usable(j)) continue;
-                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
-                if (u > best) { best = u; pick = j; }
-            }
-        }
-        if (pick < 0) continue;
+    for (const auto& [pick, slot] : plan.fills) {
+        const int64_t layer = pick / g.n_expert;
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
                 (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(layer))) {
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }
-        host_res[(size_t) pick] = slot;
     }
-    vram_evicted.swap(keep_out);
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
+    for (const auto& [pick, slot] : plan.fills) host_res[(size_t) pick] = slot;
+    vram_evicted.swap(plan.pending);
     res_upload();
     relend();
     return true;

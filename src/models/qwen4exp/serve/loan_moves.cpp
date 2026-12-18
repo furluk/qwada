@@ -6,6 +6,43 @@
 
 namespace qwada::models::qwen4exp::serve {
 
+CacheRefill plan_cache_refill(const std::vector<LentEntry>& evicted, int64_t live, int64_t n_expert,
+                              bool across, std::vector<RefillSource> sources, const std::vector<float>& use) {
+    CacheRefill plan;
+    const auto score = [&](int32_t i) { return use.empty() ? 0.0f : use[(size_t) i]; };
+    std::vector<int32_t> empty;
+    for (const auto& [i, slot] : evicted) {
+        if (slot >= live) { plan.pending.emplace_back(i, slot); continue; }
+        int32_t pick = i;
+        if (sources[(size_t) i] == RefillSource::unavailable) {
+            pick = -1;
+            const int64_t first = i / n_expert * n_expert;
+            for (int64_t j = first; j < first + n_expert; ++j)
+                if (sources[(size_t) j] == RefillSource::available && (pick < 0 || score((int32_t) j) > score(pick)))
+                    pick = (int32_t) j;
+        }
+        if (pick >= 0) {
+            plan.fills.emplace_back(pick, slot);
+            sources[(size_t) pick] = RefillSource::unavailable;
+        } else if (across) {
+            empty.push_back(slot);
+        }
+    }
+    // Adaptive swaps can change the number of resident experts per layer. Give every
+    // layer its usual choices before filling holes from the remaining compatible pool.
+    if (!empty.empty()) {
+        std::vector<int32_t> misses;
+        for (size_t i = 0; i < sources.size(); ++i)
+            if (sources[i] == RefillSource::available) misses.push_back((int32_t) i);
+        const size_t count = std::min(misses.size(), empty.size());
+        std::partial_sort(misses.begin(), misses.begin() + count, misses.end(), [&](int32_t a, int32_t b) {
+            return score(a) != score(b) ? score(a) > score(b) : a < b;
+        });
+        for (size_t k = 0; k < count; ++k) plan.fills.emplace_back(misses[k], empty[k]);
+    }
+    return plan;
+}
+
 LoanSplit split_loan(const std::vector<LentEntry>& lent, int64_t first) {
     LoanSplit s;
     for (const LentEntry& x : lent) (x.second >= first ? s.again : s.back).push_back(x);

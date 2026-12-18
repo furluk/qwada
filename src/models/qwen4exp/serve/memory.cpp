@@ -167,31 +167,24 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         if (!xcache.grow(mapped + room, gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
         std::string ferr;
-        std::vector<std::pair<int32_t, int32_t>> keep_out;
+        std::vector<RefillSource> sources(host_res.size(), RefillSource::unavailable);
+        for (size_t j = 0; j < host_res.size(); ++j) {
+            if (host_res[j] >= 0) continue;
+            const int64_t l = (int64_t) j / g.n_expert, ex = (int64_t) j % g.n_expert;
+            sources[j] = src.complement_ready() && !src.has_resident(l, ex)
+                             ? RefillSource::original_only : RefillSource::available;
+        }
+        auto plan = plan_cache_refill(vram_evicted, live, g.n_expert, xq_across, std::move(sources), drive.d.usage);
         struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
         std::vector<Fill> fills;
-        for (const auto& [i, slot] : vram_evicted) {
-            if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
-            const int64_t layer = i / g.n_expert;
-            int64_t pick = i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                pick = -1;
-                float best = -1.0f;
-                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                    const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
-                    const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                    if (u > best) { best = u; pick = (int64_t) j; }
-                }
-            }
-            if (pick < 0) continue;
+        for (const auto& [pick, slot] : plan.fills) {
+            const int64_t layer = pick / g.n_expert;
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 return false;
             }
             fills.push_back({slot, b, (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(layer)});
-            host_res[(size_t) pick] = slot;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
         const bool repinning = src.complement_unpinned();
@@ -208,8 +201,9 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                 return false;
             }
         }
-        vram_evicted.swap(keep_out);
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+        for (const auto& [pick, slot] : plan.fills) host_res[(size_t) pick] = slot;
+        vram_evicted.swap(plan.pending);
         res_upload();
         relend();
         release_loan_homes("VRAM");

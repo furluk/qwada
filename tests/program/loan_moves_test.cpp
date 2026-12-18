@@ -140,6 +140,63 @@ Cache random_cache(int32_t layers, int32_t n, int32_t slots) {
 }  // namespace
 
 int main() {
+    // The first layer's evicted experts have moved back into lower slots. Reserve
+    // the second layer's original expert for its slot before reusing the holes.
+    {
+        using Source = RefillSource;
+        const std::vector<LentEntry> evicted = {{0, 4}, {1, 5}, {4, 6}, {5, 7}};
+        const std::vector<Source> sources = {Source::unavailable, Source::unavailable, Source::unavailable,
+                                             Source::original_only, Source::available, Source::available,
+                                             Source::available, Source::available};
+        const std::vector<float> use = {0, 0, 0, 50, 20, 1, 4, 7};
+        const auto partial = plan_cache_refill(evicted, 7, 4, true, sources, use);
+        CHECK((partial.fills == std::vector<LentEntry>{{4, 6}, {7, 4}, {6, 5}}));
+        CHECK((partial.pending == std::vector<LentEntry>{{5, 7}}));
+        const auto fixed = plan_cache_refill(evicted, 8, 4, false, sources, use);
+        CHECK((fixed.fills == std::vector<LentEntry>{{4, 6}, {5, 7}}));
+        CHECK(fixed.pending.empty());
+        const auto wake = plan_cache_refill({{3, 0}, {0, 1}}, 2, 4, true, sources, {});
+        CHECK((wake.fills == std::vector<LentEntry>{{3, 0}, {4, 1}}));
+        const auto local = plan_cache_refill({{6, 1}, {4, 2}}, 3, 4, true,
+                                             {Source::available, Source::unavailable, Source::unavailable,
+                                              Source::unavailable, Source::unavailable, Source::available,
+                                              Source::unavailable, Source::available}, use);
+        CHECK((local.fills == std::vector<LentEntry>{{7, 1}, {5, 2}}));
+    }
+    // Restore in stages after arbitrary cross-layer swaps. Every returned slot
+    // must hold a distinct missing expert, even if the original owner moved.
+    {
+        constexpr int32_t width = 256, total = 40 * width, kept = 4615;
+        std::vector<LentEntry> evicted;
+        std::vector<RefillSource> src(total, RefillSource::available);
+        std::vector<float> use(total);
+        std::vector<int32_t> order(total);
+        for (int32_t i = 0; i < total; ++i) {
+            order[(size_t) i] = i;
+            use[(size_t) i] = (float) below(12);
+            if (i >= kept) evicted.emplace_back(i, i);
+        }
+        for (int32_t i = 0; i < kept; ++i) {
+            std::swap(order[(size_t) i], order[(size_t) (i + below(total - i))]);
+            src[(size_t) order[(size_t) i]] = RefillSource::unavailable;
+        }
+        int32_t first = kept;
+        for (const int32_t live : {kept, 6000, 9700, total}) {
+            const auto plan = plan_cache_refill(evicted, live, width, true, src, use);
+            CHECK(plan.fills.size() == (size_t) (live - first));
+            CHECK(plan.pending.size() == (size_t) (total - live));
+            std::vector<uint8_t> seen(total, 0);
+            for (const auto& [i, slot] : plan.fills) {
+                CHECK(slot >= first && slot < live);
+                CHECK(!seen[(size_t) slot]++);
+                CHECK(src[(size_t) i] == RefillSource::available);
+                src[(size_t) i] = RefillSource::unavailable;
+            }
+            evicted = plan.pending;
+            first = live;
+        }
+        for (const auto state : src) CHECK(state == RefillSource::unavailable);
+    }
     // the split: the entries the next loan takes again, and the rest, in their order
     {
         const std::vector<LentEntry> lent = {{3, 90}, {7, 40}, {1, 75}, {9, 60}};

@@ -52,6 +52,7 @@ void usage() {
                  "                       in WSL2 or containers (the driver's CUDA - GPUs setting, put back at the end)\n"
                  "  --dflash2 DIR        Qwen4 or Flash-Next DFlash2 checkpoint directory (serve, single target stage)\n"
                  "  --exp qwen4_early_fusion=1  single-GPU Qwen4 fused INT8 experts from 2048 prefill tokens (default off)\n"
+                 "  --exp dmtp_cache=1   preserve DMTP attention state across text conversation restores\n"
                  "  --exp dflash_quant=N DFlash2 only, 0 BF16, 1 Q4_K FFN (default), 2 Q4_K projections, 3 also codebooks\n"
                  "  --mtp-window N       the drafter attends to the last N cells (default 32768; 0 = every cell)\n"
                  "  --stop-eos           stop when the model emits an end-of-turn token\n"

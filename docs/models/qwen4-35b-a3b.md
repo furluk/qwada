@@ -75,6 +75,7 @@ The target's `--max-context` can exceed the DMTP position limit. All eight query
 `max_position_embeddings` and the engine's supported 262,144 positions. Beyond that point, after a restore without the
 full prefix, or for requests with images, the engine uses one native MTP proposal per window. With CUDA virtual memory
 management, full-attention KV and scratch buffers grow on demand and release unused pages for shorter requests.
+To preserve the full text prefix across conversation switches, enable [`--exp dmtp_cache=1`](../running.md).
 
 ## Images
 

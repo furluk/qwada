@@ -403,6 +403,61 @@ int main() {
         remove_dir(folder);
     }
     {
+        const auto folder = dir + "-draft-pages";
+        std::string err;
+        auto chat = image(ids, {4096, 9500});
+        chat.checkpoints.front().source = ConversationCheckpoint::kRoot;
+        auto first = std::make_shared<ConversationDraftPage>();
+        auto second = std::make_shared<ConversationDraftPage>();
+        first->data.fill(0x53);
+        second->data.fill(0xa7);
+        const auto bare = chat.bytes();
+        chat.live.draft_pages = {first, second};
+        chat.checkpoints[0].draft_pages = {first};
+        chat.checkpoints[1].draft_pages = {first, second};
+        CHECK(chat.bytes() >= bare + 2 * sizeof(ConversationDraftPage));
+        CHECK(chat.bytes() < bare + 2 * sizeof(ConversationDraftPage) + 1024);
+        auto query = ids;
+        query.push_back(42);
+        auto verify = [&](ConversationStore& st) {
+            SavedConversation got;
+            auto match = st.best(query.data(), query.size(), {}, true);
+            CHECK(st.load_bytes(match, false) >= 2 * sizeof(ConversationDraftPage));
+            CHECK(st.load(match, got, err));
+            CHECK(got.live.draft_pages.size() == 2 && got.checkpoints.size() == 2);
+            if (got.live.draft_pages.size() == 2 && got.checkpoints.size() == 2) {
+                CHECK(got.live.draft_pages[0]->data == first->data);
+                CHECK(got.live.draft_pages[1]->data == second->data);
+                CHECK(got.checkpoints.front().draft_pages == std::vector<DraftPagePtr>{got.live.draft_pages[0]});
+                CHECK(got.checkpoints.back().draft_pages == got.live.draft_pages);
+            }
+            CHECK(st.load(st.best(query.data(), 4097, {}, true), got, err));
+            CHECK(got.live.draft_pages.size() == 1 && got.live.draft_pages[0]->data == first->data);
+        };
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(folder, id, 1ull << 30, err));
+            CHECK(st.put(SavedConversation(chat), 1ull << 30));
+            verify(st);
+            st.flush();
+            verify(st);
+        }
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(folder, id, 1ull << 30, err));
+            verify(st);
+            // Change only the tail. The two full pages stay on disk.
+            fill(chat.checkpoints.back().draft, 129);
+            CHECK(st.put(SavedConversation(chat), 1ull << 30));
+            st.flush();
+            CHECK(st.stats().written_bytes < sizeof(ConversationDraftPage));
+            verify(st);
+        }
+        remove_dir(folder);
+    }
+    {
         const auto folder = dir + "-idle";
         std::string err;
         ConversationDiskPrefix proof;

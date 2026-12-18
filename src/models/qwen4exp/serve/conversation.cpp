@@ -336,7 +336,7 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
             c.stage_parts.push_back(std::move(part));
         }
     }
-    if (dflash2 && source != ConvCheckpoint::kPeriodic && !dflash2->uses_mtp() &&
+    if (dflash2 && source != ConvCheckpoint::kPeriodic &&
         capture_admit(dflash2->context_bytes(L), conversation_floor()))
         dflash2->save_context(c);
     c.used = ++check_clock;

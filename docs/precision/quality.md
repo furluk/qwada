@@ -78,6 +78,14 @@ Separately, after switching away and back through RAM, Flash-Next differed from 
 last two of 24 tokens in one case. The same difference occurred with draft restore disabled. All 144
 tokens across that six-request sequence matched between the two builds.
 
+### DMTP conversation restore
+
+A development comparison on an RTX 4090 at 450 W used a 32,768-token Qwen4 text prompt, RAM n-grams and
+fixed expert placement. After a warm-up, the same checkpoint was restored eight times, alternating native
+MTP and restored DMTP in the order above. All 96 greedy output tokens and all 100 shared target logit
+hashes agreed on every run. A separate RAM conversation switch at 40,989 tokens also matched all 24
+output tokens and 28 target logit hashes before and after the switch.
+
 ### Expert mirror check
 
 A development comparison on an RTX 4090 at 450 W used 20 WikiText-2 chunks, three-token verify windows,

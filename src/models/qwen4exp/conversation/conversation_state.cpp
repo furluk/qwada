@@ -97,10 +97,16 @@ bool view_validate(const ConversationView& view, const SessionState& ss,
     return true;
 }
 
-bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
+bool metadata_bytes(const ConversationCheckpoint& c, const ConversationCheckpoint* first, size_t& total) {
     size_t ids = 0, images = 0;
     if (!product(ids, {c.ids.size(), sizeof(int32_t)}) ||
         !product(images, {c.imgs.size(), sizeof(ConversationImageKey)})) return false;
+    size_t pages = 0;
+    if (!product(pages, {c.draft_pages.size(), sizeof(DraftPagePtr)}) || !add(total, pages)) return false;
+    for (size_t i = 0; i < c.draft_pages.size(); ++i)
+        if (std::none_of(first, &c, [&](const auto& p) {
+                return i < p.draft_pages.size() && p.draft_pages[i] == c.draft_pages[i];
+            }) && !add(total, sizeof(ConversationDraftPage))) return false;
     for (size_t n : {ids, images, c.state_a.size(), c.state_b.size(), c.state_c.size(), c.state_d.size(), c.state_e.size(), c.draft.size()})
         if (!add(total, n)) return false;
     return true;
@@ -316,9 +322,9 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, z.gdn, ss.ple_hist ? z.ple : 0})
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
-        if ((!metadata_only || c.source != ConversationCheckpoint::kPeriodic) && !metadata_bytes(c, bytes))
+        if ((!metadata_only || c.source != ConversationCheckpoint::kPeriodic) && !metadata_bytes(c, view.checkpoints.data(), bytes))
             return fail(error, "checkpoint byte count overflow");
-    if (view.drafter && !add(bytes, view.drafter->context_bytes((int64_t) view.ids.size())))
+    if (view.drafter && !add(bytes, view.drafter->context_bytes((int64_t) view.ids.size(), &view.checkpoints)))
         return fail(error, "draft context byte count overflow");
     if (metadata_only) return true;
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells

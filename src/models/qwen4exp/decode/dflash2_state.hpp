@@ -11,6 +11,8 @@
 
 namespace qwada::core {
 
+struct ConversationDraftPage;
+
 namespace dflash2 {
 inline void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -32,6 +34,9 @@ struct DFlash2::State {
     };
     struct Dmtp {
         dflash2::DmtpContext prefix;
+        // Only checkpoints own pages. Eviction must release their host memory.
+        std::array<std::weak_ptr<const ConversationDraftPage>,
+                   dflash2::DmtpContext::max_positions / dflash2::DmtpContext::page> saved{};
         const uint8_t* fc;
         std::array<DmtpLayer, dflash2::taps> layers{};
         Hc final_hc{};
@@ -79,6 +84,7 @@ struct DFlash2::State {
     std::vector<void*> allocations;
     cudaStream_t stream = nullptr;
     int64_t start = 0, end = -1;
+    bool cache_context = true;
     uint64_t context_key = 0;
     std::array<Layer, dflash2::taps> layers{};
     std::unique_ptr<Dmtp> dmtp;

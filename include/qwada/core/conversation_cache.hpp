@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <type_traits>
@@ -117,6 +118,13 @@ struct ConversationImageKey {
     bool operator==(const ConversationImageKey&) const = default;
 };
 
+// Full-attention draft K/V. Completed pages are immutable across turns.
+struct ConversationDraftPage {
+    static constexpr int64_t cells = 4096;
+    std::array<uint8_t, 8 * 1024 * 1024> data;
+};
+using DraftPagePtr = std::shared_ptr<const ConversationDraftPage>;
+
 struct ConversationCheckpoint {
     /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, or the end of the system prompt.
     enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };
@@ -126,6 +134,7 @@ struct ConversationCheckpoint {
     /// The model's running state, its parts as the model names them.
     CheckpointBytes state_a, state_b, state_c, state_d, state_e;
     CheckpointBytes draft;   // optional model-specific speculative state at this exact position
+    std::vector<DraftPagePtr> draft_pages;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
@@ -134,6 +143,7 @@ struct ConversationCheckpoint {
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() + draft.capacity() +
+               draft_pages.capacity() * sizeof(DraftPagePtr) + draft_pages.size() * sizeof(ConversationDraftPage) +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -249,7 +259,16 @@ struct SavedConversation {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
                    kv.capacity() * sizeof(ConversationKv);
         for (const auto& s : stage_images) n += s.bytes();
-        for (const auto& c : checkpoints) n += c.bytes();
+        for (const auto& c : checkpoints) {
+            n += c.bytes();
+            // A page has a fixed position. Charge it once per image.
+            for (size_t i = 0; i < c.draft_pages.size(); ++i) {
+                auto shares = [&](const ConversationCheckpoint& p) {
+                    return i < p.draft_pages.size() && p.draft_pages[i] == c.draft_pages[i];
+                };
+                if (shares(live) || std::any_of(checkpoints.data(), &c, shares)) n -= sizeof(ConversationDraftPage);
+            }
+        }
         for (const auto& k : kv) n += k.bytes();
         return n;
     }

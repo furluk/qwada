@@ -239,10 +239,12 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             file.upload_q4_k(name, out, in, dst);
             return dst;
         };
-        if (!dmtp) {
+        next->cache_context = !dmtp || exp_flag("dmtp_cache", 0) != 0;
+        if (next->cache_context) {
             // Include the projection mode and the exact weights. A changed
             // drafter can still use the saved target model state.
-            const uint64_t mode = 0x4446320100000000ull | ((uint64_t) flash_next << 8) | (uint64_t) quant;
+            const uint64_t mode = 0x4446320100000000ull | ((uint64_t) dmtp << 9) |
+                                  ((uint64_t) flash_next << 8) | (uint64_t) quant;
             next->context_key = conversation_store_hash(file.file.data(), file.file.size(), mode);
         }
         next->shape = shape;

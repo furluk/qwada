@@ -38,7 +38,8 @@ public:
     void begin_request(const int64_t* prompt, int64_t n, int64_t resume);
     bool active() const;
     bool ready(int64_t next) const;
-    size_t context_bytes(int64_t pos) const;
+    // Additional bytes to capture, counting pages already held by this snapshot only once.
+    size_t context_bytes(int64_t pos, const std::vector<ConversationCheckpoint>* held = nullptr) const;
     void save_context(ConversationCheckpoint& checkpoint) const;
     bool restore_context(const ConversationCheckpoint& checkpoint);
     bool wait(std::string& err);

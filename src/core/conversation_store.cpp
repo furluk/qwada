@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <unordered_map>
 
 namespace qwada::core {
 
@@ -60,7 +61,7 @@ enum FileKind : uint32_t { kConversationFile = 0, kBlockFile = 1, kStateFile = 2
 
 enum Kind : uint32_t {
     kIds = 1, kImgs = 2, kCheck = 3, kRefs = 4,
-    kGdn = 10, kPle = 11, kTails = 12, kDead = 13, kBlockPos = 14, kDraft = 15,
+    kGdn = 10, kPle = 11, kTails = 12, kDead = 13, kBlockPos = 14, kDraft = 15, kDraftRef = 16, kDraftPage = 17,
     kKvHead = 20, kK = 21, kV = 22, kKs = 23, kVs = 24, kPooled = 25, kKvRate = 26,
 };
 
@@ -574,6 +575,10 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                     if (s.kind == kIds) ids = &s;
                     if (s.kind == kImgs) imgs = &s;
                     if (s.kind == kRefs) refs = &s;
+                    if (s.kind == kDraftRef) {
+                        const auto name = part_name(identity_, 's', (uint64_t) s.meta[1]);
+                        if (std::find(e->refs.begin(), e->refs.end(), name) == e->refs.end()) e->refs.push_back(name);
+                    }
                     if (s.kind == kCheck) {
                         e->checks.push_back(s.meta[0]);
                         e->check_keys.push_back((uint64_t) s.meta[2]);
@@ -732,7 +737,16 @@ uint64_t ConversationStore::load_bytes(const Match& m, bool streamed) const {
     const Entry& e = *entries_[m.index];
     if (e.job) return streamed ? UINT64_MAX : e.job->image.bytes();   // an upper bound for a copy out of the queue
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
+    const Cut cut = plan_cut(e.checks, m.tokens);
+    std::vector<uint64_t> pages;
     for (const Section& s : e.table) {
+        if (s.kind == kDraftRef && (s.index == (uint32_t) cut.live || (cut.root >= 0 && s.index == (uint32_t) cut.root))) {
+            const auto key = (uint64_t) s.meta[1];
+            if (std::find(pages.begin(), pages.end(), key) == pages.end()) {
+                n += sizeof(ConversationDraftPage) + 3 * sizeof(DraftPagePtr);
+                pages.push_back(key);
+            }
+        }
         if (s.kind >= kGdn && s.kind <= kDraft && s.index == kLive) state += s.bytes;
         if (!streamed && s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
             const int64_t cells = std::min<int64_t>(m.tokens + 4, s.meta[5]);
@@ -798,6 +812,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         auto copy_state = [&](const ConversationCheckpoint& from, ConversationCheckpoint& to) {
             to.state_a = from.state_a; to.state_b = from.state_b; to.state_c = from.state_c; to.state_d = from.state_d; to.state_e = from.state_e;
             to.draft = from.draft;
+            to.draft_pages = from.draft_pages;
         };
         copy_state(state, img.live);
         img.geometry = src.geometry;
@@ -848,7 +863,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         std::vector<uint64_t> hashes;
     };
     std::vector<Opened> opened;
-    opened.reserve(3 + blocks.size());   // no reallocation: parts point into the tables
+    const size_t page_refs = std::count_if(table.begin(), table.end(), [](const Section& s) { return s.kind == kDraftRef; });
+    opened.reserve(3 + blocks.size() + page_refs);   // no reallocation: parts point into the tables
     auto fail = [&](const std::string& why, size_t bad) {
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + why;
@@ -940,6 +956,33 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (!open_part('s', check_keys[(size_t) cut.root], checks[(size_t) cut.root], checks[(size_t) cut.root]))
             return fail(error, opened.size() - 1);
         read_state(opened.size() - 1, 0, root);
+    }
+    // Read just the matched prefix and root. A shared page has one destination.
+    std::unordered_map<uint64_t, std::pair<int64_t, DraftPagePtr>> pages;
+    for (const Section& ref : opened[0].tab) {
+        if (ref.kind != kDraftRef) continue;
+        ConversationCheckpoint* c = ref.index == (uint32_t) cut.live ? &img.live
+            : cut.root >= 0 && ref.index == (uint32_t) cut.root ? &root : nullptr;
+        if (!c) continue;
+        const int64_t page = ref.meta[0];
+        if (page != (int64_t) c->draft_pages.size() || page >= (int64_t) c->ids.size() / ConversationDraftPage::cells)
+            return fail("invalid draft page position", SIZE_MAX);
+        const uint64_t key = (uint64_t) ref.meta[1];
+        auto& [position, ptr] = pages[key];
+        if (ptr && position != page) return fail("draft page reused at another position", SIZE_MAX);
+        if (!ptr) {
+            position = page;
+            const int64_t end = (page + 1) * ConversationDraftPage::cells;
+            if (!open_part('s', key, end, end)) return fail(error, opened.size() - 1);
+            const auto& tab = opened.back().tab;
+            if (tab.size() != 1 || tab[0].kind != kDraftPage || tab[0].index != (uint32_t) page ||
+                tab[0].bytes != sizeof(ConversationDraftPage)) return fail("invalid draft page", SIZE_MAX);
+            auto data = std::shared_ptr<ConversationDraftPage>(new ConversationDraftPage);
+            parts.push_back({opened.size() - 1, &tab[0], tab[0].bytes,
+                [data](uint64_t o, const uint8_t* p, uint64_t n) { std::memcpy(data->data.data() + o, p, n); }});
+            ptr = std::move(data);
+        }
+        c->draft_pages.push_back(ptr);
     }
     // the K/V: each layer's shapes and rates, then its bytes from the blocks below the tail and from the tail
     img.kv.resize((size_t) h.n_kv);
@@ -1083,6 +1126,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
         at.state_e = img.live.state_e;
         at.draft = img.live.draft;
+        at.draft_pages = img.live.draft_pages;
         img.checkpoints.push_back(std::move(at));
     }
     out = std::move(img);
@@ -1155,6 +1199,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap, const
             image.live.state_d = {};
             image.live.state_e = {};
             image.live.draft = {};
+            image.live.draft_pages = {};
         }
     }
     const uint64_t bytes = image.bytes();
@@ -1612,8 +1657,40 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         std::memcpy(d, reinterpret_cast<const uint8_t*>(img.live.imgs.data()) + o, n); });
     bool live_checked = false;   // a checkpoint at the live end: its state file holds the live state
     for (const auto& c : img.checkpoints) live_checked = live_checked || (int64_t) c.ids.size() == n_ids;
-    if (!live_checked) add_state(srcs, img.live, kLive);
+    // Page files are content-addressed like other state files. Extending a
+    // conversation rewrites only its tail and newly completed pages.
+    std::unordered_map<const ConversationDraftPage*, std::pair<size_t, uint64_t>> page_keys;
+    auto add_pages = [&](const ConversationCheckpoint& c, uint32_t index) {
+        if (c.draft_pages.size() > c.ids.size() / ConversationDraftPage::cells) return false;
+        for (size_t i = 0; i < c.draft_pages.size(); ++i) {
+            const auto* p = c.draft_pages[i].get();
+            if (!p) return false;
+            auto [it, fresh] = page_keys.try_emplace(p, i, 0);
+            auto& [position, key] = it->second;
+            if (position != i) return false;
+            if (fresh) {
+                Srcs page;
+                add(page, kDraftPage, (uint32_t) i, p->data.size(),
+                    [p](uint64_t o, uint8_t* d, uint64_t n) { std::memcpy(d, p->data.data() + o, n); },
+                    [p](uint64_t o, uint64_t) { return p->data.data() + o; });
+                Header h{};
+                h.file_kind = kStateFile;
+                h.position = (int64_t) (i + 1) * ConversationDraftPage::cells;
+                h.prefix_key = key_of(img.live.ids.data(), (size_t) h.position, img.live.imgs, img.cvec);
+                if (!part('s', page, h, key)) return false;
+            }
+            Section& ref = add(srcs, kDraftRef, index, 0, nullptr);
+            ref.meta[0] = (int64_t) i;
+            ref.meta[1] = (int64_t) key;
+        }
+        return true;
+    };
+    if (!live_checked) {
+        add_state(srcs, img.live, kLive);
+        if (!add_pages(img.live, kLive)) return false;
+    }
     for (size_t j = 0; j < img.checkpoints.size(); ++j) {
+        if (!add_pages(img.checkpoints[j], (uint32_t) j)) return false;
         Section& s = add(srcs, kCheck, (uint32_t) j, 0, nullptr);
         s.meta[0] = (int64_t) img.checkpoints[j].ids.size();
         s.meta[1] = (int64_t) img.checkpoints[j].imgs.size();

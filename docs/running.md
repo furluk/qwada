@@ -83,7 +83,14 @@ checkpoint is within 4,096 tokens of the current checkpoint.
 DFlash2 can save its recent attention window with the live session and turn checkpoints. It adds up to about
 10 MiB per captured state on Qwen4 or 40 MiB on Flash-Next. The window is optional. If it is absent, or the
 drafter weights, quantization or position differ, the target can still resume and the drafter rebuilds its window
-as tokens are processed. DMTP needs the full prefix in its final layer and keeps its existing MTP fallback.
+as tokens are processed.
+
+For [Qwen4 DMTP](models/qwen4-35b-a3b.md), `--exp dmtp_cache=1` also saves the four sliding windows
+(up to 16 MiB per state) and the final layer's full BF16 prefix (2 KiB per token). Checkpoints on the same
+branch share completed 4,096-token pages in RAM. The disk store reuses identical pages and saves the
+partial page with each checkpoint. A restore without a compatible prefix or enough GPU memory uses native MTP.
+The option is off by default. Copying the prefix and running the additional draft layers can outweigh
+the time saved by accepting more proposals.
 
 ## Sleep: `--idle-sleep`
 

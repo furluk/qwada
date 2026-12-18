@@ -378,6 +378,7 @@ void DFlash2::prepare_request(int64_t n, bool reset, bool images) {
         s.start = 0;
         s.end = -1;
         s.tier_recent = 0;
+        if (s.dmtp) s.dmtp->saved = {};
     }
     if (!s.dmtp) return;
     auto& prefix = s.dmtp->prefix;
@@ -436,75 +437,136 @@ bool DFlash2::ready(int64_t next) const {
     return active() && state_->end == next && state_->start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
 }
 namespace {
-// The newest token is the anchor. Attention reads at most W-1 older
-// positions, stored at their absolute positions modulo W.
+// DMTP reads W previous rows, DFlash2 includes the anchor in W.
 struct ContextHeader {
     uint64_t key;
     int64_t end;
 };
 
-template<class State, class Byte>
-bool transfer_context(State& s, Byte* host, int64_t end) {
-    const int64_t start = std::max<int64_t>(0, end - W + 1);
-    const size_t stride = s.shape.kv_width() * sizeof(uint16_t);
+constexpr size_t dmtp_stride = dmtp_kv * sizeof(uint16_t);
+static_assert(ConversationDraftPage::cells == DmtpContext::page);
+static_assert(sizeof(ConversationDraftPage) == 2 * DmtpContext::page * dmtp_stride);
+
+template<class State>
+size_t payload_bytes(const State& s, int64_t end) {
+    const size_t recent = (size_t) std::min<int64_t>(end, s.dmtp ? W : W - 1);
+    if (s.dmtp) {
+        const size_t tail = (size_t) (end % DmtpContext::page);
+        return sizeof(ContextHeader) + (recent * (taps - 1) + tail) * 2 * dmtp_stride;
+    }
+    return sizeof(ContextHeader) + recent * s.shape.kv_width() * sizeof(uint16_t) * 2 * taps;
+}
+
+template<class Byte>
+bool transfer_rows(Byte*& host, uint16_t* base, int64_t at, int64_t rows, size_t stride) {
+    const size_t bytes = rows * stride;
+    auto* gpu = reinterpret_cast<uint8_t*>(base) + at * stride;
+    cudaError_t status;
+    if constexpr (std::is_const_v<Byte>) status = cudaMemcpy(gpu, host, bytes, cudaMemcpyHostToDevice);
+    else status = cudaMemcpy(host, gpu, bytes, cudaMemcpyDeviceToHost);
+    host += bytes;
+    return status == cudaSuccess;
+}
+
+template<class Layer, class Byte>
+bool transfer_prefix(const Layer& layer, Byte* host, int64_t at, int64_t rows) {
+    return transfer_rows(host, layer.context_k, at, rows, dmtp_stride) &&
+           transfer_rows(host, layer.context_v, at, rows, dmtp_stride);
+}
+
+template<class State, class Checkpoint>
+bool transfer_context(State& s, Checkpoint& c, int64_t end) {
+    const int64_t start = std::max<int64_t>(0, end - (s.dmtp ? W : W - 1));
+    const size_t stride = s.dmtp ? dmtp_stride : s.shape.kv_width() * sizeof(uint16_t);
     if (cudaStreamSynchronize(s.stream) != cudaSuccess) return false;
-    for (const auto& layer : s.layers) {
+    auto* host = c.draft.data() + sizeof(ContextHeader);
+    for (int i = 0; i < taps - (s.dmtp ? 1 : 0); ++i) {
+        const auto& layer = s.layers[i];
         for (auto* base : {layer.context_k, layer.context_v}) {
             for (int64_t at = start; at < end;) {
                 const int64_t cell = at % W;
                 const int64_t rows = std::min(end - at, W - cell);
-                const size_t bytes = rows * stride;
-                auto* gpu = reinterpret_cast<uint8_t*>(base) + cell * stride;
-                cudaError_t status;
-                if constexpr (std::is_const_v<Byte>) status = cudaMemcpy(gpu, host, bytes, cudaMemcpyHostToDevice);
-                else status = cudaMemcpy(host, gpu, bytes, cudaMemcpyDeviceToHost);
-                if (status != cudaSuccess) return false;
-                host += bytes;
+                if (!transfer_rows(host, base, cell, rows, stride)) return false;
                 at += rows;
             }
         }
     }
-    // The next prompt can run on a nonblocking stream. Finish the last
-    // pageable host upload on the default stream before releasing its source.
-    if constexpr (std::is_const_v<Byte>) return cudaStreamSynchronize(nullptr) == cudaSuccess;
+    if (s.dmtp) {
+        const auto& layer = s.layers.back();
+        constexpr int64_t page = DmtpContext::page;
+        for (int64_t i = 0; i < end / page; ++i) {
+            auto& saved = s.dmtp->saved[i];
+            if constexpr (std::is_const_v<Checkpoint>) {
+                const auto& p = c.draft_pages[i];
+                if (!p || !transfer_prefix(layer, p->data.data(), i * page, page)) return false;
+                saved = p;
+            } else {
+                auto p = saved.lock();
+                if (!p) {
+                    auto data = std::shared_ptr<ConversationDraftPage>(new ConversationDraftPage);
+                    if (!transfer_prefix(layer, data->data.data(), i * page, page)) return false;
+                    saved = p = std::move(data);
+                }
+                c.draft_pages.push_back(std::move(p));
+            }
+        }
+        const int64_t tail = end % page;
+        if (tail && !transfer_prefix(layer, host, end - tail, tail)) return false;
+    }
+    // A nonblocking prompt stream can consume the restored rows immediately.
+    if constexpr (std::is_const_v<Checkpoint>) return cudaStreamSynchronize(nullptr) == cudaSuccess;
     return true;
 }
 }  // namespace
 
-size_t DFlash2::context_bytes(int64_t pos) const {
-    if (uses_mtp() || pos <= 0) return 0;
-    return sizeof(ContextHeader) + (size_t) std::min<int64_t>(pos, W - 1) *
-           state_->shape.kv_width() * sizeof(uint16_t) * 2 * taps;
+size_t DFlash2::context_bytes(int64_t pos, const std::vector<ConversationCheckpoint>* held) const {
+    if (!state_->cache_context || pos <= 0 || !ready(pos)) return 0;
+    const size_t pages = uses_mtp() ? (size_t) (pos / DmtpContext::page) : 0;
+    size_t bytes = payload_bytes(*state_, pos) + pages * sizeof(DraftPagePtr);
+    for (size_t i = 0; i < pages; ++i) {
+        const auto p = state_->dmtp->saved[i].lock();
+        if (!p || (held && std::none_of(held->begin(), held->end(), [&](const auto& c) {
+                return i < c.draft_pages.size() && c.draft_pages[i] == p;
+            }))) bytes += sizeof(ConversationDraftPage);
+    }
+    return bytes;
 }
 
 void DFlash2::save_context(ConversationCheckpoint& checkpoint) const {
     const auto end = (int64_t) checkpoint.ids.size();
-    const size_t bytes = context_bytes(end);
-    if (!bytes || !ready(end)) return;
+    if (!context_bytes(end)) return;
     const ContextHeader h{state_->context_key, end};
     try {
-        checkpoint.draft.resize(bytes);
+        checkpoint.draft.resize(payload_bytes(*state_, end));
+        if (uses_mtp()) checkpoint.draft_pages.reserve((size_t) (end / DmtpContext::page));
         std::memcpy(checkpoint.draft.data(), &h, sizeof h);
-        if (transfer_context(*state_, checkpoint.draft.data() + sizeof h, end)) return;
+        if (transfer_context(*state_, checkpoint, end)) return;
     } catch (const std::bad_alloc&) {}
     checkpoint.draft = {};
+    checkpoint.draft_pages.clear();
     log::warn("qwada dflash2", "could not capture draft context");
 }
 
 bool DFlash2::restore_context(const ConversationCheckpoint& checkpoint) {
     const auto end = (int64_t) checkpoint.ids.size();
     const auto& bytes = checkpoint.draft;
-    if (bytes.empty() || bytes.size() != context_bytes(end)) return false;
+    auto& s = *state_;
+    if (!s.cache_context || !active() || end <= 0 || bytes.size() != payload_bytes(s, end)) return false;
     ContextHeader h;
     std::memcpy(&h, bytes.data(), sizeof h);
-    if (h.end != end || h.key != state_->context_key) return false;
-    auto& s = *state_;
+    if (h.end != end || h.key != s.context_key) return false;
     s.end = -1;
-    if (!transfer_context(s, bytes.data() + sizeof h, end)) {
+    if (s.dmtp) {
+        if (!s.dmtp->prefix.fits(end) || checkpoint.draft_pages.size() != (size_t) (end / DmtpContext::page)) return false;
+        // kv_fit has granted the prefix a budget. Mapping can still fail.
+        if (end > s.dmtp->prefix.cap) s.resize_dmtp(end);
+        if (!active() || end > s.dmtp->prefix.cap) return false;
+    }
+    if (!transfer_context(s, checkpoint, end)) {
         log::warn("qwada dflash2", "could not restore draft context");
         return false;
     }
-    s.start = std::max<int64_t>(0, end - W + 1);
+    s.start = s.dmtp ? 0 : std::max<int64_t>(0, end - W + 1);
     s.end = end;
     return true;
 }

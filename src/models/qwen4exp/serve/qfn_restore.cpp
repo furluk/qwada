@@ -85,11 +85,12 @@ void QfnRequest::validate_incoming() {
     }
     if (runtime_.dflash2) {
         const bool reset = !from_live || incoming || stream_disk || slot_source >= 0;
-        // DMTP sizes its full-prefix arena before making room. The fixed
-        // window stays valid until the outgoing target session is parked.
-        if (runtime_.dflash2->uses_mtp())
+        // Keep the outgoing prefix mapped through park_current. When there
+        // is no context to preserve, plan DMTP growth before sizing target K/V.
+        reset_dflash = reset;
+        if (runtime_.dflash2->uses_mtp() &&
+            (!reset || !runtime_.dflash2->context_bytes((int64_t) runtime_.live.size())))
             runtime_.dflash2->prepare_request(n, reset, !runtime_.req_imgs.empty());
-        else reset_dflash = reset;
     }
 }
 
@@ -222,7 +223,7 @@ Flow QfnRequest::restore_image() {
             }
             if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return Flow::error; }
         }
-        if (restored && runtime_.dflash2 && !runtime_.dflash2->uses_mtp() && in_live) {
+        if (restored && runtime_.dflash2 && in_live) {
             runtime_.dflash2->prepare_request(n, true, !runtime_.req_imgs.empty());
             reset_dflash = false;
             if (runtime_.dflash2->restore_context(incoming->live))
@@ -286,7 +287,7 @@ void QfnRequest::draft_begin() {
         runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
     }
     if (runtime_.dflash2) {
-        if (reset_dflash || (!resume && !runtime_.dflash2->uses_mtp())) {
+        if (reset_dflash || !resume) {
             runtime_.dflash2->prepare_request(n, true, !runtime_.req_imgs.empty());
             if (resume > 0 && !from_live)
                 for (const auto& c : runtime_.checks)

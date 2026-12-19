@@ -116,6 +116,8 @@ def anthropic_collect(events) -> dict:
         elif name == "message_delta":
             msg["stop_reason"] = e["delta"]["stop_reason"]
             msg["stop_sequence"] = e["delta"].get("stop_sequence")
+            if "safeguard_results" in e["delta"]:
+                msg["safeguard_results"] = e["delta"]["safeguard_results"]
             msg["usage"].update(e["usage"])
     msg["content"] = blocks
     return msg

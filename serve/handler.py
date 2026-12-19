@@ -30,6 +30,7 @@ from serve.security import host_allowed, host_names_for, key_matches, origin_all
 from serve.router import Router
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
 from serve.api.structured import anthropic_format, check_format
+from serve.api.safeguards import review_events, review_context
 from serve.util.text import stop_strings
 
 
@@ -878,6 +879,7 @@ def make_handler(target: Service | Router):
             self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
+            review = review_context(req, self.headers.get_all("anthropic-beta", [])) if self.svc.local_tool_review else None
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
             max_new = self.svc.output_limit(req, "max_tokens")
@@ -897,6 +899,8 @@ def make_handler(target: Service | Router):
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
             events = primed(anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force), ids)
+            if review is not None:
+                events = review_events(events, self.svc, req, review, cancel)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()

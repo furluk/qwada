@@ -265,6 +265,11 @@ class ConfigFile(unittest.TestCase):
 
 
 class Precedence(unittest.TestCase):
+    def test_local_tool_review(self):
+        self.assertFalse(parse([])[0].local_tool_review)
+        self.assertTrue(parse(["--local-tool-review"])[0].local_tool_review)
+        self.assertTrue(parse([], {"server": {"local-tool-review": True}})[0].local_tool_review)
+
     def test_server_options(self):
         a, *_ = parse([], {"server": {"port": 9000, "alias": "cfg"}})
         self.assertEqual((a.port, a.alias), (9000, "cfg"))

@@ -70,6 +70,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | `min-free-vram-mib` | 条目 | 整数 | 关闭 | 只有空闲 VRAM 达到这个量才加载未加载的模型；否则 503。 |
 | `grammar` | 条目 | 开关（`--no-grammar`） | 开启 | 在引擎内把工具调用和 JSON 格式（`json_object`、`json_schema`）约束到 schema。关闭时其他 JSON 格式以 400 拒绝。 |
 | `max-payload-mib` | server | MiB | `256` | 服务器读取的最大请求体；更大的得到 413。 |
+| `local-tool-review` | server | 开关 | 关闭 | Anthropic Messages 的实验性[本地工具审核](tool-review.md)。 |
 | `debug` | server | 开关 | 关闭 | 每个请求一行日志，并输出模型的原始文本。 |
 | `request-lines` | server | 开关 | 关闭 | 在 stdout 回显逐请求摘要。 |
 | `temperature`、`top-p`、`top-k`、`min-p`、`presence-penalty`、`frequency-penalty`、`repetition-penalty`、`penalty-last-n`、`seed` | 条目 | 数字（`top-k`、`penalty-last-n`、`seed` 为整数） | 模型文件的 `sampling`，否则引擎的 | 请求未给出该字段时的默认值。见[采样](sampling.md)。 |

@@ -114,9 +114,10 @@ def new_script(raw, source, check_path, external):
              "execution": False}
     if re.search(r"(?i)\bStart-Process\b", source):
         scope["driver"] = _validate_driver(source, path, check_path, external)
-    else:
-        require(all(line.startswith("#") or re.fullmatch(r"Write-Output '[^']*'", line, re.I)
-                    for line in _lines(source)), "Unsupported scratchpad script. Review its contents manually.")
+    elif not all(line.startswith("#") or re.fullmatch(r"Write-Output '[^']*'", line, re.I)
+                 for line in _lines(source)):
+        from serve.api.review_reports import Report
+        scope["report"] = Report(path, check_path, external, launch=False).analyze(source)
     return scope
 
 
@@ -269,8 +270,12 @@ def driver_command(cmd, check_path, external):
         return None
     path = external(_literal_path(raw), "script")
     source = _script_text(path)
-    if "Start-Process" not in source:
+    if "git -C $repo reset" in source:
         return None  # Preserve the existing guarded commit path.
     script_mutations(source)
+    if not re.search(r"(?i)\bStart-Process\b", source):
+        from serve.api.review_reports import Report
+        report = Report(path, check_path, external, launch=True).analyze(source)
+        return {"operation": "run session report", "source": source, "report": report}
     return {"operation": "run test driver", "source": source,
             "driver": _validate_driver(source, path, check_path, external)}

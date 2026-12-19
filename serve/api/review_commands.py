@@ -147,6 +147,8 @@ def check_command(name, args, task, check_path, external):
     if name == "PowerShell" and "scratchpad" in cmd.lower() and "-file" in cmd.lower():
         driver = driver_command(cmd, check_path, external)
         if driver:
+            require(not args.get("run_in_background") or driver["operation"] == "run test driver",
+                    "Background execution requires a validated test driver.")
             return driver
     require(not args.get("run_in_background"), "Background execution requires a validated test driver.")
     if name == "PowerShell":

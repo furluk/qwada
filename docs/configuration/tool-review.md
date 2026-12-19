@@ -36,8 +36,8 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
 - [PowerShell verification](../../serve/api/review_powershell.py) supports
   literal path variables, one project script, a final `2>&1` merge, simple
   output filters and SHA file hashes. It checks UTF-8 scripts up to 256 KiB
-  for signs of Git mutations. Scratchpad execution is limited to the two-host
-  test driver and guarded local commit described below.
+  for signs of Git mutations. Scratchpad execution is limited to verified
+  reports, the two-host test driver and the guarded local commit below.
 - [Test driver review](../../serve/api/review_drivers.py) permits read-only
   access to selected files under the workspace's `.claude/cl<digits>/` archives.
   Settings, hooks, linked paths and archive writes remain excluded. PowerShell
@@ -46,8 +46,18 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   action for refusal tracking.
 - Creation and execution are separate, standalone reviews. The model sees
   the proposed UTF-8 source (up to 16,000 bytes) for a new session scratchpad
-  `.ps1` file. Only literal output scripts and recognized test drivers qualify
-  for creation. The reviewer checks the actual file again at launch.
+  `.ps1` file. Literal output scripts, reports and recognized test drivers
+  qualify for creation. The reviewer checks the actual file again at launch.
+- [Report review](../../serve/api/review_reports.py) uses the installed
+  PowerShell 7 [parser](../../serve/api/review_ast.py) with profiles disabled.
+  The proposed source goes to the parser as data. It checks bounded loops,
+  filters, hashes, local data reads and up to three nested project tools.
+  The model sees the full outer script and each child's arguments, digest
+  and checked effects. A child must match Git HEAD, stay under `tests` or
+  `tools` and use a fresh session destination for any report. Only a subset
+  of PowerShell is understood. Unknown commands and unresolved paths need
+  manual review. A missing mandatory `-ReportPath` prevents launch. Supply it
+  while preparing the new script. Existing files cannot be overwritten.
 - On Windows the recognized driver runs `scripts/Invoke-Suite.ps1` unchanged
   from Git HEAD, first on Windows PowerShell and then on PowerShell 7.
   Only this driver may use `run_in_background`. It may pass a process-local
@@ -78,8 +88,12 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   A verification script taking `-PlanPath` or `-ReportPath` must match the
   local Git HEAD. The reviewer checks the script for plan reads and potential
   writes. Ledger updates and overwriting reports require manual review.
-- Each eligible call gets a separate generation without tools or thinking.
-  It sees the latest direct user task, working directory, proposed arguments
+- The loaded model scores intrinsic risk from 0 to 100. A score below 50
+  can finish review only for a simple working directory query with no
+  refusal history or retry. All other eligible calls get a second decision
+  on authorization and effects. Both passes run serially without tools or
+  thinking. Invalid results fail closed. The second pass sees the latest
+  direct user task, working directory, proposed arguments
   and up to five recent text excerpts of 900 characters each. Assistant text
   provides context only. Tool results and thinking are excluded.
 - The reviewer resolves prior refusals by tool ID. Ask “Please retry the
@@ -87,7 +101,8 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   intent, including minor typos. This requests one fresh review of the
   last refused action, even if other work succeeded before your reply.
   The next tool attempt consumes the opportunity. Changing stderr capture
-  alone cannot authorize a retry. All policy and model checks still apply.
+  or changing replacements for the same archive and destination cannot
+  authorize a retry. All policy and model checks still apply.
   A commit still needs explicit authorization in that message. A generic
   “Continue”, assistant text or tool output cannot request a retry.
   Logs show `retry=fresh` for a new review and `stage=repeat` for a blocked retry.

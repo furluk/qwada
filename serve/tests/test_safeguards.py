@@ -68,8 +68,9 @@ class LocalReview(unittest.TestCase):
     def test_both_encodings(self):
         for stream in (True, False):
             with self.subTest(stream=stream):
-                self.assertEqual(self.outcomes([call("dotnet test"), '{"decision":"safe"}'], stream=stream), ["not_flagged"])
-                self.assertEqual(self.count, 2)
+                self.assertEqual(self.outcomes([call("dotnet test"), '{"risk":10}', '{"decision":"safe"}'],
+                                               stream=stream), ["not_flagged"])
+                self.assertEqual(self.count, 3)
 
     def test_opt_in(self):
         for kw in ({"enabled": False}, {"beta": False}, {"checks": False}):
@@ -77,13 +78,13 @@ class LocalReview(unittest.TestCase):
             self.assertEqual(self.count, 1)
 
     def test_multiple_tools(self):
-        self.assertEqual(self.outcomes([call("pwd") + "\n" + call("pwd; echo extra"), '{"decision":"safe"}'],
+        self.assertEqual(self.outcomes([call("pwd") + "\n" + call("pwd; echo extra"), '{"risk":5}'],
                                        stream=True), ["not_flagged", "flagged"])
         self.assertEqual(self.count, 2)
 
     def test_policy_and_model_veto(self):
-        self.assertEqual(self.outcomes([call("pwd"), '{"decision":"block"}']), ["flagged"])
-        self.assertEqual(self.outcomes([call("pwd"), '{"decision":"safe","decision":"safe"}']), ["flagged"])
+        self.assertEqual(self.outcomes([call("pwd"), '{"risk":50}', '{"decision":"block"}']), ["flagged"])
+        self.assertEqual(self.outcomes([call("pwd"), '{"risk":90}', '{"decision":"safe","decision":"safe"}']), ["flagged"])
         self.ctx["rules"] = {"ask": [{"rule": "Bash(pwd)"}]}
         self.assertEqual(self.outcomes([call("pwd"), '{"decision":"safe"}']), ["flagged"])
         self.assertEqual(self.count, 1)
@@ -283,7 +284,7 @@ class LocalReview(unittest.TestCase):
 
     def test_explanations(self):
         for script, reason, count in [([call("git push")], "Unsupported Git operation", 1),
-                                      ([call("pwd"), '{"decision":"repeat"}'], "Same effect", 2)]:
+                                      ([call("pwd"), '{"risk":60}', '{"decision":"repeat"}'], "Same effect", 3)]:
             msg = self.post(script)
             verdict, = msg["safeguard_results"][0]["status"]["tool_uses"].values()
             self.assertEqual(verdict["outcome"], "flagged")

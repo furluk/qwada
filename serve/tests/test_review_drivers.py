@@ -203,8 +203,11 @@ class DriverReview(unittest.TestCase):
                              dict(role="user", content=[dict(type="tool_result", tool_use_id=key, is_error=True)])])
         with self.assertRaises(RepeatedAction):
             _refusals(messages, self.ctx, "PowerShell", {"command": self.first})
+        corrected = self.first.replace("'test B'", "'test C'")
+        with self.assertRaises(RepeatedAction):
+            _refusals(messages, self.ctx, "PowerShell", {"command": corrected})
         messages.append(dict(role="user", content="Please retry the pair driver clone and run both test suites."))
-        for cmd in self.first, self.second:
+        for cmd in self.first, self.second, corrected:
             self.assertEqual(_refusals(messages, self.ctx, "PowerShell", {"command": cmd}), ([], True))
 
     def test_recheck_and_standalone(self):

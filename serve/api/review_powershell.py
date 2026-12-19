@@ -44,6 +44,15 @@ def check_external(raw, role, ctx, target):
     temp = Path(tempfile.gettempdir())
     require(path.is_relative_to(temp), "Scratchpad must be in the local temporary directory.")
     parts = path.relative_to(temp).parts
+    if role in {"result", "future_result"}:
+        require(not ctx["trusted_directories"].get("block_reads_outside_working_directories"),
+                "Client policy forbids reading scratchpad files outside the workspace.")
+        require(len(parts) in {5, 6} and parts[0] == "claude" and re.fullmatch(r"[a-f0-9]{16}", parts[1])
+                and parts[2] == session and parts[3] == "scratchpad"
+                and path.suffix.lower() in {".txt", ".tsv", ".log", ".csv", ".json"}
+                and all(re.fullmatch(r"[A-Za-z0-9][\w.-]*", item) for item in parts[4:]),
+                "Expected a data file in the current session.")
+        return target(temp, raw, file=role == "result")
     require(len(parts) == 5 and parts[0] == "claude" and re.fullmatch(r"[a-f0-9]{16}", parts[1])
             and parts[2] == session and parts[3] == "scratchpad" and path.parent.is_dir(),
             "Expected the current session's scratchpad.")
@@ -156,7 +165,7 @@ def _script(words, variables, check_path, external):
         check_path(opts["-ledgerpath"], file=True)
     if "-planpath" in opts:
         external(opts["-planpath"], "plan")
-        require(re.search(r"(?i)::ReadAll(?:Text|Lines)\(\s*\$PlanPath\b", code),
+        require(re.search(r"(?i)::ReadAll(?:Text|Lines|Bytes)\(\s*\$PlanPath\b", code),
                 "Could not establish a read of the plan file.")
     if "-reportpath" in opts:
         external(opts["-reportpath"], "report")

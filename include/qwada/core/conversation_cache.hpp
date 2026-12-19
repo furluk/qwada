@@ -334,6 +334,11 @@ public:
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     size_t size() const { return entries_.size(); }
+    size_t parked_tokens() const {
+        size_t total = 0;
+        for (const auto& e : entries_) total += e.live.ids.size();
+        return total;
+    }
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }

@@ -310,9 +310,60 @@ function contextPane(s, reqs, eng) {
     + `<div class="cx-scale"><span>0</span><span>${kc(n / 2)}</span><span>${kc(n)}</span></div>`
     + ctxHistory(reqs) + `</div>`;
 }
+// Conversation saves and restores are separate from prefix hits on an active session.
+let activity = new ConversationActivity();
+const cacheSize = n => !num(n) ? "–" : n >= 1024 ** 3 ? `${fmt(n / 1024 ** 3, 2)} GiB`
+  : n === 0 ? "0 MiB" : n < 1048576 ? "&lt;1 MiB" : `${fmt(n / 1048576)} MiB`;
+const cacheTime = ms => !num(ms) ? "–" : ms >= 1000 ? `${fmt(ms / 1000, 2)} s` : `${fmt(ms)} ms`;
+function cachePane(eng, live) {
+  if (live.state === "unloaded" || live.state === "loading") return '<div class="empty">Waiting for a loaded model.</div>';
+  const { ram, evictions, events } = activity;
+  const inv = eng.conversation_cache;
+  const slots = inv?.ram_slots ?? eng.conversation_cache_slots, cap = (inv?.ram_mib ?? eng.conversation_cache_mib) * 1048576;
+  const bytes = inv ? inv.ram_bytes - inv.slot_bytes : ram?.bytes;
+  const count = inv ? inv.ram_count - inv.slot_count : ram?.count;
+  const restores = events.filter(e => e.restore), timed = restores.filter(e => num(e.ms));
+  const mean = timed.length ? timed.reduce((v, e) => v + e.ms, 0) / timed.length : null;
+  const meter = (used, limit) => `<div class="ca-track"><i style="width:${num(used) && limit ? clamp(100 * used / limit, 0, 100) : 0}%"></i></div>`;
+  const stat = (label, value) => `<div><span>${label}</span><b>${value}</b></div>`;
+  let h = '<div class="cache">';
+  const stamp = inv ? (inv.dynamic ? "Dynamic RAM" : "Fixed RAM") : ram ? "RAM at " + clock(ram.t * 1000) : "RAM settings";
+  h += `<div class="ca-head"><strong>Conversation cache</strong><span>${stamp}</span></div>`;
+  if (slots && cap) {
+    h += `<div class="ca-line"><span>RAM <b>${fmt(count)}</b> / ${fmt(slots)} parked</span><span><b>${cacheSize(bytes)}</b> / ${cacheSize(cap)}</span></div>`
+      + meter(bytes, cap);
+  } else h += `<div class="ca-line">${slots === 0 || cap === 0 ? "RAM parking disabled" : "RAM settings unavailable"}</div>`;
+  if (inv) {
+    if (cap || inv.slot_count) {
+      h += `<div class="ca-meta">${fmt(inv.ram_tokens)} tokens · ${cacheSize(inv.ram_retained)} retained · ${fmt(inv.ram_evictions)} evicted`
+        + (inv.slot_count ? ` · Includes ${fmt(inv.slot_count)} idle slots (${cacheSize(inv.slot_bytes)} outside budget)` : "") + "</div>";
+    }
+    if (inv.disk_mib) {
+      const limit = inv.disk_mib * 1048576;
+      h += `<div class="ca-line"><span>Disk <b>${fmt(inv.disk_count)}</b> saved</span><span><b>${cacheSize(inv.disk_used)}</b> / ${cacheSize(limit)}</span></div>`
+        + meter(inv.disk_used, limit)
+        + `<div class="ca-meta">${fmt(inv.disk_tokens)} tokens · ${cacheSize(inv.disk_bytes)} this model · ${fmt(inv.disk_queued)} queued · ${fmt(inv.disk_evictions)} evicted</div>`;
+    } else h += '<div class="ca-meta">Disk cache disabled</div>';
+  }
+  if (!events.length) return h + '<div class="empty">No recent conversation cache activity.</div></div>';
+  h += `<div class="ca-head"><strong>Recent activity</strong><span>${fmt(events.length)} event${events.length === 1 ? "" : "s"}</span></div>`
+    + '<div class="ca-stats">' + stat("Restores", fmt(restores.length)) + stat("Avg restore", cacheTime(mean))
+    + stat("Skipped", fmt(events.filter(e => e.skipped).length))
+    + (inv ? stat("Restored tokens", fmt(restores.reduce((n, e) => n + (e.tokens || 0), 0))) : stat("RAM evictions", fmt(evictions))) + '</div>'
+    + '<table><thead><tr><th>Time</th><th>Event</th><th class="r">Tokens</th><th class="r">Duration</th></tr></thead><tbody>';
+  for (const e of events) {
+    const note = num(e.copied) ? `${cacheSize(e.copied)} copied · ${fmt(e.blocks)} blocks reused` : num(e.bytes) ? cacheSize(e.bytes) : "";
+    h += `<tr><td class="dim">${clock(e.t * 1000)}</td><td class="${e.restore ? "ca-hit" : e.skipped ? "warn" : ""}">${e.label}`
+      + `${note ? `<small>${note}</small>` : ""}</td><td class="r">${fmt(e.tokens)}</td><td class="r">${cacheTime(e.ms)}</td></tr>`;
+  }
+  return h + '</tbody></table><div class="ca-note">Up to 50 recent cache events from the engine log. Evictions are cumulative since model load. RAM includes retained buffers. A dash means no reading.'
+    + (inv?.disk_mib ? ' Disk usage includes all models. A conversation can be cached in both tiers.' : '') + '</div></div>';
+}
+
 function drawMain(live, hist, reqs, slots, total) {
   const multi = total > 1, n = live.queued || 0;
   const T = (multi ? [["slots", "Slots"]] : reqs.length || (slots[0] && slots[0].ctx_used > 0) ? [["ctx", "Context"]] : []).concat([["req", "Requests"], ["queue", `Queue (${n})`]]);
+  T.push(["cache", "Cache"]);
   const cur = T.some(t => t[0] === tab) ? tab : T[0][0];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === cur}">${t[1]}</button>`).join(""));
   let h;
@@ -320,7 +371,12 @@ function drawMain(live, hist, reqs, slots, total) {
     const series = slots.map((_, k) => tail((hist.slot_tok_s || [])[k]));
     h = slotRows(slots, series);
   } else if (cur === "ctx") h = contextPane(slots[0] || {}, reqs, M.engine || {});
+  else if (cur === "cache") h = cachePane(M.engine || {}, live);
   else h = cur === "req" ? requestsPane(live, reqs, multi) : queuePane(live);
+  if ($("#pane").dataset.tab !== cur) {
+    $("#pane").dataset.tab = cur;
+    $("#pane").scrollTop = 0;
+  }
   html($("#pane"), h);
 }
 
@@ -419,6 +475,7 @@ function lineEl(e) {
   return d;
 }
 function append(lines) {
+  for (const line of lines) activity.add(line);
   logEl.querySelector(".empty")?.remove();
   logEl.append(...lines.map(lineEl));
   while (logEl.childElementCount > MAXLOG) logEl.firstChild.remove();
@@ -427,6 +484,7 @@ function append(lines) {
 }
 logEl.addEventListener("scroll", () => { follow = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 12; });
 function clearLog(note) {
+  activity = new ConversationActivity();
   logCount = 0; text($("#log-count"), "");
   const d = document.createElement("div"); d.className = "empty"; d.textContent = note; logEl.replaceChildren(d);
 }
@@ -437,6 +495,8 @@ async function pollMetrics() {
   try {
     const m = await get("metrics");
     m.slots = await get("slots").catch(() => []);
+    if (M && (M.engine?.model !== m.engine?.model || M.totals?.since !== m.totals?.since))
+      activity = new ConversationActivity();
     M = m; $("#auth").hidden = true; draw();
   } catch (e) {
     $("#auth").hidden = !e.locked; M = null;

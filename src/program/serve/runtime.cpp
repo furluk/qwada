@@ -3,6 +3,33 @@
 
 namespace qwada::program::serve {
 
+// The dashboard subscribes once. Sample the in-memory indexes between requests,
+// without waiting for disk I/O or adding commands to the inference queue.
+void Runtime::report_cache() {
+    if (!cache_watch || !conversations) return;
+    qwada::core::ConversationStore::Inventory d;
+    cache_pending = disk.enabled() && !disk.try_inventory(d);
+    if (cache_pending) return;
+    cache_pending = d.queued != 0;
+    const auto& ram = *conversations;
+    char line[640];
+    std::snprintf(line, sizeof line,
+                  "CACHE ram_count=%zu ram_tokens=%zu ram_bytes=%zu ram_retained=%zu ram_evictions=%zu "
+                  "slot_count=%zu slot_bytes=%zu ram_slots=%d ram_mib=%lld dynamic=%d "
+                  "disk_count=%llu disk_tokens=%llu disk_bytes=%llu disk_used=%llu disk_mib=%lld "
+                  "disk_queued=%llu disk_evictions=%llu",
+                  ram.size(), ram.parked_tokens(), ram.bytes(), ram.retained_bytes(), ram.evictions(),
+                  ram.slot_size(), ram.slot_bytes(), ram.enabled() ? o.conversation_cache_slots : 0,
+                  ram.enabled() ? (long long) o.conversation_cache_mib : 0LL, (int) o.conversation_cache_dynamic,
+                  (unsigned long long) d.count, (unsigned long long) d.tokens, (unsigned long long) d.bytes,
+                  (unsigned long long) d.budget_used, disk.enabled() ? (long long) o.conversation_cache_disk_mib : 0LL,
+                  (unsigned long long) d.queued, (unsigned long long) d.evictions);
+    if (last_cache_report == line) return;
+    last_cache_report = line;
+    std::puts(line);
+    std::fflush(stdout);
+}
+
 void Runtime::start_guard() {
     qwada::platform::stop_memory_watchdog();
     guard_floor = qwada::platform::ram_reserve();

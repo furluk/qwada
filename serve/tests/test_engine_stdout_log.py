@@ -30,6 +30,31 @@ for raw in sys.stdin:
 
 
 class UnparsedStdout(unittest.TestCase):
+    def test_cache_inventory_is_out_of_band(self):
+        fake = FAKE.replace("engine=fake", "engine=fake cache_watch=1").replace(
+            "for raw in sys.stdin:", "watch = False\nfor raw in sys.stdin:").replace(
+            'if raw.startswith("GEN"):', '''if raw.startswith("CACHE_WATCH"):
+        watch = True
+        print("CACHE ram_count=1 disk_count=2", flush=True)
+    elif raw.startswith("GEN"):
+        if watch:
+            print("CACHE ram_count=4 disk_count=3 disk_bytes=12345678901", flush=True)
+        print("CACHE malformed", flush=True)''')
+        with tempfile.TemporaryDirectory() as d:
+            script, log = Path(d) / "engine.py", Path(d) / "engine.log"
+            script.write_text(fake, encoding="utf-8")
+            real = subprocess.Popen
+            with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real(
+                    [sys.executable, str(script), *cmd[1:]], **kw)):
+                engine = ProcessEngine("qwada", [], log=str(log))
+                try:
+                    self.assertEqual(engine.info["cache_watch"], 1)
+                    self.assertEqual(list(engine.generate([1, 2, 3], 4, {}, threading.Event())), [65])
+                    self.assertEqual(engine.cache_inventory, {"ram_count": 4, "disk_count": 3, "disk_bytes": 12345678901})
+                finally:
+                    engine.close()
+            self.assertNotIn("CACHE ", log.read_text(encoding="utf-8"))
+
     def test_a_line_outside_the_protocol_goes_to_the_log_and_nowhere_else(self):
         with tempfile.TemporaryDirectory() as d:
             script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"

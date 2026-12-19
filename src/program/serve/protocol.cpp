@@ -315,6 +315,7 @@ void Runtime::report_card_free() const {
 
 int Runtime::announce() {
     print_info();
+    std::printf("INFO cache_watch=1\n");
     {
         std::string ends;
         for (const int64_t id : o.eos_ids) ends += (ends.empty() ? "" : ",") + std::to_string((long long) id);

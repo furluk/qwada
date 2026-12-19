@@ -60,6 +60,7 @@ Flow Runtime::dispatch() {
         }
         // After a second, service other idle slots and the VRAM timeout.
         std::string pe;
+        if (!got) report_cache();
         while (!got && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);
             if (r < 0) return Flow::quit;
@@ -67,16 +68,23 @@ Flow Runtime::dispatch() {
             while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
             if (got) break;
             parking = parking && park_idle_engine(pe);
+            report_cache();
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
         }
-        while (!got && o.conversation_cache_dynamic && conversations && conversations->bytes()) {
+        while (!got && (cache_pending || (o.conversation_cache_dynamic && conversations && conversations->bytes()))) {
+            const size_t before = conversations->bytes();
             trim_conversations();
+            if (cache_pending || conversations->bytes() != before) report_cache();
             const int r = next_line_within(line, 1000);
             if (r < 0) return Flow::quit;
             got = r == 1;
         }
         if (!got && !next_line(line)) return Flow::quit;
+    }
+    if (line == "CACHE_WATCH") {
+        cache_watch = true;
+        return Flow::next;
     }
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot

@@ -10,10 +10,12 @@
 #include "qwada/platform/system.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace qwada::core;
@@ -29,6 +31,18 @@ int failures = 0;
     } while (0)
 
 std::mt19937_64 rng(7);
+
+// The writer may briefly hold the index lock even when its queue is empty.
+ConversationStore::Inventory inventory_of(const ConversationStore& store) {
+    ConversationStore::Inventory result;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        if (store.try_inventory(result)) return result;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    CHECK(false);
+    return {};
+}
 
 void fill(CheckpointBytes& b, size_t n) {
     b.resize(n);
@@ -210,6 +224,17 @@ void compressed_rows(const std::string& dir) {
         CHECK(st.put(std::move(copy), 1ull << 30));
         st.flush();
         CHECK(st.stats().written == 1);
+        const auto inventory = inventory_of(st);
+        // The stored end is the deepest checkpoint, excluding the short reply.
+        CHECK(inventory.count == 1 && inventory.tokens == src.checkpoints.back().ids.size() && inventory.queued == 0);
+        CHECK(inventory.bytes == st.stats().bytes && inventory.budget_used >= inventory.bytes);
+    }
+    {
+        ConversationStore other;
+        std::string why;
+        CHECK(other.open(dir, 78, 1ull << 30, why));
+        const auto inventory = inventory_of(other);
+        CHECK(!inventory.count && !inventory.tokens && !inventory.bytes && inventory.budget_used > 0);
     }
     ConversationStore st;   // a restart: only the files
     st.set_row_cells(1);

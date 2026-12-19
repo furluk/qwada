@@ -107,7 +107,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
-                  "BT ", "BDONE ", "YIELDED ", "VRAM ", "ENC ")
+                  "BT ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "CACHE ")
 
 
 def log_unparsed(line: str, log) -> None:
@@ -240,6 +240,7 @@ class ProcessEngine:
         self.last = {}
         self.slot_drafts = {}
         self.info = {}                   # INFO key=value facts
+        self.cache_inventory = None      # replaced atomically by the stdout pump
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         self.silent_note = None
@@ -372,6 +373,8 @@ class ProcessEngine:
         self.wlock = threading.Lock()                   # serializes stdin writes
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+        if self.info.get("cache_watch") == 1:
+            self._send("CACHE_WATCH")
 
     def _note_load(self, status: dict) -> None:
         self.load_status = status
@@ -401,6 +404,14 @@ class ProcessEngine:
         for line in proc.stdout:
             line = engine_line(line)
             log_unparsed(line, log)
+            if line.startswith("CACHE "):
+                if self.proc is proc:
+                    try:
+                        fields = dict(word.split("=", 1) for word in line.split()[1:])
+                        self.cache_inventory = {k: int(v) for k, v in fields.items()}
+                    except ValueError:
+                        pass  # a malformed reading must not end the response pump
+                continue
             if line.startswith(AUTO_FLAGS):             # printed once, before READY; never a reply line
                 continue
             if line.startswith(FATAL_PREFIXES):         # before batch routing

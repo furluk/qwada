@@ -99,6 +99,11 @@ public:
     void flush();
 
     Stats stats() const;
+    // Only published snapshots of this model count. The byte budget spans all identities.
+    struct Inventory {
+        uint64_t count = 0, tokens = 0, bytes = 0, budget_used = 0, queued = 0, evictions = 0;
+    };
+    bool try_inventory(Inventory& result) const;
     uint64_t queued_bytes() const;
 
 private:

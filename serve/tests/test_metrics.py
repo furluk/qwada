@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 from serve.util import telemetry
 from serve.frontend import ChatTemplate
@@ -105,6 +106,14 @@ class Http(unittest.TestCase):
         js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
         self.assertIn("All in VRAM", js)
+
+    def test_conversation_cache_inventory_follows_the_loaded_engine(self):
+        self.assertNotIn("conversation_cache", self.call("/metrics")[1]["engine"])
+        self.engine.cache_inventory = {"ram_count": 2, "disk_bytes": 32000000000, "disk_count": 5}
+        self.assertEqual(self.call("/metrics")[1]["engine"]["conversation_cache"], self.engine.cache_inventory)
+        self.assertNotIn("conversation_cache", self.engine.info)
+        self.engine.alive = lambda: False
+        self.assertNotIn("conversation_cache", self.call("/metrics")[1]["engine"])
 
     def test_the_context_stays_through_a_restart(self):
         self.engine.max_context, self.engine.known_ctx = 0, 16384    # a start under way: no READY yet
@@ -328,6 +337,11 @@ class PerGpu(unittest.TestCase):
         for rates in ([5.0], [5.0], [6.0, 2.0]):
             tel.record({"gpus": [], "slot_tok_s": rates})
         self.assertEqual(tel.snapshot()["history"]["slot_tok_s"], [[5.0, 5.0, 6.0], [None, None, 2.0]])
+
+    def test_disk_counters_unavailable(self):
+        tel = Telemetry.__new__(Telemetry)
+        tel.ps = SimpleNamespace(disk_io_counters=lambda: None)
+        self.assertIsNone(tel._disk())
 
     def test_what_cannot_be_read_is_none_and_nothing_raises(self):
         tel = self.telemetry([0, 1, 2], {1: FakeGpu(1, ok=False), 2: FakeGpu(2, fail=True)})

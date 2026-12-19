@@ -172,6 +172,9 @@ public:
     uint64_t check_clock{};
     bool cvec_cached{};
     std::optional<qwada::core::ConversationCache> conversations;
+    bool cache_watch = false, cache_pending = false;
+    std::string last_cache_report;
+    void report_cache();
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     qwada::core::ConversationStore disk{};

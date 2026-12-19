@@ -2409,7 +2409,9 @@ class WebApp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
         self.assertIn(b"\"web/app.js\"", body)   # relative (works behind a path-prefixed proxy)
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/mark.svg", "image/svg+xml"),
+        self.assertIn(b'"web/cache.js"', body)
+        for path, want in (("/web/cache.js", "javascript"), ("/web/app.js", "javascript"),
+                           ("/web/app.css", "text/css"), ("/web/mark.svg", "image/svg+xml"),
                            ("/fonts/geist-latin-wght.woff2", "font/woff2"),
                            ("/fonts/geist-mono-latin-wght.woff2", "font/woff2")):
             with self.subTest(path=path):

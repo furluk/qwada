@@ -50,6 +50,12 @@ read the vision projector inside it.
 The server's address serves a page, updated every second from `/metrics`, `/slots` and `/api/logs`: GPU load, power, VRAM and temperature,
 RAM and disk, decode and prefill rates with 60 s charts, slots, the newest requests, and the console lines.
 
+The **Cache** tab shows the last inventory taken between requests. Parked conversations and saved disk snapshots can overlap.
+RAM usage includes retained buffers. Idle batch slots are outside the RAM budget. Disk usage covers all models in the cache
+directory, while saved counts and tokens refer to the loaded model. Evictions count from model load. Recent activity covers
+up to 50 cache events in the log, including restore times and reused blocks. Without engine inventory the tab shows the last
+logged RAM reading when available.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave

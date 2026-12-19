@@ -1750,6 +1750,28 @@ ConversationStore::Stats ConversationStore::stats() const {
     return s;
 }
 
+bool ConversationStore::try_inventory(Inventory& result) const {
+    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk) return false;
+    result = {};
+    result.evictions = stats_.evicted;
+    result.queued = queue_.size();
+    for (const auto& e : entries_) {
+        if (e->job) continue;
+        result.budget_used += e->bytes;
+        if (!e->mine) continue;
+        ++result.count;
+        result.tokens += e->ids.size();
+        result.bytes += e->bytes;
+    }
+    // Shared blocks and checkpoint files are billed once, including retained partial blocks.
+    for (const auto& part : parts_) {
+        result.bytes += part.second.bytes;
+        result.budget_used += part.second.bytes;
+    }
+    return true;
+}
+
 uint64_t ConversationStore::queued_bytes() const {
     std::lock_guard<std::mutex> lk(mu_);
     return queue_bytes_;

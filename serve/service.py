@@ -651,6 +651,9 @@ class Service:
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if busy else None}
         info = dict(getattr(self.engine, "info", {}) or {})
+        inventory = getattr(self.engine, "cache_inventory", None)
+        if isinstance(inventory, dict) and state not in ("unloaded", "loading"):
+            info["conversation_cache"] = inventory
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
         spill = spill_of(info)
         # a start under way reads 0; the last READY's context stands in until the new one arrives

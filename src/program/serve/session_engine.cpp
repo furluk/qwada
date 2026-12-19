@@ -114,6 +114,7 @@ public:
             }
         start_guard();
         std::printf("INFO %s\n", (identity_words() + sessions_[0]->info_words()).c_str());
+        std::printf("INFO cache_watch=1\n");
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
         return 0;

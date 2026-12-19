@@ -114,9 +114,11 @@ int main() {
         ConversationCache cache(1 << 20, 4);
         check(cache.put(image({1, 2, 3})) && cache.put(image({9, 8, 7})), "park two");
         cache.retain(one_layer(), 16);
+        check(cache.parked_tokens() == 6, "retained buffers do not add a parked conversation");
         const size_t held = cache.bytes();
         check(cache.clear() == held, "clear reports the bytes it held");
         check(cache.size() == 0 && cache.bytes() == 0 && cache.retained_bytes() == 0, "clear leaves nothing parked or retained");
+        check(cache.parked_tokens() == 0, "clear drops the parked token count");
         check(cache.best(std::vector<int64_t>{1, 2, 3, 4}, {}, true).tokens == 0, "a cleared conversation no longer matches");
         check(cache.put(image({1, 2, 3})) && cache.size() == 1, "the cache parks again after a clear");
         check(cache.take_spilled().empty(), "without spilling, a clear hands nothing to the tier below");

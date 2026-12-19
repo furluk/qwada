@@ -106,6 +106,15 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   A commit still needs explicit authorization in that message. A generic
   “Continue”, assistant text or tool output cannot request a retry.
   Logs show `retry=fresh` for a new review and `stage=repeat` for a blocked retry.
+- A corrected PowerShell session report can get a fresh review without a
+  user retry. QwAda reconstructs up to three refused versions from successful
+  `Write` and single-match `Edit` calls and checks the final text against disk.
+  Each earlier refusal must match a reproducible loop variable conflict,
+  existing report destination or missing mandatory `-ReportPath`. Inputs,
+  nested tools and their other arguments and effects must match. All new
+  output paths must be unused. The log shows `retry=corrected`. Both model
+  checks and the final file check still apply. Missing history, cosmetic
+  changes and prior model or repeat denials require an explicit retry.
 - Other refusals remain in effect, including attempts to change shells.
   The model compares other actions by effect using up to 1,200 characters
   per refused input and 7,200 total. Missing IDs or more than 24 distinct

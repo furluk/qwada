@@ -7,7 +7,7 @@ from pathlib import Path
 
 from serve.api import review_ast
 from serve.api.review_commands import PolicyError, require
-from serve.api.review_powershell import _committed, script_mutations
+from serve.api.review_powershell import REPORT_EXISTS, _committed, script_mutations
 
 _KINDS = set("""
 ArrayExpression ArrayLiteral AssignmentStatement BinaryExpression Command CommandExpression CommandParameter
@@ -151,6 +151,10 @@ def _join(parent, child):
     return Path(parent) / child
 
 
+LOOP_REASSIGNED = "Report loop variable was reassigned."
+MISSING_OUTPUT = "Missing mandatory -ReportPath for a nested tool."
+
+
 class Report:
     def __init__(self, script, check_path, external, launch):
         self.root = check_path(".")
@@ -165,6 +169,7 @@ class Report:
         self.loops = {}
         self.assigned = set()
         self.pending = set()
+        self._history = None
 
     def resolve(self, expr, pos, depth=0):
         """Propagate only immutable path bindings and bounded foreach domains."""
@@ -237,6 +242,27 @@ class Report:
                     files.append(str(child))
         return files
 
+    def compare_refused(self, source, reason, current):
+        """Analyze an old version only to verify the refusal and compare effects."""
+        self._history = []
+        old = self.analyze(source)
+        if not self._history or self._history[0] != reason or old["inputs"] != current["inputs"]:
+            return False
+        if len(old["nested_tools"]) != len(current["nested_tools"]):
+            return False
+        for before, after in zip(old["nested_tools"], current["nested_tools"]):
+            # Only output destinations may change. Existing destinations must be replaced.
+            before_path = before["arguments"].pop("reportpath", None)
+            after_args = after["arguments"].copy()
+            after_path = after_args.pop("reportpath", None)
+            if before != dict(after, arguments=after_args):
+                return False
+            if before_path and (not after_path or Path(before_path).exists() and Path(before_path) == Path(after_path)):
+                return False
+            if not before_path and after_path and MISSING_OUTPUT not in self._history:
+                return False
+        return True
+
     def analyze(self, source):
         events = syntax(source)
         for kind, *args in events:
@@ -245,7 +271,12 @@ class Report:
                 match = re.fullmatch(_VAR, left)
                 require(match and op in {"Equals", "PlusEquals", "MinusEquals"}, "Unsupported report assignment.")
                 name = match[1].lower()
-                require(name not in self.loops, "Report loop variable was reassigned.")
+                if name in self.loops:
+                    require(self._history is not None, LOOP_REASSIGNED)
+                    self._history.append(LOOP_REASSIGNED)
+                    # A conflicting variable cannot resolve a path, even in a historical report.
+                    self.loops.pop(name)
+                    self.assigned.add(name)
                 if name in self.assigned:
                     self.bindings.pop(name, None)
                 elif op == "Equals" and (top or value.lower().startswith("join-path ")):
@@ -311,7 +342,12 @@ class Report:
             if option == "reporoot":
                 require(value == self.root, "Report project root mismatch.")
             elif option == "reportpath":
-                self.external(str(value), "report")
+                try:
+                    self.external(str(value), "report")
+                except PolicyError as exc:
+                    if self._history is None or str(exc) != REPORT_EXISTS:
+                        raise
+                    self._history.append(REPORT_EXISTS)
                 require(value not in self.outputs, "Duplicate report destination.")
                 self.outputs.add(value)
             elif option == "planpath":
@@ -338,11 +374,13 @@ class Report:
             if name in opts:
                 continue
             if re.search(r"(?i)\bMandatory\b", declaration):
-                if name == "reportpath" and not self.launch:
+                if name == "reportpath" and (not self.launch or self._history is not None):
+                    if self._history is not None:
+                        self._history.append(MISSING_OUTPUT)
                     missing_report = True
                     self.pending.add("-ReportPath")
                     continue
-                raise PolicyError("Missing mandatory -ReportPath for a nested tool." if name == "reportpath"
+                raise PolicyError(MISSING_OUTPUT if name == "reportpath"
                                   else "Missing mandatory parameter for a nested tool.")
             if name == "planpath" and default:
                 match = re.fullmatch(r"(?i)\(Join-Path \$HOME '(\.claude/plans/[\w.-]+\.md)'\)", default)

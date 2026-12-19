@@ -22,6 +22,9 @@ def session_id(req, header):
     return None
 
 
+REPORT_EXISTS = "Refusing to overwrite an existing scratchpad report."
+
+
 def check_external(raw, role, ctx, target):
     path = Path(raw)
     require(path.is_absolute() and ".." not in path.parts, "Expected an absolute local path.")
@@ -74,7 +77,7 @@ def check_external(raw, role, ctx, target):
     require(role == "report" and path.suffix.lower() in {".txt", ".tsv", ".csv", ".log", ".json"},
             "Expected a non-executable scratchpad report.")
     target(temp, raw)
-    require(not path.exists(), "Refusing to overwrite an existing scratchpad report.")
+    require(not path.exists(), REPORT_EXISTS)
     return path
 
 

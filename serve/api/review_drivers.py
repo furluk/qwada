@@ -252,7 +252,7 @@ def _validate_driver(source, path, check_path, external):
             "output_directories": [first, second], "log_suffixes": ["-out.txt", "-err.txt"]}
 
 
-def driver_command(cmd, check_path, external):
+def launch_path(cmd):
     lines = _lines(cmd)
     if len(lines) not in (1, 2):
         return None
@@ -268,7 +268,14 @@ def driver_command(cmd, check_path, external):
         raw = str(Path(_literal_path(pad[1])) / name[1])
     if not re.search(r"(?i)[/\\]scratchpad[/\\]", raw):
         return None
-    path = external(_literal_path(raw), "script")
+    return _literal_path(raw)
+
+
+def driver_command(cmd, check_path, external):
+    raw = launch_path(cmd)
+    if not raw:
+        return None
+    path = external(raw, "script")
     source = _script_text(path)
     if "git -C $repo reset" in source:
         return None  # Preserve the existing guarded commit path.
@@ -276,6 +283,6 @@ def driver_command(cmd, check_path, external):
     if not re.search(r"(?i)\bStart-Process\b", source):
         from serve.api.review_reports import Report
         report = Report(path, check_path, external, launch=True).analyze(source)
-        return {"operation": "run session report", "source": source, "report": report}
+        return {"operation": "run session report", "script": str(path), "source": source, "report": report}
     return {"operation": "run test driver", "source": source,
             "driver": _validate_driver(source, path, check_path, external)}

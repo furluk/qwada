@@ -45,14 +45,7 @@ def _inspect(words, check_path):
 
 def _project(words, check_path):
     head, *args = words
-    if head in ("pwsh", "powershell", "powershell.exe", "pwsh.exe") or head.endswith(".ps1"):
-        if not head.endswith(".ps1"):
-            while args and args[0].lower() in ("-noprofile", "-noninteractive", "-nologo"):
-                args.pop(0)
-            require(len(args) >= 2 and args.pop(0).lower() == "-file", "Only a project test script can run.")
-            head = args.pop(0)
-        check_path(head, file=True, script=True)
-    elif head in ("python", "python3"):
+    if head in ("python", "python3"):
         require(args[:2] in (["-m", "pytest"], ["-m", "unittest"]), "Only Python test modules are supported.")
         args = args[2:]
     else:
@@ -129,14 +122,21 @@ def _commit(words, task, check_path):
         check_path(path, file=True)
 
 
-def check_command(name, args, task, check_path):
+def check_command(name, args, task, check_path, external):
+    from serve.api.review_powershell import verification
+
     cmd = args.get("command")
     require(isinstance(cmd, str) and cmd.strip() and set(args) <= {"command", "description", "timeout", "run_in_background"}
             and not args.get("run_in_background"), "Missing command, background execution or unsupported parameters.")
-    require(not re.search(r"(?i)\x00|[<>]|\x60(?!t\")|(?:https?|ftp)://|\\\\|(?:^|\s)~[/\\]|"
-                          r"\$(?:env:|HOME\b|PROFILE\b)|(?:^|[\\/])\.(?:git|ssh|env|claude)\b|"
-                          r"\b(?:password|credential|secret|api[_-]?key|access[_-]?token)\b", cmd),
-            "Redirection, external resource, secret or protected location.")
+    require(not re.search(r"(?i)\x00|(?:https?|ftp)://|\\\\|(?:^|\s)~[/\\]|\$(?:env:|HOME\b|PROFILE\b)", cmd),
+            "External resource or environment expansion.")
+    require(not re.search(r"(?i)(?:^|[\\/])\.(?:git|ssh|env)\b|\b(?:password|credential|secret|api[_-]?key|access[_-]?token)\b", cmd),
+            "Protected configuration or potential secret.")
+    if name == "PowerShell" and re.search(r"(?im)^\s*(?:\$\w+\s*=\s*)?(?:(?:pwsh|powershell)(?:\.exe)?\s|\(?Get-FileHash\s)", cmd):
+        return verification(cmd, check_path, external)
+    require(not re.search(r"[<>]", cmd), "Shell redirection is not supported here.")
+    require(not re.search(r"\x60(?!t\")", cmd), "Unsupported PowerShell escape.")
+    require(not re.search(r"(?i)(?:^|[\\/])\.claude\b", cmd), "Protected Claude configuration directory.")
     if name == "PowerShell" and re.search(r"[$;|{}()\r\n]", cmd):
         _powershell_analysis(cmd, check_path)
         return
@@ -155,6 +155,8 @@ def check_command(name, args, task, check_path):
         elif words[0] in {"dotnet", "python", "python3", "npm", "pnpm", "go", "yarn", "cargo",
                           "pwsh", "powershell", "pwsh.exe", "powershell.exe"} or words[0].endswith(".ps1"):
             require(len(segments) == 1, "A build or test must be a standalone command.")
+            if words[0] in {"pwsh", "powershell", "pwsh.exe", "powershell.exe"} or words[0].endswith(".ps1"):
+                return verification(("pwsh -File " if words[0].endswith(".ps1") else "") + part, check_path, external)
             _project(words, check_path)
         else:
             _inspect(words, check_path)

@@ -879,7 +879,8 @@ def make_handler(target: Service | Router):
             self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
-            review = review_context(req, self.headers.get_all("anthropic-beta", [])) if self.svc.local_tool_review else None
+            review = review_context(req, self.headers.get_all("anthropic-beta", []),
+                                    self.headers.get("X-Claude-Code-Session-Id")) if self.svc.local_tool_review else None
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
             max_new = self.svc.output_limit(req, "max_tokens")

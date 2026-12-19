@@ -36,9 +36,25 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
 - [PowerShell verification](../../serve/api/review_powershell.py) supports
   literal path variables, one project script, a final `2>&1` merge, simple
   output filters and SHA file hashes. It checks UTF-8 scripts up to 256 KiB
-  for signs of Git mutations. Scripts containing `git reset` need manual
-  review because they can unstage unrelated work. Scratchpad scripts never
-  qualify for automatic execution.
+  for signs of Git mutations. The only scratchpad execution eligible for
+  review is the guarded local commit described below.
+- [Git review](../../serve/api/review_git.py) checks the worktree root and
+  index. A standalone `git reset` needs an empty index. An explicit request
+  to unstage named files can use `git reset -- FILE...` with literal staged
+  files. Reset flags, revisions, conflicts and operations in progress require
+  manual review.
+- A local session can request execution of an existing guarded commit script
+  with `pwsh -NonInteractive -NoProfile -File "PATH"`. The current user message
+  must authorize committing. After a refusal, try “Please retry the guarded
+  commit.” The reviewer recognizes a narrow sequence in the session scratchpad.
+  It normalizes a message to a new text file, checks HEAD, resets an empty
+  index, stages specific modified files, checks the exact staged set and
+  commits once. Only recognized abort guards, cleanup and readback are allowed.
+  Other script layouts require manual review.
+- The local model receives the guarded script and message (ASCII, up to
+  16,000 bytes each) and the checked file list. The reviewer rechecks Git
+  state and inputs after a favorable verdict. Review cannot lock the worktree
+  until execution. Avoid concurrent Git operations and use trusted hooks.
 - Local sessions may read Markdown plans directly under `~/.claude/plans`
   and create new text reports in the current session's temporary scratchpad.
   The report path must match the Claude Code session UUID in the request.

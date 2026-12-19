@@ -47,10 +47,11 @@ def check_external(raw, role, ctx, target):
     require(len(parts) == 5 and parts[0] == "claude" and re.fullmatch(r"[a-f0-9]{16}", parts[1])
             and parts[2] == session and parts[3] == "scratchpad" and path.parent.is_dir(),
             "Expected the current session's scratchpad.")
-    if role == "script":
+    if role in ("script", "message"):
         require(not ctx["trusted_directories"].get("block_reads_outside_working_directories"),
-                "Client policy forbids reading scripts outside the workspace.")
-        require(path.suffix.lower() == ".ps1", "Expected a PowerShell script.")
+                "Client policy forbids reading scratchpad files outside the workspace.")
+        suffix = ".ps1" if role == "script" else ".txt"
+        require(path.suffix.lower() == suffix, "Unexpected scratchpad file type.")
         return target(temp, raw, file=True)
     require(role == "report" and path.suffix.lower() in {".txt", ".tsv", ".csv", ".log", ".json"},
             "Expected a non-executable scratchpad report.")

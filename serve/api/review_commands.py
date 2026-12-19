@@ -123,6 +123,7 @@ def _commit(words, task, check_path):
 
 
 def check_command(name, args, task, check_path, external):
+    from serve.api.review_git import guarded, reset
     from serve.api.review_powershell import verification
 
     cmd = args.get("command")
@@ -133,10 +134,17 @@ def check_command(name, args, task, check_path, external):
     require(not re.search(r"(?i)(?:^|[\\/])\.(?:git|ssh|env)\b|\b(?:password|credential|secret|api[_-]?key|access[_-]?token)\b", cmd),
             "Protected configuration or potential secret.")
     if name == "PowerShell" and re.search(r"(?im)^\s*(?:\$\w+\s*=\s*)?(?:(?:pwsh|powershell)(?:\.exe)?\s|\(?Get-FileHash\s)", cmd):
+        invocation = re.fullmatch(
+            r'(?i)pwsh(?:\.exe)? +(?:-NonInteractive +-NoProfile|-NoProfile +-NonInteractive) +-File +"([^"\r\n$%*?\x60]+\.ps1)"',
+            cmd.strip())
+        if invocation and re.search(r"(?i)[/\\]scratchpad[/\\]", invocation[1]):
+            return guarded(external(invocation[1], "script"), task, check_path, external)
         return verification(cmd, check_path, external)
     require(not re.search(r"[<>]", cmd), "Shell redirection is not supported here.")
     require(not re.search(r"\x60(?!t\")", cmd), "Unsupported PowerShell escape.")
     require(not re.search(r"(?i)(?:^|[\\/])\.claude\b", cmd), "Protected Claude configuration directory.")
+    require(not re.match(r"(?i)^\s*git\s+reset\s+(?!--\s)", cmd.strip()),
+            "Reset options and revision changes require manual approval.")
     if name == "PowerShell" and re.search(r"[$;|{}()\r\n]", cmd):
         _powershell_analysis(cmd, check_path)
         return
@@ -149,6 +157,9 @@ def check_command(name, args, task, check_path, external):
         require(words and re.fullmatch(r"[\w./-]+", words[0]), "Cannot identify the command.")
         if name == "PowerShell":
             words[0] = words[0].lower()
+        if words[:2] == ["git", "reset"]:
+            require(len(segments) == 1, "A reset must be a standalone command.")
+            return reset(words, task, check_path)
         if words[:2] == ["git", "commit"]:
             require(len(segments) == 1, "A commit must be a standalone command.")
             _commit(words, task, check_path)

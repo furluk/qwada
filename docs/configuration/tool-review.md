@@ -23,18 +23,28 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   The final streaming delta or complete message carries `safeguard_results`
   keyed by the original tool IDs. Without a recognized pair the usual response
   is unchanged. Other API formats do not request review.
-- Eligibility covers selected local source and documentation reads, single
-  edits, new files, and exact Bash or PowerShell commands such as `pwd`,
-  `Get-Location`, `dotnet build` and `dotnet test`. See the
-  [policy lists](../../serve/api/safeguards.py). Compound commands, protected
-  paths, unsupported tools, and calls outside the primary workspace are flagged.
-  Matching tool families with ask/deny rules and custom hard/soft denials are
-  handled conservatively. A flagged action can be denied outright.
+- The [workspace checks](../../serve/api/safeguards.py) cover reads, single
+  edits and new project files, including TSV data. They exclude protected
+  paths, links and files outside the trusted working directory. Matching
+  tool families with ask/deny rules and custom hard/soft denials remain blocked.
+- The [command checks](../../serve/api/review_commands.py) support selected
+  inspection pipelines, PowerShell data processing, builds, tests and project
+  test scripts. A standalone `git commit -m MESSAGE -- FILE...` needs explicit
+  authorization in the current user task and individual project files.
+  Eligibility still requires a favorable model decision. A flagged call may
+  be denied outright.
 - Each eligible call gets a separate generation without tools or thinking.
-  It sees the last user text without tool results, the working directory, and
-  the proposed arguments. It does not inspect file contents, build scripts,
-  or the full history. Build and test commands can execute project code.
-  The same model can repeat a mistake. Keep manual review for untrusted work.
+  It sees the latest direct user task, working directory, proposed arguments
+  and up to five recent text excerpts of 900 characters each. Assistant text
+  provides context only. Tool results and thinking are excluded.
+- The reviewer resolves prior refusals by tool ID. Exact retries are blocked.
+  The model compares other actions by effect using up to 1,200 characters
+  per refused input and 7,200 total. Missing IDs or more than 24 distinct
+  refusals require manual review. The review log records the tool family,
+  stage, duration and fixed reason without command or file contents.
+- These checks are heuristic. The reviewer does not inspect files on disk
+  for content. Builds, tests and Git hooks can execute project code. The same
+  model can repeat a mistake. Use manual review for untrusted projects.
 - The limits are eight calls, 16,000 characters each for task and serialized
   input, and a shared 20-second cancellation deadline. Missing context, invalid
   reviewer output, and timeouts cannot produce a favorable decision. Review

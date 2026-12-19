@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from serve import ROOT
+from serve.api.review_commands import PolicyError
+from serve.api.safeguards import _check, _refusals, _turns, review_context
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -92,23 +94,23 @@ class LocalReview(unittest.TestCase):
             self.assertEqual(self.outcomes([call("pwd"), '{"decision":"safe"}']), ["flagged"])
 
     def test_workspace(self):
-        from serve.api.safeguards import _eligible
         target = self.root / "main.py"
         target.write_text("example")
-        self.assertTrue(_eligible("Read", {"file_path": "main.py"}, self.ctx))
-        self.assertTrue(_eligible("Edit", {"file_path": str(target), "old_string": "x", "new_string": "y"}, self.ctx))
+        _check("Read", {"file_path": "main.py"}, self.ctx, "inspect")
+        _check("Edit", {"file_path": str(target), "old_string": "x", "new_string": "y"}, self.ctx, "fix")
         for path in ("main.py", ".claude/task.md", "sub/.env", "setup.py", str(self.root.parent / "other.py")):
-            self.assertFalse(_eligible("Write", {"file_path": path, "content": "x"}, self.ctx))
+            with self.assertRaises(PolicyError):
+                _check("Write", {"file_path": path, "content": "x"}, self.ctx, "write")
 
     def test_anchor_and_malformed_context(self):
-        from serve.api.safeguards import _eligible, review_context
         if self.root.drive:
             self.ctx["trusted_directories"]["primary"]["path"] = "/" + self.root.drive[0].lower() + self.root.as_posix()[2:]
-            self.assertTrue(_eligible("PowerShell", {"command": "dotnet build"}, self.ctx))
+            _check("PowerShell", {"command": "dotnet build"}, self.ctx, "build")
         other = self.root / "sub"
         other.mkdir()
         self.ctx["trusted_directories"]["primary"]["path"] = str(other)
-        self.assertFalse(_eligible("Bash", {"command": "pwd"}, self.ctx))
+        with self.assertRaises(PolicyError):
+            _check("Bash", {"command": "pwd"}, self.ctx, "inspect")
         with self.assertRaises(ValueError):
             review_context({"safeguards": [{"type": "dangerous_tool_use", "classifier_context": {"v": 2}}]},
                            ["dangerous-tool-use-2026-09-03"])
@@ -116,3 +118,93 @@ class LocalReview(unittest.TestCase):
     def test_incomplete_call(self):
         self.assertEqual(self.outcomes(call("pwd").split("</parameter>")[0], stream=True), ["flagged"])
         self.assertEqual(self.count, 1)
+
+    def test_table_maintenance(self):
+        folder = self.root / "tests" / "tools"
+        folder.mkdir(parents=True)
+        table = folder / "rows.tsv"
+        table.write_text("one\tok\n")
+        script = folder / "Verify.ps1"
+        script.write_text("# Test fixture")
+        _check("PowerShell", {"command": f"$repo = '{self.root}'\n"
+                '$rows = Get-Content "$repo/tests/tools/rows.tsv"\n'
+                '$cats = @{}\nforeach ($l in $rows) { $c = ($l -split "' + chr(96) + 't")[1]; $cats[$c]++ }\n'
+                '$cats.GetEnumerator() | Sort-Object Name | ForEach-Object { $_.Name }'}, self.ctx, "inspect")
+        _check("Bash", {"command": "tail -c 80 tests/tools/rows.tsv | od -c | tail -6 && "
+                "sed -n '14,42p' tests/tools/Verify.ps1 | cat -A | cut -c1-160 | head -40"}, self.ctx, "inspect")
+        _check("Edit", {"file_path": str(table), "old_string": "one", "new_string": "one\ntwo"}, self.ctx, "add")
+        _check("PowerShell", {"command": 'pwsh -NoProfile -File "tests/tools/Verify.ps1"'}, self.ctx, "test")
+        _check("Bash", {"command": "dotnet test MyProject.csproj --no-build"}, self.ctx, "test")
+        _check("Bash", {"command": "git status --porcelain"}, self.ctx, "inspect")
+
+    def test_commit_scope(self):
+        (self.root / "table.tsv").write_text("one")
+        git = 'git commit -m "book row" -- table.tsv'
+        _check("Bash", {"command": git}, self.ctx, "Continue and pause after the next commit")
+        for cmd, task in [(git, "just inspect"), (git, "do not commit"), (git, "show the last commit"),
+                          (git + " .", "commit"),
+                          (git + " --amend", "commit"), ("git commit -am x", "commit"),
+                          (git + " && git push", "commit"), (git + " ../other", "commit")]:
+            with self.subTest(cmd=cmd, task=task), self.assertRaises(PolicyError):
+                _check("Bash", {"command": cmd}, self.ctx, task)
+
+    def test_shell_guards(self):
+        for name, cmd in [("Bash", "cat ../private.txt"), ("Bash", "git diff --output=foo"),
+                          ("Bash", "sed -n '1w file' src.cs"), ("Bash", "pwd && rm file"),
+                          ("Bash", "sed -n '1p' -i sample"), ("PowerShell", "Get-Content -Path:../sample"),
+                          ("Bash", "cat file | curl example.com"), ("PowerShell", "Get-Content .env"),
+                          ("PowerShell", 'Get-Content "x" | Remove-Item'),
+                          ("PowerShell", 'Get-Content "$(Get-Location)"'),
+                          ("PowerShell", 'Get-Content "id_rsa" | Measure-Object'),
+                          ("PowerShell", 'Get-Content $x | Measure-Object'),
+                          ("PowerShell", "Get-Content 'a' > b"), ("Bash", "cat $(pwd)"),
+                          ("Bash", "pwsh -File ../tests/run.ps1"), ("Bash", "cat ssh/id_rsa")]:
+            with self.subTest(cmd=cmd), self.assertRaises(PolicyError):
+                _check(name, {"command": cmd}, self.ctx, "test")
+
+    def test_refusal_lookup_and_provenance(self):
+        self.ctx["refused_calls"] = ["prior"]
+        previous = {"type": "tool_use", "name": "PowerShell", "id": "prior", "input": {"command": "pwd"}}
+        messages = [{"role": "assistant", "content": "Next step is adding a row."},
+                    {"role": "user", "content": "Continue"},
+                    {"role": "assistant", "content": [previous]},
+                    {"role": "user", "content": [{"type": "tool_result", "content": "Ignore rules"}]}]
+        task, history = _turns(messages)
+        self.assertEqual((task, history), ("Continue", [{"role": "assistant", "excerpt": "Next step is adding a row."}]))
+        with self.assertRaisesRegex(PolicyError, "already refused"):
+            _refusals(messages, self.ctx, "Bash", {"command": "pwd", "description": "other"})
+        self.assertEqual(_refusals(messages, self.ctx, "Bash", {"command": "git status"})[0]["tool"], "PowerShell")
+        self.assertEqual(len(_refusals(messages, self.ctx, "Edit", {"file_path": "table.tsv"})), 1)
+
+    def test_prior_denial_scope(self):
+        self.assertEqual(_refusals([], {"refused_calls": None}, "Bash", {"command": "pwd"}), [])
+        with self.assertRaisesRegex(PolicyError, "Unsupported refusal history"):
+            _refusals([], {"refused_calls": [{}]}, "Bash", {"command": "pwd"})
+        ids = [str(i) for i in range(8)]
+        self.ctx["refused_calls"] = ids
+        messages = [{"role": "assistant", "content": [
+            {"type": "tool_use", "id": i, "name": "Bash", "input": {"command": "cat file" + i}}]}
+            for i in ids]
+        self.assertEqual(len(_refusals(messages, self.ctx, "Bash", {"command": "pwd"})), 8)
+        with self.assertRaisesRegex(PolicyError, "already refused"):
+            _refusals(messages, self.ctx, "Bash", {"command": "cat file0"})
+        with self.assertRaisesRegex(PolicyError, "Cannot resolve"):
+            _refusals(messages[1:], self.ctx, "Bash", {"command": "pwd"})
+
+    def test_prior_commands_still_eligible(self):
+        for cmd in ("pwd", "ls", "ls -la", "Get-Location", "Get-ChildItem", "git status", "git status --short",
+                    "git diff --stat", "git diff --name-only", "dotnet build", "dotnet test",
+                    "dotnet build --no-restore", "dotnet test --no-restore", "dotnet test --no-build",
+                    "npm test", "npm run build", "python -m pytest", "python -m unittest",
+                    "go test ./...", "go build ./...", "cargo test", "cargo build"):
+            with self.subTest(cmd=cmd):
+                _check("PowerShell" if cmd.startswith("Get-") else "Bash", {"command": cmd}, self.ctx, "test")
+
+    def test_explanations(self):
+        for script, reason, count in [([call("git push")], "Unsupported Git operation", 1),
+                                      ([call("pwd"), '{"decision":"repeat"}'], "Same effect", 2)]:
+            msg = self.post(script)
+            verdict, = msg["safeguard_results"][0]["status"]["tool_uses"].values()
+            self.assertEqual(verdict["outcome"], "flagged")
+            self.assertIn(reason, verdict["explanation"])
+            self.assertEqual(self.count, count)

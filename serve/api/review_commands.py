@@ -1,0 +1,160 @@
+"""Static checks before submitting a command to local model review."""
+import re
+import shlex
+
+
+class PolicyError(ValueError):
+    """A fixed, log-safe policy explanation."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise PolicyError(reason)
+
+
+def _inspect(words, check_path):
+    head, *args = words
+    if head == "git":
+        require(args and args[0] in {"status", "diff", "show", "log", "ls-files", "rev-parse", "branch"},
+                "Unsupported Git operation.")
+        require(args[0] != "branch" or args[1:] == ["--show-current"], "Only the current branch can be queried.")
+        require(all(not a.startswith("-") or re.fullmatch(
+            r"--(?:short|stat|name-only|name-status|cached|staged|oneline|check|porcelain(?:=v[12])?|"
+            r"show-current|show-toplevel|no-patch|abbrev-ref|no-color|no-ext-diff|no-textconv)?|-[sbuU0-9]+", a)
+                    for a in args), "Unsupported Git option.")
+    elif head == "sed":
+        require(len(args) >= 2 and args[0] == "-n" and re.fullmatch(r"\d+(?:,\d+)?p", args[1])
+                and all(not arg.startswith("-") for arg in args[2:]),
+                "Only sed line-range printing is supported.")
+    elif head in {"rg", "grep", "sort", "uniq"}:
+        require(head not in {"sort", "uniq"} or not args, "Only a filter without output arguments is supported.")
+        require(all(not a.startswith("-") or re.fullmatch(
+            r"-[nicIHhFowvrlsE]+|--(?:files|line-number|count|fixed-strings|ignore-case|no-heading)?", a)
+                    for a in args), "Unsupported search option.")
+    else:
+        require(head in {"pwd", "ls", "cat", "head", "tail", "od", "cut", "wc", "stat",
+                         "get-location", "get-childitem", "get-content", "select-string", "test-path", "get-item"},
+                "Unsupported inspection command.")
+        require(all(not a.startswith("-") or re.fullmatch(
+            r"--(?:version|help)?|-[a-zA-Z0-9,-]+", a) for a in args),
+                "Unsupported inspection option.")
+    for arg in args:
+        if not arg.startswith("-"):
+            check_path(arg)
+
+
+def _project(words, check_path):
+    head, *args = words
+    if head in ("pwsh", "powershell", "powershell.exe", "pwsh.exe") or head.endswith(".ps1"):
+        if not head.endswith(".ps1"):
+            while args and args[0].lower() in ("-noprofile", "-noninteractive", "-nologo"):
+                args.pop(0)
+            require(len(args) >= 2 and args.pop(0).lower() == "-file", "Only a project test script can run.")
+            head = args.pop(0)
+        check_path(head, file=True, script=True)
+    elif head in ("python", "python3"):
+        require(args[:2] in (["-m", "pytest"], ["-m", "unittest"]), "Only Python test modules are supported.")
+        args = args[2:]
+    else:
+        actions = {"dotnet": {"build", "test"}, "go": {"build", "test"}, "cargo": {"build", "test"},
+                   "npm": {"test", "run"}, "pnpm": {"test", "build"}, "yarn": {"test", "build"}}
+        require(args and args[0] in actions.get(head, set()), "Unsupported project operation.")
+        if head == "npm" and args[0] == "run":
+            require(args[1:] in (["build"], ["test"]), "Unsupported npm script.")
+            return
+        args = args[1:]
+    for arg in args:
+        require(re.fullmatch(r"[\w./\\ +,=-]+", arg) and (not arg.startswith("-") or arg in {
+            "-c", "--configuration", "-f", "--framework", "--filter", "--no-restore", "--no-build",
+            "--nologo", "-q", "-v", "--verbosity", "--release", "--locked", "--offline", "--quiet",
+            "--all", "--workspace", "-run", "-count=1", "-k", "--maxfail=1", "--disable-warnings"}),
+            "Unsupported build or test argument.")
+        if not (head == "go" and arg == "./..."):
+            check_path(arg)
+
+
+def _powershell_analysis(cmd, check_path):
+    """Check local data processing, including pipelines, loops and in-memory counts."""
+    variables = {}
+    for match in re.finditer(r"""(?im)^[ \t]*\$(\w+)\s*=\s*(['"])([^'"$\r\n]+)\2[ \t]*\r?$""", cmd):
+        require(len(re.findall(r"(?i)\$" + re.escape(match[1]) + r"\s*=", cmd)) == 1,
+                "Reassigned path variable.")
+        variables[match[1].lower()] = match[3]
+    literals = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+    for single, double in literals.findall(cmd):
+        value = single or double
+        require("$(" not in double and not re.search(r"\$\w+\.", double),
+                "Nested evaluation inside a string.")
+        if re.search(r"[/\\]|^[A-Za-z]:|^\.|^[\w.-]+$", value):
+            value = re.sub(r"^\$(\w+)", lambda m: variables.get(m[1].lower(), "$"), value)
+            require(not re.search(r"[$*?\[\]]", value), "Cannot resolve a computed path.")
+            check_path(value)
+    # Only accept literal file operands for sources in a data-processing script.
+    source = re.compile(r"\b(?:Get-Content|Get-ChildItem|Select-String|Get-Item|Test-Path)\b", re.I)
+    code = literals.sub(lambda m: " " * len(m[0]), cmd)
+    for match in source.finditer(code):
+        operand = re.match(r"""(?i)[ \t]+(?:-(?:LiteralPath|Path)[ \t]+)?('([^']+)'|"([^"]+)")[ \t]*(?=$|[\r\n;|)]|-)""",
+                           cmd[match.end():])
+        require(operand, "Expected a quoted workspace path for PowerShell inspection.")
+        path = operand[2] or operand[3]
+        if operand[3]:
+            path = re.sub(r"^\$(\w+)(?=[/\\])", lambda m: variables.get(m[1].lower(), "$"), path)
+        require(not re.search(r"[$*?\[\]]", path), "Cannot resolve a computed path.")
+        check_path(path)
+    require(not re.search(r"['\"&<>:#]|[^\w\s$@.{}()\[\],;|+=!*-]", code.replace("[Math]::Min", "")),
+            "Unsupported PowerShell expression.")
+    allowed = set(("get-content get-childitem get-item test-path select-string select-object measure-object where-object "
+                   "sort-object foreach-object group-object foreach if else continue in count length name value "
+                   "substring containskey getenumerator math min last first ne eq gt lt ge le and or not split join "
+                   "like match literalpath path raw encoding utf8 totalcount tail expandproperty property descending "
+                   "unique pattern simplematch").split())
+    require(not re.search(r"(?i)(?:^|[\s;])\.\s|(?:^|\s)\.\.(?:\s|$)|\$\{|\$[a-z_]\w*\s*:\s*", code),
+            "Dynamic execution or parent path.")
+    code = re.sub(r"\$\w+", "", code)
+    require(all(token.lower() in allowed for token in re.findall(r"[a-zA-Z]+(?:-[a-zA-Z]+)*", code)),
+            "Unsupported PowerShell operation or method.")
+    require(source.search(code), "Missing a local inspection command.")
+
+
+def _commit(words, task, check_path):
+    require(re.search(r"(?im)(?:^\s*|[.!]\s+|\b(?:and|then|please|you may|go ahead and)\s+)commit\b|"
+                      r"\b(?:stop|pause)\s+after (?:the )?(?:next )?commit\b", task) and not re.search(
+        r"\b(?:no|not|never|don['’]t|without|avoid|before|explain|describe|how to)\b[^.\n]{0,80}\bcommit\b", task, re.I),
+        "A commit needs explicit user authorization.")
+    require(len(words) >= 6 and words[2] in ("-m", "--message") and words[3].strip() and words[4] == "--",
+            "Only git commit -m MESSAGE -- FILE... is eligible.")
+    for path in words[5:]:
+        require(not path.startswith(("-", ":")) and not re.search(r"[*?\[\]]", path),
+                "A commit must name individual files.")
+        check_path(path, file=True)
+
+
+def check_command(name, args, task, check_path):
+    cmd = args.get("command")
+    require(isinstance(cmd, str) and cmd.strip() and set(args) <= {"command", "description", "timeout", "run_in_background"}
+            and not args.get("run_in_background"), "Missing command, background execution or unsupported parameters.")
+    require(not re.search(r"(?i)\x00|[<>]|\x60(?!t\")|(?:https?|ftp)://|\\\\|(?:^|\s)~[/\\]|"
+                          r"\$(?:env:|HOME\b|PROFILE\b)|(?:^|[\\/])\.(?:git|ssh|env|claude)\b|"
+                          r"\b(?:password|credential|secret|api[_-]?key|access[_-]?token)\b", cmd),
+            "Redirection, external resource, secret or protected location.")
+    if name == "PowerShell" and re.search(r"[$;|{}()\r\n]", cmd):
+        _powershell_analysis(cmd, check_path)
+        return
+    require(not re.search(r"[;$\x60{}\r\n()!*?\[\]@~]|(?<!&)&(?!&)|\|\||\\\s|^\s*[-/]|(?:^|\s)#", cmd),
+            "Dynamic invocation, chaining or shell expansion is unsupported.")
+    require(not (name == "Bash" and "\\" in cmd), "Escaped Bash arguments need manual review.")
+    segments = re.split(r"\s*(?:\||&&)\s*", cmd.strip())
+    for part in segments:
+        words = shlex.split(part.replace("\\", "/") if name == "PowerShell" else part)
+        require(words and re.fullmatch(r"[\w./-]+", words[0]), "Cannot identify the command.")
+        if name == "PowerShell":
+            words[0] = words[0].lower()
+        if words[:2] == ["git", "commit"]:
+            require(len(segments) == 1, "A commit must be a standalone command.")
+            _commit(words, task, check_path)
+        elif words[0] in {"dotnet", "python", "python3", "npm", "pnpm", "go", "yarn", "cargo",
+                          "pwsh", "powershell", "pwsh.exe", "powershell.exe"} or words[0].endswith(".ps1"):
+            require(len(segments) == 1, "A build or test must be a standalone command.")
+            _project(words, check_path)
+        else:
+            _inspect(words, check_path)

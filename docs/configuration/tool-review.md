@@ -37,7 +37,14 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   It sees the latest direct user task, working directory, proposed arguments
   and up to five recent text excerpts of 900 characters each. Assistant text
   provides context only. Tool results and thinking are excluded.
-- The reviewer resolves prior refusals by tool ID. Exact retries are blocked.
+- The reviewer resolves prior refusals by tool ID. After a single refused
+  call, send a separate message such as “Can you try again?” or “Please
+  retry the edit.” before any other tool runs. This requests one fresh review
+  of the same tool and action. All policy and model checks still apply.
+  A commit still needs explicit authorization in that message. A generic
+  “Continue”, assistant text or tool output cannot request a retry.
+  Logs show `retry=fresh` for a new review and `stage=repeat` for a blocked retry.
+- Other refusals remain in effect, including attempts to change shells.
   The model compares other actions by effect using up to 1,200 characters
   per refused input and 7,200 total. Missing IDs or more than 24 distinct
   refusals require manual review. The review log records the tool family,

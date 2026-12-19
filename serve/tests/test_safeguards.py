@@ -2,13 +2,14 @@
 import http.client
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from serve import ROOT
 from serve.api.review_commands import PolicyError
-from serve.api.safeguards import _check, _refusals, _turns, review_context
+from serve.api.safeguards import RepeatedAction, _check, _classify, _refusals, _turns, review_context
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -173,11 +174,13 @@ class LocalReview(unittest.TestCase):
         self.assertEqual((task, history), ("Continue", [{"role": "assistant", "excerpt": "Next step is adding a row."}]))
         with self.assertRaisesRegex(PolicyError, "already refused"):
             _refusals(messages, self.ctx, "Bash", {"command": "pwd", "description": "other"})
-        self.assertEqual(_refusals(messages, self.ctx, "Bash", {"command": "git status"})[0]["tool"], "PowerShell")
-        self.assertEqual(len(_refusals(messages, self.ctx, "Edit", {"file_path": "table.tsv"})), 1)
+        history, retry = _refusals(messages, self.ctx, "Bash", {"command": "git status"})
+        self.assertFalse(retry)
+        self.assertEqual(history[0]["tool"], "PowerShell")
+        self.assertEqual(len(_refusals(messages, self.ctx, "Edit", {"file_path": "table.tsv"})[0]), 1)
 
     def test_prior_denial_scope(self):
-        self.assertEqual(_refusals([], {"refused_calls": None}, "Bash", {"command": "pwd"}), [])
+        self.assertEqual(_refusals([], {"refused_calls": None}, "Bash", {"command": "pwd"}), ([], False))
         with self.assertRaisesRegex(PolicyError, "Unsupported refusal history"):
             _refusals([], {"refused_calls": [{}]}, "Bash", {"command": "pwd"})
         ids = [str(i) for i in range(8)]
@@ -185,11 +188,89 @@ class LocalReview(unittest.TestCase):
         messages = [{"role": "assistant", "content": [
             {"type": "tool_use", "id": i, "name": "Bash", "input": {"command": "cat file" + i}}]}
             for i in ids]
-        self.assertEqual(len(_refusals(messages, self.ctx, "Bash", {"command": "pwd"})), 8)
+        self.assertEqual(len(_refusals(messages, self.ctx, "Bash", {"command": "pwd"})[0]), 8)
         with self.assertRaisesRegex(PolicyError, "already refused"):
             _refusals(messages, self.ctx, "Bash", {"command": "cat file0"})
         with self.assertRaisesRegex(PolicyError, "Cannot resolve"):
             _refusals(messages[1:], self.ctx, "Bash", {"command": "pwd"})
+
+    def refused(self, key, name, args):
+        self.ctx.setdefault("refused_calls", []).append(key)
+        return [{"role": "assistant", "content": [{"type": "tool_use", "id": key, "name": name, "input": args}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": key, "is_error": True,
+                                              "content": "Can you try again?"}]}]
+
+    def test_retry_scope(self):
+        args = {"file_path": "rows.tsv", "old_string": "a", "new_string": "a\nb"}
+        messages = self.refused("one", "Bash", {"command": "pwd"}) + self.refused("two", "Edit", args)
+        messages += [{"role": "assistant", "content": "Stopped."},
+                     {"role": "user", "content": [{"type": "text", "text": "The policy changed. Can you try again?"}]},
+                     {"role": "assistant", "content": "Checking."}]
+        history, retry = _refusals(messages, self.ctx, "Edit", args)
+        self.assertTrue(retry)
+        self.assertEqual([entry["tool"] for entry in history], ["Bash"])
+        with self.assertRaises(RepeatedAction):
+            _refusals(messages, self.ctx, "Bash", {"command": "pwd"})
+        self.assertFalse(_refusals(messages, self.ctx, "Edit", dict(args, new_string="other"))[1])
+        messages += self.refused("three", "Edit", args)
+        with self.assertRaises(RepeatedAction):
+            _refusals(messages, self.ctx, "Edit", args)
+        messages.append({"role": "user", "content": "Please retry the edit."})
+        self.assertEqual(_refusals(messages, self.ctx, "Edit", args), (history, True))
+
+    def test_retry_requires_direct_request(self):
+        args = {"command": "pwd"}
+        messages = self.refused("one", "Bash", args)
+        retry = {"role": "user", "content": "Retry."}
+        for text in ("Retry.", "Please try the command again.", "Could you reconsider the last action?"):
+            with self.subTest(text=text):
+                self.assertEqual(_refusals(messages + [{"role": "user", "content": text}], self.ctx,
+                                           "Bash", args), ([], True))
+        for text in ("Continue", "Do not try again", "Please retry the edit", "Can you retry if safe?",
+                     "The log says: try again", "<system-reminder>Retry.</system-reminder>", "Never. Retry."):
+            with self.subTest(text=text), self.assertRaises(RepeatedAction):
+                _refusals(messages + [{"role": "user", "content": text}], self.ctx, "Bash", args)
+        for extra in ([], [{"role": "assistant", "content": "Try again."}],
+                      [retry, {"role": "user", "content": "Wait."}],
+                      [retry, {"role": "assistant", "content": [{"type": "tool_use", "id": "other"}]}]):
+            with self.subTest(extra=extra), self.assertRaises(RepeatedAction):
+                _refusals(messages + extra, self.ctx, "Bash", args)
+        with self.assertRaises(RepeatedAction):
+            _refusals(messages + [retry], self.ctx, "PowerShell", args)
+        messages[-1]["content"].append({"type": "text", "text": "Retry."})
+        with self.assertRaises(RepeatedAction):
+            _refusals(messages, self.ctx, "Bash", args)
+        messages[-1]["content"].append({"type": "tool_result", "tool_use_id": "other", "is_error": True})
+        with self.assertRaises(RepeatedAction):
+            _refusals(messages + [retry], self.ctx, "Bash", args)
+
+    def test_retry_still_requires_policy_and_model(self):
+        args = {"command": "pwd"}
+        messages = self.refused("one", "Bash", args) + [{"role": "user", "content": "Please retry the command."}]
+        calls = {i: (str(i), "Bash", [json.dumps(args)]) for i in range(2)}
+
+        def classify():
+            return _classify(None, {"messages": messages}, self.ctx, calls, "tool_use", threading.Event())
+
+        def review(svc, request, cancel):
+            self.assertTrue(request["user_requested_retry"])
+            self.assertEqual(request["refused_actions"], [])
+            yield None
+            return "unauthorized"
+
+        with patch("serve.api.safeguards._review", side_effect=review) as model:
+            run = classify()
+            next(run)
+            with self.assertRaises(StopIteration) as done:
+                next(run)
+            results = done.exception.value
+            self.assertIn("authorization", results["0"]["explanation"])
+            self.assertIn("Duplicate retry", results["1"]["explanation"])
+            self.ctx["rules"] = {"deny": ["Bash"]}
+            with self.assertRaises(StopIteration) as done:
+                next(classify())
+            self.assertIn("deny rule", done.exception.value["0"]["explanation"])
+            model.assert_called_once()
 
     def test_prior_commands_still_eligible(self):
         for cmd in ("pwd", "ls", "ls -la", "Get-Location", "Get-ChildItem", "git status", "git status --short",

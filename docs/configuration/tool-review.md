@@ -99,6 +99,21 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   A verification script taking `-PlanPath` or `-ReportPath` must match the
   local Git HEAD. The reviewer checks the script for plan reads and potential
   writes. Ledger updates and overwriting reports require manual review.
+- [Pester attestations](../../serve/api/review_attest.py) support a fixed
+  PowerShell test generator with literal suite names. The reviewer checks up
+  to eight runner and result pairs, 32 distinct test files against Git HEAD
+  and four verification scripts. It checks the session paths, numbered
+  archives, local plan and this project's Markdown memory. Outputs must be
+  new scratchpad files. Unknown dynamic calls need manual review.
+- For a refused attestation, send “Please retry report.ps1.” using the actual
+  filename. Alternatively, in local VS Code, select “Yes, run it” when
+  `AskUserQuestion` asks to run that exact script. QwAda checks the last
+  256 KiB of the local session transcript for a linked script write,
+  classifier refusal and one-time user decision. Only the immediate identical
+  retry within five minutes is eligible. The reviewer consumes the answer
+  once per server process, logs `retry=question` and runs both model checks.
+  It rechecks the script, tests, helpers and output paths before approval.
+  Missing evidence or an expired answer requires a direct request.
 - The loaded model scores intrinsic risk from 0 to 100. A score below 50
   can finish review only for a simple working directory query with no
   refusal history or retry. All other eligible calls get a second decision
@@ -106,7 +121,7 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   thinking. Invalid results fail closed. The second pass sees the latest
   direct user task, working directory, proposed arguments
   and up to five recent text excerpts of 900 characters each. Assistant text
-  provides context only. Tool results and thinking are excluded.
+  provides context only. The model receives no raw tool results or thinking.
 - The reviewer resolves prior refusals by tool ID. Ask “Please retry the
   gate” or “Can you try again?” in a separate message. The model checks
   intent, including minor typos. This requests one fresh review of the

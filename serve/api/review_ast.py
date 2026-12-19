@@ -33,28 +33,40 @@ $ErrorActionPreference = 'Stop'
 $source = [Console]::In.ReadToEnd()
 $tokens = $errors = $null
 $tree = [System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
-if ($errors.Count -or $tree.ScriptRequirements -or $tree.UsingStatements.Count) { exit 2 }
+function Reject($at, $construct) {
+    [Console]::Out.Write((@{line=$at.Extent.StartLineNumber; rejected=$construct} | ConvertTo-Json -Compress))
+    exit 0
+}
+if ($errors.Count) { Reject $errors[0] 'syntax error' }
+if ($tree.ScriptRequirements -or $tree.UsingStatements.Count) { Reject $tree 'module directive' }
 $nodes = $tree.FindAll({$true},$true)
-if ($nodes.Count -gt 6000) { exit 3 }
+if ($nodes.Count -gt 6000) { Reject $tree 'node limit' }
+$locations = [Collections.Generic.List[int]]::new()
 $kinds = @{}
 $events = @(foreach ($n in $nodes) {
     $k = $n.GetType().Name -replace 'Ast$',''
     $kinds[$k] = 1
+    if ($k -in 'Command','VariableExpression','AssignmentStatement','ForEachStatement','InvokeMemberExpression',
+        'MemberExpression','TypeExpression','TypeConstraint','BinaryExpression','UnaryExpression','FunctionDefinition','Parameter') {
+        $locations.Add($n.Extent.StartLineNumber)
+    }
     switch ($k) {
         Command {
-            if ($n.Redirections.Count -or !$n.GetCommandName()) { exit 4 }
-            if ($n.GetCommandName() -in 'pwsh','pwsh.exe') {
+            if ($n.Redirections.Count) { Reject $n 'redirection' }
+            if (!$n.GetCommandName() -and !($allowGenerator -and $n.InvocationOperator -eq 'Ampersand' -and
+                $n.CommandElements[0].Extent.Text -ceq '$suitesCmd')) { Reject $n 'dynamic command invocation' }
+            if ($n.GetCommandName() -in 'pwsh','pwsh.exe','powershell','powershell.exe') {
                 for ($a = $n.Parent; $a -and $a -ne $tree; $a = $a.Parent) {
                     if ($a -is [System.Management.Automation.Language.LoopStatementAst] -or
-                        $a -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { exit 4 }
+                        $a -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { Reject $n 'nested host invocation' }
                 }
             }
-            ,@('cmd',$n.GetCommandName(),$n.InvocationOperator.ToString(),@($n.CommandElements.ForEach({$_.Extent.Text})),$n.Extent.StartOffset)
+            ,@('cmd',[string]$n.GetCommandName(),$n.InvocationOperator.ToString(),@($n.CommandElements.ForEach({$_.Extent.Text})),$n.Extent.StartOffset)
         }
-        CommandExpression { if ($n.Redirections.Count) { exit 4 } }
-        Pipeline { if ($n.Background) { exit 4 } }
+        CommandExpression { if ($n.Redirections.Count) { Reject $n 'redirection' } }
+        Pipeline { if ($n.Background) { Reject $n 'background pipeline' } }
         VariableExpression {
-            if ($n.Splatted) { exit 4 }
+            if ($n.Splatted) { Reject $n 'splatting' }
             ,@('var',$n.VariablePath.UserPath)
         }
         AssignmentStatement {
@@ -62,13 +74,13 @@ $events = @(foreach ($n in $nodes) {
                 ($n.Parent -eq $tree.EndBlock),$n.Extent.StartOffset,$n.Parent.Extent.EndOffset)
         }
         ForEachStatement {
-            if ($n.Flags -ne 0) { exit 4 }
+            if ($n.Flags -ne 0) { Reject $n 'parallel loop' }
             ,@('loop',$n.Variable.VariablePath.UserPath,$n.Condition.Extent.Text,
                 $n.Body.Extent.StartOffset,$n.Body.Extent.EndOffset)
         }
         InvokeMemberExpression {
             if ($n.Static -and $n.Member.Extent.Text -in 'WriteAllText','WriteAllLines' -and
-                $n.Parent.Parent.Parent -ne $tree.EndBlock) { exit 4 }
+                $n.Parent.Parent.Parent -ne $tree.EndBlock) { Reject $n 'nested write' }
             ,@('call',$n.Expression.Extent.Text,$n.Member.Extent.Text,$n.Static,@($n.Arguments | ForEach-Object { $_.Extent.Text }),$n.Extent.StartOffset)
         }
         MemberExpression { ,@('prop',$n.Member.Extent.Text,$n.Static) }
@@ -84,12 +96,13 @@ $events = @(foreach ($n in $nodes) {
                 ,@('local',$n.Name.VariablePath.UserPath)
             }
         }
-        SwitchStatement { if ($n.Flags.ToString() -match 'File') { exit 4 } }
-        Attribute { if ($n.TypeName.FullName -notin 'Parameter','CmdletBinding') { exit 4 } }
-        ScriptBlock { if ($n.BeginBlock -or $n.ProcessBlock -or $n.CleanBlock -or $n.DynamicParamBlock) { exit 4 } }
+        SwitchStatement { if ($n.Flags.ToString() -match 'File') { Reject $n 'file switch' } }
+        Attribute { if ($n.TypeName.FullName -notin 'Parameter','CmdletBinding') { Reject $n 'attribute' } }
+        ScriptBlock { if ($n.BeginBlock -or $n.ProcessBlock -or $n.CleanBlock -or $n.DynamicParamBlock) { Reject $n 'script block lifecycle' } }
     }
 })
-@{kinds=@($kinds.Keys);events=@($events)} | ConvertTo-Json -Depth 6 -Compress
+$top = @($tree.EndBlock.Statements | ForEach-Object { ,@($_.Extent.StartLineNumber,$_.Extent.EndLineNumber,$_.Extent.Text) })
+@{kinds=@($kinds.Keys);events=@($events);locations=$locations;top=$top} | ConvertTo-Json -Depth 6 -Compress
 """
 
 
@@ -106,24 +119,28 @@ def syntax_cache(cache):
         _current.reset(token)
 
 
-def parse(source):
+def parse(source, *, generator=False):
     require(0 < len(source.encode()) <= 65536 and "\0" not in source,
             "PowerShell report source is empty or too large.")
     exe = host()
     cache = _current.get()
-    if cache is not None and (exe, source) in cache:
-        return cache[exe, source]
+    key = exe, source, generator
+    if cache is not None and key in cache:
+        return cache[key]
+    program = ("$allowGenerator=$true\n" if generator else "$allowGenerator=$false\n") + _PARSE
     try:
-        result = subprocess.run([exe, "-NoLogo", "-NonInteractive", "-NoProfile", "-Command", _PARSE],
+        result = subprocess.run([exe, "-NoLogo", "-NonInteractive", "-NoProfile", "-Command", program],
                                 input=source.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 cwd=Path(exe).parent, timeout=4, check=True,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         data = json.loads(result.stdout.decode("utf-8-sig"))
+        if isinstance(data, dict) and "rejected" in data:
+            raise PolicyError(f"PowerShell line {data['line']}: {data['rejected']} requires manual review.")
         require(isinstance(data, dict) and isinstance(data.get("events"), list)
                 and all(isinstance(e, list) and len(e) >= 2 for e in data["events"])
                 and isinstance(data.get("kinds"), list), "Invalid PowerShell parser response.")
         if cache is not None and len(cache) < 4:
-            cache[exe, source] = data
+            cache[key] = data
         return data
     except (OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError) as exc:
-        raise PolicyError("PowerShell syntax, invocation or redirection needs manual review.") from exc
+        raise PolicyError("PowerShell parser unavailable, timed out or returned invalid data.") from exc

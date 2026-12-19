@@ -112,7 +112,11 @@ def new_script(raw, source, check_path, external):
                           r"(?:https?|ftp)://|\$\(\s*&", source), "Script requires manual inspection of side effects.")
     scope = {"operation": "create session script", "destination": path.name, "source": source,
              "execution": False}
-    if re.search(r"(?i)\bStart-Process\b", source):
+    if "$suitesCmd" in source:
+        from serve.api.review_attest import inspect
+        plan = inspect(path, source, check_path, external)
+        scope.update({k: v for k, v in plan.items() if k not in {"operation", "script", "source"}})
+    elif re.search(r"(?i)\bStart-Process\b", source):
         scope["driver"] = _validate_driver(source, path, check_path, external)
     elif not all(line.startswith("#") or re.fullmatch(r"Write-Output '[^']*'", line, re.I)
                  for line in _lines(source)):
@@ -280,6 +284,9 @@ def driver_command(cmd, check_path, external):
     if "git -C $repo reset" in source or "git -C $repo commit --amend" in source:
         return None  # Only the guarded Git parser may authorize these launches.
     script_mutations(source)
+    if "$suitesCmd" in source:
+        from serve.api.review_attest import inspect
+        return inspect(path, source, check_path, external)
     if not re.search(r"(?i)\bStart-Process\b", source):
         from serve.api.review_reports import Report
         report = Report(path, check_path, external, launch=True).analyze(source)

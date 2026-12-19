@@ -25,10 +25,33 @@ def session_id(req, header):
 REPORT_EXISTS = "Refusing to overwrite an existing scratchpad report."
 
 
+def project_file(ctx, path, target, memory=False):
+    """Resolve only a local project's own transcript or direct Markdown memory files."""
+    from serve.api.safeguards import _workspace
+    root = _workspace(ctx, "Read")
+    require(not ctx.get("is_remote_mode") and ctx.get("_session") and
+            not ctx["trusted_directories"].get("block_reads_outside_working_directories"),
+            "This session cannot verify external Claude files.")
+    project = re.sub(r"[^a-zA-Z0-9]", "-", str(root))
+    parent = Path.home()
+    for part in (".claude", "projects", project, *(["memory"] if memory else [])):
+        parent /= part
+        require(not parent.is_symlink() and not getattr(parent, "is_junction", lambda: False)(),
+                "Linked Claude project directory.")
+    if memory:
+        require(path.parent == parent and re.fullmatch(r"[\w-]+\.md", path.name),
+                "Only this project's Markdown memory is eligible.")
+    else:
+        path = parent / (str(UUID(ctx["_session"])) + ".jsonl")
+    return target(parent, str(path), file=True)
+
+
 def check_external(raw, role, ctx, target):
     path = Path(raw)
     require(path.is_absolute() and ".." not in path.parts, "Expected an absolute local path.")
     require(not ctx.get("is_remote_mode"), "External paths require a local session.")
+    if role == "memory":
+        return project_file(ctx, path, target, memory=True)
     if role == "plan":
         home = Path.home()
         require(not ctx["trusted_directories"].get("block_reads_outside_working_directories"),
@@ -47,6 +70,12 @@ def check_external(raw, role, ctx, target):
     temp = Path(tempfile.gettempdir())
     require(path.is_relative_to(temp), "Scratchpad must be in the local temporary directory.")
     parts = path.relative_to(temp).parts
+    if role == "pdf":
+        require(len(parts) == 5 and parts[0] == "claude" and re.fullmatch(r"[a-f0-9]{16}", parts[1])
+                and parts[2] == session and parts[3] == "scratchpad" and re.fullmatch(r"[\w.-]+\.pdf", path.name)
+                and not ctx["trusted_directories"].get("block_reads_outside_working_directories"),
+                "Only local session PDF inputs are eligible.")
+        return target(temp, raw, file=True)
     if role in {"result", "future_result"}:
         require(not ctx["trusted_directories"].get("block_reads_outside_working_directories"),
                 "Client policy forbids reading scratchpad files outside the workspace.")

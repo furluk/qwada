@@ -148,6 +148,34 @@ void warm_observe(CpuWarm& c, const int32_t* ids, const int32_t* kind, int count
         bias[e] = std::clamp(bias[e] * 0.9375f + c.feedback[e], -1.0f, 1.0f);
 }
 
+// The GPU publishes all IDs but only writes activations for a layer with a miss.
+// A PCIe entry is a miss for that copy, but a GPU entry for prediction feedback.
+bool warm_host_input(CpuWarm& c, const GpuPlanSink& plan, const int32_t* ids, const float* x, int n, int layer,
+                     const int32_t* residency, int layers) {
+    const int count = n * c.k;
+    if (count > qwada::kernels::kDmCap || plan.counts[1] > count) return false;
+    if (c.scored) {
+        int32_t kind[qwada::kernels::kDmCap];
+        std::fill_n(kind, count, -1);
+        for (int i = 0; i < plan.counts[1]; ++i) kind[plan.dst[i]] = 0;
+        warm_observe(c, ids, kind, count);
+    }
+    if (layer + 1 >= layers || (plan.counts[1] == count && plan.counts[2] == 0)) return false;
+    const int32_t* here = residency + layer * c.n_expert;
+    bool miss = false;
+    for (int i = 0; i < count; ++i) {
+        if (ids[i] < 0 || ids[i] >= c.n_expert) return false;
+        miss |= here[ids[i]] < 0;
+    }
+    if (!miss) return false;
+    ggml_get_type_traits_cpu(GGML_TYPE_Q8_1)->from_float(x, c.host_xq.data(), n * c.n_embd);
+    c.layer = layer + 1;
+    c.n_tok = n;
+    c.res0 = here + c.n_expert;
+    c.xq = c.host_xq.data();
+    return true;
+}
+
 void warm_select(CpuWarm& c) {
     int best[CpuWarm::kMaxBlobs];
     const int nb = warm_rank(c, best);

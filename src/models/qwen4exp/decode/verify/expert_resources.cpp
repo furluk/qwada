@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "qwada/ggml/ggml.h"
 #include "expert_plan.hpp"
 #include "qwada/core/load_progress.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,14 +29,49 @@
 namespace qwada::core {
 using namespace verify_detail;
 
+namespace {
+void setup_warm(CpuWarm& w, const ModelGeometry& g, int k, ExpertSource* src, qwada::kernels::cpu::ExpertPool* pool) {
+    w.n_expert = (int) g.n_expert;
+    w.n_embd = (int) g.n_embd;
+    w.k = k;
+    w.src = src;
+    w.fmt = &qwada::kernels::cpu::expert_layout().fmt;
+    w.pool = pool;
+    w.logits.resize((size_t) qwada::kernels::kVerifyMaxT * g.n_expert);
+    w.bias.resize((size_t) g.n_layers * g.n_expert);
+}
+}  // namespace
+
+// A fully resident model has no device planner. Build its predictor only when KV growth
+// first moves experts out of VRAM, before launching a graph that waits on the host.
+void Verifier::init_host_warm() {
+    using namespace qwada::kernels;
+    try_host_warm_ = false;
+    const auto& g = *g_;
+    const auto& lay = cpu::expert_layout();
+    const auto* q8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_1);
+    if (!lay.native || warm_pool_ == nullptr || warm_src_ == nullptr || warm_pool_->domains() < 2 ||
+        peer_ != nullptr || !xpeers_.empty() || lb_ != 0 || le_ != g.n_layers ||
+        g.n_embd > cpu::kActMaxWidth || ss_->k > 16 || !q8 || !q8->from_float) return;
+    auto w = std::make_unique<CpuWarm>();
+    if (!router_codes(*wt_, g, nullptr, nullptr, &w->rq, &w->rs)) return;
+    setup_warm(*w, g, (int) ss_->k, warm_src_, warm_pool_);
+    w->max_blobs = 2;
+    w->host_xq.resize(kVerifyMaxT * ggml_row_size(GGML_TYPE_Q8_1, g.n_embd));
+    host_warm_ = w.release();
+    qwada::log::info("qwada verify", "CPU expert prefetch after eviction: up to %d per layer", host_warm_->max_blobs);
+}
+
 bool Verifier::dm_init(std::string& err) {
     using namespace qwada::kernels;
     const ModelGeometry& g = *g_;
     const auto& lay = qwada::kernels::cpu::expert_layout();
     const char* why = nullptr;
     if (!lay.native) why = "the experts are not a native pack";
-    else if (all_resident_) why = "every expert is resident";
-    else if (hits_.h_res == nullptr) why = "no host residency table";
+    else if (all_resident_) {
+        why = "every expert is resident";
+        try_host_warm_ = exp_flag("host_cpu_warm") != 0;
+    } else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
@@ -190,15 +227,11 @@ bool Verifier::dm_init(std::string& err) {
         CpuWarm* w = new CpuWarm;
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
-        w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->fmt = &lay.fmt;
-        w->pool = warm_pool_;
+        setup_warm(*w, g, (int) K, warm_src_, warm_pool_);
         // with the L3 shares three experts, read once the GPU has had the time to read the layer's CPU rows from RAM:
         // its reads would queue behind the warm-up's
         w->max_blobs = l3 ? 3 : 1;
         w->row_bytes_per_ns = l3 ? 25 : 0;
-        w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
-        w->bias.assign((size_t) g.n_layers * g.n_expert, 0.0f);
         d->warm = w;
     }
     // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied
@@ -259,6 +292,11 @@ bool Verifier::dm_init(std::string& err) {
 }
 
 void Verifier::dm_free() {
+    if (host_warm_) {
+        warm_pool_->idle_stop();
+        delete host_warm_;
+        host_warm_ = nullptr;
+    }
     DecMoe* d = dm_;
     if (d == nullptr) return;
     hs_free();

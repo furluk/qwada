@@ -104,6 +104,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     refresh_ar();
+    if (ar_off_ && try_host_warm_) init_host_warm();
     if (!capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -252,6 +253,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = le_ - lb_;
+    CpuWarm* host = ar_off_ && pool != nullptr && T <= kVerifyMaxT ? host_warm_ : nullptr;
     while (fl_.k < steps) {
         const int64_t k = fl_.k;
         const int64_t l = lb_ + k;
@@ -269,6 +271,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 fl_.last_flush = now;
                 const cudaError_t q = drv_query();
                 if (q != cudaErrorNotReady && *seq < want) {
+                    if (host) warm_pool_->idle_stop();
                     const bool drained = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
@@ -278,6 +281,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             }
             if (now - fl_.wait_t0 > std::chrono::seconds(20)) {
                 // the caller ends the engine; no spin kernel may outlive it
+                if (host) warm_pool_->idle_stop();
                 const std::string words = dm_note();   // read before the release overwrites them
                 const bool drained = release_gpu_waits(5000);
                 err = "verify: timed out at layer " + std::to_string(l) + words + released_note(drained) + peer_released();
@@ -289,6 +293,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         const Clock::time_point a = fl_.wait_t0;
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
+        if (host) warm_pool_->idle_stop();
         set_plan_slot();
         const int n = T;
         progress_at("verify window: the CPU experts of layer", l);
@@ -332,6 +337,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             _mm_sfence();
             ms_host += ms_since(tp);
         }
+        if (host && k == 0) {
+            host->scored = false;
+            warm_window(*host, fl_.pos0, n);
+        }
+        const bool prepared = host && warm_host_input(*host, sink_, h_ids_, h_x_, n, (int) l, hits_.h_res, (int) le_);
         *flag = want;
         if (dm_ != nullptr && dm_->warm != nullptr) {
             CpuWarm& w = *dm_->warm;
@@ -340,20 +350,25 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             else if (w.layer == l) warm_observe(w, dm_->h_ring[k].ids, dm_->h_ring[k].kind, n * (int) ss.k);
             w.scored = false;
         }
-        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
-            CpuWarm& w = *dm_->warm;
+        CpuWarm* next = prepared ? host : nullptr;
+        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {
+            next = dm_->warm;
+            CpuWarm& w = *next;
             w.layer = (int) (l + 1);
             w.n_tok = std::min(n, (int) kVerifyMaxT);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
             w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+        }
+        if (next) {
+            CpuWarm& w = *next;
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             for (CpuWarm::Next& c : w.next) c.v.store(0, std::memory_order_relaxed);
             w.n_blobs = 0;
             w.t0_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
             w.delay_ns = 0;
-            if (w.row_bytes_per_ns > 0) {   // the layer's CPU rows the combine reads now
+            if (dm_ && w.row_bytes_per_ns > 0) {   // the layer's CPU rows the combine reads now
                 const int32_t* kind = dm_->h_ring[k].kind;
                 int64_t rows = 0;
                 for (int i = 0; i < n * (int) ss.k && kind != nullptr; ++i) rows += kind[i] < 0 ? 1 : 0;

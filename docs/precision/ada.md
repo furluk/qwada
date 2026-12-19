@@ -163,6 +163,14 @@ Each build ran two sessions per mode; the adaptive runs allowed up to 160 swaps 
 CPU expert time fell by 1.2–2.5 ms per window with placement pinned and by 1.2–1.5 ms with adaptive swaps.
 Linux reads the L3 layout from sysfs and uses only CPUs in the thread's affinity mask. With one visible cache or unavailable cache topology, the pool uses ordinary worker scheduling and warm-up. The performance results above are from Windows.
 
+### CPU prefetch after expert eviction
+
+`--exp host_cpu_warm=1` enables prefetch for single-GPU decode when all experts fit at startup and KV growth later displaces some. It requires native experts and multiple L3 cache groups. The first such window builds a CPU copy of the router for prediction. On a layer with a VRAM miss, the host saves a private Q8_1 copy of the activations before releasing the GPU. Idle workers predict up to two next-layer experts and read their own rows from resident RAM until the next layer arrives. The predictor never selects the actual routes. Automatic PCIe balancing can still respond to the changed CPU timings.
+
+A Windows development A/B on a Ryzen 9 3950X and RTX 4090 at **450 W** used Qwen4-35B-A3B UD-IQ4_XS, INT8 KV, DFlash2 (spec 8), 16 workers, a full expert mirror and `--ple-io ram`. Two prompts reused 1,023,483 tokens and added 8,192 each. With expert placement, PCIe share (90/256) and the draft confidence policy fixed for the comparison, decode averaged 166.5 tok/s off and 174.5 tok/s on. All 2,048 greedy tokens per setting matched across eight paired requests.
+
+With automatic PCIe balancing, adaptive draft lengths and up to 160 expert swaps per round on the same 450 W setup, 32 interleaved requests averaged 246.8 tok/s off and 243.7 tok/s on. CPU expert time fell from 2.28 to 2.06 ms/window, but the two prompts disagreed on overall speed. Separate release sessions averaged 248.8 and 232.3 tok/s respectively. Greedy outputs varied even across baseline repetitions with adaptive policies. Prefetch remains off by default.
+
 ### Fused prompt experts with Q5_0 down
 
 UD-IQ4_XS has 33 layers with Q5_0 down rows. On MMQ, such a layer's streamed chunk adds a host sync for the grouping, a gather into 16-expert group buffers and q8_1 of every routed slot.

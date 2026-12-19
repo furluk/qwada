@@ -79,6 +79,40 @@ bool check_ranking() {
     return warm_rank(c, best) == 0;
 }
 
+bool check_host_input() {
+    using qwada::core::verify_detail::warm_host_input;
+    CpuWarm c{};
+    c.n_embd = 32;
+    c.n_expert = 4;
+    c.k = 2;
+    c.bias.resize(12);
+    c.host_xq.resize(2 * 36);
+    qwada::core::GpuPlanSink plan{};
+    int32_t counts[] = {2, 4, 0}, dst[] = {0, 2, 1, 3};
+    plan.counts = counts;
+    plan.dst = dst;
+    const int32_t ids[] = {0, 1, 0, 2};
+    int32_t res[] = {0, 1, 2, 3, 0, -1, -1, 1, 0, -1, 2, -1};
+    // A fully resident layer never published x. The last layer has no successor.
+    if (warm_host_input(c, plan, ids, nullptr, 2, 0, res, 3) ||
+        warm_host_input(c, plan, ids, nullptr, 2, 2, res, 3)) return false;
+    float x[64]{};
+    x[0] = 1;
+    x[63] = -2;
+    counts[1] = 3;
+    counts[2] = 1;
+    c.layer = 1;
+    c.scored = true;
+    if (!warm_host_input(c, plan, ids, x, 2, 1, res, 3)) return false;
+    if (c.scored || c.bias[5] != 0 || c.bias[6] != 0.25f || c.layer != 2 || c.res0 != res + 8) return false;
+    x[0] = x[63] = 0;
+    if (c.n_tok != 2 || c.xq != c.host_xq.data() || c.xq[4] != 127 || c.xq[71] != 129) return false;
+    // A GPU-only plan can still include a PCIe miss.
+    counts[1] = 4;
+    counts[2] = 2;
+    return warm_host_input(c, plan, ids, x, 2, 1, res, 3) && c.xq[4] == 0 && c.xq[71] == 0;
+}
+
 bool check(int width, int experts) {
     std::mt19937 rng(435);
     CpuWarm c{};
@@ -130,5 +164,6 @@ bool check(int width, int experts) {
 int main() {
     if (!check_ranking()) { std::puts("CPU expert ranking failed"); return 1; }
     if (!qwada::kernels::cpu::cpu_avx2_ok()) return 77;
+    if (!check_host_input()) { std::puts("CPU host doorbell input failed"); return 1; }
     return check(2048, 256) && check(2560, 512) ? 0 : 1;
 }

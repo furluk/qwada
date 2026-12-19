@@ -30,6 +30,7 @@ struct CpuWarm {
     const qwada::kernels::cpu::ExpertPool* pool = nullptr;   ///< its L3 shares
     // the job in flight
     int layer = 0, n_tok = 0;
+    std::vector<uint8_t> host_xq;                    ///< private snapshot before the host doorbell is released
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
     const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
     std::vector<float> logits;                        ///< [kVerifyMaxT][n_expert]
@@ -60,6 +61,8 @@ namespace verify_detail {
 void warm_window(CpuWarm& c, int64_t pos, int width);
 int warm_rank(CpuWarm& c, int* best);
 void warm_observe(CpuWarm& c, const int32_t* ids, const int32_t* kind, int count);
+bool warm_host_input(CpuWarm& c, const GpuPlanSink& plan, const int32_t* ids, const float* x, int n, int layer,
+                     const int32_t* residency, int layers);
 void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop);
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop);
 bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,

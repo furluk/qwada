@@ -52,6 +52,7 @@ class DFlash2;
 class NativeHead;
 class PeerExperts;
 struct DecMoe;
+struct CpuWarm;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -408,6 +409,9 @@ private:
     std::vector<PeerExperts*> xpeers_;
     qwada::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
     ExpertSource* warm_src_ = nullptr;
+    CpuWarm* host_warm_ = nullptr;
+    bool try_host_warm_ = false;
+    void init_host_warm();
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does

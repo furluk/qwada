@@ -11,7 +11,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from serve.api.review_commands import PolicyError
+from serve.api.review_git import message_text
 from serve.api.safeguards import _check, _classify
+
+
+def iter_with_result(result):
+    yield from ()
+    return result
 
 
 GUARD = r"""
@@ -98,15 +104,78 @@ class GitReview(unittest.TestCase):
     def check(self, cmd=None, task="Please retry the guarded commit."):
         return _check("PowerShell", {"command": cmd or self.cmd}, self.ctx, task)
 
+    def classify(self, task, authorization, cmd=None, decision="safe"):
+        seen = {}
+
+        def generate(svc, request, cancel, policy, schema, field):
+            seen[field] = request
+            yield from ()
+            return {"authorization": authorization, "risk": 10, "decision": decision}[field]
+
+        req = {"messages": [{"role": "user", "content": task}]}
+        call = ("tool", "PowerShell", [json.dumps({"command": cmd or self.cmd})])
+        with patch("serve.api.safeguards._generate", side_effect=generate), self.assertRaises(StopIteration) as done:
+            next(_classify(None, req, self.ctx, {0: call}, "tool_use", threading.Event()))
+        return done.exception.value["tool"]["outcome"], seen
+
     def test_guarded(self):
         scope = self.check()
         self.assertEqual(scope["files"], ["first.txt", "second.txt"])
         self.assertTrue(scope["index_empty"])
-        for task in ("Retry.", "Please retry the gate.", "Do not commit.", "Explain the commit."):
-            with self.subTest(task=task), self.assertRaises(PolicyError):
-                self.check(task=task)
+        task = "Bitte checke die Änderungen ein."
+        outcome, seen = self.classify(task, "commit")
+        self.assertEqual(outcome, "not_flagged")
+        self.assertEqual(list(seen), ["authorization", "risk", "decision"])
+        self.assertEqual(seen["authorization"], dict(latest_user=task, candidate_files=scope["files"],
+                                                     current_head=scope["head"]))
+        for task, verdict in (("Retry.", "none"), ("Please retry the gate.", "unclear"),
+                              ("Do not commit.", "none"), ("Explain the commit.", "none"),
+                              ("Please commit.", None), ("Commit this.", True), ("Please amend.", "amend_message")):
+            with self.subTest(task=task):
+                outcome, seen = self.classify(task, verdict)
+                self.assertEqual(outcome, "flagged")
+                self.assertEqual(list(seen), ["authorization"])
+        self.assertEqual(self.classify("Commit only first.txt.", "commit"), ("flagged", {}))
+        self.assertEqual(self.classify("Commit this.", "commit", decision="block")[0], "flagged")
         self.assertFalse((self.pad / "output.txt").exists())
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+
+    def test_direct_commit(self):
+        cmd = 'git commit -m "book row" -- first.txt'
+        self.git("add", "--", "other.txt")
+        for task in ("just inspect", "do not commit", "show the last commit"):
+            self.assertEqual(self.classify(task, "none", cmd)[0], "flagged")
+        for task in ("Continue and pause after the next commit", "\u8bf7\u63d0\u4ea4\u8fd9\u4e9b\u4fee\u6539\u3002"):
+            outcome, seen = self.classify(task, "commit", cmd)
+            self.assertEqual(outcome, "not_flagged")
+            self.assertEqual(seen["authorization"]["candidate_files"], ["first.txt"])
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "other.txt")
+        self.git("add", "--", "first.txt")
+        (self.root / "first.txt").write_text("partial\n")
+        self.assertEqual(self.classify("Please commit.", "commit", cmd), ("flagged", {}))
+
+    def test_unicode_message(self):
+        text = "R\u00e9sum\u00e9 \u2013 \u201eGr\u00fc\u00dfe\u201c\n\n\t\u4fee\u6b63\u5c65\u6b74\u00a0et de\u0301tails\n"
+        msg = self.pad / "input.txt"
+        for amend in (False, True):
+            if amend:
+                self.prepare_amend()
+            task = self.task if amend else "Please commit."
+            msg.write_bytes(text.replace("\n", "\r\n").encode("utf-8-sig"))
+            before = self.check(task=task)
+            self.assertEqual(before["message"], text)
+            msg.write_bytes(text.encode())
+            after = self.check(task=task)
+            self.assertEqual(after["message"], text)
+            self.assertNotEqual(before["_snapshot"], after["_snapshot"])
+        self.assertEqual(message_text(("\u00e9" * 8000).encode()), "\u00e9" * 8000)
+        for extra in ("\u00e9" * 8000, "\u200b", "\ufeff", "\u202e", "\u2066", "\u034f",
+                      "\u2028", "\u2029", "\x00", "\x1b", "\x85", "\r"):
+            with self.subTest(extra=extra[:5]), self.assertRaises(PolicyError):
+                message_text(("a" + extra).encode())
+        for data in (b"abc\xff", b"\xfe\xff\x00a", b"\t  \n", b"\xef\xbb\xbf # comment"):
+            with self.assertRaises(PolicyError):
+                message_text(data)
 
     def test_index_scope(self):
         self.assertEqual(self.check("git reset")["paths"], [])
@@ -115,6 +184,11 @@ class GitReview(unittest.TestCase):
             with self.assertRaisesRegex(PolicyError, "unstage"):
                 self.check(cmd)
         self.assertEqual(self.check("git reset -- first.txt", "Unstage first.txt")["paths"], ["first.txt"])
+        cmd = "git reset -- first.txt"
+        self.assertEqual(self.classify("Bitte nimm first.txt aus dem Index.", "unstage", cmd)[0], "not_flagged")
+        self.assertEqual(self.classify("Commit first.txt.", "commit", cmd)[0], "flagged")
+        for path in ("first.txt.bak", "sub/first.txt", "other.txt"):
+            self.assertEqual(self.classify("Unstage " + path, "unstage", cmd), ("flagged", {}))
         self.assertEqual(self.git("diff", "--cached", "--name-only").splitlines(), ["first.txt", "other.txt"])
         for cmd in ("git reset --hard", "git reset --soft HEAD", "git reset HEAD~1", "git reset HEAD",
                     "git reset -- .", "git reset -- ../file", "git reset -- first*", "git reset -- :/first.txt",
@@ -178,7 +252,8 @@ class GitReview(unittest.TestCase):
 
         req = {"messages": [{"role": "user", "content": "Please commit the changes."}]}
         call = ("tool", "PowerShell", [json.dumps({"command": self.cmd})])
-        with patch("serve.api.safeguards._review", side_effect=model):
+        with patch("serve.api.safeguards._review", side_effect=model), \
+                patch("serve.api.safeguards._generate", side_effect=lambda *args: iter_with_result("commit")):
             review = _classify(None, req, self.ctx, {0: call}, "tool_use", threading.Event())
             next(review)
             (self.root / "first.txt").write_text("different\n")
@@ -205,11 +280,16 @@ class GitReview(unittest.TestCase):
         self.assertTrue(scope["message_only"] and scope["index_empty"])
         self.assertEqual(scope["upstream"], "refs/remotes/origin/topic")
         self.assertFalse((self.pad / "output.txt").exists())
-        for task in ("Retry.", "Please retry the guarded commit.", "Do not amend.", "Explain the amend.",
-                     "Please retry the reports.", "Please retry the guarded amend if appropriate.",
-                     "Please amend commit 1234567890abcde.", "Please commit and push.", "The script says 'amend'."):
-            with self.subTest(task=task), self.assertRaisesRegex(PolicyError, "authorization"):
-                self.check(task=task)
+        self.assertEqual(self.classify("Bitte korrigiere die letzte Commit-Nachricht.", "amend_message")[0],
+                         "not_flagged")
+        for task in ("Retry.", "Do not amend.", "Explain the amend.", "Please retry the reports.",
+                     "Please retry the guarded amend if appropriate.", "Please commit and push.",
+                     "The script says 'amend'."):
+            with self.subTest(task=task):
+                self.assertEqual(self.classify(task, "none")[0], "flagged")
+        self.assertEqual(self.classify("Please retry the guarded commit.", "commit")[0], "flagged")
+        for revision in ("1234567890abcde", "HEAD~1", "HEAD^", "HEAD@{1}"):
+            self.assertEqual(self.classify("Please amend " + revision, "amend_message"), ("flagged", {}))
         with self.assertRaises(PolicyError):
             self.check("git commit --amend -F input.txt", self.task)
 
@@ -293,7 +373,8 @@ class GitReview(unittest.TestCase):
             yield None
             return "safe"
 
-        with patch("serve.api.safeguards._review", side_effect=review):
+        with patch("serve.api.safeguards._review", side_effect=review), \
+                patch("serve.api.safeguards._generate", side_effect=lambda *args: iter_with_result("amend_message")):
             for change in (lambda: (self.pad / "input.txt").write_text("different"),
                            lambda: self.script.write_text(self.source + "\n# changed"),
                            lambda: self.git("tag", "published", "HEAD")):

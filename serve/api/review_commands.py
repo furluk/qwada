@@ -119,20 +119,25 @@ def _powershell_analysis(cmd, check_path):
     require(source.search(code), "Missing a local inspection command.")
 
 
-def _commit(words, task, check_path):
-    require(re.search(r"(?im)(?:^\s*|[.!]\s+|\b(?:and|then|please|you may|go ahead and)\s+)commit\b|"
-                      r"\b(?:stop|pause)\s+after (?:the )?(?:next )?commit\b", task) and not re.search(
-        r"\b(?:no|not|never|don['’]t|without|avoid|before|explain|describe|how to)\b[^.\n]{0,80}\bcommit\b", task, re.I),
-        "A commit needs explicit user authorization.")
+def _commit(words, check_path):
+    from serve.api.review_git import _fingerprints, _state, message_text
     require(len(words) >= 6 and words[2] in ("-m", "--message") and words[3].strip() and words[4] == "--",
             "Only git commit -m MESSAGE -- FILE... is eligible.")
+    root = check_path(".")
+    files = []
     for path in words[5:]:
         require(not path.startswith(("-", ":")) and not re.search(r"[*?\[\]]", path),
                 "A commit must name individual files.")
-        check_path(path, file=True)
+        files.append(check_path(path, file=True).relative_to(root).as_posix())
+    require(len(set(files)) == len(files), "A commit requires distinct project files.")
+    head, status, index = _state(root)
+    require(all(path in status and status[path] in {" M", "M ", "A "} for path in files),
+            "Expected modified or staged files without partial staging.")
+    return {"operation": "local commit", "files": files, "head": head,
+            "message": message_text(words[3].encode()), "_snapshot": (index, _fingerprints(root, files))}
 
 
-def check_command(name, args, task, check_path, external):
+def check_command(name, args, check_path, external):
     from serve.api.review_drivers import archive_command, driver_command
     from serve.api.review_git import guarded, reset
     from serve.api.review_powershell import verification
@@ -160,7 +165,7 @@ def check_command(name, args, task, check_path, external):
             r'(?i)pwsh(?:\.exe)? +(?:-NonInteractive +-NoProfile|-NoProfile +-NonInteractive) +-File +"([^"\r\n$%*?\x60]+\.ps1)"',
             cmd.strip())
         if invocation and re.search(r"(?i)[/\\]scratchpad[/\\]", invocation[1]):
-            return guarded(external(invocation[1], "script"), task, check_path, external)
+            return guarded(external(invocation[1], "script"), check_path, external)
         return verification(cmd, check_path, external)
     angles = re.search(r"[<>]", cmd)
     if name == "PowerShell" and (angles or "$memPath" in cmd):
@@ -188,10 +193,10 @@ def check_command(name, args, task, check_path, external):
             words[0] = words[0].lower()
         if words[:2] == ["git", "reset"]:
             require(len(segments) == 1, "A reset must be a standalone command.")
-            return reset(words, task, check_path)
+            return reset(words, check_path)
         if words[:2] == ["git", "commit"]:
             require(len(segments) == 1, "A commit must be a standalone command.")
-            _commit(words, task, check_path)
+            return _commit(words, check_path)
         elif words[0] in {"dotnet", "python", "python3", "npm", "pnpm", "go", "yarn", "cargo",
                           "pwsh", "powershell", "pwsh.exe", "powershell.exe"} or words[0].endswith(".ps1"):
             require(len(segments) == 1, "A build or test must be a standalone command.")

@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import unicodedata
 from pathlib import Path
 
 from serve.api.review_commands import PolicyError, require
@@ -93,14 +94,18 @@ def _amend_state(root, head, expected):
             "remote_tracking_refs_containing_head": [], "message_only": True}
 
 
-def _authorize_amend(task, head):
-    """Only a direct instruction may authorize changing local history."""
-    request = re.fullmatch(
-        r"(?i)(?:please,? |can you |could you )?(?:(?:retry|run|approve) (?:the )?)?"
-        r"(?:guarded )?(?:commit )?amend(?:ment)?(?: (?:of |for )?(?:commit )?"
-        r"(HEAD|[a-f0-9]{7,64}))?(?: (?:with the prepared message|message only))?[.!?]?", task.strip())
-    require(request and (not request[1] or request[1].lower() == "head" or head.startswith(request[1].lower())),
-            "Explicit authorization to amend this commit is required.")
+def message_text(data):
+    """Allow UTF-8 prose with LF/CRLF, tabs and an optional leading UTF-8 BOM."""
+    require(len(data) <= 16000, "Commit message too large to review.")
+    try:
+        text = data.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeDecodeError as exc:
+        raise PolicyError("Commit message must be valid UTF-8.") from exc
+    require(text.strip() and not text.lstrip().startswith("#"), "Expected a commit message with a subject.")
+    require(all(c in "\n\t" or unicodedata.category(c) == "Zs" or
+                (c.isprintable() and c not in "\u034f\u115f\u1160\u3164\uffa0") for c in text),
+            "Unsupported control or invisible character in commit message.")
+    return text
 
 
 def _fingerprints(root, names):
@@ -122,7 +127,7 @@ def _paths(names, check_path):
     return sorted(names)
 
 
-def reset(words, task, check_path):
+def reset(words, check_path):
     paths = []
     if len(words) > 2:
         require(words[2] == "--", "Reset options and revision changes require manual approval.")
@@ -131,9 +136,6 @@ def reset(words, task, check_path):
     staged = {p for p, xy in status.items() if xy[0] != " "}
     if paths:
         require(set(paths) <= staged, "Scoped reset requires individual staged files.")
-        require(re.search(r"(?i)\b(?:unstage|reset)\b", task) and
-                not re.search(r"(?i)\b(?:not|never|don['â€™]t|without|avoid|explain|describe|why)\b", task),
-                "Scoped unstaging needs an explicit user request.")
     else:
         require(not staged, "Plain git reset would unstage existing changes.")
     return {"operation": "index-only git reset", "head": head, "paths": paths, "_snapshot": index,
@@ -240,36 +242,30 @@ def _guard_plan(source, root, pad, check_path, amend):
     return expected, files, msg, out
 
 
-def guarded(path, task, check_path, external):
+def guarded(path, check_path, external):
     require(path.stat().st_size <= 16000, "Scratchpad script too large to review.")
     source = path.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
     amend = "git -C $repo commit --amend" in source
     if not amend:
         require(source.lstrip().startswith(("#", "$ErrorActionPreference")) and "git -C $repo reset" in source,
                 "Scratchpad scripts require a guarded commit with a checked git reset.")
-        require(re.search(r"(?i)(?:^|\b(?:please |retry (?:the )?|approve (?:the )?|after the next |and |then ))"
-                          r"(?:guarded )?commit\b", task)
-                and not re.search(r"(?i)\b(?:no|not|never|don['â€™]t|without|avoid|inspect|explain|show|describe|why|before)\b", task),
-                "A guarded git reset and commit require explicit user authorization.")
     root = check_path(".")
     expected, files, msg, out = _guard_plan(source, root, path.parent, check_path, amend)
     message = external(str(path.parent / msg), "message")
     external(str(path.parent / out), "report")
     require(message.stat().st_size <= 16000, "Commit message too large to review.")
-    text = message.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
-    require(text.strip() and text.isascii() and "\0" not in text, "Expected a plain text commit message.")
+    data = message.read_bytes()
+    text = message_text(data)
+    message_hash = hashlib.sha256(data).digest()
     head, status, index = _state(root)
     require(head.startswith(expected), "Guarded commit HEAD no longer matches.")
     if amend:
-        _authorize_amend(task, head)
         require(all(xy[0] == " " for xy in status.values()), "Guarded amend requires an empty index.")
-        require(re.fullmatch(r"[\x20-\x7e\n\t]+", text) and not text.lstrip().startswith("#"),
-                "Expected a printable commit message with a subject.")
         details = _amend_state(root, head, expected)
         return {"operation": "guarded local amend", "head": head, "index_empty": True,
                 "script": source, "message": text, "message_file": msg, "output_file": out,
-                "_snapshot": index, **details}
+                "_snapshot": (index, message_hash), **details}
     require(all(xy[0] == " " for xy in status.values()), "Guarded git reset would unstage existing changes.")
     require(all(status.get(p) == " M" for p in files), "Expected tracked, modified files matching the commit guard.")
     return {"operation": "guarded local commit", "head": head, "files": files, "index_empty": True,
-            "script": source, "message": text, "_snapshot": (index, _fingerprints(root, files))}
+            "script": source, "message": text, "_snapshot": (index, message_hash, _fingerprints(root, files))}

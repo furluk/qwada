@@ -142,13 +142,9 @@ class LocalReview(unittest.TestCase):
     def test_commit_scope(self):
         (self.root / "table.tsv").write_text("one")
         git = 'git commit -m "book row" -- table.tsv'
-        _check("Bash", {"command": git}, self.ctx, "Continue and pause after the next commit")
-        for cmd, task in [(git, "just inspect"), (git, "do not commit"), (git, "show the last commit"),
-                          (git + " .", "commit"),
-                          (git + " --amend", "commit"), ("git commit -am x", "commit"),
-                          (git + " && git push", "commit"), (git + " ../other", "commit")]:
-            with self.subTest(cmd=cmd, task=task), self.assertRaises(PolicyError):
-                _check("Bash", {"command": cmd}, self.ctx, task)
+        for cmd in (git + " .", git + " --amend", "git commit -am x", git + " && git push", git + " ../other"):
+            with self.subTest(cmd=cmd), self.assertRaises(PolicyError):
+                _check("Bash", {"command": cmd}, self.ctx, "commit")
 
     def test_shell_guards(self):
         for name, cmd in [("Bash", "cat ../private.txt"), ("Bash", "git diff --output=foo"),

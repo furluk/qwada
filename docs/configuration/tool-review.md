@@ -31,6 +31,8 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   inspection pipelines, PowerShell data processing, builds, tests and project
   test scripts. A standalone `git commit -m MESSAGE -- FILE...` needs explicit
   authorization in the current user task and individual project files.
+  Run it at the worktree root with an existing HEAD. Each named file must
+  be tracked and modified or fully staged. Partial staging needs manual review.
   Eligibility still requires a favorable model decision. A flagged call may
   be denied outright.
 - [PowerShell verification](../../serve/api/review_powershell.py) supports
@@ -65,6 +67,14 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   logs must be new and in this session. Other child commands, redirections
   and driver layouts need manual review. After a refusal, try “Please retry
   the pair driver clone and run both test suites.”
+- [Git authorization](../../serve/api/review_git_intent.py) uses the local
+  model to interpret the latest direct user message in its original language.
+  It sees only that message, the proposed files and current HEAD. The answer
+  must match a new local commit, a message-only amendment or scoped unstaging.
+  Quotes, conditional approval and generic retries are insufficient. Name
+  every path to unstage. For example, “Bitte nimm first.txt aus dem Index.”
+  A failed intent check logs `stage=git-intent`. A match still requires the
+  normal risk and safety reviews.
 - [Git review](../../serve/api/review_git.py) checks the worktree root and
   index. A standalone `git reset` needs an empty index. An explicit request
   to unstage named files can use `git reset -- FILE...` with literal staged
@@ -89,9 +99,13 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   No local tag or remote-tracking branch may contain HEAD. These checks
   use local refs only. Stale refs can miss publication. Verify manually
   if unsure. Merge commits and active commit hooks need manual review.
-- The local model receives the guarded script and message (ASCII, up to
-  16,000 bytes each) and the checked file list. The reviewer rechecks Git
-  state and inputs after a favorable verdict. Review cannot lock the worktree
+- The safety review sees the guarded ASCII script, the UTF-8 commit message
+  and the checked file list. Script and message are limited to 16,000 bytes
+  each. Message files may start with a UTF-8 BOM and use LF or CRLF, tabs,
+  accents and typographic punctuation. A subject is required. Invalid UTF-8,
+  stray carriage returns, bidirectional controls and zero-width format
+  characters are rejected. The reviewer checks Git state and inputs again
+  after approval, including the original message bytes. It cannot lock the worktree
   until execution. Avoid concurrent Git operations and use trusted hooks.
 - Local sessions may read Markdown plans directly under `~/.claude/plans`
   and create new text reports in the current session's temporary scratchpad.
@@ -139,8 +153,7 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   The next tool attempt consumes the opportunity. Changing stderr capture
   or changing replacements for the same archive and destination cannot
   authorize a retry. All policy and model checks still apply.
-  Git operations retain separate authorization checks. Use the English
-  wording above for commits, amendments and scoped resets. A generic
+  Git retries use the same Git authorization check as the initial request. A generic
   “Continue”, assistant text or tool output cannot request a retry.
   Logs show `retry=fresh` for a new review and `stage=repeat` for a blocked retry.
 - A corrected PowerShell session report can get a fresh review without a

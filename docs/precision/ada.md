@@ -163,6 +163,14 @@ Each build ran two sessions per mode; the adaptive runs allowed up to 160 swaps 
 CPU expert time fell by 1.2–2.5 ms per window with placement pinned and by 1.2–1.5 ms with adaptive swaps.
 Linux reads the L3 layout from sysfs and uses only CPUs in the thread's affinity mask. With one visible cache or unavailable cache topology, the pool uses ordinary worker scheduling and warm-up. The performance results above are from Windows.
 
+### Refit the PCIe share when the expert cache changes
+
+`--exp pcie_refit=1` opts the single-GPU host planner into recalibration. With all experts in VRAM, the 2,000-window timeout stays idle. The first eviction starts fitting. A cumulative change in either direction of at least 1/16 of all expert slots since the last restart clears samples and restarts from the link estimate. Returning to full capacity clears the fit. The default (`pcie_refit=0`) fits once at startup. `pcie_balance=0` disables both paths.
+
+Windows development A/B on a Ryzen 9 3950X and an RTX 4090 at **450 W**, Qwen4-35B-A3B UD-IQ4_XS, INT8 KV, 16 workers, RAM PLE, full expert mirror, adaptive swaps and no CPU prefetch. In one session per setting growing from 256K to 1M, DFlash2 decode at 512K, 768K and 1M changed by +3.35%, +1.40% and +3.32%. Plain decode changed by +0.92%, −0.66% and +1.77%. At 1M the mean final target fell from 55% to about 31%. Draft acceptance and placement varied.
+
+Changing CPU/GPU assignments can change rounding and generated tokens. A separate BF16 replay on the same 450 W setup used 100 WikiText chunks at T=3, swaps off and 10,240 → 6,616 → 4,726 → 6,616 → 10,240 slots. Over 25,500 positions, enabling refits changed perplexity from 7.5903 to 7.5904, mean KL from 0.06381 to 0.06393 and BF16 top-1 agreement from 89.96% to 89.97%. The two settings chose different top tokens at 930 positions. Scored throughput fell 5.86%, including slowdowns during both fully resident controls.
+
 ### CPU prefetch after expert eviction
 
 `--exp host_cpu_warm=1` enables prefetch for single-GPU decode when all experts fit at startup and KV growth later displaces some. It requires native experts and multiple L3 cache groups. The first such window builds a CPU copy of the router for prediction. On a layer with a VRAM miss, the host saves a private Q8_1 copy of the activations before releasing the GPU. Idle workers predict up to two next-layer experts and read their own rows from resident RAM until the next layer arrives. The predictor never selects the actual routes. Automatic PCIe balancing can still respond to the changed CPU timings.

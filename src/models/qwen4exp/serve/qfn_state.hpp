@@ -260,6 +260,7 @@ private:
     std::vector<qwada::program::PcieBalance> pcie_bal_layer{};   // the PCIe share of each layer, fitted on its own
     std::vector<qwada::program::PcieGroup> pcie_groups{};
     bool pcie_bal_init{};
+    qwada::program::PcieRefit pcie_refit{};
     Clock::time_point profile_saved_at{};
     cudaStream_t adapt_stream{};
     // swaps in flight - (residency index, slot) admitted when adapt_ev has completed

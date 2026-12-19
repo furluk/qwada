@@ -27,18 +27,35 @@ FILE* tk_log_file() {
 void QfnRequest::pcie_balance_round() {
     auto& d = runtime_.drive.d;
     auto& fits = runtime_.pcie_bal_layer;
-    if (!runtime_.pcie_bal_init) {
+    auto& refit = runtime_.pcie_refit;
+    bool init = !runtime_.pcie_bal_init;
+    if (init) {
         runtime_.pcie_bal_init = true;
         // Only the single-card host planner uses this split. Leave the other planners' shares alone.
         const double mode = qwada::core::exp_flag("pcie_balance", 2);
         if (mode == 0.0 || runtime_.o.pcie_probe_gbps <= 0.0 ||
             runtime_.ver.device_moe() || !runtime_.stages.empty() || d.peer != nullptr) return;
+        refit.enabled = qwada::core::exp_flag("pcie_refit", 0) != 0;
+    }
+    if (refit.enabled) {
+        using Action = qwada::program::PcieRefit::Action;
+        const auto action = refit.observe(runtime_.xcache.slots(), runtime_.g.n_layers * runtime_.g.n_expert);
+        if (action == Action::suspend) {
+            fits.clear();
+            runtime_.pcie_groups.clear();
+            d.pcie_layers.clear();
+            return;
+        }
+        init = action == Action::restart;
+    }
+    if (init) {
         const size_t layers = (size_t) runtime_.g.n_layers;
         const auto& layout = qwada::kernels::cpu::expert_layout();
-        if (mode == 2.0 && layout.native && layout.fmt.size() == layers)
+        if (qwada::core::exp_flag("pcie_balance", 2) == 2.0 && layout.native && layout.fmt.size() == layers)
             runtime_.pcie_groups = qwada::program::pcie_groups(layout.fmt, runtime_.o.pcie_probe_gbps);
-        fits.resize(layers);
-        d.pcie_layers.resize(layers);
+        // The just-completed window may still carry samples from an earlier fit.
+        fits.assign(layers, {});
+        d.pcie_layers.assign(layers, {});
         for (size_t l = 0; l < layers; ++l) {
             d.pcie_layers[l].num = d.pcie_num;
             fits[l].on = true;

@@ -27,6 +27,27 @@ int main() {
         CHECK(near(std::round(share * 20.0) / 20.0, share));
     }
 
+    // No timer while resident, even across a long conversation. The first
+    // eviction arms fitting, and later small changes accumulate in either direction.
+    using Action = PcieRefit::Action;
+    PcieRefit refit;
+    for (int i = 0; i < 2100; ++i) CHECK(refit.observe(10240, 10240) == Action::keep);
+    CHECK(refit.observe(10073, 10240) == Action::restart);
+    CHECK(refit.observe(10018, 10240) == Action::keep);
+    for (int i = 0; i < 2100; ++i) CHECK(refit.observe(10018, 10240) == Action::keep);
+    CHECK(refit.observe(9434, 10240) == Action::keep);
+    CHECK(refit.observe(9433, 10240) == Action::restart);
+    CHECK(refit.observe(8145, 10240) == Action::restart);
+    CHECK(refit.observe(8784, 10240) == Action::keep);
+    CHECK(refit.observe(8785, 10240) == Action::restart);
+    CHECK(refit.observe(10240, 10240) == Action::suspend);
+    CHECK(refit.observe(10240, 10240) == Action::keep);
+    CHECK(refit.observe(10239, 10240) == Action::restart);
+    CHECK(refit.observe(10240, 10240) == Action::suspend);
+    CHECK(refit.observe(0, 17) == Action::restart);
+    CHECK(refit.observe(1, 17) == Action::keep);
+    CHECK(refit.observe(2, 17) == Action::restart);
+
     PcieBalance b;
     b.on = true;
     b.link_gbps = 30.0;

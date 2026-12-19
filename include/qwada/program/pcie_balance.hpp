@@ -28,6 +28,26 @@ inline double pcie_share_for(double link_gbps, double pool_gbps) {
     return std::min(0.95, std::max(0.10, std::round(raw * 20.0) / 20.0));
 }
 
+// Compare live cache capacity with the last fit, not the preceding window.
+// Small KV allocations accumulate. A fully resident cache needs no timer.
+struct PcieRefit {
+    enum class Action { keep, suspend, restart };
+    bool enabled = false;
+    int64_t anchor = -1;
+
+    Action observe(int64_t slots, int64_t total) {
+        if (slots >= total) {
+            if (anchor < 0) return Action::keep;
+            anchor = -1;
+            return Action::suspend;
+        }
+        const int64_t step = (total + 15) / 16;
+        if (anchor >= 0 && std::abs(slots - anchor) < step) return Action::keep;
+        anchor = slots;
+        return Action::restart;
+    }
+};
+
 struct PcieBalance {
     bool on = false;
     double link_gbps = 0.0, blob_bytes = 0.0;

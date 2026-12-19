@@ -157,7 +157,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .sb-note > span { white-space: nowrap; }
 
 /* Speed: decode on the wide left, prefill on the right, one footer bar under both */
-.trio { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+.trio, .hfoot { display: grid; grid-template-columns: minmax(0, 2fr) minmax(254px, 1fr); }
 .trio > div { padding: 20px; min-width: 0; display: flex; flex-direction: column; }
 .trio > div + div { border-left: 1px solid var(--line); }
 .ch { display: flex; justify-content: flex-end; margin-top: 12px; }
@@ -176,8 +176,12 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pst { margin-top: 24px; display: flex; flex-direction: column; gap: 14px; }
 .pst div { display: flex; justify-content: space-between; gap: 12px; font: 12.5px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
 .pst b { color: var(--fg); font-weight: 500; }
-.hfoot { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); border-top: 1px solid var(--line); font: 13px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
-.hfoot > div { padding: 12px 20px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.hfoot { border-top: 1px solid var(--line); font: 13px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
+.hfoot > div { padding: 12px 20px; min-width: 0; }
+.hfoot > div, #foot-dec { display: flex; align-items: center; gap: 16px; }
+.hfoot .stage { display: none; }
+#foot-pre { justify-content: space-between; }
+#slot-note { padding-right: 16px; border-right: 1px solid var(--line); }
 .hfoot > div + div { border-left: 1px solid var(--line); }
 .hfoot b { color: var(--fg-2); font-weight: 500; }
 
@@ -281,6 +285,12 @@ tr.live td { color: var(--accent); }
 .cx-chart .xl { position: absolute; left: 0; bottom: -18px; width: calc(100% - 40px); display: flex; justify-content: space-between; font: 10px/1 var(--font-mono); color: var(--fg-3); }
 
 /* Desktop: one screen, nothing scrolls but the panes */
+@media (max-width: 1100px) {
+  .a-hero { position: relative; }
+  #slot-note { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); padding: 0; border: 0; }
+  .hfoot > div { padding-inline: 12px; }
+  .hfoot > div, #foot-dec { gap: 10px; font-size: 12px; }
+}
 @media (min-width: 901px) {
   html, body { height: 100%; overflow: hidden; }
   body { display: flex; flex-direction: column; }
@@ -301,6 +311,8 @@ tr.live td { color: var(--accent); }
   .auth { margin: 0 16px 16px; }
   .lay { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: "hero" "main" "logs" "side"; padding: 0 16px 16px; }
   .trio, .hfoot { grid-template-columns: 1fr; }
+  .hfoot .stage { display: inline; margin-right: auto; }
+  #foot-dec { width: 100%; }
   .trio > div + div, .hfoot > div + div { border-left: 0; border-top: 1px solid var(--line); }
   .cw { min-height: 120px; }
   .big { font-size: 52px; }

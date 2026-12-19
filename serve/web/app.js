@@ -160,7 +160,23 @@ function drawSide(hw, st, hist, eng, r) {
 const SC = ["var(--accent)", "#81B8FF", "#D0ACFF", "#F3C6AA", "#65C6EF", "#ABB0FA", "#F2A8D2", "#B6D88B"], SD = ["", "7 3", "1.5 3", "8 3 1.5 3"];
 const off = new Set();       // decode lines switched off: "t" (total) and slot numbers
 let offFor = 0;              // the slot count `off` was set up for
-function drawHero(live, hist, reqs, best, slots, total) {
+const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
+// A running server may still expose only the short request list. Keep contiguous
+// completions seen by this page until server-side averages are available.
+function observedAverages(m, prev) {
+  const rows = m.requests || [];
+  const added = m.totals?.requests - prev?.totals?.requests;
+  const continuous = prev?.engine?.model === m.engine?.model && prev?.totals?.since === m.totals?.since
+    && added >= 0 && added <= rows.length && prev.observed;
+  m.observed = continuous ? rows.slice(0, added).concat(prev.observed).slice(0, 50) : rows.slice(0, 50);
+  const mean = a => {
+    const rates = a.filter(v => num(v) && v > 0);
+    return { count: rates.length, tok_s: rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : null };
+  };
+  return { requests: m.observed.length, decode: mean(m.observed.map(x => x.decode_tok_s)),
+    prefill: mean(m.observed.map(x => x.prompt_ms > 0 ? readOf(x) * 1000 / x.prompt_ms : null)) };
+}
+function drawHero(live, hist, reqs, best, averages, slots, total) {
   const multi = total > 1, generating = live.state === "generating", reading = live.state === "reading";
   // the live rate while generating, else the newest finished request's that has one
   const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
@@ -197,7 +213,6 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#dec-chart"), `<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Decode tokens per second, last 60 seconds">${svg}</svg>${lab}${ticks(max, labels)}`);
 
   // the live read rate while reading, else the newest finished request's that read part of its prompt
-  const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
   const rp = reqs.find(x => x.prompt_ms > 0 && readOf(x) > 0), lastPre = rp ? readOf(rp) / (rp.prompt_ms / 1000) : null;
   const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
   const pre = livePre ? live.prefill_tok_s_mean : lastPre;
@@ -211,10 +226,16 @@ function drawHero(live, hist, reqs, best, slots, total) {
   text($("#pre-hit"), r && r.prompt_tokens > 0 && num(r.reused) ? `${Math.round(r.reused / r.prompt_tokens * 100)}%` : "-");
 
   const bd = best.decode, bp = best.prefill, busy = slots.filter(s => s.is_processing).length;
-  html($("#foot-dec"), `${multi ? `${busy} of ${total} slots busy` : "Single slot"} · Best <b>${bd ? fmt(bd.tok_s, 1) : "-"}</b> tok/s`);
-  html($("#foot-pre"), `Best <b>${bp ? fmt(bp.tok_s) : "-"}</b> tok/s`);
-  $("#foot-dec").title = bd ? `Fastest whole request since the server started: ${bd.id}, ${fmt(bd.output_tokens)} tokens, ${clock(bd.time * 1000)}` : "";
-  $("#foot-pre").title = bp ? `Fastest prompt read since the server started: ${bp.id}, ${fmt(bp.read_tokens)} tokens read, ${clock(bp.time * 1000)}` : "";
+  const footer = (el, label, record, avg, digits, tip) => {
+    const detail = `Average of ${fmt(avg.count)} measured ${label.toLowerCase()} rates in the last ${fmt(averages.requests)} completed requests (up to 50)`;
+    html(el, `<span class="stage">${label}</span><span class="best" title="${esc(tip)}">Best <b>${fmt(record?.tok_s, digits)}</b></span>`
+      + `<span title="${detail}">Avg <b>${fmt(avg.tok_s, digits)}</b> tok/s</span>`);
+  };
+  text($("#slot-note"), multi ? `${busy} of ${total} slots busy` : "Single slot");
+  footer($("#foot-dec"), "Decode", bd, averages.decode, 1,
+    bd ? `Fastest whole request since the server started: ${bd.id}, ${fmt(bd.output_tokens)} tokens, ${clock(bd.time * 1000)}` : "");
+  footer($("#foot-pre"), "Prefill", bp, averages.prefill, 0,
+    bp ? `Fastest prompt read since the server started: ${bp.id}, ${fmt(bp.read_tokens)} tokens read, ${clock(bp.time * 1000)}` : "");
 }
 $("#chips").addEventListener("click", e => {
   const b = e.target.closest(".ck"); if (!b) return;
@@ -460,7 +481,7 @@ function draw() {
   text($("#model"), eng.model || "");
   drawModels(models, eng.model);
   drawSide(M.hardware || {}, M.hardware_static || {}, hist, eng, reqs[0]);
-  drawHero(live, hist, reqs, M.best || {}, slots, total);
+  drawHero(live, hist, reqs, M.best || {}, M.averages, slots, total);
   drawMain(live, hist, reqs, slots, total);
 }
 
@@ -495,6 +516,7 @@ async function pollMetrics() {
   try {
     const m = await get("metrics");
     m.slots = await get("slots").catch(() => []);
+    m.averages ??= observedAverages(m, M);
     if (M && (M.engine?.model !== m.engine?.model || M.totals?.since !== m.totals?.since))
       activity = new ConversationActivity();
     M = m; $("#auth").hidden = true; draw();

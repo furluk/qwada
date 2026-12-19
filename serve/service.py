@@ -55,6 +55,7 @@ RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the wi
 LOG_FIRST_LINES = 300        # lines /api/logs returns to a client with none
 LOG_MAX_LINES = 500          # ... and its maximum per answer
 REQUESTS_SHOWN = 12        # finished requests /metrics lists
+AVERAGE_REQUESTS = 50      # most recent finished requests, including those without a rate
 # the fastest whole request counts only when big enough that fixed costs do not decide it
 BEST_MIN_OUT = 256          # output tokens, for the best decode rate
 BEST_MIN_READ = 4096        # newly read prompt tokens, for the best prefill rate
@@ -628,7 +629,8 @@ class Service:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             # parallel: generating while any slot decodes, though the newest request may still wait or read
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
-            hist = list(self.history)
+            hist = list(self.history)[-max(REQUESTS_SHOWN, AVERAGE_REQUESTS):]
+            best = {k: dict(v) for k, v in self.best.items()}
             totals = {"since": int(self.started_at), "requests": self.requests_done, **self.tokens_done}
         busy = bool(s.get("busy"))
         if self.loading:
@@ -661,10 +663,24 @@ class Service:
                   "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}
-        with self.status_lock:
-            best = {k: dict(v) for k, v in self.best.items()}
         return {"engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "totals": totals, "best": best,
+                "averages": self._averages(hist[-AVERAGE_REQUESTS:]),
                 "hardware": tel["now"], "hardware_static": tel["static"], "history": tel["history"]}
+
+    @staticmethod
+    def _averages(rows: list[dict]) -> dict:
+        """Each finished request with a measured rate contributes once per stage."""
+        def mean(rates):
+            return {"count": len(rates), "tok_s": sum(rates) / len(rates) if rates else None}
+
+        decode, prefill = [], []
+        for r in rows:
+            if (r["decode_tok_s"] or 0) > 0:
+                decode.append(r["decode_tok_s"])
+            read = (r["prompt_tokens"] or 0) - (r["reused"] or 0)
+            if read > 0 and (r["prompt_ms"] or 0) > 0:
+                prefill.append(read * 1000 / r["prompt_ms"])
+        return {"requests": len(rows), "decode": mean(decode), "prefill": mean(prefill)}
 
     def _note_best(self, r: dict) -> None:
         """Keep finished request `r` as the best decode or prefill when it is the fastest big enough one.

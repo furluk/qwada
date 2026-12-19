@@ -77,7 +77,9 @@ class Http(unittest.TestCase):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
         self.assertEqual(set(m), {"engine", "live", "requests", "totals", "best", "hardware", "hardware_static", "history",
-                                  "models", "swap"})
+                                  "averages", "models", "swap"})
+        self.assertEqual(m["averages"], {"requests": 0, "decode": {"count": 0, "tok_s": None},
+                                          "prefill": {"count": 0, "tok_s": None}})
         self.assertEqual(m["totals"], {"since": int(self.svc.started_at), "requests": 0, "prompt_tokens": 0, "output_tokens": 0})
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
@@ -157,6 +159,24 @@ class Http(unittest.TestCase):
         rows = self.call("/metrics")[1]["requests"]
         self.assertEqual(len(rows), 12)
         self.assertEqual(rows[0]["id"], f"r_{REQUESTS_SHOWN + 3:04d}")
+
+    def test_averages_use_the_last_50_requests_per_model(self):
+        def row(decode, reused, ms):
+            return {"decode_tok_s": decode, "prompt_tokens": 120, "reused": reused, "prompt_ms": ms}
+
+        self.svc.history.append(row(10000, 0, 1))
+        self.svc.history.extend([row(10, 20, 100)] * 47)
+        self.svc.history.append(row(58, 20, 20))
+        self.svc.history.append(row(None, 120, 5))  # fully cached
+        self.svc.history.append(row(None, None, 0))
+        avg = self.call("/metrics")[1]["averages"]
+        self.assertEqual(avg["requests"], 50)
+        self.assertEqual(avg["decode"], {"count": 48, "tok_s": 11})
+        self.assertEqual(avg["prefill"], {"count": 48, "tok_s": (47 * 1000 + 5000) / 48})
+        self.svc.history.append(row(106, 0, 60))
+        avg = self.call("/metrics")[1]["averages"]
+        self.assertEqual(avg["decode"]["tok_s"], 13)
+        self.assertEqual(avg["prefill"]["tok_s"], (46 * 1000 + 5000 + 2000) / 48)
 
     def test_best_keeps_the_fastest_big_enough_request(self):
         rows = [{"id": "r_0001", "time": 1.0, "output_tokens": 300, "decode_tok_s": 100.0, "prompt_tokens": 9000,

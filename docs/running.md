@@ -49,6 +49,8 @@ read the vision projector inside it.
 
 The server's address serves a page, updated every second from `/metrics`, `/slots` and `/api/logs`: GPU load, power, VRAM and temperature,
 RAM and disk, decode and prefill rates with 60 s charts, slots, the newest requests, and the console lines.
+Beside each **Best**, **Avg** is the mean of the measured rates in the model's last 50 completed requests. Each request
+has equal weight. Prefill counts only newly read tokens and skips fully cached prompts. Hover over **Avg** for the sample count.
 
 The **Cache** tab shows the last inventory taken between requests. Parked conversations and saved disk snapshots can overlap.
 RAM usage includes retained buffers. Idle batch slots are outside the RAM budget. Disk usage covers all models in the cache

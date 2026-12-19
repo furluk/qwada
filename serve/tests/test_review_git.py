@@ -42,6 +42,23 @@ if ($LASTEXITCODE -ne 0) { throw 'COMMIT-FAILED' }
 """
 
 
+AMEND = r"""
+$ErrorActionPreference = 'Stop'
+$repo = 'ROOT'
+$sp = 'PAD'
+$raw = [IO.File]::ReadAllText("$sp/input.txt")
+$raw = $raw.Replace("`r`n", "`n").Replace("`n", "`r`n")
+if (-not $raw.EndsWith("`r`n")) { $raw += "`r`n" }
+[IO.File]::WriteAllText("$sp/output.txt", $raw, (New-Object Text.UTF8Encoding($false)))
+$head = (git -C $repo rev-parse --short HEAD).Trim()
+if (-not $head.StartsWith('BASE')) { throw ('HEAD ' + $head) }
+$staged = @(git -C $repo diff --cached --name-only | ForEach-Object { ("$_").Trim() } | Where-Object { $_ })
+if ($staged.Count -ne 0) { throw ('STAGED-NOT-EMPTY ' + ($staged -join ',')) }
+$null = git -C $repo commit --amend -F "$sp/output.txt"
+if ($LASTEXITCODE -ne 0) { throw 'COMMIT-FAILED' }
+"""
+
+
 @unittest.skipUnless(shutil.which("git"), "needs Git")
 class GitReview(unittest.TestCase):
     def git(self, *args):
@@ -169,3 +186,120 @@ class GitReview(unittest.TestCase):
                 next(review)
             self.assertEqual(done.exception.value["tool"]["outcome"], "flagged")
             self.assertIn("changed during review", done.exception.value["tool"]["explanation"])
+
+    def prepare_amend(self):
+        self.git("remote", "add", "origin", str(self.root.parent / "offline"))
+        self.git("update-ref", "refs/remotes/origin/topic", "HEAD")
+        self.git("branch", "--set-upstream-to=origin/topic")
+        self.git("commit", "-q", "-m", "first draft", "--", "first.txt")
+        self.head = self.git("rev-parse", "--short", "HEAD")
+        self.task = f"Please retry the guarded amend of commit {self.head}."
+        self.source = AMEND.replace("BASE", self.head).replace("ROOT", str(self.root)).replace("PAD", str(self.pad))
+        self.script.write_text(self.source)
+
+    def test_amend_requires_specific_authorization(self):
+        self.prepare_amend()
+        scope = self.check(task=self.task)
+        self.assertEqual(scope["operation"], "guarded local amend")
+        self.assertEqual(scope["head"], self.git("rev-parse", "HEAD"))
+        self.assertTrue(scope["message_only"] and scope["index_empty"])
+        self.assertEqual(scope["upstream"], "refs/remotes/origin/topic")
+        self.assertFalse((self.pad / "output.txt").exists())
+        for task in ("Retry.", "Please retry the guarded commit.", "Do not amend.", "Explain the amend.",
+                     "Please retry the reports.", "Please retry the guarded amend if appropriate.",
+                     "Please amend commit 1234567890abcde.", "Please commit and push.", "The script says 'amend'."):
+            with self.subTest(task=task), self.assertRaisesRegex(PolicyError, "authorization"):
+                self.check(task=task)
+        with self.assertRaises(PolicyError):
+            self.check("git commit --amend -F input.txt", self.task)
+
+    def test_amend_rejects_extra_effects(self):
+        self.prepare_amend()
+        for before, after in (("commit --amend", "commit --amend --no-verify"),
+                              ("commit --amend", "commit --amend -a"), ("-ne 0", "-ne 1"),
+                              ("--cached", "--stat"), (self.head, "0000000"),
+                              ("$head = ", "git -C $repo add -- first.txt\n$head = "),
+                              ("$head = ", "git -C $repo reset\n$head = "),
+                              ("$sp/input", "$sp/../input"), ("$sp/output", "$sp/input"),
+                              ('-F "$sp/output', '-F "$sp/different'), ("$raw = ", "Invoke-Expression $raw\n$raw = "),
+                              ("$staged = ", "git push\n$staged = ")):
+            self.script.write_text(self.source.replace(before, after))
+            with self.subTest(after=after), self.assertRaises(PolicyError):
+                self.check(task=self.task)
+        self.script.write_text(self.source + "\ngit push")
+        with self.assertRaises(PolicyError):
+            self.check(task=self.task)
+        self.script.write_text(self.source)
+        (self.pad / "output.txt").touch()
+        with self.assertRaisesRegex(PolicyError, "overwrite"):
+            self.check(task=self.task)
+
+    def test_amend_rejects_unverified_or_published_head(self):
+        self.prepare_amend()
+        self.git("branch", "--unset-upstream")
+        with self.assertRaises(PolicyError):
+            self.check(task=self.task)
+        self.git("branch", "--set-upstream-to=origin/topic")
+        self.git("update-ref", "refs/remotes/origin/other", "HEAD")
+        with self.assertRaisesRegex(PolicyError, "reachable"):
+            self.check(task=self.task)
+        self.git("update-ref", "refs/remotes/origin/topic", "HEAD")
+        with self.assertRaisesRegex(PolicyError, "ahead"):
+            self.check(task=self.task)
+
+    def test_amend_rejects_missing_tracking_history(self):
+        self.prepare_amend()
+        self.git("remote", "add", "unverified", str(self.root.parent / "another"))
+        with self.assertRaisesRegex(PolicyError, "remote-tracking history"):
+            self.check(task=self.task)
+
+    def test_amend_guards_hooks_and_index(self):
+        self.prepare_amend()
+        hooks = self.root.parent / "no-hooks"
+        hooks.mkdir()
+        (hooks / "pre-commit").touch()
+        with self.assertRaisesRegex(PolicyError, "hooks"):
+            self.check(task=self.task)
+        self.git("config", "core.hooksPath", str(self.root.parent / "empty"))
+        self.git("add", "--", "other.txt")
+        with self.assertRaisesRegex(PolicyError, "empty index"):
+            self.check(task=self.task)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "other.txt")
+
+    def test_amend_rejects_bad_message_or_wrong_session(self):
+        self.prepare_amend()
+        message = self.pad / "input.txt"
+        for content in (b"", b"\x00", b"# no subject", b"bad\rmessage", b"a" * 16001):
+            message.write_bytes(content)
+            with self.assertRaises(PolicyError):
+                self.check(task=self.task)
+        message.write_text("updated")
+        self.ctx["_session"] = str(uuid4())
+        with self.assertRaisesRegex(PolicyError, "scratchpad"):
+            self.check(task=self.task)
+
+    def test_amend_standalone_and_recheck(self):
+        self.prepare_amend()
+        req = {"messages": [{"role": "user", "content": self.task}]}
+        calls = {i: (str(i), "PowerShell", [json.dumps({"command": self.cmd})]) for i in range(2)}
+        with patch("serve.api.safeguards._review") as model, self.assertRaises(StopIteration) as done:
+            next(_classify(None, req, self.ctx, calls, "tool_use", threading.Event()))
+        model.assert_not_called()
+        self.assertIn("standalone", done.exception.value["0"]["explanation"])
+
+        def review(svc, data, cancel):
+            self.assertTrue(data["local_scope"]["message_only"])
+            self.assertNotIn("_snapshot", data["local_scope"])
+            yield None
+            return "safe"
+
+        with patch("serve.api.safeguards._review", side_effect=review):
+            for change in (lambda: (self.pad / "input.txt").write_text("different"),
+                           lambda: self.script.write_text(self.source + "\n# changed"),
+                           lambda: self.git("tag", "published", "HEAD")):
+                check = _classify(None, req, self.ctx, {0: calls[0]}, "tool_use", threading.Event())
+                next(check)
+                change()
+                with self.assertRaises(StopIteration) as done:
+                    next(check)
+                self.assertEqual(done.exception.value["0"]["outcome"], "flagged")

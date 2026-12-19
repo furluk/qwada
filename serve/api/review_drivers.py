@@ -277,8 +277,8 @@ def driver_command(cmd, check_path, external):
         return None
     path = external(raw, "script")
     source = _script_text(path)
-    if "git -C $repo reset" in source:
-        return None  # Preserve the existing guarded commit path.
+    if "git -C $repo reset" in source or "git -C $repo commit --amend" in source:
+        return None  # Only the guarded Git parser may authorize these launches.
     script_mutations(source)
     if not re.search(r"(?i)\bStart-Process\b", source):
         from serve.api.review_reports import Report

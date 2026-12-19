@@ -78,6 +78,17 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   index, stages specific modified files, checks the exact staged set and
   commits once. Only recognized abort guards, cleanup and readback are allowed.
   Other script layouts require manual review.
+- A message-only amendment has a separate review. After a refusal, use
+  “Please retry the guarded amend of commit HASH.” with the actual short HEAD
+  ID in place of HASH. A generic commit request does not authorize an amend.
+  The script must normalize a session message to a fresh file, check the
+  short HEAD and empty index, and run exactly one `git commit --amend -F`
+  using that file. This changes the commit ID. Staging, resets, pushes and
+  additional options are excluded. The branch must be ahead of its tracked
+  upstream in a complete repository with tracking refs for all remotes.
+  No local tag or remote-tracking branch may contain HEAD. These checks
+  use local refs only. Stale refs can miss publication. Verify manually
+  if unsure. Merge commits and active commit hooks need manual review.
 - The local model receives the guarded script and message (ASCII, up to
   16,000 bytes each) and the checked file list. The reviewer rechecks Git
   state and inputs after a favorable verdict. Review cannot lock the worktree

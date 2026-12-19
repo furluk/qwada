@@ -14,20 +14,27 @@ _used = {}
 _WINDOW = 300
 
 
-def _tail(path):
+def _tail(path, limit=256 * 1024):
     """Only read the last part of the active local session. Never follow client-supplied log paths."""
     with path.open("rb") as stream:
-        start = max(0, stream.seek(0, 2) - 256 * 1024)
+        start = max(0, stream.seek(0, 2) - limit)
         stream.seek(start)
         if start:
             stream.readline()
-        data = stream.read(256 * 1024)
+        data = stream.read(limit)
     rows = []
     for raw in data.splitlines():
         row = json.loads(raw)
         if row.get("type") in {"assistant", "user"}:
             rows.append(row)
     return rows
+
+
+def check_script_reference(text, script, *, required):
+    """An explicit script reference must match the validated file, regardless of language."""
+    paths = re.findall(r"(?i)[a-z0-9_./\\:-]+\.ps1(?:[.a-z0-9_-]*[a-z0-9_-])?", text)
+    require((paths or not required) and all(Path(p) in (Path(script.name), script) for p in paths),
+            "Pester attestation needs explicit approval. Please retry the named script.")
 
 
 def _evidence(rows, ctx, script, source, failed, denial, ask, answer):
@@ -68,17 +75,18 @@ def _evidence(rows, ctx, script, source, failed, denial, ask, answer):
     question, = ask["input"]["questions"]
     prompt = question["question"]
     selected = result["toolUseResult"]["answers"]
+    label = selected[prompt]
     require(result["toolUseResult"]["questions"] == [question] and list(selected) == [prompt]
-            and a["content"] == (f'Your questions have been answered: "{prompt}"="{selected[prompt]}". '
-                                 'You can now continue with these answers in mind.')
-            and question["multiSelect"] is False and selected[prompt] in {"Yes, run it", "Yes, run it (Recommended)"}
-            and sum(opt["label"] == selected[prompt] for opt in question["options"]) == 1
-            and re.fullmatch(r"May I run (?:the reviewed )?" + re.escape(script.name)
-                             + r"(?: battery)?(?: as it stands)?(?: \(one pwsh -File invocation, read-only on the repo\))?\?",
-                             prompt), "Expected an explicit answer naming the exact script.")
+            and question["multiSelect"] is False and isinstance(label, str) and 0 < len(label) <= 160
+            and isinstance(prompt, str) and 0 < len(prompt) <= 512
+            and isinstance(a["content"], str) and prompt in a["content"] and label in a["content"]
+            and sum(opt["label"] == label for opt in question["options"]) == 1,
+            "Expected one verified selection.")
+    check_script_reference(prompt, script, required=True)
+    check_script_reference(label, script, required=False)
     stamp = datetime.fromisoformat(result["timestamp"]).timestamp()
     require(0 <= time.time() - stamp <= _WINDOW, "Question approval has expired.")
-    return stamp
+    return stamp, {"question": prompt, "answer": label}
 
 
 def question_retry(messages, ctx, args, scope, target):
@@ -111,7 +119,7 @@ def question_retry(messages, ctx, args, scope, target):
             return None
         script = Path(scope["script"])
         path = project_file(ctx, None, target)
-        stamp = _evidence(_tail(path), ctx, script, scope["source"], failed, denial, ask, answer)
+        stamp, selection = _evidence(_tail(path), ctx, script, scope["source"], failed, denial, ask, answer)
         key = (ctx["_session"], ask["id"])
         with _lock:
             for old in [k for k, expiry in _used.items() if expiry < time.time()]:
@@ -119,6 +127,6 @@ def question_retry(messages, ctx, args, scope, target):
             if key in _used or len(_used) >= 1024:
                 return None
             _used[key] = stamp + _WINDOW
-        return failed["id"]
+        return failed["id"], selection
     except (OSError, LookupError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         return None

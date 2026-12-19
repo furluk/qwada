@@ -22,6 +22,7 @@ def session_id(req, header):
     return None
 
 
+SCRIPT_EXISTS = "Refusing to overwrite a scratchpad script or test output."
 REPORT_EXISTS = "Refusing to overwrite an existing scratchpad report."
 
 
@@ -101,7 +102,7 @@ def check_external(raw, role, ctx, target):
         else:
             require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", path.name), "Expected a literal test output directory.")
         target(temp, raw)
-        require(not path.exists(), "Refusing to overwrite a scratchpad script or test output.")
+        require(not path.exists(), SCRIPT_EXISTS)
         return path
     require(role == "report" and path.suffix.lower() in {".txt", ".tsv", ".csv", ".log", ".json"},
             "Expected a non-executable scratchpad report.")
@@ -223,6 +224,40 @@ _HASH = re.compile(r"""(?i)(?:\$(\w+)\s*=\s*)?(\()?Get-FileHash\s+(?:-(?:Literal
 _FILTER = re.compile(r"""(?i)\(\$(\w+)\s+-split\s+"\x60r\??\x60n"\s*\|\s*Where-Object\s*"""
                      r"""\{\s*"\$_"\s+-match\s+'[\w |.-]+'\s*\}\s*\)""")
 _PRINT = re.compile(r"""(?i)(?:'[\w .:-]*'\s*\+\s*)?\$(\w+)(?:\.Substring\(\d+,\s*\d+\))?""")
+
+
+def message_checks(cmd, tree, check_path, external):
+    """Recognize read-only commit and project-memory checks. Only emit booleans or a byte count."""
+    from serve.api.review_drivers import _lines
+    lines = _lines(cmd)
+    require(6 <= len(lines) <= 24 and lines == [s for start, end, s in tree["top"] if start == end]
+            and len(lines) == len(tree["top"]), "Expected standalone local inspection statements.")
+    repo = re.fullmatch(r"\$repo = '([^']+)'", lines[0])
+    require(repo and Path(repo[1]) == check_path(".") and not re.search(r"[*?\[\]]", repo[1])
+            and lines[1] == r'$msg = [string]::Join("`n", @(git -C $repo log -1 --format=%B))',
+            "Expected a single commit message from this project.")
+    memory = None
+    checks = 0
+    for index, line in enumerate(lines[2:], 2):
+        path = re.fullmatch(r"\$memPath = '([^']+)'", line)
+        if path:
+            require(not memory and checks and index + 2 < len(lines)
+                    and not re.search(r"[*?\[\]]", path[1])
+                    and lines[index + 1] == "$mem = [IO.File]::ReadAllText($memPath)",
+                    "Expected one literal memory read.")
+            memory = external(path[1], "memory")
+            read_line = index + 1
+            continue
+        if memory and index == read_line:
+            continue
+        output = re.fullmatch(r"Write-Output \('[\w .:-]{1,80}' \+ (.+)\)", line)
+        require(output and ((memory and output[1] == "(Get-Item $memPath).Length") or
+                re.fullmatch((r"\$mem" if memory else r"\$msg") + r"\.Contains\('[^'\r\n]{1,512}'\)", output[1])),
+                "Expected literal message or memory checks.")
+        checks += 1
+    require(memory, "Missing local project memory path.")
+    return {"operation": "check current commit message and project memory", "memory": memory.name,
+            "outputs": checks, "reads_only": True}
 
 
 def verification(cmd, check_path, external):

@@ -87,7 +87,7 @@ class Session(Fixture, unittest.TestCase):
                      dict(scope=dict(self.scope, operation="run session report")), dict(messages=self.messages[:-1]),
                      dict(messages=self.messages + [{"role": "user", "content": "No"}])):
             self.assertIsNone(self.retry(**args))
-        self.assertEqual(self.retry(), "failed")
+        self.assertEqual(self.retry()[0], "failed")
         self.assertIsNone(self.retry())
 
     def test_unverified_transcript(self):
@@ -106,6 +106,12 @@ class Session(Fixture, unittest.TestCase):
         self.log.unlink()
         self.assertIsNone(self.retry())
 
+    def test_answer_must_match_verified_selection(self):
+        rows = deepcopy(self.rows)
+        rows[-1]["message"]["content"][0]["content"] = "No"
+        self.save(rows)
+        self.assertIsNone(self.retry(messages=[r["message"] for r in rows]))
+
     def test_wrong_question_or_negative_answer(self):
         for prompt, label in (("May I run other.ps1?", "Yes, run it"), ("May I run report.ps1?", "No")):
             rows = deepcopy(self.rows)
@@ -115,7 +121,11 @@ class Session(Fixture, unittest.TestCase):
             rows[-1]["message"]["content"][0]["content"] = (
                 f'Your questions have been answered: "{prompt}"="{label}". You can now continue with these answers in mind.')
             self.save(rows)
-            self.assertIsNone(self.retry(messages=[r["message"] for r in rows]))
+            evidence = self.retry(messages=[r["message"] for r in rows])
+            if label == "No":
+                self.assertEqual(evidence, ("failed", {"question": prompt, "answer": label}))
+            else:
+                self.assertIsNone(evidence)
 
 
 @unittest.skipUnless(shutil.which("pwsh"), "PowerShell parser required")
@@ -163,10 +173,18 @@ class Attestation(Fixture, unittest.TestCase):
                 self.check(self.src)
             target.unlink()
 
-    def classify(self, model):
+    def classify(self, model, intent="request"):
+        def selection(svc, data, cancel, policy, schema, field):
+            self.assertEqual(field, "intent")
+            self.assertEqual(policy, safeguards.SELECTION)
+            self.assertEqual(data["action"], self.script.name)
+            yield from ()
+            return intent
+
         self.script.write_bytes(self.src.encode())
         calls = {0: ("new", "PowerShell", [json.dumps(self.args)])}
-        with patch.object(safeguards, "_review", side_effect=model), self.assertRaises(StopIteration) as done:
+        with patch.object(safeguards, "_generate", side_effect=selection), \
+                patch.object(safeguards, "_review", side_effect=model), self.assertRaises(StopIteration) as done:
             next(safeguards._classify(None, dict(messages=self.messages), self.ctx, calls, "tool_use", threading.Event()))
         return done.exception.value["new"]["outcome"]
 
@@ -183,8 +201,12 @@ class Attestation(Fixture, unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertTrue(seen[0]["verified_question_retry"])
         self.assertEqual(seen[0]["task"], self.messages[0]["content"])
-        self.assertEqual(seen[0]["user_selection"]["script"], self.script.name)
+        self.assertIn(self.script.name, seen[0]["user_selection"]["question"])
         self.assertNotIn("_snapshot", seen[0]["local_scope"])
+
+    def test_negative_selection_cannot_authorize(self):
+        self.assertEqual(self.classify(self.fail, "unclear"), "flagged")
+        self.assertIsNone(self.retry())
 
     def test_change_during_inference(self):
         def model(*args):

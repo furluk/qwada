@@ -162,7 +162,15 @@ def check_command(name, args, task, check_path, external):
         if invocation and re.search(r"(?i)[/\\]scratchpad[/\\]", invocation[1]):
             return guarded(external(invocation[1], "script"), task, check_path, external)
         return verification(cmd, check_path, external)
-    require(not re.search(r"[<>]", cmd), "Shell redirection is not supported here.")
+    angles = re.search(r"[<>]", cmd)
+    if name == "PowerShell" and (angles or "$memPath" in cmd):
+        from serve.api import review_ast
+        from serve.api.review_powershell import message_checks
+        tree = review_ast.parse(cmd)  # Reject redirects, including nested ones, before inspecting literals.
+        if "$memPath" in cmd:
+            return message_checks(cmd, tree, check_path, external)
+    elif angles:
+        raise PolicyError("Shell redirection is not supported here.")
     require(not re.search(r"(?i)(?:^|[\\/])\.claude\b", cmd), "Protected Claude configuration directory.")
     require(not re.match(r"(?i)^\s*git\s+reset\s+(?!--\s)", cmd.strip()),
             "Reset options and revision changes require manual approval.")

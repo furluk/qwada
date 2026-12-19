@@ -1,6 +1,7 @@
 """Review synthetic PowerShell proposals without running their commands."""
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,7 +9,7 @@ from uuid import uuid4
 
 from serve.api.review_commands import PolicyError
 from serve.api.review_powershell import _committed
-from serve.api.safeguards import BETAS, KIND, RepeatedAction, _check, _refusals, review_context
+from serve.api.safeguards import BETAS, KIND, RepeatedAction, _check, _classify, _refusals, review_context
 
 
 class Verification(unittest.TestCase):
@@ -138,5 +139,18 @@ class Verification(unittest.TestCase):
             updated = messages + [{"role": "user", "content": text}]
             self.assertEqual(_refusals(updated, self.ctx, "PowerShell", args), ([], True))
         for text in ("Don't retry the gate", "Explain why", "Never retry.", "Continue", "Please retry the edit."):
-            with self.subTest(text=text), self.assertRaises(RepeatedAction):
-                _refusals(messages + [{"role": "user", "content": text}], self.ctx, "PowerShell", args)
+            # Meaning is now evaluated by the model after structural matching.
+            def classify_intent(svc, data, cancel, policy, schema, field):
+                self.assertEqual(field, "intent")
+                self.assertEqual(data["latest_user"], text)
+                self.assertFalse(data["reference_is_clear"])
+                yield from ()
+                return "unclear"
+
+            with self.subTest(text=text), patch("serve.api.safeguards._generate", side_effect=classify_intent) as model:
+                req = dict(messages=messages + [{"role": "user", "content": text}])
+                calls = {0: ("retry", "PowerShell", [json.dumps(args)])}
+                with self.assertRaises(StopIteration) as done:
+                    next(_classify(None, req, self.ctx, calls, "tool_use", threading.Event()))
+                model.assert_called_once()
+                self.assertEqual(done.exception.value["retry"]["outcome"], "flagged")

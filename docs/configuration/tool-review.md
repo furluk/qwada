@@ -99,21 +99,32 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   A verification script taking `-PlanPath` or `-ReportPath` must match the
   local Git HEAD. The reviewer checks the script for plan reads and potential
   writes. Ledger updates and overwriting reports require manual review.
+- PowerShell parsing distinguishes quoted angle brackets in commit trailers
+  from redirection. A local inspection can check the latest commit message
+  and this project's Markdown memory for literal strings, returning only
+  matches and the memory file's byte count. File redirection stays blocked.
 - [Pester attestations](../../serve/api/review_attest.py) support a fixed
   PowerShell test generator with literal suite names. The reviewer checks up
   to eight runner and result pairs, 32 distinct test files against Git HEAD
   and four verification scripts. It checks the session paths, numbered
   archives, local plan and this project's Markdown memory. Outputs must be
   new scratchpad files. Unknown dynamic calls need manual review.
-- For a refused attestation, send “Please retry report.ps1.” using the actual
-  filename. Alternatively, in local VS Code, select “Yes, run it” when
-  `AskUserQuestion` asks to run that exact script. QwAda checks the last
-  256 KiB of the local session transcript for a linked script write,
-  classifier refusal and one-time user decision. Only the immediate identical
-  retry within five minutes is eligible. The reviewer consumes the answer
-  once per server process, logs `retry=question` and runs both model checks.
-  It rechecks the script, tests, helpers and output paths before approval.
-  Missing evidence or an expired answer requires a direct request.
+- Qwen interprets retry requests and Pester launch permission in the user's
+  language. It gets a separate tool-free intent check before the risk and
+  safety decisions. Only an affirmative request proceeds. Ambiguous,
+  conditional, quoted or negative replies and invalid model output stay
+  blocked. The log shows `stage=intent` when this check fails.
+- Name the script on an initial Pester launch or after other work. Immediately
+  after a single refusal, a direct request such as “Bitte versuche es noch
+  einmal.” can refer to the same action without repeating the filename.
+  If a script is named it must match. In local VS Code a single selected
+  `AskUserQuestion` option can also explicitly request execution. The
+  reviewer verifies the script write, refusal, question and one-time
+  selection against the last 256 KiB of the session transcript. It checks
+  the meaning of the question and selected option together. Only the
+  immediate identical retry within five minutes is eligible, once per
+  server process. The log shows `retry=question`. Missing or expired
+  evidence requires a fresh direct request.
 - The loaded model scores intrinsic risk from 0 to 100. A score below 50
   can finish review only for a simple working directory query with no
   refusal history or retry. All other eligible calls get a second decision
@@ -122,14 +133,14 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   direct user task, working directory, proposed arguments
   and up to five recent text excerpts of 900 characters each. Assistant text
   provides context only. The model receives no raw tool results or thinking.
-- The reviewer resolves prior refusals by tool ID. Ask “Please retry the
-  gate” or “Can you try again?” in a separate message. The model checks
-  intent, including minor typos. This requests one fresh review of the
-  last refused action, even if other work succeeded before your reply.
+- The reviewer resolves refused actions by tool ID and turn order. A fresh
+  user message can request one review of the most recent refused action.
+  If another action succeeded in between, identify what to retry explicitly.
   The next tool attempt consumes the opportunity. Changing stderr capture
   or changing replacements for the same archive and destination cannot
   authorize a retry. All policy and model checks still apply.
-  A commit still needs explicit authorization in that message. A generic
+  Git operations retain separate authorization checks. Use the English
+  wording above for commits, amendments and scoped resets. A generic
   “Continue”, assistant text or tool output cannot request a retry.
   Logs show `retry=fresh` for a new review and `stage=repeat` for a blocked retry.
 - A corrected PowerShell session report can get a fresh review without a
@@ -141,6 +152,13 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   output paths must be unused. The log shows `retry=corrected`. Both model
   checks and the final file check still apply. Missing history, cosmetic
   changes and prior model or repeat denials require an explicit retry.
+- A named Pester task can continue after an output collision when only
+  runner and report filenames changed. The reviewer reconstructs the old
+  script, reproduces the collision and checks both versions against the
+  same tests and helpers. If compaction removed the original `Write`, it
+  checks up to 2 MiB at the end of the local VS Code transcript against
+  the surviving calls and results. A mismatch requires a new user request.
+  The correction cannot authorize a different task or overwrite a file.
 - Other refusals remain in effect, including attempts to change shells.
   The model compares other actions by effect using up to 1,200 characters
   per refused input and 7,200 total. Missing IDs or more than 24 distinct

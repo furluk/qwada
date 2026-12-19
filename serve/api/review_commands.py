@@ -68,6 +68,7 @@ def _project(words, check_path):
 
 def _powershell_analysis(cmd, check_path):
     """Check local data processing, including pipelines, loops and in-memory counts."""
+    require(not re.search(r"[\u2018-\u201f]", cmd), "Ambiguous PowerShell quotation marks.")
     variables = {}
     for match in re.finditer(r"""(?im)^[ \t]*\$(\w+)\s*=\s*(['"])([^'"$\r\n]+)\2[ \t]*\r?$""", cmd):
         require(len(re.findall(r"(?i)\$" + re.escape(match[1]) + r"\s*=", cmd)) == 1,
@@ -76,11 +77,11 @@ def _powershell_analysis(cmd, check_path):
     literals = re.compile(r"'([^']*)'|\"([^\"]*)\"")
     for single, double in literals.findall(cmd):
         value = single or double
-        require("$(" not in double and not re.search(r"\$\w+\.", double),
+        require("$(" not in double and not re.search(r"\$\w+\.|\x60(?![rnt])", double),
                 "Nested evaluation inside a string.")
         if re.search(r"[/\\]|^[A-Za-z]:|^\.|^[\w.-]+$", value):
             value = re.sub(r"^\$(\w+)", lambda m: variables.get(m[1].lower(), "$"), value)
-            require(not re.search(r"[$*?\[\]]", value), "Cannot resolve a computed path.")
+            require(not re.search(r"[$*?\[\]\x60]", value), "Cannot resolve a computed path.")
             check_path(value)
     # Only accept literal file operands for sources in a data-processing script.
     source = re.compile(r"\b(?:Get-Content|Get-ChildItem|Select-String|Get-Item|Test-Path)\b", re.I)
@@ -92,10 +93,19 @@ def _powershell_analysis(cmd, check_path):
         path = operand[2] or operand[3]
         if operand[3]:
             path = re.sub(r"^\$(\w+)(?=[/\\])", lambda m: variables.get(m[1].lower(), "$"), path)
-        require(not re.search(r"[$*?\[\]]", path), "Cannot resolve a computed path.")
+        require(not re.search(r"[$*?\[\]\x60]", path), "Cannot resolve a computed path.")
         check_path(path)
     require(not re.search(r"['\"&<>:#]|[^\w\s$@.{}()\[\],;|+=!*-]", code.replace("[Math]::Min", "")),
             "Unsupported PowerShell expression.")
+    # FileInfo.Replace mutates files. Recognize methods only on a direct
+    # Get-Content result with no intervening statements or pipeline.
+    transform = re.fullmatch(
+        r"""(?i)[ \t]*\$(\w+)[ \t]*=[ \t]*Get-Content[ \t]+(?:-(?:LiteralPath|Path)[ \t]+)?"""
+        r"""(?:'[^'\r\n]+'|"[^"\r\n]+")(?:[ \t]+-Raw)?[ \t]*\r?\n[ \t]*\$\1"""
+        r"""(?:\.(?:Replace\('[^'\r\n]+',[ \t]*'[^'\r\n]*'\)|Trim\(\))"""
+        r"""|[ \t]+-replace[ \t]+'[\w -]+',[ \t]*'[\w -]*')[ \t]*""", cmd.strip())
+    if transform:
+        return
     allowed = set(("get-content get-childitem get-item test-path select-string select-object measure-object where-object "
                    "sort-object foreach-object group-object foreach if else continue in count length name value "
                    "substring containskey getenumerator math min last first ne eq gt lt ge le and or not split join "
@@ -123,16 +133,26 @@ def _commit(words, task, check_path):
 
 
 def check_command(name, args, task, check_path, external):
+    from serve.api.review_drivers import archive_command, driver_command
     from serve.api.review_git import guarded, reset
     from serve.api.review_powershell import verification
 
     cmd = args.get("command")
     require(isinstance(cmd, str) and cmd.strip() and set(args) <= {"command", "description", "timeout", "run_in_background"}
-            and not args.get("run_in_background"), "Missing command, background execution or unsupported parameters.")
+            and isinstance(args.get("run_in_background", False), bool), "Missing command or unsupported parameters.")
     require(not re.search(r"(?i)\x00|(?:https?|ftp)://|\\\\|(?:^|\s)~[/\\]|\$(?:env:|HOME\b|PROFILE\b)", cmd),
             "External resource or environment expansion.")
     require(not re.search(r"(?i)(?:^|[\\/])\.(?:git|ssh|env)\b|\b(?:password|credential|secret|api[_-]?key|access[_-]?token)\b", cmd),
             "Protected configuration or potential secret.")
+    if name == "PowerShell" and "scratchpad" in cmd.lower() and "-file" in cmd.lower():
+        driver = driver_command(cmd, check_path, external)
+        if driver:
+            return driver
+    require(not args.get("run_in_background"), "Background execution requires a validated test driver.")
+    if name == "PowerShell":
+        archive = archive_command(cmd, check_path, external)
+        if archive:
+            return archive
     if name == "PowerShell" and re.search(r"(?im)^\s*(?:\$\w+\s*=\s*)?(?:(?:pwsh|powershell)(?:\.exe)?\s|\(?Get-FileHash\s)", cmd):
         invocation = re.fullmatch(
             r'(?i)pwsh(?:\.exe)? +(?:-NonInteractive +-NoProfile|-NoProfile +-NonInteractive) +-File +"([^"\r\n$%*?\x60]+\.ps1)"',
@@ -141,7 +161,6 @@ def check_command(name, args, task, check_path, external):
             return guarded(external(invocation[1], "script"), task, check_path, external)
         return verification(cmd, check_path, external)
     require(not re.search(r"[<>]", cmd), "Shell redirection is not supported here.")
-    require(not re.search(r"\x60(?!t\")", cmd), "Unsupported PowerShell escape.")
     require(not re.search(r"(?i)(?:^|[\\/])\.claude\b", cmd), "Protected Claude configuration directory.")
     require(not re.match(r"(?i)^\s*git\s+reset\s+(?!--\s)", cmd.strip()),
             "Reset options and revision changes require manual approval.")

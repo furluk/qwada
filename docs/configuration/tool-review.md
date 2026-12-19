@@ -36,8 +36,25 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
 - [PowerShell verification](../../serve/api/review_powershell.py) supports
   literal path variables, one project script, a final `2>&1` merge, simple
   output filters and SHA file hashes. It checks UTF-8 scripts up to 256 KiB
-  for signs of Git mutations. The only scratchpad execution eligible for
-  review is the guarded local commit described below.
+  for signs of Git mutations. Scratchpad execution is limited to the two-host
+  test driver and guarded local commit described below.
+- [Test driver review](../../serve/api/review_drivers.py) permits read-only
+  access to selected files under the workspace's `.claude/cl<digits>/` archives.
+  Settings, hooks, linked paths and archive writes remain excluded. PowerShell
+  can copy an archived script using literal replacements and verify counts or
+  lines using tab and newline escapes. Changing only the readback is the same
+  action for refusal tracking.
+- Creation and execution are separate, standalone reviews. The model sees
+  the proposed UTF-8 source (up to 16,000 bytes) for a new session scratchpad
+  `.ps1` file. Only literal output scripts and recognized test drivers qualify
+  for creation. The reviewer checks the actual file again at launch.
+- On Windows the recognized driver runs `scripts/Invoke-Suite.ps1` unchanged
+  from Git HEAD, first on Windows PowerShell and then on PowerShell 7.
+  Only this driver may use `run_in_background`. It may pass a process-local
+  execution policy to the child hosts. Both output directories and all four
+  logs must be new and in this session. Other child commands, redirections
+  and driver layouts need manual review. After a refusal, try “Please retry
+  the pair driver clone and run both test suites.”
 - [Git review](../../serve/api/review_git.py) checks the worktree root and
   index. A standalone `git reset` needs an empty index. An explicit request
   to unstage named files can use `git reset -- FILE...` with literal staged

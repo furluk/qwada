@@ -28,7 +28,19 @@ Anthropic 的[服务器审核](https://code.claude.com/docs/en/auto-mode-classif
   并逐一指定项目文件。符合条件的调用仍需模型审核通过。被标记的调用可能直接遭拒。
 - [PowerShell 验证](../../../serve/api/review_powershell.py)支持字面路径变量、单个项目脚本、
   末尾的 `2>&1` 合并、简单输出筛选及 SHA 文件哈希。审核器检查不超过 256 KiB 的 UTF-8 脚本，
-  识别可能修改 Git 状态的命令。会话暂存目录中只有下述带保护检查的本地提交脚本可申请执行审核。
+  识别可能修改 Git 状态的命令。会话暂存目录中只有下述双主机测试驱动脚本和带保护检查的本地提交脚本可申请执行审核。
+- [测试驱动脚本审核](../../../serve/api/review_drivers.py)允许只读访问工作区
+  `.claude/cl<digits>/` 存档中的特定文件。设置、钩子、链接路径和写入存档的操作仍不允许。
+  PowerShell 可以通过字面量替换复制存档脚本，并用制表符和换行转义序列核对计数或文本行。
+  仅更改回读方式仍视为同一次遭拒操作。
+- 创建和执行需要分别单独审核。模型会看到拟在当前会话暂存目录中新建的 `.ps1` 文件的
+  UTF-8 源码（最多 16,000 字节）。只有输出字面量的脚本和已识别的测试驱动脚本可以申请创建审核。
+  启动时审核器会重新检查实际文件。
+- 在 Windows 上，已识别的驱动脚本依次用 Windows PowerShell 和 PowerShell 7 运行
+  与 Git HEAD 一致的 `scripts/Invoke-Suite.ps1`。只有这一驱动脚本可使用
+  `run_in_background`。它可以向子进程传递仅对该进程生效的执行策略。
+  两个输出目录和四个日志文件都必须在当前会话中且尚不存在。其他子命令、重定向和驱动脚本结构
+  需要人工审核。遭拒后可发送“Please retry the pair driver clone and run both test suites.”。
 - [Git 审核](../../../serve/api/review_git.py)检查工作树根目录和暂存区。
   单独执行 `git reset` 要求暂存区为空。用户明确要求取消指定文件的暂存时，
   可以用 `git reset -- FILE...` 逐个列出已暂存的文件。

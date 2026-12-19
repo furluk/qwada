@@ -47,12 +47,21 @@ def check_external(raw, role, ctx, target):
     require(len(parts) == 5 and parts[0] == "claude" and re.fullmatch(r"[a-f0-9]{16}", parts[1])
             and parts[2] == session and parts[3] == "scratchpad" and path.parent.is_dir(),
             "Expected the current session's scratchpad.")
-    if role in ("script", "message"):
+    if role in ("script", "message", "readback"):
         require(not ctx["trusted_directories"].get("block_reads_outside_working_directories"),
                 "Client policy forbids reading scratchpad files outside the workspace.")
-        suffix = ".ps1" if role == "script" else ".txt"
+        suffix = ".txt" if role == "message" else ".ps1"
         require(path.suffix.lower() == suffix, "Unexpected scratchpad file type.")
-        return target(temp, raw, file=True)
+        # A clone may read back only its own new destination after writing it.
+        return target(temp, raw, file=role != "readback")
+    if role in ("new_script", "output_dir"):
+        if role == "new_script":
+            require(path.suffix.lower() == ".ps1", "Expected a PowerShell source file.")
+        else:
+            require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", path.name), "Expected a literal test output directory.")
+        target(temp, raw)
+        require(not path.exists(), "Refusing to overwrite a scratchpad script or test output.")
+        return path
     require(role == "report" and path.suffix.lower() in {".txt", ".tsv", ".csv", ".log", ".json"},
             "Expected a non-executable scratchpad report.")
     target(temp, raw)

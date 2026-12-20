@@ -72,6 +72,10 @@ qwada serve PACK --dflash2 /path/to/dmtp-checkpoint
 DMTP quantizes its large projections to Q4_K when it loads and scores the same head rows as DFlash2. The window rule
 rates MTP's proposal by its probability, with acceptance rates learned apart from the block's.
 
+To try skipping DMTP's parallel proposals when the first proposal looks unlikely, set `--exp dmtp_min_prob=0.9`.
+Below that native MTP probability the window keeps only the native proposal available for verification.
+The default is 0 (disabled). This can save draft time on prose at the cost of missing some longer accepted prefixes.
+
 The target's `--max-context` can exceed the DMTP position limit. All eight query rows must fit within both the checkpoint's
 `max_position_embeddings` and the engine's supported 262,144 positions. Beyond that point, after a restore without the
 full prefix, or for requests with images, the engine uses one native MTP proposal per window. With CUDA virtual memory

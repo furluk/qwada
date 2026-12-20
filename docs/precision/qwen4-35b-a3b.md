@@ -117,6 +117,9 @@ and candidate entries it needs. This saves 174.3 MiB across the two codebooks co
 ## DMTP
 
 DMTP uses the first native MTP proposal and its head input. A rank-256 linear residual conditions the second draft input row.
+The optional [native MTP probability threshold](../models/qwen4-35b-a3b.md#drafting) skips the parallel draft after the
+native step. The retained target rows still update DMTP's prefix. This can change verification widths and adaptive expert
+placement. Target verification and the acceptance rule stay the same.
 The draft attends over all eight query rows. The first four layers use a 2,048-token left window and the last reads the whole
 committed prefix. The text path uses the first 64 dimensions of each 256-dimensional Q/K head for NeoX rotary encoding.
 The target feature taps use the attention mixes at layers 1, 11, 21 and 31 (zero-based) and the final head mix.

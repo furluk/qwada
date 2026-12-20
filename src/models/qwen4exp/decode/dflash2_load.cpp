@@ -222,6 +222,10 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
         const Json cfg = checkpoint_config(directory + "/config.json");
         const bool dmtp = mtp_checkpoint(cfg);
         check_config(cfg, dmtp, flash_next);
+        if (dmtp) {
+            const double p = exp_flag("dmtp_min_prob", 0.0);
+            require(p >= 0.0 && p <= 1.0, "dmtp_min_prob must be between 0 and 1");
+        }
         const Shape shape = flash_next ? flash : a3b;
         const int h = shape.width, keys = shape.kv_width(), queries = shape.q_width();
         const double quant = dmtp ? 2 : exp_flag("dflash_quant", 1);

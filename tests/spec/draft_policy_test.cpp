@@ -96,6 +96,16 @@ int main() {
         check(p.next(7, false, 7, true) == 7, "a lookup window drafts the whole block");
         check(p.next(7, true, 3) == 3, "the remaining room caps the block");
     }
+    {
+        qwada::core::BlockDraftPolicy p;
+        check(p.next_dmtp(0, false, 7, false, 0.5f, 0.0f) == 7, "DMTP: disabled threshold keeps the full block");
+        check(p.next_dmtp(7, true, 7, false, 0.89f, 0.9f) == 1, "DMTP: a weak first token skips the tail");
+        check(p.next_dmtp(1, true, 3, false, 0.9f, 0.9f) == 3, "DMTP: resume at the threshold within the limit");
+        check(p.next_dmtp(3, true, 0, false, 0.5f, 0.9f) == 0, "DMTP: no room for another token");
+        for (int i = 0; i < 4; ++i) p.next_dmtp(1, false, 7, false, 0.5f, 0.9f);
+        check(p.next_dmtp(1, false, 7, false, 1.0f, 0.9f) == 1, "DMTP: a miss streak preserves native MTP");
+        check(p.next_dmtp(1, true, 7, false, 1.0f, 0.9f) == 7, "DMTP: a landed native token ends the pause");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

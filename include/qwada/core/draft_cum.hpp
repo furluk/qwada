@@ -34,7 +34,7 @@ DRAFT_CUM_HD inline bool draft_keep(const float* probs, int j, float th) {
     return c >= th;
 }
 
-/// Whether a block drafter (DFlash2, DMTP) drafts the next window: its whole block (`limit` proposals) or nothing.  How
+/// Whether a block drafter (DFlash2, DMTP) drafts the next window. How
 /// many of the block a window verifies is qwada::spec::BlockLength's choice.  After kPauseAfter drafted windows in a row
 /// whose first draft did not hold, drafting alternates with undrafted single-token windows until a drafted one lands.
 class BlockDraftPolicy {
@@ -48,6 +48,13 @@ public:
         }
         if (drafted > 0) misses_ = 0;
         return limit;   // after a skipped window: a probe
+    }
+
+    /// Native MTP has already proposed the first token. The parallel tail can only land if that token holds.
+    int next_dmtp(int drafted, bool landed, int limit, bool from_lookup, float first_prob, float min_prob) {
+        const int count = next(drafted, landed, limit, from_lookup);
+        if (limit == 0) return 0;
+        return count > 1 && first_prob >= min_prob ? count : 1;
     }
 
 private:

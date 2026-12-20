@@ -550,8 +550,12 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             }
         }
         if (limit > 0 && draft->ready(next) && (!draft->uses_mtp() || runtime_.req_imgs.empty())) {
-            const int count = dflash_policy.next(previous, landed, limit, from_sfx);
-            dflash_count = std::max(dflash_count, count);
+            if (draft->uses_mtp()) {
+                static const float min_prob = (float) qwada::core::exp_flag("dmtp_min_prob", 0.0);
+                dflash_count = dflash_policy.next_dmtp(previous, landed, limit, from_sfx, dprob[0], min_prob);
+            } else {
+                dflash_count = dflash_policy.next(previous, landed, limit, from_sfx);
+            }
             if (dflash_count > 0) {
                 draft->set_launch_hook(after_draft_launch);
                 const bool ok = draft->propose(outv[(size_t) a], next, dflash_count, drafts.data(), runtime_.err, hidden,

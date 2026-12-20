@@ -191,6 +191,12 @@ __device__ __forceinline__ void tagged_settle(unsigned long long (&w)[M], unsign
             }
     } while (bad);
 }
+// Publish this arrival and acquire all preceding arrivals on the same counter.
+__device__ __forceinline__ bool arrive_last(unsigned* ctr, unsigned count) {
+    unsigned v;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(ctr) : "memory");
+    return v == count - 1u;
+}
 // every thread's writes so far, then one release increment
 __device__ __forceinline__ void cta_signal(unsigned* ctr, int tid) {
     __syncthreads();
@@ -968,7 +974,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     if (L.early) pdl_launch_dependents();
     pdl_wait();
     stamp<DBG>(dbg, b, 1, tid);
-    while (item < it.end) {
+    while (item < it.t10) {
         const int tid = tid_here();
         if (item < it.up) {
             const int d = item;
@@ -983,9 +989,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             __syncthreads();
             if (tid == 0) {
                 // Publish this partial and acquire the group's earlier writes before combining.
-                unsigned v;
-                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(&sy->grp[g].v) : "memory");
-                s_comb = v == (unsigned) CN_HS - 1u;
+                s_comb = arrive_last(&sy->grp[g].v, CN_HS);
             }
             __syncthreads();
             if (s_comb) {
@@ -1020,32 +1024,6 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 }
             }
             stamp<DBG>(dbg, b, 3, tid);
-        } else if (item >= it.t10) {
-            // the top-10 once every router row has stored its logits: warp k takes token k
-            if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 3;
-            {   // a down CTA may claim the item: its code once on fixed logits while the router runs
-                const int warp = tid >> 5;
-                if (warp == 1)
-                    hc_top10_item<DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * KT),
-                                       L.t10_scratch + (size_t) b * 2 * KT + KT, tid & 31,
-                                       reinterpret_cast<uint32_t*>(smem), nullptr, b, nullptr, 0);
-                __syncthreads();
-            }
-            stamp<DBG>(dbg, b, 8, tid);
-            const int k = tid >> 5;
-            uint32_t* cand = reinterpret_cast<uint32_t*>(smem) + k * CAND_WORDS;
-            if (k < T)
-                hc_top10_item<DBG>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
-                                   cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag);
-            if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr + 1, tid);   // the ids are out
-            __syncthreads();
-            if (a.plan.pl != nullptr)   // the resident plan of the ids just written, in place of a launch after the read
-                resident_plan_body(*reinterpret_cast<ResidentPlanSmem*>(smem), tid, a.ids, T * KT, KT, a.plan.res,
-                                   a.plan.n_expert, a.plan.cache_base, a.plan.slot_off, a.plan.blob, a.plan.pl,
-                                   a.plan.capx, nullptr, 0u, a.plan.plan_err);
-            stamp<DBG>(dbg, b, 6, tid);
-            __syncthreads();
-            break;   // the top-k is the last item in the queue
         } else {
             const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
             const bool sh = r == 0 && a.w_gate_sh != nullptr;   // item 0's spare row: the shared expert's gate input
@@ -1084,7 +1062,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         item = s_item;
     }
 
-    // the next read's weights into L2, then the counters back to zero once every CTA is through
+    // Prefetch the next read while the last items finish.
     if (tid == 0) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -1092,16 +1070,41 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const size_t n16 = a.pf_bytes[r] / 16, lo16 = (size_t) b * n16 / nb, hi16 = (size_t) (b + 1) * n16 / nb;
             if (hi16 > lo16) prefetch_l2((const char*) a.pf[r] + lo16 * 16, (hi16 - lo16) * 16);
         }
-    }
-    stamp<DBG>(dbg, b, 7, tid);
-    if (tid == 0) {
-        __threadfence();
-        if (atomicAdd(&sy->exit.v, 1u) == (unsigned) nb - 1) {
-            sy->epoch.v += 1u; sy->q.v = 0; sy->up.v = 0; sy->exit.v = 0; sy->lo.v = 0;
+        // The last CTA to leave the queue can reset it. The next use is ordered by the stream.
+        if (arrive_last(&sy->exit.v, nb)) {
+            sy->epoch.v = tag;
+            sy->q.v = sy->up.v = sy->exit.v = sy->lo.v = 0;
             for (int g = 0; g <= CN_G; ++g) sy->grp[g].v = 0;
-            __threadfence();
         }
     }
+
+    // The final ticket uses the saved tag to read logits independently of the queue reset.
+    if (item < it.end) {
+        if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 3;
+        {   // a down CTA may claim the item: its code once on fixed logits while the router runs
+            const int warp = tid >> 5;
+            if (warp == 1)
+                hc_top10_item<DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * KT),
+                                   L.t10_scratch + (size_t) b * 2 * KT + KT, tid & 31,
+                                   reinterpret_cast<uint32_t*>(smem), nullptr, b, nullptr, 0);
+            __syncthreads();
+        }
+        stamp<DBG>(dbg, b, 8, tid);
+        const int k = tid >> 5;
+        uint32_t* cand = reinterpret_cast<uint32_t*>(smem) + k * CAND_WORDS;
+        if (k < T)
+            hc_top10_item<DBG>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
+                               cand, tid < 32 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag);
+        if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr + 1, tid);   // the ids are out
+        __syncthreads();
+        if (a.plan.pl != nullptr)   // the resident plan of the ids just written, in place of a launch after the read
+            resident_plan_body(*reinterpret_cast<ResidentPlanSmem*>(smem), tid, a.ids, T * KT, KT, a.plan.res,
+                               a.plan.n_expert, a.plan.cache_base, a.plan.slot_off, a.plan.blob, a.plan.pl,
+                               a.plan.capx, nullptr, 0u, a.plan.plan_err);
+        stamp<DBG>(dbg, b, 6, tid);
+        __syncthreads();
+    }
+    stamp<DBG>(dbg, b, 7, tid);
 }
 
 using KernelFn = void (*)(HcLaunch);

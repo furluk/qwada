@@ -725,14 +725,13 @@ int main(int argc, char** argv) {
             cudaFree(p);
     }
 
-    // --stress N: N reads of random window widths and token orders, 16 at a time with no host wait between them
-    // (consecutive reads overlap through PDL); every output must equal the first read of the same (T, order)
+    // Mix queue lengths so the same counter slot sees reads with and without a final router ticket.
     if (stress > 0) {
         constexpr int NS = 16;
         Out so[NS];
         for (auto& x : so) alloc_out(x);
         std::mt19937 kr(5);
-        std::vector<std::vector<float>> first(8 * 8);
+        std::vector<std::vector<float>> first(TM * TM * 2);
         long mism = 0, reads = 0;
         for (int base = 0; base < stress; base += NS) {
             int key[NS];
@@ -743,20 +742,21 @@ int main(int argc, char** argv) {
                 o[1] = saved;
             }
             for (int i = 0; i < NS; ++i) {
-                const int T = 1 + (int) (kr() % 8), seed = (int) (kr() % 8);
-                key[i] = (T - 1) * 8 + seed;
+                const int T = 1 + (int) (kr() % TM), seed = (int) (kr() % TM);
+                const bool router = kr() % 4 != 0;
+                key[i] = ((T - 1) * TM + seed) * 2 + router;
                 std::vector<float> r((size_t) T * D);
                 for (int t = 0; t < T; ++t)
                     std::memcpy(&r[(size_t) t * D], &R[(size_t) ((seed + 3 * t) % TM) * D], (size_t) D * 4);
                 const Out saved = o[1];
                 o[1] = so[i];
                 cudaMemcpyAsync(o[1].R, r.data(), r.size() * 4, cudaMemcpyHostToDevice, s);
-                run(1, T, true, true, true);
+                run(1, T, true, true, router);
                 o[1] = saved;
             }
-            cudaStreamSynchronize(s);
+            if (cudaStreamSynchronize(s) != cudaSuccess) return 1;
             for (int i = 0; i < NS; ++i) {
-                const int T = key[i] / 8 + 1;
+                const int T = key[i] / (TM * 2) + 1;
                 const Out saved = o[1];
                 o[1] = so[i];
                 const std::vector<float> v = fetch(1, T);
@@ -766,7 +766,7 @@ int main(int argc, char** argv) {
                 else if (std::memcmp(v.data(), first[key[i]].data(), v.size() * 4) != 0) ++mism;
             }
         }
-        std::printf("hc_fused_parity: stress %ld reads, %ld differ from the first read of their (T, order) (must be 0)\n", reads, mism);
+        std::printf("hc_fused_parity: stress %ld reads, %ld differ from the first read of their (T, order, router) (must be 0)\n", reads, mism);
         failures += mism ? 1 : 0;
     }
 

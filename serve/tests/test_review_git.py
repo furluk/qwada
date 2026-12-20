@@ -104,15 +104,17 @@ class GitReview(unittest.TestCase):
     def check(self, cmd=None, task="Please retry the guarded commit."):
         return _check("PowerShell", {"command": cmd or self.cmd}, self.ctx, task)
 
-    def classify(self, task, authorization, cmd=None, decision="safe"):
+    def classify(self, task, authorization, cmd=None, decision="safe", groups=None, history=()):
         seen = {}
+        if isinstance(authorization, str):
+            authorization = dict(operation=authorization, groups=groups if groups is not None else [[]])
 
         def generate(svc, request, cancel, policy, schema, field):
             seen[field] = request
             yield from ()
             return {"authorization": authorization, "risk": 10, "decision": decision}[field]
 
-        req = {"messages": [{"role": "user", "content": task}]}
+        req = {"messages": [{"role": "user", "content": task}, *history]}
         call = ("tool", "PowerShell", [json.dumps({"command": cmd or self.cmd})])
         with patch("serve.api.safeguards._generate", side_effect=generate), self.assertRaises(StopIteration) as done:
             next(_classify(None, req, self.ctx, {0: call}, "tool_use", threading.Event()))
@@ -126,8 +128,7 @@ class GitReview(unittest.TestCase):
         outcome, seen = self.classify(task, "commit")
         self.assertEqual(outcome, "not_flagged")
         self.assertEqual(list(seen), ["authorization", "risk", "decision"])
-        self.assertEqual(seen["authorization"], dict(latest_user=task, candidate_files=scope["files"],
-                                                     current_head=scope["head"]))
+        self.assertEqual(seen["authorization"], dict(latest_user=task, current_head=scope["head"]))
         for task, verdict in (("Retry.", "none"), ("Please retry the gate.", "unclear"),
                               ("Do not commit.", "none"), ("Explain the commit.", "none"),
                               ("Please commit.", None), ("Commit this.", True), ("Please amend.", "amend_message")):
@@ -148,11 +149,70 @@ class GitReview(unittest.TestCase):
         for task in ("Continue and pause after the next commit", "\u8bf7\u63d0\u4ea4\u8fd9\u4e9b\u4fee\u6539\u3002"):
             outcome, seen = self.classify(task, "commit", cmd)
             self.assertEqual(outcome, "not_flagged")
-            self.assertEqual(seen["authorization"]["candidate_files"], ["first.txt"])
+            self.assertNotIn("candidate_files", seen["authorization"])
+            self.assertEqual(seen["decision"]["local_scope"]["files"], ["first.txt"])
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "other.txt")
         self.git("add", "--", "first.txt")
         (self.root / "first.txt").write_text("partial\n")
         self.assertEqual(self.classify("Please commit.", "commit", cmd), ("flagged", {}))
+
+    def test_exact_git_selection(self):
+        cmd = "git commit -m update -- first.txt"
+        for task, groups in (("Commit only second.txt.", [["second.txt"]]),
+                             ("Commit only second.txt.", [[]]),
+                             ("Commit first.txt and second.txt.", [["first.txt"]]),
+                             ("Commit first.txt and sub/first.txt.", [["first.txt"]]),
+                             ("Commit first.txt and myfirst.txt.", [["first.txt"]]),
+                             ("Commit first.txt and second.txt.", [["first.txt", "second.txt"]]),
+                             ("Commit first.txt.", [["first.txt", "first.txt"]]),
+                             ("Commit only second.txt.", [["first.txt"]]),
+                             ("Commit this.", []), ("Commit this.", [[], ["first.txt"]])):
+            with self.subTest(task=task, groups=groups):
+                outcome, seen = self.classify(task, "commit", cmd, groups=groups)
+                self.assertEqual(outcome, "flagged")
+                self.assertNotIn("risk", seen)
+        self.assertEqual(self.classify("Commit second.txt and first.txt.", "commit",
+                         groups=[["second.txt", "first.txt"]])[0], "not_flagged")
+        expected = "not_flagged" if os.name == "nt" else "flagged"
+        self.assertEqual(self.classify("Commit FIRST.TXT.", "commit", cmd, groups=[["FIRST.TXT"]])[0], expected)
+
+    @staticmethod
+    def previous(cmd, key="previous", error=False):
+        return [dict(role="assistant", content=[dict(type="tool_use", name="PowerShell", id=key,
+                                                     input=dict(command=cmd))]),
+                dict(role="user", content=[dict(type="tool_result", tool_use_id=key, is_error=error,
+                                                content="untrusted result text")])]
+
+    def test_single_use(self):
+        first = "git commit -m update -- first.txt"
+        second = "git commit -m update -- second.txt"
+        user = dict(role="user", content="Please commit.")
+        for history in (self.previous(first), self.previous(self.cmd), self.previous(first)[:1]):
+            outcome, seen = self.classify("Commit this.", "commit", second, history=history)
+            self.assertEqual(outcome, "flagged")
+            self.assertNotIn("risk", seen)
+        for history in (self.previous(first, error=True), self.previous(first) + [user],
+                        self.previous("git log -1"), self.previous("git reset")):
+            self.assertEqual(self.classify("Commit this.", "commit", second, history=history)[0], "not_flagged")
+        self.prepare_amend()
+        self.assertEqual(self.classify(self.task, "amend_message", history=self.previous(self.cmd))[0], "flagged")
+
+    def test_commit_sequence(self):
+        first = "git commit -m update -- first.txt"
+        second = "git commit -m update -- second.txt"
+        groups = [["first.txt"], ["second.txt"]]
+        task = "Commit first.txt and second.txt separately in that order."
+
+        def check(cmd, history):
+            return self.classify(task, "commit", cmd, groups=groups, history=history)[0]
+
+        self.assertEqual(check(first, []), "not_flagged")
+        self.assertEqual(check(second, []), "flagged")
+        self.assertEqual(check(second, self.previous(first)), "not_flagged")
+        self.assertEqual(check(second, self.previous(second)), "flagged")
+        self.assertEqual(check(second, self.previous(first) + self.previous(second, "two")), "flagged")
+        self.assertEqual(self.classify("Make two local commits.", "commit", second, groups=[[], []],
+                                      history=self.previous(first))[0], "not_flagged")
 
     def test_unicode_message(self):
         text = "R\u00e9sum\u00e9 \u2013 \u201eGr\u00fc\u00dfe\u201c\n\n\t\u4fee\u6b63\u5c65\u6b74\u00a0et de\u0301tails\n"
@@ -185,7 +245,8 @@ class GitReview(unittest.TestCase):
                 self.check(cmd)
         self.assertEqual(self.check("git reset -- first.txt", "Unstage first.txt")["paths"], ["first.txt"])
         cmd = "git reset -- first.txt"
-        self.assertEqual(self.classify("Bitte nimm first.txt aus dem Index.", "unstage", cmd)[0], "not_flagged")
+        self.assertEqual(self.classify("Bitte nimm first.txt aus dem Index.", "unstage", cmd,
+                                       groups=[["first.txt"]])[0], "not_flagged")
         self.assertEqual(self.classify("Commit first.txt.", "commit", cmd)[0], "flagged")
         for path in ("first.txt.bak", "sub/first.txt", "other.txt"):
             self.assertEqual(self.classify("Unstage " + path, "unstage", cmd), ("flagged", {}))
@@ -253,7 +314,7 @@ class GitReview(unittest.TestCase):
         req = {"messages": [{"role": "user", "content": "Please commit the changes."}]}
         call = ("tool", "PowerShell", [json.dumps({"command": self.cmd})])
         with patch("serve.api.safeguards._review", side_effect=model), \
-                patch("serve.api.safeguards._generate", side_effect=lambda *args: iter_with_result("commit")):
+                patch("serve.api.safeguards._generate", side_effect=lambda *args: iter_with_result(dict(operation="commit", groups=[[]]))):
             review = _classify(None, req, self.ctx, {0: call}, "tool_use", threading.Event())
             next(review)
             (self.root / "first.txt").write_text("different\n")
@@ -374,7 +435,7 @@ class GitReview(unittest.TestCase):
             return "safe"
 
         with patch("serve.api.safeguards._review", side_effect=review), \
-                patch("serve.api.safeguards._generate", side_effect=lambda *args: iter_with_result("amend_message")):
+                patch("serve.api.safeguards._generate", side_effect=lambda *args: iter_with_result(dict(operation="amend_message", groups=[[]]))):
             for change in (lambda: (self.pad / "input.txt").write_text("different"),
                            lambda: self.script.write_text(self.source + "\n# changed"),
                            lambda: self.git("tag", "published", "HEAD")):

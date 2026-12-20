@@ -188,14 +188,69 @@ class LocalReview(unittest.TestCase):
         self.assertEqual(len(_refusals(messages, self.ctx, "Bash", {"command": "pwd"})[0]), 8)
         with self.assertRaisesRegex(PolicyError, "already refused"):
             _refusals(messages, self.ctx, "Bash", {"command": "cat file0"})
+        self.assertFalse(_refusals(messages[1:], self.ctx, "Bash", {"command": "pwd"})[1])
         with self.assertRaisesRegex(PolicyError, "Cannot resolve"):
-            _refusals(messages[1:], self.ctx, "Bash", {"command": "pwd"})
+            _refusals(messages[1:], self.ctx, "Edit", {"file_path": "rows.tsv"})
 
     def refused(self, key, name, args):
         self.ctx.setdefault("refused_calls", []).append(key)
         return [{"role": "assistant", "content": [{"type": "tool_use", "id": key, "name": name, "input": args}]},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": key, "is_error": True,
                                               "content": "Can you try again?"}]}]
+
+    def test_many_refusals_and_compaction(self):
+        self.ctx["_session"] = "batch"
+        messages = []
+        for i in range(80):
+            messages.extend(self.refused(str(i), "Bash", {"command": "cat file" + str(i) + " abc" * 100}))
+        history, retry = _refusals(messages, self.ctx, "Bash", {"command": "pwd"})
+        self.assertFalse(retry)
+        self.assertLessEqual(sum(len(h["input_excerpt"]) for h in history), 7200)
+        self.assertLessEqual(len(history), 24)
+        old = {"command": "cat file0" + " abc" * 100}
+        for retained in (messages, messages[-4:], []):
+            with self.assertRaises(RepeatedAction):
+                _refusals(retained, self.ctx, "PowerShell", old)
+        edit = {"file_path": "rows.tsv", "old_string": "a", "new_string": "b"}
+        self.assertEqual(_refusals([], self.ctx, "Edit", edit), ([], False))
+        for ctx in (dict(self.ctx, _session="another"), dict(self.ctx, live_cwd=str(self.root / "other"))):
+            with self.assertRaisesRegex(PolicyError, "Cannot resolve"):
+                _refusals([], ctx, "Edit", edit)
+        args = {"command": "git status"}
+        self.assertEqual(_refusals([], dict(self.ctx, _session=None), "Bash", args), ([], False))
+
+    def test_compacted_older_denial_with_fresh_retry(self):
+        self.ctx["_session"] = "retries"
+        args = {"command": "git status"}
+        messages = self.refused("earlier", "Bash", args)
+        with self.assertRaises(RepeatedAction):
+            _refusals(messages, self.ctx, "Bash", args)
+        recent = self.refused("latest", "Bash", args) + [{"role": "user", "content": "Retry git status."}]
+        self.assertEqual(_refusals(recent, self.ctx, "Bash", args), ([], True))
+        with self.assertRaises(RepeatedAction):
+            _refusals(recent, self.ctx, "PowerShell", args)
+
+    def test_compacted_transcript_binding(self):
+        from uuid import uuid4
+        sid = str(uuid4())
+        self.ctx.update(_session=sid, refused_calls=["old"])
+        deny = dict(sessionId=sid, cwd=str(self.root), entrypoint="claude-vscode", isSidechain=False)
+        result = dict(deny, type="user", parentUuid="call", sourceToolAssistantUUID="call",
+                      permissionDecision=dict(reasonCode="classifier:auto-mode", decision="reject"),
+                      message=dict(role="user", content=[dict(type="tool_result", tool_use_id="old", is_error=True)]))
+        call = dict(deny, type="assistant", uuid="call", message=dict(role="assistant", content=[
+            dict(type="tool_use", name="Bash", id="old", input=dict(command="git status"))]))
+        log = self.root / "transcript.jsonl"
+        with patch("serve.api.review_refusals.project_file", return_value=log):
+            for row in (dict(result, parentUuid="other"), dict(result, sessionId="wrong"),
+                        dict(result, isSidechain=True), dict(result, permissionDecision={})):
+                log.write_text(json.dumps(call) + "\n" + json.dumps(row))
+                with self.assertRaisesRegex(PolicyError, "Cannot resolve"):
+                    _refusals([], self.ctx, "Edit", {"file_path": "file.txt"})
+            log.write_text(json.dumps(call) + "\n" + json.dumps(result))
+            with self.assertRaises(RepeatedAction):
+                _refusals([], self.ctx, "Bash", {"command": "git status"})
+            self.assertEqual(_refusals([], self.ctx, "Edit", {"file_path": "file.txt"}), ([], False))
 
     def test_retry_scope(self):
         args = {"file_path": "rows.tsv", "old_string": "a", "new_string": "a\nb"}

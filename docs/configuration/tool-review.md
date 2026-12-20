@@ -69,8 +69,17 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   the pair driver clone and run both test suites.”
 - [Git authorization](../../serve/api/review_git_intent.py) uses the local
   model to interpret the latest direct user message in its original language.
-  It sees only that message, the proposed files and current HEAD. The answer
-  must match a new local commit, a message-only amendment or scoped unstaging.
+  The intent check sees only that message and current HEAD. It extracts the
+  requested operation and groups of files before seeing the proposed paths.
+  Explicit file lists must match exactly, including directories. Comparison
+  uses Windows case and separator conventions on Windows. Use project-relative
+  filenames. Unspecified paths still need the normal scope and safety review.
+- A successful commit, message-only amendment or scoped unstage consumes the
+  approval. The reviewer matches tool calls to results since the latest direct
+  user instruction. Failed calls do not consume approval. A pending Git call
+  blocks another one. For multiple commits, specify the count or groups, e.g.
+  “Commit first.txt and second.txt separately, in that order.” Each step
+  must match its group. A new direct instruction starts a fresh review.
   Quotes, conditional approval and generic retries are insufficient. Name
   every path to unstage. For example, “Bitte nimm first.txt aus dem Index.”
   A failed intent check logs `stage=git-intent`. A match still requires the
@@ -173,9 +182,16 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   the surviving calls and results. A mismatch requires a new user request.
   The correction cannot authorize a different task or overwrite a file.
 - Other refusals remain in effect, including attempts to change shells.
-  The model compares other actions by effect using up to 1,200 characters
-  per refused input and 7,200 total. Missing IDs or more than 24 distinct
-  refusals require manual review. The review log records the tool family,
+  Every available refused call is compared before selecting up to 24 related
+  excerpts for model review, with at most 1,200 characters per input and 7,200
+  total. The number of refusals alone cannot block review.
+- After compaction, the reviewer checks session and workspace specific hashes
+  of refused actions (up to 8,192 entries per server process). Missing entries
+  can be recovered from verified denials in the last 2 MiB of the local VS Code
+  transcript. An exact match stays blocked. If an ID still cannot be resolved,
+  only eligible `Read` calls, working directory queries and basic Git status,
+  current branch or HEAD queries can proceed to review.
+  The review log records the tool family,
   stage, duration and fixed reason without command or file contents.
 - These checks are heuristic. The reviewer reads script text locally and
   passes a summary of the checked paths to the model. It cannot prove script

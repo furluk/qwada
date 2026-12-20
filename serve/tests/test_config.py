@@ -270,6 +270,15 @@ class Precedence(unittest.TestCase):
         self.assertTrue(parse(["--local-tool-review"])[0].local_tool_review)
         self.assertTrue(parse([], {"server": {"local-tool-review": True}})[0].local_tool_review)
 
+    def test_permivox(self):
+        cfg = {"server": {"local-tool-review": True, "permivox-backend": "embedded", "permivox-dashboard": True}}
+        opts = parse([], cfg)[0]
+        self.assertEqual(opts.permivox_backend, "embedded")
+        self.assertTrue(opts.permivox_dashboard)
+        override = parse(["--no-permivox-dashboard", "--permivox-backend", "classic"], cfg)[0]
+        self.assertEqual(override.permivox_backend, "classic")
+        self.assertFalse(override.permivox_dashboard)
+
     def test_server_options(self):
         a, *_ = parse([], {"server": {"port": 9000, "alias": "cfg"}})
         self.assertEqual((a.port, a.alias), (9000, "cfg"))
@@ -527,7 +536,7 @@ class EveryOption(unittest.TestCase):
         ap = build_parser()
         for name, act in server_options(ap).items():
             # grammar and answer-room are on by default: their no- forms differ (test_grammar, test_answer_room_switch)
-            if name in ("api-key", "engine-bin", "grammar", "answer-room"):
+            if name in ("api-key", "engine-bin", "grammar", "answer-room", "no-permivox-dashboard"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):

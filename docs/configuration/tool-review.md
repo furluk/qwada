@@ -23,6 +23,38 @@ server requires PermiVox at startup. Restart after changing the setting
 or updating the library. Start a fresh Auto mode session and check the
 Auto mode server row in `/status` before and after a tool call.
 
+## Desktop dashboard
+
+Merge these fields into the existing server configuration and restart QwAda.
+
+```json
+{
+  "server": {
+    "local-tool-review": true,
+    "permivox-backend": "embedded",
+    "permivox-dashboard": true
+  }
+}
+```
+
+`embedded` ignores `PERMIVOX_EMBEDDED` and `PERMIVOX_URL`. The reviewer and
+dashboard share the PermiVox data directory (`PERMIVOX_DATA` if set). QwAda
+starts or reuses the local dashboard. It stays running when QwAda exits.
+Use `--no-permivox-dashboard` to skip startup or `permivox stop-dashboard`
+to stop an existing desktop instance.
+
+The local QwAda web interface checks the pending count every 15 seconds.
+Select the badge to open [Suggestions](http://127.0.0.1:8765/#suggestions).
+On Windows with the default data directory, copy the administrator key in a
+private PowerShell session and paste it into the dashboard.
+
+```powershell
+Get-Content -Raw "$env:LOCALAPPDATA\PermiVox\admin.key" | Set-Clipboard
+```
+
+Use **Settings** to change enforcement, learning, Windows alerts and the daily
+digest (09:00 local time by default). These changes take effect without a restart.
+
 ## Behavior
 
 The [adapter](../../serve/api/safeguards.py) submits the original tool

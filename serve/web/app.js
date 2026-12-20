@@ -539,6 +539,22 @@ $("#auth").onsubmit = e => {
   e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("qwada.key", apiKey);
 };
 
+async function pollPermiVox() {
+  const link = $("#permivox");
+  try {
+    const status = await get("api/permivox");
+    link.hidden = typeof status.online !== "boolean";
+    const count = status.pending || 0;
+    link.toggleAttribute("data-pending", count > 0);
+    text($("#pv-count"), status.online ? String(count) : "!");
+    link.title = status.online ? `PermiVox · ${count} pending suggestions` : "PermiVox dashboard offline";
+    link.setAttribute("aria-label", link.title);
+    if (status.online && status.port === 8765) link.href = "http://127.0.0.1:8765/#suggestions";
+    else link.removeAttribute("href");
+  } catch { link.hidden = true; }
+  setTimeout(pollPermiVox, 15000);
+}
+if (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) pollPermiVox();
 $("#host").textContent = location.host;
 fetch("health").then(r => r.json()).then(h => { $("#keyed").hidden = !h.api_key; }).catch(() => {});
 pollMetrics(); pollLog();

@@ -71,6 +71,8 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | `grammar` | 条目 | 开关（`--no-grammar`） | 开启 | 在引擎内把工具调用和 JSON 格式（`json_object`、`json_schema`）约束到 schema。关闭时其他 JSON 格式以 400 拒绝。 |
 | `max-payload-mib` | server | MiB | `256` | 服务器读取的最大请求体；更大的得到 413。 |
 | `local-tool-review` | server | 开关 | 关闭 | Anthropic Messages 的实验性[本地工具审核](tool-review.md)。 |
+| `permivox-backend` | server | 选择 | auto | 根据环境变量选择审核器（`auto`）、使用本地偏好（`embedded`）或使用无状态审核器（`classic`）。 |
+| `permivox-dashboard` | server | 开关 | 关闭 | 嵌入式审核时启动或复用[桌面控制面板](tool-review.md#桌面控制面板)。 |
 | `debug` | server | 开关 | 关闭 | 每个请求一行日志，并输出模型的原始文本。 |
 | `request-lines` | server | 开关 | 关闭 | 在 stdout 回显逐请求摘要。 |
 | `temperature`、`top-p`、`top-k`、`min-p`、`presence-penalty`、`frequency-penalty`、`repetition-penalty`、`penalty-last-n`、`seed` | 条目 | 数字（`top-k`、`penalty-last-n`、`seed` 为整数） | 模型文件的 `sampling`，否则引擎的 | 请求未给出该字段时的默认值。见[采样](sampling.md)。 |

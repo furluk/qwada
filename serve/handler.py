@@ -27,6 +27,7 @@ from serve.api.openai import checked_stream_options, openai_chunks, openai_colle
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
+from serve.security import LOOPBACK_NAMES, host_name, loopback_peer
 from serve.router import Router
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
 from serve.api.structured import anthropic_format, check_format
@@ -369,7 +370,22 @@ def make_handler(target: Service | Router):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path == "/metrics":
+            if path == "/api/permivox":
+                if not self._authorized():
+                    return
+                local = (loopback_peer(peer_of(self.client_address))
+                         and host_name(self.headers.get("Host")) in LOOPBACK_NAMES
+                         and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
+                         and not self.headers.get("Origin"))
+                if not local or svc.review_dashboard is None:
+                    self._json(200, {})
+                    return
+                try:
+                    status = svc.review_dashboard.status()
+                except Exception:
+                    status = {"online": False}
+                self._json(200, status)
+            elif path == "/metrics":
                 if self._authorized():
                     name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
                     shown = router.shown() if name is None else router.service_for(name)

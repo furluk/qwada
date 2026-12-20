@@ -21,6 +21,36 @@ python -m pip install -e ../PermiVox
 修改设置或更新库后请重启服务器。启动新的 Auto 模式会话，在调用工具前后检查
 `/status` 中的 Auto mode server 一行。
 
+## 桌面控制面板
+
+将以下字段合并到现有服务器配置中并重启 QwAda。
+
+```json
+{
+  "server": {
+    "local-tool-review": true,
+    "permivox-backend": "embedded",
+    "permivox-dashboard": true
+  }
+}
+```
+
+`embedded` 忽略 `PERMIVOX_EMBEDDED` 和 `PERMIVOX_URL`。审核器和控制面板共用
+PermiVox 数据目录（如已设置，则使用 `PERMIVOX_DATA`）。QwAda 启动或复用本地控制面板。
+退出 QwAda 后，控制面板继续运行。使用 `--no-permivox-dashboard` 跳过启动，
+或使用 `permivox stop-dashboard` 停止现有桌面实例。
+
+本地 QwAda 网页界面每 15 秒检查一次待处理数量。点击徽标打开
+[建议](http://127.0.0.1:8765/#suggestions)。在使用默认数据目录的 Windows 上，
+请在私有 PowerShell 会话中复制管理员密钥并粘贴到控制面板。
+
+```powershell
+Get-Content -Raw "$env:LOCALAPPDATA\PermiVox\admin.key" | Set-Clipboard
+```
+
+在 **Settings** 中调整执行模式、学习、Windows 通知和每日摘要（默认当地时间 09:00）。
+这些更改无需重启即可生效。
+
 ## 行为
 
 [适配器](../../../serve/api/safeguards.py)将原始工具参数提交给 PermiVox，

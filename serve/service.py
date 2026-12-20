@@ -146,6 +146,8 @@ class Service:
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self.local_tool_review = False
+        self.review_backend = None
+        self.review_dashboard = None
         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
 
     def loaded(self) -> bool:

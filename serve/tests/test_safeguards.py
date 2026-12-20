@@ -2,14 +2,16 @@
 import http.client
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from serve import ROOT
-from serve.api.safeguards import require_permivox
+from serve.api.safeguards import require_permivox, review_backend, start_dashboard
+from serve.config import build_parser
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -22,6 +24,10 @@ def call(cmd):
 
 
 class OptionalDependency(unittest.TestCase):
+    def test_dashboard_requires_review(self):
+        with self.assertRaisesRegex(ValueError, "local-tool-review"):
+            review_backend(build_parser().parse_args(["--permivox-dashboard"]))
+
     def test_missing_reviewer(self):
         with patch.dict(sys.modules, {"permivox": None}), self.assertRaisesRegex(RuntimeError, "requires PermiVox"):
             require_permivox()
@@ -79,6 +85,44 @@ class DisabledReview(ReviewHTTP):
 
 @unittest.skipUnless(importlib.util.find_spec("permivox"), "requires the optional PermiVox package")
 class LocalReview(ReviewHTTP):
+    def test_config_backend(self):
+        args = build_parser().parse_args(["--local-tool-review", "--permivox-backend", "embedded"])
+        with patch.dict(os.environ, {"PERMIVOX_URL": "invalid", "PERMIVOX_EMBEDDED": "0",
+                                     "PERMIVOX_DATA": str(self.root)}):
+            backend = review_backend(args)
+            self.assertEqual(backend.store.path, self.root / "preferences.db")
+            self.assertEqual(backend("status", {})["mode"], "shadow")
+            args.permivox_backend = "classic"
+            self.assertIs(review_backend(args), False)
+            args.permivox_dashboard = True
+            with self.assertRaises(ValueError):
+                review_backend(args)
+        with patch("permivox.desktop.Dashboard.start", side_effect=OSError):
+            self.assertIsNone(start_dashboard(backend))
+
+    def test_dashboard_badge(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "hello"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.review_dashboard = Mock()
+        svc.review_dashboard.status.return_value = {"online": True, "port": 8765, "pending": 2}
+        svc.api_key = "test-key"
+        with patch("serve.router.Router.start_telemetry"):
+            server = serve(svc, port=0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        def fetch(headers):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/api/permivox", headers=headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        self.assertEqual(fetch({})[0], 401)
+        headers = {"Authorization": "Bearer test-key", "Sec-Fetch-Site": "same-origin"}
+        self.assertEqual(fetch(headers), (200, svc.review_dashboard.status.return_value))
+        for extra in ({"Host": "remote.example"}, {"Origin": "http://other"}, {"Sec-Fetch-Site": "cross-site"}):
+            self.assertEqual(fetch({**headers, **extra}), (200, {}))
+        svc.review_dashboard.status.assert_called_once()
+
     def outcomes(self, *args, **kw):
         msg = self.post(*args, **kw)
         results, = msg["safeguard_results"]

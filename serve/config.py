@@ -565,6 +565,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)")
     ap.add_argument("--local-tool-review", action="store_true",
                     help="review Anthropic dangerous_tool_use requests with the loaded model (requires PermiVox, experimental)")
+    ap.add_argument("--permivox-backend", choices=("auto", "embedded", "classic"), default="auto",
+                    help="local review backend (auto uses PermiVox environment settings)")
+    ap.add_argument("--permivox-dashboard", action=argparse.BooleanOptionalAction, default=False,
+                    help="start or reuse the independent loopback dashboard with the embedded reviewer")
     ap.add_argument("--debug", action="store_true",
                     help="log one line per request and the raw model text after each reply")
     ap.add_argument("--request-lines", action="store_true",

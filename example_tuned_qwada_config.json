@@ -40,6 +40,9 @@
     "adapt-decay": 0.85
   },
   "server": {
+    "local-tool-review": true,
+    "permivox-backend": "embedded",
+    "permivox-dashboard": true,
     "allowed-host": ["host.docker.internal:8080"]
   }
 }

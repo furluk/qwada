@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
-from serve.api.safeguards import require_permivox  # noqa: E402
+from serve.api.safeguards import review_backend, start_dashboard  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
@@ -291,11 +291,10 @@ def main() -> int:
     except ValueError as e:
         fail(f"--config: {e}")
     a = settings[0][0]                                  # the options every model shares read the same in each
-    if a.local_tool_review:
-        try:
-            require_permivox()
-        except RuntimeError as exc:
-            fail(str(exc))
+    try:
+        backend = review_backend(a)
+    except Exception as exc:
+        fail(f"local review: {exc}")
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
     logs = LogBuffer()                                  # this process's and the engine's output
@@ -360,6 +359,10 @@ def main() -> int:
         print(tagged("cors", ",".join(svc.cors_origins)), flush=True)
         if "*" in svc.cors_origins and not svc.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
+    for model_service in services:
+        model_service.review_backend = backend
+    if a.permivox_dashboard:
+        svc.review_dashboard = start_dashboard(backend)
     httpd = serve(router, host=a.host, port=a.port)
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
 

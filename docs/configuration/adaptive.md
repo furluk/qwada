@@ -8,10 +8,13 @@ context's KV has taken part of the cache (elastic KV). The defaults are the fast
 
 ## How a round works
 
-Routing counts rank the experts not in VRAM. A round swaps the most-routed ones in for the least-routed resident ones. A server round
-takes three windows: copy out, copy in on a side stream, then use. Counts decay after each round. On the main card every layer ranks
-together; on a peer card the main card takes its share first. Moving experts changes rounding, so output with adaptation on is not
-bit-identical run to run.
+Routing counts rank the experts outside VRAM. A round replaces the least-used residents with the most-used missing experts.
+On one GPU, layers rank together when their expert blobs have the same size. Otherwise each layer chooses its own replacements.
+With a peer GPU, the main card takes its share first.
+
+A server round spans three windows. It saves evicted experts that need RAM copies, loads incoming experts on a side stream,
+then uses them. A full RAM mirror already holds the outgoing experts. Counts decay after each round. Moving experts can
+change rounding, so generated tokens may vary between runs.
 
 ## Settings
 

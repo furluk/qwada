@@ -139,45 +139,16 @@ void QfnRuntime::apply_pending(bool wait, bool exchanges) {
 }
 
 void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
-    swaps.clear();
     if (across) {
-        // one ranking over every layer: a layer that routes more experts than its slots hold takes the slots of
-        // the least-routed experts of any layer, so the slots follow the request's layers; with every layer's
-        // residents to choose from, a missing expert is a candidate at a lower count.  An expert the peer tier
-        // holds ranks lower by the promotion margin, as in the per-layer rounds, and the resident it replaces
-        // takes its peer slot.
-        struct Ent { float u; int32_t rank, layer, e; };
-        std::vector<Ent> cand, vict;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const float* u = drive.d.usage.data() + l * g.n_expert;
-            const int32_t* r = host_res.data() + l * g.n_expert;
-            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                const int32_t rk = prof_rank[(size_t) (l * g.n_expert + e)];
-                if (r[e] >= 0) vict.push_back({u[e], rk, (int32_t) l, e});
-                else if (u[e] >= 1.5f)
-                    cand.push_back({peer.valid() && peer.has(l, e) ? u[e] - promote_margin : u[e], rk, (int32_t) l, e});
-            }
-        }
-        if (cand.empty() || vict.empty()) return;
-        auto key = [](const Ent& x) { return std::make_tuple(x.rank, x.layer, x.e); };
-        std::sort(cand.begin(), cand.end(), [&](const Ent& a, const Ent& b) {
-            return a.u != b.u ? a.u > b.u : key(a) < key(b);
-        });
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [&](const Ent& a, const Ent& b) {
-            return a.u != b.u ? a.u < b.u : key(a) > key(b);
-        });
-        for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].u < vict[i].u + 1.5f) break;
-            swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
-        }
-        std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+        // Keep enough pairs to decide saturation even when this round can take fewer.
+        const size_t base = (size_t) o.adapt_swaps;
+        const size_t limit = base * (size_t) (xq_saturated ? kSatBoost : kSatRatio);
+        rank_across(swaps, drive.d.usage, host_res, prof_rank, (int32_t) g.n_expert, peer, promote_margin, base, limit);
         return;
     }
-    std::vector<std::pair<float, int32_t>> cand, vict;
+    swaps.clear();
+    std::vector<LayerScore> cand((size_t) g.n_expert), vict((size_t) g.n_expert);
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        cand.clear();
-        vict.clear();
         const float* u = drive.d.usage.data() + l * g.n_expert;
         const int32_t* r = host_res.data() + l * g.n_expert;
         float margin = promote_margin;
@@ -189,18 +160,14 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
             }
             if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
         }
-        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-            if (r[e] < 0) {
-                const bool on_peer = peer.valid() && peer.has(l, e);
-                if (u[e] >= 2.0f)
-                    cand.emplace_back(on_peer ? u[e] - margin : u[e], e);
-            }
-            else vict.emplace_back(u[e], e);
-        }
-        if (cand.empty() || vict.empty()) continue;
-        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+        const auto [n_in, n_out] = layer_scores(u, r, (int32_t) g.n_expert, cand.data(), vict.data());
+        if (!n_in || !n_out) continue;
+        if (peer.valid())
+            for (size_t j = 0; j < n_in; ++j)
+                if (peer.has(l, cand[j].second)) cand[j].first -= margin;
+        std::sort(cand.begin(), cand.begin() + (ptrdiff_t) n_in, [](auto& a, auto& b) { return a.first > b.first; });
+        const size_t nc = std::min(n_in, n_out);
+        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.begin() + (ptrdiff_t) n_out,
                           [](auto& a, auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < nc; ++i) {
             if (cand[i].first < vict[i].first + 1.5f) break;
@@ -208,40 +175,6 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
         }
     }
     std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-}
-
-// Up to `room` more swaps over every layer: CPU-tier experts routed about once lately (a count from once_bar up to the
-// main ranking's floor), each against a resident expert at least once_bar below it that no swap of the round takes
-void QfnRuntime::rank_once(std::vector<Swap>& swaps, size_t room) {
-    struct Ent { float u; int32_t rank, layer, e; };
-    std::vector<Ent> cand, vict;
-    std::vector<uint8_t> taken(host_res.size(), 0);
-    for (const Swap& s : swaps) taken[(size_t) s.lout * g.n_expert + s.out] = 1;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const float* u = drive.d.usage.data() + l * g.n_expert;
-        const int32_t* r = host_res.data() + l * g.n_expert;
-        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-            const size_t i = (size_t) (l * g.n_expert + e);
-            if (r[e] >= 0) {
-                if (!taken[i] && u[e] < 1.5f - once_bar) vict.push_back({u[e], prof_rank[i], (int32_t) l, e});
-            } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e))) {
-                cand.push_back({u[e], prof_rank[i], (int32_t) l, e});
-            }
-        }
-    }
-    const size_t nc = std::min(room, std::min(cand.size(), vict.size()));
-    if (nc == 0) return;
-    auto key = [](const Ent& x) { return std::make_tuple(x.rank, x.layer, x.e); };
-    std::sort(cand.begin(), cand.end(), [&](const Ent& a, const Ent& b) {
-        return a.u != b.u ? a.u > b.u : key(a) < key(b);
-    });
-    std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [&](const Ent& a, const Ent& b) {
-        return a.u != b.u ? a.u < b.u : key(a) > key(b);
-    });
-    for (size_t i = 0; i < nc; ++i) {
-        if (cand[i].u < vict[i].u + once_bar) break;
-        swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
-    }
 }
 
 bool QfnRuntime::adapt() {
@@ -339,8 +272,6 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
     xq_saturated = n_ranked >= base * (size_t) kSatRatio;
     if (swaps.size() > cap) swaps.resize(cap);
-    // a round with base share to spare spends it on experts routed about once lately
-    if (xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
     xq.clear();
     size_t n_noplace = 0;
     const auto& lay = qwada::kernels::cpu::expert_layout();

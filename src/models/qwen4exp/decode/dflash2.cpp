@@ -302,8 +302,9 @@ void DFlash2::State::record_dmtp(int count) {
     kernels::f32_to_bf16_bulk(x_f32, residual, B * H, stream);
     kernels::f32_to_bf16_bulk(dmtp->first_head, dmtp->condition, H, stream);
     norm(dmtp->condition, dmtp->condition_norm, dmtp->condition, 1, stream);
-    project(dmtp->condition, dmtp->condition_down, dmtp->gate, 1, rank, H, stream);
-    project(dmtp->gate, dmtp->condition_up, dmtp->condition, 1, H, rank, stream);
+    // The conditioner stays BF16 even when the block projections use Q4_K.
+    dflash2::project(dmtp->condition_down, dmtp->condition, dmtp->gate, 1, rank, H, stream);
+    dflash2::project(dmtp->condition_up, dmtp->gate, dmtp->condition, 1, H, rank, stream);
     dmtp_condition_stack(residual, dmtp->condition, dmtp->stack, stream);
     float* const attn_inj = dmtp->inj;
     float* const mlp_inj = dmtp->inj + B * hc;

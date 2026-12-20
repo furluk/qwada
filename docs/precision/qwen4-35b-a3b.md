@@ -130,6 +130,13 @@ and BF16 output. The residual conditioner, selector and hyper-connection project
 use QwAda's FP32 activation path. K and V are BF16. Packed draft weights occupy about 433 MiB, down from about 684 MiB in BF16,
 before KV, scratch buffers and native MTP state.
 
+Both conditioner projections use the BF16 kernel directly. The teacher-forced gate bypasses drafting, so also check
+`qwada-bench -t struct --logs run --spec 8 --suffix-draft 0` with the DMTP checkpoint and a fresh prompt. In `run/draft.log`,
+skip the first window, which can include prompt rows. Look for a later `W` line with at least 2 in the third field
+(accepted drafts). This checks that the target accepts proposals beyond
+the native MTP token. On the RTX 4090 at 450 W with UD-IQ4_XS, INT8 KV and all experts resident on the GPU,
+the structured fixture averaged 7.6 committed tokens per window.
+
 On the RTX 4090 at 450 W, with UD-IQ4_XS weights and INT8 target KV, DMTP matched DFlash2 byte for byte across the 100-chunk
 teacher-forced gate. PPL was 7.59926 (BF16 reference 7.52568), mean KLD was 0.064408 and top-1 agreement was 89.92%.
 

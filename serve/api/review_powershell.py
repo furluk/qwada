@@ -71,6 +71,13 @@ def check_external(raw, role, ctx, target):
     temp = Path(tempfile.gettempdir())
     require(path.is_relative_to(temp), "Scratchpad must be in the local temporary directory.")
     parts = path.relative_to(temp).parts
+    if role in {"archive_pad", "archive_input"}:
+        require(not ctx["trusted_directories"].get("block_reads_outside_working_directories")
+                and len(parts) in ((4,) if role == "archive_pad" else (5, 6))
+                and parts[0] == "claude" and re.fullmatch(r"[a-f0-9]{16}", parts[1])
+                and parts[2] == session and parts[3] == "scratchpad",
+                "Archive source must be the current session's scratchpad.")
+        return target(temp, raw, file=role == "archive_input")
     if role == "pdf":
         require(len(parts) == 5 and parts[0] == "claude" and re.fullmatch(r"[a-f0-9]{16}", parts[1])
                 and parts[2] == session and parts[3] == "scratchpad" and re.fullmatch(r"[\w.-]+\.pdf", path.name)

@@ -12,16 +12,32 @@ def require(ok, reason):
         raise PolicyError(reason)
 
 
+def _git_inspection(args, check_path):
+    # Only inspection reaches here. Never strip -C before dispatching mutations.
+    if args[:1] == ["-C"]:
+        require(len(args) >= 3 and args[1] and check_path(args[1]) == check_path("."),
+                "Git inspection must use the current workspace.")
+        args = args[2:]
+    require(args and args[0] in {"status", "diff", "show", "log", "ls-files", "rev-parse", "branch"},
+            "Unsupported Git operation.")
+    require(args[0] != "branch" or args[1:] == ["--show-current"], "Only the current branch can be queried.")
+    if "-S" in args:
+        i = args.index("-S")
+        require(args[0] == "log" and "--" not in args[:i] and i + 1 < len(args)
+                and re.fullmatch(r"[\w.][\w. /:-]{0,255}", args[i + 1]),
+                "Expected one literal git log search term.")
+        args = args[:i] + args[i + 2:]
+    require(all(not a.startswith("-") or re.fullmatch(
+        r"--(?:short|stat|name-only|name-status|cached|staged|oneline|check|porcelain(?:=v[12])?|"
+        r"show-current|show-toplevel|no-patch|abbrev-ref|no-color|no-ext-diff|no-textconv)?|-[sbuU0-9]+", a)
+                for a in args), "Unsupported Git option.")
+    return args[1:]
+
+
 def _inspect(words, check_path):
     head, *args = words
     if head == "git":
-        require(args and args[0] in {"status", "diff", "show", "log", "ls-files", "rev-parse", "branch"},
-                "Unsupported Git operation.")
-        require(args[0] != "branch" or args[1:] == ["--show-current"], "Only the current branch can be queried.")
-        require(all(not a.startswith("-") or re.fullmatch(
-            r"--(?:short|stat|name-only|name-status|cached|staged|oneline|check|porcelain(?:=v[12])?|"
-            r"show-current|show-toplevel|no-patch|abbrev-ref|no-color|no-ext-diff|no-textconv)?|-[sbuU0-9]+", a)
-                    for a in args), "Unsupported Git option.")
+        args = _git_inspection(args, check_path)
     elif head == "sed":
         require(len(args) >= 2 and args[0] == "-n" and re.fullmatch(r"\d+(?:,\d+)?p", args[1])
                 and all(not arg.startswith("-") for arg in args[2:]),
@@ -191,6 +207,8 @@ def check_command(name, args, check_path, external):
         require(words and re.fullmatch(r"[\w./-]+", words[0]), "Cannot identify the command.")
         if name == "PowerShell":
             words[0] = words[0].lower()
+            if words[0] == "git":
+                require(not re.search(r"[\u2018-\u201f]", part), "Ambiguous PowerShell quotation marks.")
         if words[:2] == ["git", "reset"]:
             require(len(segments) == 1, "A reset must be a standalone command.")
             return reset(words, check_path)
@@ -205,3 +223,7 @@ def check_command(name, args, check_path, external):
             _project(words, check_path)
         else:
             _inspect(words, check_path)
+            if (len(segments) == 1 and words[:2] == ["git", "-C"] and words[3:4] == ["log"]
+                    and words.count("--") == 1 and words[-2] == "--" and words[-1]
+                    and not words[-1].startswith("-")):
+                return {"operation": "inspect project history", "file": words[-1], "options": words[4:-2]}

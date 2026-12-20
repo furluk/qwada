@@ -126,6 +126,11 @@ def new_script(raw, source, check_path, external):
 
 
 def archive_command(cmd, check_path, external):
+    if "Copy-Item" in cmd and "$dst" in cmd and ".claude" in cmd:
+        from serve.api.review_archive import create_archive
+        lines = _lines(cmd)
+        require(len(lines) >= 3, "Incomplete project archive command.")
+        return create_archive(lines, external)
     if not _ARCHIVE.search(cmd):
         return None
     read = _READ.fullmatch(cmd.strip())

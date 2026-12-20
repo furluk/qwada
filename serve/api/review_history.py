@@ -1,4 +1,4 @@
-"""Reconstruct refused session reports from successful Claude file operations."""
+"""Verify earlier policy refusals and reconstruct corrected session reports."""
 import re
 from pathlib import Path
 
@@ -10,15 +10,54 @@ _DENIAL = "Permission for this action was denied by the Claude Code auto mode cl
 _REASONS = (LOOP_REASSIGNED, REPORT_EXISTS, MISSING_OUTPUT, SCRIPT_EXISTS)
 
 
-def _reason(result):
+def _reason(result, reasons=_REASONS):
     text = result.get("content")
     if isinstance(text, list) and len(text) == 1 and text[0].get("type") == "text":
         text = text[0].get("text")
     if result.get("is_error") is True and isinstance(text, str):
-        for reason in _REASONS:
+        for reason in reasons:
             if text == _DENIAL + reason or text.startswith((_DENIAL + reason + ". ", _DENIAL + reason + " ")):
                 return reason
     return None
+
+
+def named_retry(messages, scope, key, tool, command, direct_text):
+    """An older syntax rejection can be reconsidered once for a freshly named target."""
+    if not isinstance(scope, dict) or tool != "PowerShell":
+        return False
+    if scope.get("operation") == "create project archive":
+        target = scope["archive"]
+        reason = "Protected Claude configuration directory."
+    elif scope.get("operation") == "inspect project history":
+        target = Path(scope["file"]).name
+        reason = "Unsupported Git operation."
+    else:
+        return False
+    target_pattern = re.compile(r"(?<![\w.-])" + re.escape(target) + r"(?![\w-]|\.\w)", re.I)
+    requested = denied = False
+    for message in reversed(messages):
+        content = message.get("content")
+        blocks = content if isinstance(content, list) else []
+        if message.get("role") == "user":
+            text = direct_text(message)
+            if text:
+                if requested or not target or not target_pattern.search(text):
+                    return False
+                requested = True
+            for block in blocks:
+                if block.get("type") == "tool_result" and block.get("tool_use_id") == key:
+                    if not requested or denied or len(blocks) != 1 or not _reason(block, (reason,)):
+                        return False
+                    denied = True
+        elif message.get("role") == "assistant":
+            for block in blocks:
+                if block.get("type") != "tool_use":
+                    continue
+                if block.get("id") == key:
+                    return denied
+                if block.get("input", {}).get("command", "").strip() == command:
+                    return False
+    return False
 
 
 def _versions(messages, script, refused):

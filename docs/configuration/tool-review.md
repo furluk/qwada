@@ -29,7 +29,10 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   tool families with ask/deny rules and custom hard/soft denials remain blocked.
 - The [command checks](../../serve/api/review_commands.py) support selected
   inspection pipelines, PowerShell data processing, builds, tests and project
-  test scripts. A standalone `git commit -m MESSAGE -- FILE...` needs explicit
+  test scripts. Read-only Git inspections can use one `-C` pointing to the
+  current workspace. Only `git log` accepts a separate `-S` with one literal
+  search term, e.g. `git -C . log --oneline -S ReadWidths -- src/file.ps1`.
+  A standalone `git commit -m MESSAGE -- FILE...` needs explicit
   authorization in the current user task and individual project files.
   Run it at the worktree root with an existing HEAD. Each named file must
   be tracked and modified or fully staged. Partial staging needs manual review.
@@ -42,10 +45,21 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   reports, the two-host test driver and the guarded local commit below.
 - [Test driver review](../../serve/api/review_drivers.py) permits read-only
   access to selected files under the workspace's `.claude/cl<digits>/` archives.
-  Settings, hooks, linked paths and archive writes remain excluded. PowerShell
+  Settings, hooks, linked paths and changes to existing archives are excluded. PowerShell
   can copy an archived script using literal replacements and verify counts or
   lines using tab and newline escapes. Changing only the readback is the same
   action for refusal tracking.
+- [Archive creation](../../serve/api/review_archive.py) accepts a standalone
+  guarded PowerShell copy into a new `.claude/cl<digits>` directory in the
+  current project. The existing `.claude` directory must be local and unlinked.
+  The fixed sequence checks for an existing destination, copies matching
+  numbered session files, flattens the matching `-pair51` and `-pair7`
+  directories with distinct prefixes and checks for required files.
+  Only simple filenames ending in `.txt`, `.md`, `.log`, `.tsv`, `.csv`,
+  `.json`, `.pdf` or `.ps1` qualify. The reviewer rejects links, collisions,
+  hidden files and more than 512 files or 64 MiB total. It rechecks the file
+  list, hashes and unused destination after model review. Keep the scratchpad
+  stable through execution. Review cannot lock files during the actual copy.
 - Creation and execution are separate, standalone reviews. The model sees
   the proposed UTF-8 source (up to 16,000 bytes) for a new session scratchpad
   `.ps1` file. Literal output scripts, reports and recognized test drivers
@@ -165,6 +179,11 @@ a QwAda reason. Remove the flag or setting and restart to turn review off.
   Git retries use the same Git authorization check as the initial request. A generic
   “Continue”, assistant text or tool output cannot request a retry.
   Logs show `retry=fresh` for a new review and `stage=repeat` for a blocked retry.
+- A fresh request can also name an older PowerShell archive copy or a
+  single-file `git -C ... log` query rejected by the protected-directory or
+  unsupported-Git checks respectively. Name the archive number or filename
+  and query options. Request each command once, in separate tool calls.
+  The recorded refusal must match. Intent and safety checks still apply.
 - A corrected PowerShell session report can get a fresh review without a
   user retry. QwAda reconstructs up to three refused versions from successful
   `Write` and single-match `Edit` calls and checks the final text against disk.

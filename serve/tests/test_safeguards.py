@@ -146,6 +146,24 @@ class LocalReview(unittest.TestCase):
             with self.subTest(cmd=cmd), self.assertRaises(PolicyError):
                 _check("Bash", {"command": cmd}, self.ctx, "commit")
 
+    def test_workspace_git_history(self):
+        folder = str(Path.cwd().resolve())
+        ctx = dict(self.ctx, live_cwd=folder, trusted_directories={"primary": folder})
+        for search in ("-S 'ReadWidths'", "-20", "-S 'two words'"):
+            cmd = f'git -C "{folder}" log --oneline {search} -- Private/Extend-PdfTrueTypeFont.ps1'
+            _check("PowerShell", {"command": cmd}, ctx, "Inspect local history")
+        _check("Bash", {"command": "git -C . log -S ReadWidths -- file.txt"}, self.ctx, "Inspect")
+        _check("Bash", {"command": "git log --oneline -S ReadWidths"}, self.ctx, "Inspect")
+        for cmd in ('git -C "" log', 'git -C sub log', 'git -C .. log', 'git -C . -C . log',
+                    'git -C . commit -m test -- file.txt', 'git -C . reset', 'git -C . push',
+                    'git -C . -c x=y status', 'git -C . branch new', 'git -C . status -S x',
+                    'git -C . log --output=other', 'git -C . log --ext-diff', 'git -C . log -S',
+                    'git log -S --output=foo', 'git log -S x -S y', 'git log -S x --pickaxe-regex',
+                    'git log -- -S x', 'git log -S x -- ../file', 'git log -S x -- .env',
+                    'git log -S "$(pwd)"', 'git -C . log -S x && git push', 'git -C . log -S x > log.txt'):
+            with self.subTest(cmd=cmd), self.assertRaises(PolicyError):
+                _check("PowerShell", {"command": cmd}, self.ctx, "Inspect")
+
     def test_shell_guards(self):
         for name, cmd in [("Bash", "cat ../private.txt"), ("Bash", "git diff --output=foo"),
                           ("Bash", "sed -n '1w file' src.cs"), ("Bash", "pwd && rm file"),

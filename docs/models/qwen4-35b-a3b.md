@@ -49,11 +49,12 @@ All modes keep the draft KV and selector hidden projection in BF16. The target v
 
 DFlash2 uses one target stage and one request at a time. `--spec` sets the verification-width cap from 2 to 8, defaulting to 8.
 Each draft proposes its whole block, up to the cap and the remaining reply and context. Each proposal carries a confidence:
-its share of the selector's candidate scores. A window verifies proposals while the chance that all of them hold is worth
-one more window token, that is, at least the committed tokens per millisecond times the measured cost of that token. The
-chance comes from acceptance rates by confidence, learned from the verified windows. After five drafted windows in a row
-whose first proposal missed, drafting alternates with single-token decode until a drafted window lands. The window length
-changes only which proposals are verified, not the output.
+its share of the selector's candidate scores. DFlash2 and DMTP learn acceptance rates by confidence and verify a prefix
+while its joint acceptance probability meets the threshold. Recent windows supply both the committed tokens per millisecond
+and the added milliseconds per verified token. Their product sets the threshold, capped at 0.7 so a slow wide window
+cannot suppress all drafting. The threshold is 0.3 when recent widths vary too little to estimate the cost or the estimate
+is nonpositive. After five drafted windows in a row whose first proposal missed, drafting alternates with single-token decode
+until a drafted window lands. The target verifies every retained proposal. Width can affect [rounding](../precision/qwen4-35b-a3b.md).
 The draft has a 2,048-token BF16 KV window and uses the target's embedding. Of the target's output head it scores only the MTP
 draft vocabulary's 40,282 base rows, its 65,774 added rows during the 32 windows after one of their tokens, and up to 512 rows for
 the request's tokens outside that vocabulary: the latest 384 of the prompt's, then the reply's as they appear. With the n-gram

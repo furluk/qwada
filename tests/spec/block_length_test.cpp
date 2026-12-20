@@ -1,12 +1,13 @@
 // tests/spec/block_length_test.cpp - BlockLength: how many of a block drafter's proposals a window verifies.
 //
 // With measured round costs (DraftPolicy) the rule checks that
-//   1. before two window sizes are measured, drafts are kept while their joint chance stays at or above 0.3;
+//   1. without a usable cost estimate, drafts are kept while their joint chance stays at or above 0.3;
 //   2. DraftPolicy's token cost is the slope of the round times and its rate is committed tokens over round time;
 //   3. a draft is kept while its joint chance is worth one more window token, and dropped where it is not;
 //   4. a confidence bin whose drafts keep failing stops being verified, and one whose drafts keep holding is;
 //   5. a window whose drafts all held counts its first left-out draft by the next token;
-//   6. an MTP head's first draft learns apart from the block's drafts.
+//   6. an MTP head's first draft learns apart from the block's drafts;
+//   7. a slow wide window cannot suppress sure drafts, and old timings expire.
 #include "qwada/spec/block_length.hpp"
 #include "qwada/spec/draft_policy.hpp"
 
@@ -84,6 +85,26 @@ int main() {
         check(b.rate(0.2f, true) > 0.9 && std::fabs(b.rate(0.2f) - 0.16) < 1e-9, "head draft: learned apart");
         check(b.choose(c, 3, p, true) == 3, "head draft: its own rate decides");
         check(b.choose(c, 3, p) == 0, "block draft of the same confidence: the block's rate");
+    }
+    {
+        BlockLength b;
+        DraftPolicy p(8);
+        for (int i = 0; i < 40; ++i) p.observe(false, 1, 0, 0, 5.0);
+        p.observe(false, 2, 1, 0, 7.0);
+        check(p.token_cost_ms() == 0.0, "one adjacent width gives too little variation");
+        p.observe(false, 8, 7, 0, 75.0);
+        check(p.token_cost_ms() * p.tokens_per_ms() > 1.0, "slow wide window: unconstrained threshold exceeds one");
+        check(b.choose(sure, 7, p) == 7, "slow wide window: sure drafts still verified");
+        const float mixed[] = {0.85f, 0.6f};
+        check(b.choose(mixed, 2, p, true) == 1, "head and block: only the likely prefix survives the cap");
+        p.new_request();
+        for (int i = 0; i < 100; ++i) p.observe(false, 1, 0, 0, 5.0);
+        check(p.token_cost_ms() == 0.0 && b.choose(mixed, 2, p) == 2, "single width: stale cost expires");
+        for (int i = 0; i < 200; ++i) {
+            p.observe(false, 1, 0, 0, 5.0);
+            p.observe(false, 3, 2, 0, 6.0);
+        }
+        check(std::fabs(p.token_cost_ms() - 0.5) < 1e-6, "recent costs replace the slow wide window");
     }
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -78,6 +78,15 @@ The DFlash2 serving policy can use one-token verification during rejection strea
 KV so recovery probes use the current context. With INT8 target KV, the greedy conversation fixture can diverge when changes to
 the policy or the draft weights alter verification widths.
 
+The [window rule](../models/qwen4-35b-a3b.md#drafting) for DFlash2 and DMTP estimates cost and throughput over the same
+recent windows. It limits the acceptance threshold so a slow window cannot exclude even the most confident proposals.
+This changes the widths the target sees. Verification, acceptance and target arithmetic are unchanged.
+
+On an RTX 4090 at 450 W with UD-IQ4_XS, INT8 KV and all experts on the GPU, the 20-chunk BF16 comparison at width 3
+matched two replays of recorded DFlash2 widths (1,967 and 1,503 windows). All 5,100 scored rows were byte-identical,
+with PPL 7.44132, mean KLD 0.063115 and 89.86% top-1 agreement. The replays force the reference tokens and isolate
+window width. They do not exercise changes in expert placement during generation.
+
 DFlash2 captures the attention hyper-connection's mixed rows at the inputs to layers 20, 24, 28, 32 and 36 (zero-based).
 The drafter keeps its intermediate rows and KV in BF16. At load time it packs the FFN gate, up and down weights from the BF16
 checkpoint into Q4_K before sizing the GPU expert cache. These projections use Q8_1 inputs, FP32 accumulation and BF16 output.

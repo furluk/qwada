@@ -3,10 +3,9 @@
 // A block drafter (DFlash2, DMTP) drafts its whole block in one pass and gives each draft a confidence: its share of
 // the selector's candidate scores.  Draft j joins the window while the chance that drafts 1..j all hold is worth one
 // more window token: at least the committed tokens per millisecond times what that token adds to a round (both
-// measured by DraftPolicy).  The chance is a product of acceptance rates by confidence bin, learned online from the
-// windows (decayed counts over a prior).  A window whose drafts all hold also shows, through its next token, whether
-// the first draft left out would have held, so the rates of confidences the rule declines keep learning.  Only which
-// drafts are verified changes: the output is unchanged.
+// measured by DraftPolicy), capped to keep likely prefixes in the sample. The chance is a product of acceptance rates
+// by confidence bin (decayed counts over a prior). A window whose drafts all hold shows, through its next token, whether
+// the first draft left out would have held, so the rates of confidences the rule declines keep learning.
 #pragma once
 
 #include <array>

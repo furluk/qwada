@@ -3,6 +3,8 @@
 
 #include "qwada/spec/draft_policy.hpp"
 
+#include <algorithm>
+
 namespace qwada::spec {
 namespace {
 
@@ -12,7 +14,8 @@ constexpr float kEdge[BlockLength::kBins] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f
 constexpr double kPrior[BlockLength::kBins] = {0.16, 0.32, 0.5, 0.65, 0.77, 0.86, 0.93, 0.95, 0.97, 0.997};
 constexpr double kPriorN = 8.0;
 constexpr double kDecay = 0.995;        // per counted draft: older windows fade
-constexpr double kStartThreshold = 0.3; // the chance a draft needs before two window sizes are measured
+constexpr double kStartThreshold = 0.3; // chance required without a usable cost estimate
+constexpr double kMaxThreshold = 0.7;   // keep sampling likely prefixes even after a slow wide window
 
 }  // namespace
 
@@ -29,7 +32,7 @@ double BlockLength::rate(float conf, bool head) const {
 
 int BlockLength::choose(const float* conf, int n, const DraftPolicy& costs, bool head) const {
     const double token = costs.token_cost_ms(), speed = costs.tokens_per_ms();
-    const double need = token > 0 && speed > 0 ? speed * token : kStartThreshold;
+    const double need = token > 0 && speed > 0 ? std::min(speed * token, kMaxThreshold) : kStartThreshold;
     double chance = 1.0;
     int k = 0;
     for (; k < n; ++k) {

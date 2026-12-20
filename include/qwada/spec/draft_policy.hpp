@@ -46,8 +46,7 @@ public:
 
     double lookup_rate(int match) const;   // current q for a match length
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
-    /// What one more window token adds to a round: the slope of the measured round times over window size (a fit
-    /// weighted by how often each size was seen), or 0 while fewer than two sizes are measured.
+    /// Slope of round time over window width, or 0 if recent widths vary too little to fit a slope.
     double token_cost_ms() const;
     /// Committed tokens per millisecond over recent rounds, or 0 before the first.
     double tokens_per_ms() const { return round_ms_ > 0 ? round_tok_ / round_ms_ : 0.0; }
@@ -63,6 +62,7 @@ private:
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     double round_tok_ = 0.0, round_ms_ = 0.0;              // committed tokens and ms per round (EMAs)
+    double width_ = 0.0, width_var_ = 0.0, width_ms_cov_ = 0.0;  // width and its covariance with round time
 };
 
 }  // namespace qwada::spec

@@ -149,6 +149,7 @@ The [optional drafter](../models/qwen38-flash-next.md#drafting) takes the mean o
 zero-based layers 5, 15, 25, 35 and 45. Its five layers have 32 query heads and eight KV heads of width 128.
 The rotary base is 10,000. Attention uses a 2,048-token sliding window and includes all eight draft rows even when
 the verifier requests fewer proposals. The target retains its own weights and KV format.
+The optional drafter shares Qwen4's [window rule](../models/qwen4-35b-a3b.md#drafting). Native MTP uses its own rule.
 Changing the draft precision can change expert placement and the sequence of adaptive swaps. Pin both for greedy comparisons.
 
 ## Drafting does not change output

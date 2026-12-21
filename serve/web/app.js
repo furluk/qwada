@@ -552,7 +552,7 @@ async function pollPermiVox() {
     if (status.online && status.port === 8765) link.href = "http://127.0.0.1:8765/#suggestions";
     else link.removeAttribute("href");
   } catch { link.hidden = true; }
-  setTimeout(pollPermiVox, 15000);
+  setTimeout(pollPermiVox, 2000);
 }
 if (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) pollPermiVox();
 $("#host").textContent = location.host;

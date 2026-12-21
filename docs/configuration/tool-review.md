@@ -43,7 +43,7 @@ starts or reuses the local dashboard. It stays running when QwAda exits.
 Use `--no-permivox-dashboard` to skip startup or `permivox stop-dashboard`
 to stop an existing desktop instance.
 
-The local QwAda web interface checks the pending count every 15 seconds.
+The local QwAda web interface checks the pending count every two seconds.
 Select the badge to open [Suggestions](http://127.0.0.1:8765/#suggestions).
 On Windows with the default data directory, copy the administrator key in a
 private PowerShell session and paste it into the dashboard.

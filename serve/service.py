@@ -239,6 +239,8 @@ class Service:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
         if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
             return
+        if getattr(self.request_ctx, "path", None) == "/v1/chat/completions/loaded":
+            raise GpuBusy("vision model no longer ready")
         self.load_kind = "wake" if getattr(self.engine, "asleep", False) is True else "weights"
         self.loading = True
         try:

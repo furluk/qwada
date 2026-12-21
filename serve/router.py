@@ -116,6 +116,18 @@ class Router:
                 self.cv.notify_all()
         return turn
 
+    def join_loaded_vision(self) -> Turn | None:
+        """Reserve the current vision service without ever joining the swap queue."""
+        with self.cv:
+            svc = self.current
+            if (self.stopping or self.swap or self.queue or svc is None or svc.vision is None
+                    or svc.loading or not svc.loaded() or svc._vision_down() or getattr(svc.engine, "asleep", False)):
+                return None
+            turn = Turn(svc)
+            turn.state = GRANTED
+            self.running += 1
+            return turn
+
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
         with self.cv:

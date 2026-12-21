@@ -212,6 +212,8 @@ def make_handler(target: Service | Router):
         def _take_turn(self, stream: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
+            if self.turn is not None:
+                return
             self.turn = router.join(self.svc)
             if router.wait(self.turn, 0):
                 return
@@ -524,6 +526,20 @@ def make_handler(target: Service | Router):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/chat/completions/loaded":
+                    if "model" in req:
+                        raise ValueError("the loaded vision route does not accept a model")
+                    self.turn = router.join_loaded_vision()
+                    if self.turn is None:
+                        self._json(503, {"error": {"message": "no ready vision model"}})
+                        return
+                    self.svc = self.turn.svc
+                    self.svc.request_ctx.path = path
+                    self.svc.request_ctx.model = self.svc.model
+                    try:
+                        return self._openai(req)
+                    finally:
+                        self.svc.request_ctx.path = None
                 requested = req.get("model")
                 self.svc = router.service_for(requested)
                 if self.svc is None:

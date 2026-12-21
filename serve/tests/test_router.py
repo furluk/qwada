@@ -151,6 +151,26 @@ class Base(unittest.TestCase):
 
 
 class Routing(Base):
+    def test_loaded_vision_never_queues(self):
+        path = "/v1/chat/completions/loaded"
+        body = ROUTES["/v1/chat/completions"]
+        self.assertEqual(self.post(path, body)[0], 503)
+        for name in ("A", "B"):
+            self.assertEqual(self.chat(name)[0], 200)
+            before = self.order()
+            self.assertEqual(self.post(path, body)[0], 503)
+            with mock.patch.object(self.svcs[name], "vision", object()):
+                status, reply = self.post(path, body)
+                self.assertEqual(status, 200, reply)
+                self.assertIn("answer of " + name, reply)
+                self.assertEqual(self.post(path, dict(body, model="A"))[0], 400)
+                with mock.patch.object(self.router, "swap", {"svc": self.svcs[name]}):
+                    self.assertEqual(self.post(path, body)[0], 503)
+                with mock.patch.object(self.router, "queue", [object()]):
+                    self.assertEqual(self.post(path, body)[0], 503)
+            self.assertEqual(self.order(), before)
+            self.wait_until(lambda: self.router.running == 0)
+
     def test_every_api_routes_by_name(self):
         for path in ROUTES:
             for name in ("A", "B", "A"):

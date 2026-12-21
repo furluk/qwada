@@ -23,6 +23,8 @@ struct Prefill::Run::Chunk::Experts {
     struct Group;
     Experts(Chunk& chunk, int64_t l) : chunk(chunk), l(l) {}
     bool execute();
+    bool resident_table(mmq::Resident& table) const;
+    void resident_mmq(mmq::Resident& table);
     bool fused();
     bool finish();
     void wait_issued(size_t k) { chunk.wait_issued(k); }

@@ -36,8 +36,10 @@ bool Prefill::Run::Chunk::moe(Experts& experts, const core::LayerView& v) {
         }
     }
     // Let the host group the picks while the shared expert runs on the same stream.
-    if (!experts.fused_l) {
-        // The fused path records the same counts during grouping.
+    mmq::Resident table;
+    const bool resident = experts.resident_table(table);
+    if (!experts.fused_l && !resident) {
+        // Device grouping records the same counts during its scan.
         if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
         if (m.grp_host) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
         else cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
@@ -47,6 +49,10 @@ bool Prefill::Run::Chunk::moe(Experts& experts, const core::LayerView& v) {
         }
     }
     if (!shared_expert(v, wgi, wsg, wsu, wsd)) return false;
+    if (resident) {
+        experts.resident_mmq(table);
+        return experts.finish();
+    }
     return experts.execute();
 }
 

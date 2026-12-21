@@ -6,11 +6,41 @@
 #include "qwada/prefill/moe_mmq.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/log.hpp"
+#include "qwada/core/diag.hpp"
 #include <algorithm>
 #include <cstring>
 
 namespace qwada::prefill {
 using namespace detail;
+
+bool Prefill::Run::Chunk::Experts::resident_table(mmq::Resident& table) const {
+    constexpr auto shape = models::qwen4exp::kA3b;
+    if (!m.resident_only || stream_all || !use_mmq || !lay.native || ppc || remote_device >= 0 ||
+        T >= 2048 || N != shape.embd || FF != shape.ff || g.n_expert != mmq::Resident::capacity ||
+        K != shape.top_k || core::exp_flag("qwen4_resident_mmq", 1) != 1 ||
+        mmq_gt != GGML_TYPE_IQ4_XS || mmq_ut != mmq_gt || mmq_dt != GGML_TYPE_Q4_K) return false;
+    if (fused::group_bytes(T * K, (int) g.n_expert, true) > (size_t) (T * K * FF) * sizeof(float)) return false;
+    const auto& fmt = lay.fmt[(size_t) l];
+    if (fmt.tail || fmt.up_off != mmq::matrix_bytes(mmq_gt, FF, N) || fmt.down_off % 16) return false;
+    // start_stream validated every slot in the resident layout.
+    for (int e = 0; e < g.n_expert; ++e) {
+        table.blob[e] = m.cache->device_slot(m.host_res[l * g.n_expert + e]);
+        if (!table.blob[e] || (uintptr_t) table.blob[e] % 16) return false;
+    }
+    return true;
+}
+
+void Prefill::Run::Chunk::Experts::resident_mmq(mmq::Resident& table) {
+    // Fused SwiGLU packs directly into Hq, leaving H for the routing tables.
+    const int rows = (int) (T * K);
+    uint32_t* hist = m.hist_on ? m.hist + l * g.n_expert : nullptr;
+    fused::group(m.ids, rows, (int) K, (int) g.n_expert, m.H, m.slot_dev, m.src_dev, m.cs, hist, &table);
+    mmq::quantize(m.mixed, m.src_dev, m.Xq, mmq_gt, N, N, rows, m.cs);
+    mmq::resident_products(table, (int) g.n_expert, rows, (int) N, (int) FF, lay.fmt[(size_t) l].down_off,
+                           m.Xq, m.GU, m.Hq, m.Dm, m.cs);
+    // Like the fused path, count the resident matrices supplied to the launch.
+    owner.stats_.experts_resident += g.n_expert;
+}
 
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     if (use_mmq) {

@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace qwada::prefill::mmq { struct Resident; }
+
 namespace qwada::prefill::fused {
 
 /// Flash-Next shares one tile list across kernel variants. Its smaller tiles bound scratch for both shapes.
@@ -40,17 +42,18 @@ bool requested();
 /// codes and {d, c} of each half (c = -(1.5 * 2^23 + the half's code sum), what the epilogue adds back).
 size_t act_bytes(int64_t rows, int64_t cols);
 /// Bytes of the grouping tables for `n` routed rows over `n_expert` experts.
-size_t group_bytes(int64_t n, int n_expert);
+size_t group_bytes(int64_t n, int n_expert, bool resident_mmq = false);
 
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)).
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 
+/// For resident MMQ, size the scratch with group_bytes(n, n_expert, true).
 /// The routing `ids` [n = tokens * k] -> per expert its rows (counts, offsets, the tile list, in `scratch`,
 /// group_bytes(n, n_expert)), `slot[i]` = the row of pair i (the row of the per-slot outputs the combine reads) and
 /// `src[row]` = its token (i / k).  The order of the rows within an expert is not fixed; no output depends on it.
 /// When hist is supplied, add this batch to the layer's running counts [n_expert].
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
-           void* stream, uint32_t* hist = nullptr);
+           void* stream, uint32_t* hist = nullptr, mmq::Resident* resident = nullptr);
 
 /// Experts [e0, e1) of one layer (e1 - e0 <= kMaxBatch); blob[e - e0]: the the engine Q2_0 blob of expert e on the
 /// device (16-byte aligned), read only for an expert with rows.

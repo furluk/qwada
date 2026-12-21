@@ -19,6 +19,7 @@
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "qwada/models/qwen4exp/prefill/moe_fused.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
+#include "qwada/prefill/moe_mmq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -405,8 +406,10 @@ bool requested() {
 }
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
-size_t group_bytes(int64_t n, int n_expert) {   // + 64: moe_fused_iq.cu's v2 item counters, past the tiles
-    return tiles_at(n_expert) + ((size_t) (n + kTileRows - 1) / kTileRows + (size_t) n_expert) * sizeof(int2) + 64;
+size_t group_bytes(int64_t n, int n_expert, bool resident_mmq) {
+    const int rows = resident_mmq ? mmq::Resident::tile_rows : kTileRows;
+    // Leave space after the tile list for the v2 item counters.
+    return tiles_at(n_expert) + ((size_t) (n + rows - 1) / rows + (size_t) n_expert) * sizeof(int2) + 64;
 }
 
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
@@ -417,9 +420,10 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 }
 
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
-           void* stream, uint32_t* hist) {
-    if (n_expert < 1 || n_expert > 1024) {
-        qwada::log::error("qwada", "prefill fused experts: %d experts (the grouping takes 1 to 1024)", n_expert);
+           void* stream, uint32_t* hist, mmq::Resident* resident) {
+    const int limit = resident ? mmq::Resident::capacity : 1024;
+    if (n_expert < 1 || n_expert > limit) {
+        qwada::log::error("qwada", "prefill fused experts: %d experts (the grouping takes 1 to %d)", n_expert, limit);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -429,10 +433,14 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
         const unsigned nb = std::min<unsigned>(blocks(n, 1024), 4u * (unsigned) std::max(dev_info().sms, 1));
         count_kernel<<<nb, 1024, (size_t) n_expert * 4, s>>>(ids, n, n_expert, tb.cnt);
     }
-    // A3B always consumes pairs of tiles. Emit one item per pair while keeping
-    // the scratch bound and counter offsets shared with the other paths.
+    // Emit tiles at the product kernel's row width.
     const unsigned threads = (unsigned) ((n_expert + 31) / 32 * 32);
-    if (models::qwen4exp::shape_index() == models::qwen4exp::kA3bShape)
+    if (resident) {
+        scan_kernel<mmq::Resident::tile_rows><<<1, threads, 0, s>>>(tb, n_expert, hist);
+        resident->tiles = tb.tiles;
+        resident->bounds = tb.off;
+        resident->count = tb.ts + n_expert;
+    } else if (models::qwen4exp::shape_index() == models::qwen4exp::kA3bShape)
         scan_kernel<kV2TileRows><<<1, threads, 0, s>>>(tb, n_expert, hist);
     else
         scan_kernel<kTileRows><<<1, threads, 0, s>>>(tb, n_expert, hist);

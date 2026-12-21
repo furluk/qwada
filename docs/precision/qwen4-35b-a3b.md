@@ -42,6 +42,17 @@ after each prefix through teacher-forced decode windows of three tokens. The sco
 | 3,072 | 20,460 | 5.9463 / 5.9551 | 0.04107 / 0.04150 | 92.06% / 91.90% |
 | 3,840 | 5,100 | 5.6837 / 5.6906 | 0.03506 / 0.03417 | 92.24% / 92.51% |
 
+For prefill chunks below 2,048 tokens, QwAda groups routed rows on the GPU by default when the full
+expert cache is resident on one GPU and the layer uses IQ4_XS gate/up and Q4_K down weights. MMQ then processes
+the layer in one launch per product. Use `--exp qwen4_resident_mmq=0` to restore host grouping.
+Streamed layers keep their usual path.
+
+Each tile now accumulates the whole dot product. The host path can split a reduction across blocks in a partially
+filled batch of experts. This changes FP32 rounding and can change greedy output. On an RTX 4090 at 450 W,
+`qwada-bench --quality 100` with 10,240 fixed slots, INT8 KV, RAM n-grams and 256 prefill tokens per WikiText-2
+chunk gave PPL 7.58655 / 7.58466, mean KL divergence 0.0636605 / 0.0636573 and BF16 top-1 agreement
+89.91% / 90.00% (off / on). The two paths chose different top tokens on 1,400 of 25,500 teacher-forced rows.
+
 ## The UD-IQ4_XS pack
 
 | Tensor | Format |

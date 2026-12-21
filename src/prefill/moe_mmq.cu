@@ -265,6 +265,48 @@ Context::Context() {
 }
 Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
 
+// Each block takes one tile of one expert, with the full reduction local to that block.
+template<ggml_type Type>
+__global__ void __launch_bounds__(256) resident_kernel(const __grid_constant__ Resident table,
+        const int* xq, float* dst, int rows, int outputs, int blocks, size_t offset) {
+    constexpr int J = Resident::tile_rows;
+    constexpr int I = ggml_cuda_mmq_get_I(Type, J, false);
+    static_assert(ggml_cuda_mmq_get_nthreads(Type, J, false) == 256);
+    if ((int) blockIdx.y >= *table.count) return;
+    const int2 tile = static_cast<const int2*>(table.tiles)[blockIdx.y];
+    const int end = table.bounds[tile.x + 1];
+    const int col = blockIdx.x * I;
+    extern __shared__ int ids[];
+    const int i = threadIdx.y * blockDim.x + threadIdx.x;
+    if (i < J) ids[i] = tile.y + i;
+    __syncthreads();
+    const char* weights = reinterpret_cast<const char*>(table.blob[tile.x] + offset);
+    const int* input = xq + tile.y * (sizeof(block_q8_1_mmq) / sizeof(int));
+    mul_mat_q_process_tile<Type, J, false, false>(weights, col * blocks, input, ids, dst + col, nullptr,
+            blocks, rows, outputs, outputs - col - 1, end - tile.y - 1, 0, blocks);
+}
+
+template<ggml_type Type>
+static void resident_product(const Resident& table, int n_expert, int rows, int cols, int outputs,
+                             size_t offset, const void* xq, float* dst, cudaStream_t s) {
+    constexpr auto cfg = ggml_cuda_mmq_get_config(Type, Resident::tile_rows, false);
+    const int shared = (int) mmq_get_nbytes_shared(cfg);
+    CUDA_SET_SHARED_MEMORY_LIMIT((resident_kernel<Type>), shared);
+    // Each expert can add one partial tile. Inactive blocks exit before reading the list.
+    const dim3 grid(outputs / cfg.I, n_expert + rows / cfg.J);
+    resident_kernel<Type><<<grid, dim3(32, cfg.nthreads / 32), shared, s>>>(table, (const int*) xq, dst,
+        rows, outputs, cols / ggml_cuda_type_traits<Type>::qk, offset);
+    ck(cudaGetLastError(), "resident_product");
+}
+
+void resident_products(const Resident& table, int n_expert, int rows, int width, int ff, size_t down_offset,
+                       const void* xq, float* gu, void* hq, float* dst, void* stream) {
+    const auto s = (cudaStream_t) stream;
+    resident_product<GGML_TYPE_IQ4_XS>(table, n_expert, rows, width, 2 * ff, 0, xq, gu, s);
+    swiglu_quantize(gu, hq, GGML_TYPE_Q4_K, rows, ff, stream);
+    resident_product<GGML_TYPE_Q4_K>(table, n_expert, rows, ff, width, down_offset, hq, dst, s);
+}
+
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     const ggml_type t = (ggml_type) p.type;

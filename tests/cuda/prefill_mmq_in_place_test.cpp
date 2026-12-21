@@ -9,7 +9,9 @@
 // the rows are whole 256-value tiles, false at 640 values of a 32-value block type.  Then a microbench line: one layer
 // at a 16384-token chunk (256 experts, top 8, 16 groups) - gathers and products against products in place.
 // --no-bench.  Exit 77 without a CUDA device.
+#include "../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
+#include "qwada/models/qwen4exp/prefill/moe_fused.hpp"
 #include "qwada/prefill/moe_mmq.hpp"
 
 #include "qwada/ggml/ggml.h"
@@ -107,7 +109,7 @@ struct Group {
 
 // One layer in expert_mmq.cpp's sequence; `in_place(e)`: expert e is read where it lies, the others are gathered.
 template <class InPlace>
-void layer(Group& g, const std::vector<int32_t>& bounds, cudaStream_t s, mmq::Context& ctx, InPlace in_place, bool gather = true) {
+void layer(Group& g, const std::vector<int32_t>& bounds, cudaStream_t s, mmq::Context& ctx, InPlace in_place, bool gather = true, bool pack = false) {
     const Fmt& f = g.f;
     for (int e0 = 0; e0 < g.E; e0 += GROUP) {
         const int n = std::min(GROUP, g.E - e0);
@@ -148,8 +150,12 @@ void layer(Group& g, const std::vector<int32_t>& bounds, cudaStream_t s, mmq::Co
             place(gu, g.grp_gu.as<uint8_t>(), f.gub, f.gb, f.up_off);
         }
         ctx.run(gu, s);
-        mmq::swiglu(g.gu.as<float>() + r0 * 2 * FF, g.h.as<float>() + r0 * FF, nr, FF, false, s);
-        mmq::quantize(g.h.as<float>() + r0 * FF, nullptr, g.hq.p, f.dt, FF, FF, nr, s);
+        if (pack) {
+            mmq::swiglu_quantize(g.gu.as<float>() + r0 * 2 * FF, g.hq.p, f.dt, nr, FF, s);
+        } else {
+            mmq::swiglu(g.gu.as<float>() + r0 * 2 * FF, g.h.as<float>() + r0 * FF, nr, FF, false, s);
+            mmq::quantize(g.h.as<float>() + r0 * FF, nullptr, g.hq.p, f.dt, FF, FF, nr, s);
+        }
         mmq::Product dn;
         dn.w = g.grp_d.p; dn.type = f.dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = f.db;
         dn.n = n; dn.xq = g.hq.p; dn.bounds = g.rel.as<int32_t>() + (e0 / GROUP) * (GROUP + 1);
@@ -180,6 +186,7 @@ int parity(const Fmt& f0, cudaStream_t s) {
     std::mt19937 rng(17);
     constexpr int T = 256;
     // routing: K distinct experts of 16 per token, skewed to the first three; experts 4 and 11 get none, 7 one row
+    std::vector<int32_t> picks;
     std::vector<std::vector<int>> rows_of(GROUP);
     for (int t = 0; t < T; ++t) {
         std::vector<int> pick;
@@ -188,6 +195,7 @@ int parity(const Fmt& f0, cudaStream_t s) {
             if (e == 4 || e == 11 || (e == 7 && !rows_of[7].empty())) continue;
             if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
         }
+        picks.insert(picks.end(), pick.begin(), pick.end());
         for (int e : pick) rows_of[(size_t) e].push_back(t);
     }
     std::vector<int32_t> bounds(GROUP + 1, 0), tok;
@@ -226,7 +234,7 @@ int parity(const Fmt& f0, cudaStream_t s) {
     };
     const auto ref = run([](int) { return false; });
     const auto half = run([](int e) { return e % 2 == 1; });
-    const auto all = run([](int) { return true; });
+    auto all = run([](int) { return true; });
     int bad = 0;
     const auto same = [&](const std::vector<float>& a, const std::vector<float>& b, const char* what) {
         const bool eq = a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
@@ -238,7 +246,56 @@ int parity(const Fmt& f0, cudaStream_t s) {
     same(ref.first, all.first, "gate/up, all in place");
     same(ref.second, all.second, "down, all in place");
 
-    // the double-precision reference of the gathered outputs
+    if (f.gt == f.ut) {
+        // Check the same rows in different token orders, including a partial last tile.
+        mmq::Resident table{};
+        for (int e = 0; e < GROUP; ++e) table.blob[e] = g.blob[e]->as<uint8_t>();
+        Dev ids(R * 4), slots(R * 4), src(R * 4), hist(GROUP * 4);
+        std::vector<int32_t> row(R), next = bounds;
+        for (int i = 0; i < R; ++i) row[i] = next[picks[i]]++;
+        for (int tokens : {T, T - 1, 33}) {
+            std::rotate(picks.begin(), picks.begin() + K, picks.end());
+            std::rotate(row.begin(), row.begin() + K, row.end());
+            std::rotate(x.begin(), x.begin() + N, x.end());
+            const int nr = tokens * K;
+            ck(cudaMemcpy(xd.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "tokens");
+            ck(cudaMemcpy(ids.p, picks.data(), nr * 4, cudaMemcpyHostToDevice), "ids");
+            ck(cudaMemsetAsync(hist.p, 0, GROUP * 4, s), "hist");
+            qwada::prefill::fused::group(ids.as<int32_t>(), nr, K, GROUP, g.h.p, slots.as<int32_t>(),
+                                         src.as<int32_t>(), s, hist.as<uint32_t>(), &table);
+            mmq::quantize(xd.as<float>(), src.as<int32_t>(), g.xq.p, f.gt, N, N, nr, s);
+            mmq::resident_products(table, GROUP, nr, N, FF, f.down_off, g.xq.p, g.gu.as<float>(), g.hq.p,
+                                   g.d.as<float>(), s);
+            ck(cudaStreamSynchronize(s), "resident");
+            std::vector<int32_t> slot(nr), counts(GROUP);
+            ck(cudaMemcpy(slot.data(), slots.p, nr * 4, cudaMemcpyDeviceToHost), "slots");
+            ck(cudaMemcpy(counts.data(), hist.p, GROUP * 4, cudaMemcpyDeviceToHost), "counts");
+            for (int i = 0; i < nr; ++i) --counts[picks[i]];
+            if (counts != std::vector<int32_t>(GROUP)) throw std::runtime_error("resident histogram");
+            const auto compare = [&](const Dev& d, const std::vector<float>& reference,
+                                     std::vector<float>& ordered, int width, const char* name) {
+                const auto out = fetch(d, (size_t) nr * width);
+                double peak = 0, delta = 0;
+                for (int i = 0; i < nr; ++i) {
+                    if (slot[i] < 0 || slot[i] >= nr) throw std::runtime_error("resident slot");
+                    for (int c = 0; c < width; ++c) {
+                        const double v = reference[row[i] * width + c], w = out[slot[i] * width + c];
+                        if (!std::isfinite(w)) throw std::runtime_error("nonfinite resident result");
+                        if (tokens == T) ordered[row[i] * width + c] = (float) w;
+                        peak = std::max(peak, std::abs(v));
+                        delta = std::max(delta, std::abs(v - w));
+                    }
+                }
+                std::printf("resident %s %d tokens max abs %.6g, relative to peak %.6g\n", name, tokens, delta, delta / peak);
+                bad += delta > 1e-5 * peak;
+            };
+            compare(g.gu, ref.first, all.first, 2 * FF, "gate/up");
+            compare(g.d, ref.second, all.second, N, "down");
+        }
+    }
+
+    // Compare the full resident result (or the mixed-format in-place path) to CPU dots.
+    double gu_err = 0, gu_peak = 0, d_err = 0, d_peak = 0;
     const auto* tg = ggml_get_type_traits(f.gt);
     const auto* tu = ggml_get_type_traits(f.ut);
     const auto* td = ggml_get_type_traits(f.dt);
@@ -261,7 +318,9 @@ int parity(const Fmt& f0, cudaStream_t s) {
                     gs += (double) wg[(size_t) k * N + c] * xr[c];
                     us += (double) wu[(size_t) k * N + c] * xr[c];
                 }
-                const double mg = ref.first[(size_t) row * 2 * FF + k], mu = ref.first[(size_t) row * 2 * FF + FF + k];
+                const double mg = all.first[(size_t) row * 2 * FF + k], mu = all.first[(size_t) row * 2 * FF + FF + k];
+                gu_err = std::max({gu_err, std::abs(mg - gs), std::abs(mu - us)});
+                gu_peak = std::max({gu_peak, std::abs(gs), std::abs(us)});
                 e_gu += (mg - gs) * (mg - gs) + (mu - us) * (mu - us);
                 n_gu += gs * gs + us * us;
                 hh[(size_t) k] = gs / (1.0 + std::exp(-gs)) * us;
@@ -269,7 +328,9 @@ int parity(const Fmt& f0, cudaStream_t s) {
             for (int c = 0; c < N; ++c) {
                 double ds = 0;
                 for (int k = 0; k < FF; ++k) ds += (double) wd[(size_t) c * FF + k] * hh[(size_t) k];
-                const double md = ref.second[(size_t) row * N + c];
+                const double md = all.second[(size_t) row * N + c];
+                d_err = std::max(d_err, std::abs(md - ds));
+                d_peak = std::max(d_peak, std::abs(ds));
                 re += (md - ds) * (md - ds);
                 rn += ds * ds;
             }
@@ -278,6 +339,8 @@ int parity(const Fmt& f0, cudaStream_t s) {
             worst = std::max(worst, std::sqrt(re / std::max(rn, 1e-30)));
         }
     }
+    std::printf("%s vs CPU max abs (relative to peak) gate/up %.6g (%.6g), down %.6g (%.6g)\n",
+                f.name, gu_err, gu_err / gu_peak, d_err, d_err / d_peak);
     const double rg = std::sqrt(e_gu / n_gu), rd = std::sqrt(e_d / n_d);
     const bool ok = rg < 2e-2 && rd < 2e-2 && worst < 0.1;
     std::printf("%s %-28s against double: gate/up rel RMS %.2e, down rel RMS %.2e, worst row %.3f\n", ok ? "ok  " : "FAIL",
@@ -373,10 +436,10 @@ void packed_swiglu(int width, ggml_type type, cudaStream_t s, bool time) {
     cudaEventDestroy(end);
 }
 
-void bench(const Fmt& f0, cudaStream_t s) {
+void bench(const Fmt& f0, cudaStream_t s, int T = 16384) {
     Fmt f = f0;
     f.layout();
-    const int E = Q4::kA3b.n_expert, T = 16384;
+    const int E = Q4::kA3b.n_expert;
     const int64_t R = (int64_t) T * K, per = R / E;
     std::vector<int32_t> bounds((size_t) E + 1);
     for (int e = 0; e <= E; ++e) bounds[(size_t) e] = (int32_t) (e * per);
@@ -393,6 +456,39 @@ void bench(const Fmt& f0, cudaStream_t s) {
     cudaEvent_t a, z;
     ck(cudaEventCreate(&a), "event");
     ck(cudaEventCreate(&z), "event");
+    if (T < 2048) {
+        // Time the expert products with the group bounds already available on both paths.
+        mmq::Resident table{};
+        for (int e = 0; e < E; ++e) table.blob[e] = g.blob[e]->as<uint8_t>();
+        std::vector<int32_t> picks(R);
+        for (int i = 0; i < R; ++i) picks[i] = i % E;
+        Dev ids(R * 4), slots(R * 4), src(R * 4);
+        ck(cudaMemcpy(ids.p, picks.data(), R * 4, cudaMemcpyHostToDevice), "ids");
+        qwada::prefill::fused::group(ids.as<int32_t>(), R, K, E, g.h.p, slots.as<int32_t>(), src.as<int32_t>(),
+                                     s, nullptr, &table);
+        for (bool resident : {false, true}) {
+            const auto call = [&] {
+                if (resident)
+                    mmq::resident_products(table, E, (int) R, N, FF, f.down_off, g.xq.p, g.gu.as<float>(),
+                                           g.hq.p, g.d.as<float>(), s);
+                else
+                    layer(g, bounds, s, ctx, [](int) { return true; }, true, true);
+            };
+            for (int i = 0; i < 4; ++i) call();
+            ck(cudaEventRecord(a, s), "start");
+            for (int i = 0; i < 40; ++i) call();
+            ck(cudaEventRecord(z, s), "stop");
+            ck(cudaEventSynchronize(z), "sync");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, a, z), "time");
+            const double us = ms * 1000 / 40;
+            std::printf("bench IQ4_XS/Q4_K %d tokens, %s MMQ %.2f us/layer (%.2f TFLOP/s)\n", T,
+                        resident ? "resident" : "grouped", us, 6.0 * N * FF * R / us / 1e6);
+        }
+        cudaEventDestroy(a);
+        cudaEventDestroy(z);
+        return;
+    }
     const auto time = [&](auto in_place, bool gather) {
         float best = 1e30f;
         for (int rep = 0; rep < 6; ++rep) {
@@ -419,6 +515,8 @@ void bench(const Fmt& f0, cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--exclusive-cuda") == 0 && !qwada::test::claim_cuda()) return 1;
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
@@ -446,7 +544,7 @@ int main(int argc, char** argv) {
             for (auto type : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K})
                 packed_swiglu(width, type, s, do_bench);
         for (const Fmt& f : fmts) bad += parity(f, s);
-        if (do_bench) bench(fmts[0], s);
+        if (do_bench) for (int tokens : {256, 512, 1024, 1536, 16384}) bench(fmts[0], s, tokens);
         cudaStreamDestroy(s);
         return bad ? 1 : 0;
     } catch (const std::exception& ex) {

@@ -1420,7 +1420,7 @@ if(BUILD_TESTING)
   # MMQ reading resident experts where they lie against the same products over gathered copies (bitwise) and a
   # double-precision reference, with a microbench line
   add_executable(prefill_mmq_in_place_test tests/cuda/prefill_mmq_in_place_test.cpp)
-  target_link_libraries(prefill_mmq_in_place_test PRIVATE mmq ${_gpu_runtime_target})
+  target_link_libraries(prefill_mmq_in_place_test PRIVATE model_qwen4exp_moe_fused core ${_gpu_runtime_target})
   qwada_gpu_test(NAME prefill_mmq_in_place_test COMMAND prefill_mmq_in_place_test --no-bench)
   set_tests_properties(prefill_mmq_in_place_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()

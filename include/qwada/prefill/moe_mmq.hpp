@@ -70,6 +70,22 @@ struct Product {
     const void* w_expert[kGatherGroupMax] = {};
 };
 
+/// Whole-layer MMQ for resident IQ4_XS gate/up and Q4_K down matrices.
+/// The grouping pass writes {expert, first row} tiles and their count on the device.
+/// Each expert has contiguous gate/up weights followed by the down matrix at down_offset.
+struct Resident {
+    static constexpr int capacity = 256;
+    static constexpr int tile_rows = 16;
+    const uint8_t* blob[capacity];
+    const int32_t* bounds;
+    const int32_t* count;
+    const void* tiles;
+};
+
+/// Width and ff are multiples of 256. All row buffers span the full routed row count.
+void resident_products(const Resident& table, int n_expert, int rows, int width, int ff, size_t down_offset,
+                       const void* xq, float* gu, void* hq, float* dst, void* stream);
+
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
 /// the card.

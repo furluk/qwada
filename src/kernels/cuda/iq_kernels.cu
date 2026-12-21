@@ -327,7 +327,8 @@ constexpr int VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q5_1 = 2, VDR_Q5_0 = 2, VDR_Q8_0 =
 
 __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(const int* __restrict__ v, const int* __restrict__ u,
                                                              const uint32_t scm,
-                                                             const half2& dm4, const float* __restrict__ d8) {
+                                                             const half2& dm4, const float* __restrict__ d8,
+                                                             const int2* sums = nullptr) {
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 #pragma unroll
@@ -335,7 +336,8 @@ __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(const int* __restri
         const int v0i = (v[0] >> (4 * i)) & 0x0F0F0F0F;
         const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
         const int dot1 = ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
-        const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * i + 1], ggml_cuda_dp4a(0x01010101, u[2 * i + 0], 0));
+        const int dot2 = sums ? (i ? sums->y : sums->x)
+                              : ggml_cuda_dp4a(0x01010101, u[2 * i + 1], ggml_cuda_dp4a(0x01010101, u[2 * i + 0], 0));
         sumf_d += d8[i] * (dot1 * (int) packed_byte(scm, i));
         sumf_m += d8[i] * (dot2 * (int) packed_byte(scm, 2 + i));   // the min times the sum of the QUANTIZED activations
     }
@@ -2403,13 +2405,45 @@ __global__ void __launch_bounds__(256) native_down_one_kernel(const unsigned lon
     }
 }
 
+// A Q4_K down tile shares the quantized activations and the integer sums used by the minimum term.
+// Each lane's pair of eight-value sums must precede scaling to preserve the dot product's rounding.
+// One call per lane in the warp-a-row kernel. Only grouped calls use subwarps for these rows.
+constexpr int kDownSub8CallsShort = 32;
+constexpr int kDownQ4Entries = 4;
+struct DownQ4Tile {
+    int4 q[kDownQ4Entries * kDownSub8CallsShort];
+    float2 d[kDownQ4Entries * kDownSub8CallsShort];
+    int2 sums[kDownQ4Entries * kDownSub8CallsShort];
+
+    __device__ __forceinline__ void load(const block_q8_1* x, int n) {
+        const int i = threadIdx.x;
+        if (i >= n * kDownSub8CallsShort) return;
+        const block_q8_1* b = x + (i / 4) * 2;
+        const int* lo = reinterpret_cast<const int*>(b[0].qs) + (i & 3);
+        const int* hi = reinterpret_cast<const int*>(b[1].qs) + (i & 3);
+        const int4 u = make_int4(lo[0], lo[4], hi[0], hi[4]);
+        q[i] = u;
+        d[i] = make_float2(__low2float(b[0].ds), __low2float(b[1].ds));
+        sums[i] = make_int2(ggml_cuda_dp4a(0x01010101, u.y, ggml_cuda_dp4a(0x01010101, u.x, 0)),
+                            ggml_cuda_dp4a(0x01010101, u.w, ggml_cuda_dp4a(0x01010101, u.z, 0)));
+    }
+
+    __device__ __forceinline__ float dot(const Split<12>::W& w, int i) const {
+        const int4 v = q[i];
+        const float2 ds = d[i];
+        const int u[4] = {v.x, v.y, v.z, v.w};
+        const float scales[2] = {ds.x, ds.y};
+        return vec_dot_q4_K_q8_1_impl_vmmq(w.v, u, pack_scale_min(w.aux), w.dm, scales, &sums[i]);
+    }
+};
+
 // 8-lane sub-warp row dot for any K = nb * ipb calls: lane t of the eight stands for the warp lanes t, t + 8, t + 16
 // and t + 24 of row_dot_multi, each one's calls lane-strided by 32 and summed in the same order, then warp_sum's tree:
 // the xor-16 and xor-8 steps inside the lane, the last three across the eight.  The same bits as row_dot_multi with
 // every lane busy (a K of 72, n_ff 2304, leaves 24 of 32 lanes idle in row_dot_multi's third pass).
 template<int TY, int NC, bool EXACT_N = false>
 __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
-                                             int K, int t, float (&s)[NC]) {
+                                             int K, int t, float (&s)[NC], const DownQ4Tile* tile) {
     using F = Fmt<TY>;
     using S = Split<TY>;
     float a[4][NC];
@@ -2422,7 +2456,10 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
             const typename S::W w = S::load(row, kbx, iqs);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+                if (EXACT_N || c < n) {
+                    if constexpr (TY == 12) a[i][c] += tile->dot(w, c * kDownSub8CallsShort + k);
+                    else a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+                }
         }
     }
 #pragma unroll
@@ -2439,12 +2476,9 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 // kDownSub8Calls or kDownSub8CallsShort calls (n_ff 2304 or 512 of 256-value blocks): the same bits.  DEP: launched as
 // a programmatic dependent, the block's first group's rows are prefetched into L2 before the wait.
 constexpr int kDownSub8Calls = 72;
-constexpr int kDownSub8CallsShort = 32;   // one call a lane in the warp-a-row kernel: a warp's row is one short load;
-                                          // only for groups of several entries (one runs better on the warp-a-row
-                                          // kernel's smaller blocks beside the shared expert)
 constexpr int kDownSub8Rows = 32;
 template<int TD, bool DEP = false>
-__global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, TD == 12 ? 4 : 0) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
                                                                const int32_t* __restrict__ ent_dst,
@@ -2461,13 +2495,13 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         pdl_launch_dependents();
     }
     const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
-    if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
+    if (TD != 12 && r >= L.n_embd) return;   // Q4_K needs the whole block for tile loads
     // down_sub8 admits two row lengths. Q4_K blocks cannot tile the long row.
     using F = Fmt<TD>;
     constexpr bool short_only = TD == 12;
     static_assert(!short_only || kDownSub8Calls % F::ipb != 0);
     // Limit live accumulators when all four calls per lane are unrolled.
-    constexpr int NC = short_only ? 4 : GRP_NC;
+    constexpr int NC = short_only ? kDownQ4Entries : GRP_NC;
     const int K = short_only ? kDownSub8CallsShort : (int) (L.n_ff / F::qk) * F::ipb;
     const int hb = short_only ? kDownSub8CallsShort / F::ipb * (F::qk / 32) : (int) (L.n_ff / 32);
     const size_t w_off = L.down_off + (size_t) r * L.d_row;
@@ -2477,16 +2511,26 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
         for (int e = e0; e < e1; e += NC) {
             const int n = min(NC, e1 - e);
+            const DownQ4Tile* tile = nullptr;
+            if constexpr (short_only) {
+                __shared__ DownQ4Tile shared;
+                // Finish all reads of the previous tile before reusing its storage.
+                if (g != blockIdx.y || e != e0) __syncthreads();
+                shared.load(hq + e * hb, n);
+                __syncthreads();
+                if (r >= L.n_embd) continue;
+                tile = &shared;
+            }
             if (n == 1) {
                 const int off1[1] = { e * hb };
                 float s1[1];
-                row_dot_sub8<TD, 1, true>(wr, hq, off1, 1, K, t, s1);
+                row_dot_sub8<TD, 1, true>(wr, hq, off1, 1, K, t, s1, tile);
                 tail_scale<TD>(s1, sc);
                 if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
             } else if (n == 2) {
                 const int off2[2] = { e * hb, (e + 1) * hb };
                 float s2[2];
-                row_dot_sub8<TD, 2, true>(wr, hq, off2, 2, K, t, s2);
+                row_dot_sub8<TD, 2, true>(wr, hq, off2, 2, K, t, s2, tile);
                 tail_scale<TD>(s2, sc);
                 if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
             } else {
@@ -2494,7 +2538,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
 #pragma unroll
                 for (int c = 0; c < NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
                 float s[NC];
-                row_dot_sub8<TD, NC>(wr, hq, off, n, K, t, s);
+                row_dot_sub8<TD, NC>(wr, hq, off, n, K, t, s, tile);
                 tail_scale<TD>(s, sc);
 #pragma unroll
                 for (int c = 0; c < NC; ++c)

@@ -17,6 +17,7 @@
 //
 // Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/core/diag.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 #include "qwada/kernels/iq_kernels.hpp"
@@ -583,7 +584,7 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false, gu2 = false, do_glue = false, glue_one = false;
+    bool exclusive = false, do_bench = false, gu2 = false, do_glue = false, glue_one = false;
     int glue_t = 3, glue_pool = 22;
     BenchOptions bo;
     for (int i = 1; i < argc; ++i)
@@ -591,7 +592,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto num = [&](int& dst) { if (i + 1 < argc) dst = std::atoi(argv[++i]); };
-        if (a == "--bench") do_bench = true;
+        if (a == "--exclusive-cuda") exclusive = true;
+        else if (a == "--bench") do_bench = true;
         else if (a == "--glue") do_glue = true;
         else if (a == "--glue-t") { num(glue_t); glue_one = true; }
         else if (a == "--glue-pool") num(glue_pool);
@@ -611,11 +613,12 @@ int main(int argc, char** argv) {
         else if (a == "--bench-sizes" && i + 1 < argc) bo.sizes = argv[++i];
         else if (a == "--bench-ab" && i + 1 < argc) bo.ab = argv[++i];
         else {
-            std::printf("usage: native_grouped_parity [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
+            std::printf("usage: native_grouped_parity [--exclusive-cuda] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
                         "[--bench-down N] [--bench-ff N] [--bench-h N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2|gs]]\n");
             return 2;
         }
     }
+    if (exclusive && !qwada::test::claim_cuda()) return 1;
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
@@ -663,6 +666,18 @@ int main(int argc, char** argv) {
             for (int gu : {16, 17, 18, 21, 22, 42})
                 for (int dt : {20, 42, 6}) check(gu, dt, 2560, 640, s, rng, gu == 18 ? 8 : 6);
             check(22, 20, 2560, 512, s, rng, 3);
+        }
+    }
+    {   // Reuse a Q4_K tile across group strides, full tiles and short tails.
+        std::mt19937 tile_rng(316);
+        Setup S(23, 12, 2048, 512, 8, 8, 8, tile_rng, s);
+        S.plan_sizes({8, 1, 5, 2, 6, 3, 7, 4}, 7, tile_rng);
+        const auto ref = S.result(true, 0, 0, s);
+        for (int gy : {1, 2, 3, 8}) {
+            if (S.result(false, gy, 0x7F, s) != ref) {
+                std::printf("IQ4_XS/Q4_K mixed groups: grid_groups %d FAIL\n", gy);
+                ++g_fail;
+            }
         }
     }
     if (do_bench) bench(s, rng, bo);

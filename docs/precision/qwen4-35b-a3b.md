@@ -76,6 +76,20 @@ Forcing fallback partway through tiling also matched all 192 tokens across 12 pr
 Library choices can differ across devices and CUDA versions.
 The usual 256-token quality prefill falls outside this range.
 
+By default, Qwen4 projects GDN queries, keys and values in batches of 768 rows immediately
+before the convolution on eligible chunks. Use `--exp qwen4_gdn_tiles=0` to disable batching.
+The gate projection runs first. QKV weights
+unpack once to FP16 and each product accumulates in FP32. The last batch absorbs any short
+tail. Batch boundaries preserve the 16-token recurrence grid and state order.
+
+Batching only applies to chunks of 4,095–16,384 rows ending within the last 64 rows
+of a 256-row block, including the block boundary. Elsewhere cuBLAS can select a different
+reduction. An unrestricted prototype changed the state at 4,609 rows. On an RTX 4090 at
+450 W with CUDA 13.3, `gdn_chunk_parity_a3b` matched the scan output, state and convolution
+history bit for bit at all eight tested eligible lengths. The warmed DFlash2 comparison
+matched all 28 continuations. The final build matched all 224 greedy tokens on 14 prompts.
+Check parity again on other devices and library versions.
+
 With [partial GPU caching](../benchmarks/full-mirror.md), using spare VRAM by default changes which
 experts need staging. On an RTX 4090 at 450 W with 4,500 fixed slots, full pinned mirror, INT8 KV and
 RAM n-grams, `qwada-bench --quality 20` (T 3) produced identical scores on all 5,100 rows with the

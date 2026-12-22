@@ -12,6 +12,7 @@
 //   gdn_chunk_parity [--exclusive-cuda] [seed]          the checks
 //   gdn_chunk_parity [--exclusive-cuda] --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
 #include "../../../exclusive_cuda.hpp"
+#include "../../../../src/models/qwen4exp/prefill/gdn_projection.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <vector>
 
 namespace {
@@ -427,8 +429,24 @@ float median(std::vector<float> v) {
 }
 
 // Exercise the production scratch aliases and compare all values that survive the scan.
-int check_scan(int64_t T, bool timing) {
+int check_scan(int64_t T, bool timing, bool project = false) {
     namespace P = qwada::prefill;
+    constexpr int N = qwada::models::qwen4exp::kA3b.embd;
+    P::Gemm gm;
+    uint16_t* input = nullptr;
+    if (project) {
+        std::string err;
+        if (!P::detail::gdn_tile_rows(T) || !gm.init(nullptr, C * N, err)) return 1;
+        std::mt19937 rng(4119);
+        auto fill = [&](uint16_t* dst, size_t count) {
+            std::vector<uint16_t> data(count);
+            for (auto& v : data) v = (uint16_t) ((rng() & 0x83ff) | ((7 + rng() % 6) << 10));
+            ck(cudaMemcpy(dst, data.data(), count * sizeof(uint16_t), cudaMemcpyHostToDevice), "projection input");
+        };
+        input = dalloc<uint16_t>(T * N);
+        fill(input, T * N);
+        fill(gm.scratch(), C * N);
+    }
     Inputs in(T, 111, 1);
     Bufs b(T);
     float* w = dalloc<float>(4 * C);
@@ -447,10 +465,16 @@ int check_scan(int64_t T, bool timing) {
             const int tiled = j ^ (rep & 1);
             ck(cudaMemcpy(b.state, in.state0, S * HV * S * sizeof(float), cudaMemcpyDeviceToDevice), "state");
             fill_gauss<<<256, 128>>>(history, 3 * C, 0.5f, 22);
-            ck(cudaMemcpy(qkv, in.h, T * C * sizeof(float), cudaMemcpyDeviceToDevice), "qkv");
+            if (!project) ck(cudaMemcpy(qkv, in.h, T * C * sizeof(float), cudaMemcpyDeviceToDevice), "qkv");
             auto* out = reinterpret_cast<uint16_t*>(in.hn);
             ck(cudaEventRecord(start), "scan start");
-            if (tiled) {
+            if (project && tiled) {
+                P::detail::gdn_project_scan(gm, input, gm.scratch(), b.state, history, qkv, w, in.gate, in.beta,
+                                             in.z, in.gamma, EPS, in.hn, b.y, T);
+            } else if (project) {
+                gm.f16(input, gm.scratch(), qkv, T, C, N);
+                P::gdn_scan(b.state, history, qkv, w, in.gate, in.beta, in.z, in.gamma, EPS, in.hn, b.y, T, nullptr);
+            } else if (tiled) {
                 P::gdn_scan(b.state, history, qkv, w, in.gate, in.beta, in.z, in.gamma, EPS, in.hn, b.y, T, nullptr);
             } else {
                 P::gdn_conv(history, qkv, w, in.hn, T, nullptr);
@@ -475,7 +499,8 @@ int check_scan(int64_t T, bool timing) {
             }
         }
     }
-    std::printf("GDN scan T=%lld: output, state and history %s", (long long) T, ok ? "match" : "FAIL");
+    std::printf("GDN %sscan T=%lld: output, state and history %s", project ? "QKV + " : "", (long long) T,
+                ok ? "match" : "FAIL");
     if (timing) std::printf(", full %.3f ms, tiled %.3f ms", median(times[0]), median(times[1]));
     std::printf("\n");
     cudaEventDestroy(start);
@@ -483,6 +508,7 @@ int check_scan(int64_t T, bool timing) {
     cudaFree(qkv);
     cudaFree(history);
     cudaFree(w);
+    if (input) cudaFree(input);
     return !ok;
 }
 
@@ -544,6 +570,12 @@ int main(int argc, char** argv) {
                 (unsigned long long) seed);
     int fails = 0;
     fails += check_tiles();
+    if (HV == Q::kA3b.gdn_v) {
+        for (int T : {4094, 4097, 4544, 4609, 16385}) fails += qwada::prefill::detail::gdn_tile_rows(T);
+        for (int T : {4095, 4545, 4607, 4608, 8191, 8192, 10443, 16384}) fails += check_scan(T, do_bench, true);
+    } else {
+        fails += qwada::prefill::detail::gdn_tile_rows(8192);
+    }
     for (int64_t T : {1, 1279, 1280, 2048, 2055, 4099}) fails += check_scan(T, false);
     if (do_bench) {
         for (int64_t T : {2048, 6144, 16384}) fails += check_scan(T, true);

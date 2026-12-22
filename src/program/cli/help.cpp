@@ -55,6 +55,7 @@ void usage() {
                  "  --exp qwen4_resident_mmq=0  disable GPU grouping for short resident Qwen4 IQ4_XS prompts\n"
                  "  --exp qwen4_prefill_graph=0  disable two-layer CUDA graphs for short resident Qwen4 prefill\n"
                  "  --exp qwen4_hc_tiles=0  disable tiled Qwen4 hyper-connection normalization and projections\n"
+                 "  --exp qwen4_gdn_tiles=0  disable batched Qwen4 GDN QKV projections\n"
                  "  --exp prefill_partial_spare=0  disable spare VRAM for prefill with a partial GPU cache and full RAM mirror\n"
                  "  --exp dmtp_cache=1   preserve DMTP attention state across text conversation restores\n"
                  "  --exp dmtp_min_prob=P  skip parallel DMTP proposals below native MTP probability P (0 to 1, default 0)\n"

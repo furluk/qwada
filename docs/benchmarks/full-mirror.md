@@ -235,3 +235,28 @@ The prototype cleared the stream window after each projection pair but reset per
 at chunk end. The normalized rows have no further use after the pair. Keeping them at high
 priority competes with the next stages. A separate control with the large set-aside took
 477.56 ms without a window and 477.77 ms with a normal-priority window.
+
+## Qwen4 GDN projection batches · RTX 4090, 450 W
+
+Development tests with [QKV batching](../precision/qwen4-35b-a3b.md). In
+`gdn_chunk_parity_a3b --exclusive-cuda --bench`, the median QKV projection plus scan for
+8,191 rows fell from 3.093 to 2.982 ms over ten alternating runs after three warm-ups.
+Counting just the projection FLOPs over that interval gives 88.9 → 92.2 TFLOP/s.
+
+In a separate profile including the gate and output projections, the convolution read
+277.6 → 34.9 MB from DRAM. Repeated weight reads raised QKV projection reads from 68.7 to
+369.5 MB. Across the profiled kernels, reads rose from 805.2 to 842.9 MB and writes fell
+from 1,143.1 to 1,086.3 MB. The scratch allocation stayed the same.
+
+With the same Qwen4 DFlash2 placement as above, warm each of seven prompt sizes from 4,096
+to 16,384 tokens once. Rotate the baseline and three batch sizes over four matched prompts
+per size. Across 28 pairs, batches of 768 won all 28 and raised prefill from 16,790.2 to
+16,875.6 tok/s (+0.51%). Batches of 1,024 reached 16,853.5 tok/s. Batches of 512 changed
+23 continuations and were slower. Flash-Next retained its full projection.
+
+In a second comparison, run `qwada-bench` with the same placement and seed, two repetitions
+per start, alternating off/on/on/off. Follow conv with depths 4,000, 6,144, 8,000, 10,240,
+12,000, 13,520 and 16,384. Across the four eligible prompt sizes (8,168–13,777 tokens),
+prefill rose from 16,161.7 to 16,239.5 tok/s (+0.48%). All seven sizes together gained
+0.31%. Conv decode varied from 470.86 to 471.68 tok/s, 5.859 to 5.845 ms/window and
+170.68 to 171.09 passes/s. The option changes prefill only.

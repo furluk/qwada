@@ -88,6 +88,8 @@ struct Prefill::Run::Chunk {
     bool ple_read(int64_t l);
     bool early_fusion() const;
     bool start_stream();
+    bool can_graph_layers();
+    bool layers();
     bool layer(int64_t l);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);

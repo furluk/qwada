@@ -53,6 +53,10 @@ filled batch of experts. This changes FP32 rounding and can change greedy output
 chunk gave PPL 7.58655 / 7.58466, mean KL divergence 0.0636605 / 0.0636573 and BF16 top-1 agreement
 89.91% / 90.00% (off / on). The two paths chose different top tokens on 1,400 of 25,500 teacher-forced rows.
 
+When the prompt fits in one chunk below 2,048 tokens, all layers use resident MMQ and the KV cache is on
+the GPU, QwAda runs the first two layers directly and captures each subsequent pair in a single-use CUDA graph.
+This changes launch scheduling only. Use `--exp qwen4_prefill_graph=0` to keep GPU grouping and launch layers directly.
+
 ## The UD-IQ4_XS pack
 
 | Tensor | Format |

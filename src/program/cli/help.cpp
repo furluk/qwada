@@ -53,6 +53,7 @@ void usage() {
                  "  --dflash2 DIR        DFlash2 checkpoint directory (serve, single target stage)\n"
                  "  --exp qwen4_early_fusion=1  single-GPU Qwen4 fused INT8 experts from 2048 prefill tokens (default off)\n"
                  "  --exp qwen4_resident_mmq=0  disable GPU grouping for short resident Qwen4 IQ4_XS prompts\n"
+                 "  --exp qwen4_prefill_graph=0  disable two-layer CUDA graphs for short resident Qwen4 prefill\n"
                  "  --exp dmtp_cache=1   preserve DMTP attention state across text conversation restores\n"
                  "  --exp dmtp_min_prob=P  skip parallel DMTP proposals below native MTP probability P (0 to 1, default 0)\n"
                  "  --exp dflash_quant=N DFlash2 only, 0 BF16, 1 Q4_K FFN (default), 2 Q4_K projections, 3 also codebooks\n"

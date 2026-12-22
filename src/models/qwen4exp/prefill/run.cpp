@@ -1,4 +1,4 @@
-#include "run.hpp"
+#include "experts.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/progress.hpp"
@@ -71,15 +71,70 @@ bool Prefill::Run::Chunk::early_fusion() const {
            remote_device < 0 && !m.pp && lay0.native && !mmq_plan().fallback && fused_ring();
 }
 
+bool Prefill::Run::Chunk::can_graph_layers() {
+    if (!m.resident_only || stream_all || !first_stage || !single_chunk || T != n || T >= 2048 ||
+        LB != 0 || LE != g.n_layers || m.pp || remote_device >= 0 || !m.cs ||
+        core::exp_flag("qwen4_prefill_graph", 1) != 1 || core::exp_flag("qsa_two_pass_check") != 0) return false;
+    // Host grouping waits for the picks. Check every layer before starting a capture.
+    int qsa = 0;
+    for (int64_t l = 0; l < LE; ++l) {
+        if (core::is_qsa_layer(g, l) && ss.qsa_states[qsa++].kv_mode != 0) return false;
+        mmq::Resident table;
+        if (!Experts(*this, l).resident_table(table)) return false;
+    }
+    return true;
+}
+
+bool Prefill::Run::Chunk::layers() {
+    bool graph = can_graph_layers();
+    for (int64_t l = LB; l < LE;) {
+        // Leave the PLE upload outside capture. Record the next pair while the GPU runs the last.
+        if (!graph || l < 2) {
+            if (!layer(l++)) return false;
+            continue;
+        }
+        const auto end = std::min<int64_t>(l + 2, LE);
+        const auto gdn0 = gdn_index, qsa0 = qsa_index, resident0 = owner.stats_.experts_resident;
+        const bool normed0 = normed;
+        cudaGraph_t recording = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cudaError_t status = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+        if (status == cudaSuccess) {
+            bool ok = true;
+            for (int64_t i = l; ok && i < end; ++i) ok = layer(i);
+            status = cudaStreamEndCapture(cs, &recording);
+            if (ok && status == cudaSuccess) status = cudaGraphInstantiate(&exec, recording, 0);
+            if (recording) cudaGraphDestroy(recording);
+            if (!ok) return false;
+        }
+        if (status == cudaErrorMemoryAllocation) {
+            // No work was submitted. Undo the host bookkeeping and issue the remaining layers directly.
+            cudaGetLastError();
+            gdn_index = gdn0;
+            qsa_index = qsa0;
+            owner.stats_.experts_resident = resident0;
+            normed = normed0;
+            graph = false;
+            continue;
+        }
+        if (status == cudaSuccess) status = cudaGraphLaunch(exec, cs);
+        if (exec) cudaGraphExecDestroy(exec);
+        if (status != cudaSuccess) {
+            err = std::string("prefill: layer graph: ") + cudaGetErrorString(status);
+            return false;
+        }
+        l = end;
+    }
+    return true;
+}
+
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
-    for (int64_t l = LB; l < LE; ++l) {
-        if (!layer(l)) return false;
-    }
+    if (!layers()) return false;
     if (run.draft && run.draft->uses_mtp()) {
         const auto* wn = m.wt->find("output_hc_norm.weight");
         const auto* wd = m.wt->find("output_hc_down.weight");

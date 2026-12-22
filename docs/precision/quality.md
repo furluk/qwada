@@ -39,6 +39,23 @@ Q8_0 base than against BF16 (see [Flash-Next](qwen38-flash-next.md#summary)).
 
 Numerics changes: report PPL, mean KLD and top-1 next to the previous build. Bitwise-neutral changes: show greedy identity.
 
+## Expert placement and quality
+
+GPU residency can change as the KV cache grows or the engine promotes experts.
+An expert in RAM can also stream to the GPU for computation. CPU and GPU kernels
+can round the same weights and inputs differently. Either can be closer to BF16
+on a particular row. A changed greedy continuation alone says little about quality.
+
+- For scheduling changes that preserve placement and arithmetic, pin the tiers
+  and check greedy identity.
+- When moving work between validated implementations, compare both placements
+  against BF16 on paired inputs. Report PPL, KLD and top-1 agreement with the
+  uncertainty of the differences. Check representative cache sizes and exercise
+  the affected prompt lengths. Optimize throughput among placements with
+  comparable quality. An inconclusive comparison cannot establish equivalence.
+- For changes to quantization or arithmetic, run kernel parity and the full
+  100-chunk gate. Test long prefill separately whenever its execution changes.
+
 ## Greedy identity
 
 Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,

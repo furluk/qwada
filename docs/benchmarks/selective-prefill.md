@@ -20,6 +20,9 @@ keeps the same ring positions and CUDA events, so the next batch still waits for
 all required weights. Other sizes and layouts retain the previous transfer schedule.
 Use `--exp prefill_skip_empty=0` for a control run.
 
+The [hybrid prefill comparison](hybrid-prefill.md) measures when computing
+some experts on the CPU beats this transfer schedule.
+
 ## Development measurements · RTX 4090 at 450 W
 
 Ryzen 9 3950X, Windows, exclusive CUDA, RAM n-grams, −550 MiB reserve, CUTLASS,

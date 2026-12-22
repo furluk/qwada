@@ -18,6 +18,9 @@
 保证下一批仍会等待所有需要的权重。其他长度和布局沿用原有传输方式。
 对照测试使用 `--exp prefill_skip_empty=0`。
 
+[混合预填对比](hybrid-prefill.md)衡量在哪些长度下将部分专家交给 CPU 计算
+比采用上述传输方案更快。
+
 ## 开发测试 · RTX 4090，功率上限 450 W
 
 Ryzen 9 3950X、Windows、独占 CUDA、内存中的 n-gram 表、−550 MiB 显存预留、CUTLASS、

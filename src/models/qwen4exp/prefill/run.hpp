@@ -30,8 +30,8 @@ void log_two_pass_counts(cudaStream_t cs);
 
 struct Prefill::Run {
     struct Chunk;
-    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err)
-        : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
+    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release)
+        : owner(owner), release(release), tokens(tokens), n(n), pos0(pos0), err(err) {}
     // a PLE upload that no layer waited for (a run that ended early) is done before the buffers change hands
     ~Run() { if (m.ple_s) cudaStreamSynchronize(m.ple_s); }
     bool execute();
@@ -45,6 +45,7 @@ struct Prefill::Run {
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
     Prefill& owner;
+    const RingRelease& release;
     core::DFlash2* const draft = owner.dflash2_ && owner.dflash2_->active() ? owner.dflash2_ : nullptr;
     const int64_t* tokens;
     int64_t n, pos0;

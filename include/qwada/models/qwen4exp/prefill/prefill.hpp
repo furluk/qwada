@@ -116,9 +116,20 @@ public:
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
 
+    struct RingRange {
+        uintptr_t base;
+        size_t bytes;
+        bool contains(uintptr_t dst, size_t len) const {
+            return dst >= base && len <= bytes && dst - base <= bytes - len;
+        }
+    };
+    /// Queue writes only inside the released range on the supplied copy stream.
+    using RingRelease = std::function<bool(RingRange, void*)>;
+
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
-    /// first, -1 for none) and is advanced to the last two of these.
-    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    /// first, -1 for none) and is advanced to the last two of these. The final chunk can release
+    /// staging ranges before the draft pass. The copy stream drains before return.
+    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release = {});
 
     /// For the next `run` (which must start at `run_pos0`): once its first chunk's n-gram rows have landed, the rows of
     /// `tokens[from, to)` (the prompt's later parts) are read into the row cache on a thread, so the runs that read
@@ -218,7 +229,7 @@ private:
     struct Run;
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
-    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release = {});
     bool drain_pipeline(std::string& err);
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;

@@ -4,7 +4,8 @@
 
 ## Decision
 
-Keep synchronous refill for single-slot serving. The prototype moved the first token earlier
+Finish restoring experts before decode. [Early ring refill](#early-ring-refill) starts
+the transfers during prefill. The prototype that continued into decode moved the first token earlier
 but left a pause while streaming the answer. Recheck under concurrency only if other slots
 can make progress while the transfer runs. Measure first-token latency, the longest early
 gap and end-to-end latency together.
@@ -85,3 +86,48 @@ With adaptive placement, suffix drafting and PCIe balancing enabled, all eight 6
 pairs showed the same tradeoff. The mean longest early gap grew from 13 to 71 ms at 8K
 and from 17 to 146 ms at 16K. Only five pairs matched all output IDs as placement carried
 over between requests. Keep these observations separate from the controlled comparison.
+
+## Early ring refill
+
+With one GPU, no batching and a full pinned mirror, the final fused chunk can return the
+staging ring in batches. The copy stream waits for the last read of each batch. Only
+experts whose entire weight blob fits in one released range are copied early. The
+remaining slots follow the usual refill path. Decode sees the same expert placement.
+Use `--exp prefill_ring_refill=0` to defer all copies until after prefill.
+
+Development A/B on an RTX 4090 at 450 W, Ryzen 9 3950X, Windows, exclusive CUDA,
+RAM n-grams, −550 MiB reserve, automatic expert sizing and CUTLASS. Flash-Next uses
+native MTP, 7,587 slots and [selective transfers](selective-prefill.md). Qwen4 uses
+DFlash2 and extends a 1,023,483-token checkpoint with elastic KV. After warm-up, run
+four pairs per size in ABBA/BAAB order with 16 greedy output tokens, adaptive swaps,
+suffix drafting and PCIe balancing disabled. Early slots and time saved are means.
+
+| Model | Added tokens | Early slots | Prefill tok/s off → on | Gain | Saved ms |
+|---|---:|---:|---:|---:|---:|
+| Flash-Next | 6,145 | 292 | 3,619.3 → 3,634.2 | +0.41% | 6.9 |
+| Flash-Next | 8,192 | 292 | 4,675.3 → 4,699.7 | +0.52% | 9.1 |
+| Flash-Next | 12,288 | 292 | 6,401.9 → 6,447.3 | +0.71% | 13.5 |
+| Flash-Next | 16,384 | 444 | 7,792.9 → 7,891.1 | +1.26% | 26.2 |
+| Flash-Next | 24,576 | 445 | 7,971.3 → 8,078.1 | +1.34% | 40.8 |
+| Qwen4 | 8,192 | 227 | 9,715.7 → 9,841.1 | +1.29% | 10.8 |
+| Qwen4 | 12,288 | 249 | 10,063.1 → 10,156.2 | +0.93% | 11.2 |
+| Qwen4 | 16,384 | 245.25 | 10,057.2 → 10,149.9 | +0.92% | 14.9 |
+
+Prefill and time to first token improved in all 32 pairs. All 512 greedy tokens matched.
+Separate readback checks matched the pinned source for all 292 Flash-Next and 226 Qwen4
+slots restored early during warm-up. No additional GPU buffers are allocated.
+
+Flash-Next prefill rose from 6,403.2 to 6,462.3 tok/s (+0.92%). Mean engine time fell
+by 23.1 ms and the longest early gap averaged 29.2 → 27.1 ms. Decode measured
+88.44 → 90.32 tok/s, 18.27 → 17.89 ms/window and 54.73 → 55.89 passes/s.
+
+Qwen4 prefill rose from 9,981.2 to 10,081.7 tok/s (+1.01%). Mean engine time fell
+by 10.9 ms and the longest early gap averaged 19.5 → 20.1 ms. Decode measured
+162.45 → 160.13 tok/s, 12.31 → 12.49 ms/window and 81.23 → 80.07 passes/s.
+
+With 192 output tokens on Qwen4 at 8K and 16K, all eight pairs improved prefill
+(9,959.9 → 10,069.6 tok/s) and first-token latency (13.5 ms earlier on average).
+Live DFlash2 replies differed in all eight pairs. Decode measured 159.83 → 157.02 tok/s
+and mean engine time rose by 8 ms. Different output sequences prevent an equal-work
+decode comparison. A separate [width replay](../precision/qwen4-35b-a3b.md) without
+CUTLASS matched all 1,536 output tokens and target logit hashes.

@@ -12,10 +12,11 @@
 namespace qwada::prefill {
 using namespace detail;
 
-bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release) {
     err.clear();
-    Run run(*this, tokens, n, pos0, err);
+    Run run(*this, tokens, n, pos0, err, release);
     const bool ok = run.execute();
+    if (!ok && release) cudaStreamSynchronize(run.m.copy);
     if (!ok && dflash2_) cudaStreamSynchronize(run.cs);
     return ok;
 }

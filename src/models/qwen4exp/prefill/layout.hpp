@@ -45,6 +45,23 @@ struct Alloc {
     }
 };
 
+// Walk the final turn in consumption order. Split at batch boundaries, wrap and disjoint allocations.
+template<class Release>
+bool release_ring(size_t issued, int ring, uint8_t* const* slots, size_t pitch, const int* used_of, Release release) {
+    if (issued < (size_t) ring) return true;
+    for (size_t k = issued - ring; k < issued;) {
+        const int sl = (int) (k % ring);
+        const int event = used_of[sl];
+        const uintptr_t base = (uintptr_t) slots[sl];
+        int count = 1;
+        while (k + count < issued && sl + count < ring && used_of[sl + count] == event &&
+               (uintptr_t) slots[sl + count] == base + count * pitch) ++count;
+        if (!release(event, Prefill::RingRange{base, count * pitch})) return false;
+        k += count;
+    }
+    return true;
+}
+
 constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
 constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 

@@ -72,7 +72,10 @@ bool Prefill::Run::Chunk::Experts::fused() {
         if (k > k0) {
             // The batch finishes all its slots together. Publish the event before returning them to the issuer.
             const int rel = (int) ((k - 1) % (size_t) m.ring);
-            cudaEventRecord(m.used[rel], m.cs);
+            if (cudaEventRecord(m.used[rel], m.cs) != cudaSuccess) {
+                err = "prefill: cannot record the staging batch";
+                return false;
+            }
             for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);

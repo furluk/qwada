@@ -14,6 +14,36 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
         const bool lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
         if (lend_pool) { runtime_.sp.set_cpu_pool(&runtime_.pool); runtime_.sp.set_cpu_share(runtime_.o.prefill_cpu_share); }
+        if (b0 == n - 1 && !in_slot && runtime_.o.batch <= 0 && !runtime_.multi_gpu && !runtime_.peer.valid() &&
+            runtime_.pf_parts.size() == 1 && !runtime_.pf_parts.front().lent.empty() &&
+            runtime_.srcp == &runtime_.src && runtime_.src.complement_ready() &&
+            runtime_.src.pinned_bytes() == runtime_.src.expert_bytes() &&
+            qwada::core::exp_flag("prefill_ring_refill", 1) == 1) {
+            auto& part = runtime_.pf_parts.front();
+            auto& lent = part.lent;
+            size_t pending = lent.size();
+            const auto& layout = qwada::kernels::cpu::expert_layout();
+            const auto ne = runtime_.g.n_expert;
+            // Keep crossing blobs in the pending prefix for normal refill.
+            auto release = [&](qwada::prefill::Prefill::RingRange range, void* stream) {
+                for (size_t j = 0; j < pending;) {
+                    const auto [i, slot] = lent[j];
+                    const uintptr_t dst = (uintptr_t) part.cache->device_slot(slot);
+                    const size_t len = (size_t) layout.blob_bytes(i / ne);
+                    if (!range.contains(dst, len)) { ++j; continue; }
+                    const auto* src = runtime_.src.blob(i / ne, i % ne);
+                    if (!part.cache->fill_slot(slot, src, stream, e, len)) return false;
+                    std::swap(lent[j], lent[--pending]);
+                }
+                return true;
+            };
+            if (!runtime_.sp.run(ids.data() + a0, b0 - a0, a0, e, release)) return false;
+            // The run drains the copy stream. Publish only after every transfer succeeded.
+            for (size_t j = pending; j < lent.size(); ++j) runtime_.host_res[lent[j].first] = lent[j].second;
+            if (!pending) { part.lent_chunk = 0; runtime_.res_upload(); }
+            lent.resize(pending);
+            return true;
+        }
         const bool ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, e);
         if (lend_pool) runtime_.sp.set_cpu_pool(nullptr);
         return ok;

@@ -214,6 +214,10 @@ Development replay on an RTX 4090 at 450 W with INT8 KV and DFlash2, including a
   Assigning all misses to the CPU or all to the GPU matched 288 of 288 logit hashes across widths
   within each routing mode. These controls isolate routing and do not measure throughput.
 
+With [early ring refill](../benchmarks/progressive-refill.md#early-ring-refill) on an RTX 4090 at 450 W,
+eight pairs of 192-token replies extended a 1,023,483-token checkpoint. Replaying the first request's
+verification widths on the second matched all 1,536 greedy tokens and target logit hashes across both orders.
+
 DFlash2 captures the attention hyper-connection's mixed rows at the inputs to layers 20, 24, 28, 32 and 36 (zero-based).
 The drafter keeps its intermediate rows and KV in BF16. At load time it packs the FFN gate, up and down weights from the BF16
 checkpoint into Q4_K before sizing the GPU expert cache. These projections use Q8_1 inputs, FP32 accumulation and BF16 output.

@@ -16,6 +16,17 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.ms_experts_host += iss_ms;
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
+        if (run.release && c0 + T == n && fused_layout(T, true)) {
+            // The issuer is done. The draft pass uses separate scratch.
+            auto release = [&](int event, RingRange range) {
+                if (cudaStreamWaitEvent(m.copy, m.used[event], 0) != cudaSuccess) {
+                    err = "prefill: cannot wait for the staging ring";
+                    return false;
+                }
+                return run.release(range, m.copy);
+            };
+            if (!release_ring(seq.size(), m.ring, m.stage_dev, Alloc::padded(MAXBLOB()), m.used_of, release)) return -1;
+        }
     }
     owner.stats_.tokens += T;
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);

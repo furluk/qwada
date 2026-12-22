@@ -75,6 +75,34 @@ int main(int argc, char** argv) {
     }
     int fails = 0, cases = 0;
     namespace P = qwada::prefill::detail;
+    {
+        uint8_t arena[96]{};
+        uint8_t* slots[] = {arena, arena + 16, arena + 32, arena + 64, arena + 80};
+        const int events[] = {1, 1, 4, 4, 4};
+        for (size_t issued = 0; issued < 16; ++issued) {
+            ++cases;
+            size_t seen = 0;
+            auto check = [&](int event, Prefill::RingRange range) {
+                if (range.bytes == 0 || range.bytes % 16 || !range.contains(range.base, range.bytes) ||
+                    !range.contains(range.base + range.bytes - 1, 1) || range.contains(range.base - 1, 2) ||
+                    range.contains(range.base + range.bytes - 1, 2) || range.contains(range.base, range.bytes + 1))
+                    return false;
+                for (size_t off = 0; off < range.bytes; off += 16) {
+                    const size_t sl = (issued + seen++) % 5;
+                    if (events[sl] != event || (uintptr_t) slots[sl] != range.base + off) return false;
+                }
+                return true;
+            };
+            if (!P::release_ring(issued, 5, slots, 16, events, check) || seen != (issued < 5 ? 0 : 5)) {
+                ++fails;
+                std::printf("  FAIL staging ring release after %zu transfers\n", issued);
+            }
+        }
+        int calls = 0;
+        ++cases;
+        if (P::release_ring(7, 5, slots, 16, events, [&](int, Prefill::RingRange) { return ++calls != 2; }) ||
+            calls != 2) ++fails;
+    }
     P::sync_dims(g);
     const size_t width = (size_t) g.n_embd;
     const bool unscaled = mode == "a3b" || mode == "flash" || mode == "kquant";

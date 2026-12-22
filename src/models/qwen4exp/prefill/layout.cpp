@@ -102,15 +102,34 @@ uint64_t hc_set_bytes(size_t T) {
     a.take<uint16_t>(T * D, ok); a.take<float>(T * HC, ok);
     return a.used;
 }
-uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const qwada::kernels::QsaShapes& s) {
-    Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); a.take<float>(T * ZV, ok);
-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
-    a.take<int32_t>(T * (size_t) cap, ok);
-    a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
-    a.take<float>((size_t) attn_batch * qwada::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
-    return a.used;
+QsaRows qsa_rows(Alloc a, size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
+                 const qwada::kernels::QsaShapes& s, bool compact, bool& ok) {
+    QsaRows r{};
+    // Selection writes the IDs and borrows the attention output for two-pass scoring.
+    r.ids = a.take<int32_t>(T * cap, ok);
+    r.attn = a.take<float>(T * ZV, ok);
+    Alloc select = a;
+    r.q_idx = select.take<float>(T * 512, ok);
+    Alloc append = select;
+    r.kc = append.take<float>(T * 512, ok);
+    r.vc = append.take<float>(T * 512, ok);
+    r.idx_raw = append.take<float>(T * 128, ok);
+    // KV and indexer appends finish before scoring. Only IDs survive into attention.
+    const uint64_t append_bytes = append.used - select.used;
+    if (!compact) select = append;
+    r.scores = select.take<float>(sel_batch * max_blocks, ok);
+    Alloc query = compact ? a : select;
+    r.qf = query.take<float>(T * 2 * ZV, ok);
+    r.q = query.take<float>(T * ZV, ok);
+    // The fallback finishes reading its scratch before the gate writes half rows.
+    Alloc gate = query;
+    r.gated = gate.take<uint16_t>(T * ZV, ok);
+    const uint64_t gate_bytes = gate.used - query.used;
+    if (!compact) query = gate;
+    r.scratch = query.take<float>(attn_batch * qwada::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+    r.live = std::max({append.used, select.used, query.used, gate.used});
+    r.logical = query.used + (compact ? append_bytes + select.used - a.used + gate_bytes : 0);
+    return r;
 }
 const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
@@ -225,7 +244,8 @@ ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool p
     return r;
 }
 
-Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention, bool packed_hidden) {
+Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention, bool packed_hidden,
+                     uint64_t logical_attention) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
@@ -238,7 +258,7 @@ Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention,
     const uint64_t offset = std::max(a.used, r.live_end);
     a.take<uint16_t>(T * D, ok);
     const uint64_t live = std::max({attention, hc_set_bytes(T), r.live_end, a.used});
-    const uint64_t batch_bytes = std::max(live, r.end);
+    const uint64_t batch_bytes = std::max({live, r.end, logical_attention});
     uint64_t region = batch_bytes;
     if (packed_hidden && live < batch_bytes) {
         // PLE unpacks into the separate mix buffers. Only five aligned FP32
@@ -249,6 +269,14 @@ Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention,
         region = std::max({live, ple, batch_bytes - batch_bytes / (r.inplace ? 3 : 8)});
     }
     return {region, offset, batch_bytes, offset < region};
+}
+
+static Scratch layer_scratch(size_t T, int64_t n_expert, bool fused, int64_t cap, int64_t max_blocks,
+                             int64_t sel_batch, int64_t attn_batch, const qwada::kernels::QsaShapes& s) {
+    Alloc a; a.count_only = true; bool ok = true;
+    const bool compact = mmq_plan().packed_hidden;
+    const auto qsa = qsa_rows(a, T, cap, max_blocks, sel_batch, attn_batch, s, compact, ok);
+    return scratch_plan(T, n_expert, fused, std::max(gdn_set_bytes(T), qsa.live), compact, qsa.logical);
 }
 
 }
@@ -264,10 +292,8 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     s.idx_dim = g.idx_key_dim;
     m.cap = qwada::kernels::qsa_selection_width(qwada::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    const uint64_t attention = std::max(gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                        m.attn_batch, s));
     const bool fz = fused_layout(T, m.src != nullptr);
-    const Scratch plan = scratch_plan(T, g.n_expert, fz, attention, mmq_plan().packed_hidden);
+    const Scratch plan = layer_scratch(T, g.n_expert, fz, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s);
     {
         const uint64_t region = plan.region;
         // Place the largest contiguous buffer before the smaller rows can crowd it out of spare memory.
@@ -285,12 +311,10 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         m.y_h = reinterpret_cast<uint16_t*>(m.hbuf);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
-        m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
-        m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
-        m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-        m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-        m.attn_scratch = b.take<float>((size_t) m.attn_batch * qwada::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+        const auto qsa = qsa_rows(b, T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, mmq_plan().packed_hidden, ok);
+        m.Kc = qsa.kc; m.Vc = qsa.vc; m.Qf = qsa.qf; m.q = qsa.q;
+        m.idx_raw = qsa.idx_raw; m.q_idx = qsa.q_idx; m.sel_ids = qsa.ids; m.sel_scores = qsa.scores;
+        m.attn = qsa.attn; m.attn_h = qsa.gated; m.attn_scratch = qsa.scratch;
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -409,8 +433,7 @@ static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionSt
     s.idx_dim = g.idx_key_dim;
     const int64_t cap = qwada::kernels::qsa_selection_width(qwada::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    const uint64_t attention = std::max(gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s));
-    const Scratch plan = scratch_plan(T, g.n_expert, fused_layout(T, with_source), attention, mmq_plan().packed_hidden);
+    const Scratch plan = layer_scratch(T, g.n_expert, fused_layout(T, with_source), cap, max_blocks, 256, 32, s);
     o.take<uint8_t>(plan.bytes(T), ok);
     f(T * D);
     f(T * HC);

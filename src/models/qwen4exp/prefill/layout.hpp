@@ -93,8 +93,14 @@ qwada::kernels::QsaAttnPools pools_of(const qwada::kernels::KvHostPools& h, cons
 uint64_t gdn_qkv_bytes(size_t T);
 uint64_t gdn_set_bytes(size_t T);
 uint64_t hc_set_bytes(size_t T);
-uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const qwada::kernels::QsaShapes& s);
+struct QsaRows {
+    float *kc, *vc, *idx_raw, *q_idx, *scores, *qf, *q, *attn, *scratch;
+    uint16_t* gated;
+    int32_t* ids;
+    uint64_t live, logical;
+};
+QsaRows qsa_rows(Alloc a, size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
+                 const qwada::kernels::QsaShapes& s, bool compact, bool& ok);
 bool fused_layout(size_t T, bool src);
 
 struct Scratch {
@@ -105,6 +111,7 @@ struct Scratch {
         return joined ? std::max(region, mixed_offset + Alloc::padded(T * N * sizeof(float))) : region;
     }
 };
-Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention, bool packed_hidden);
+Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention, bool packed_hidden,
+                     uint64_t logical_attention = 0);
 
 }  // namespace qwada::prefill::detail

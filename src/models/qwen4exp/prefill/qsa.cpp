@@ -39,7 +39,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+    // The compact layout reuses the indexer rows for Q. The half input stays live through selection.
+    const bool defer_q = m.Qf == m.q_idx;
+    const auto project_q = [&] { return native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err); };
+    if (!defer_q && !project_q()) return false;
     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
     rope(m.Kc, T, 2, 256, 512, p0, qwada::kernels::rope_scaling(), m.cs);
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
@@ -71,8 +74,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr);
     }
-    q_norm_rope(m.Qf, (const float*) wqn->data, EPS, m.q, T, p0, qwada::kernels::rope_scaling(), m.cs);
-    if (st.kv_rot) qwada::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    const auto prepare_q = [&] {
+        q_norm_rope(m.Qf, (const float*) wqn->data, EPS, m.q, T, p0, qwada::kernels::rope_scaling(), m.cs);
+        if (st.kv_rot) qwada::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    };
+    if (!defer_q) prepare_q();
     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
     rope(m.q_idx, T, 4, 128, 512, p0, qwada::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -158,6 +164,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                       (long long) pitch);
             }
         }
+    }
+    if (defer_q) {
+        if (!project_q()) return false;
+        prepare_q();
     }
     const qwada::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                        : core::qsa_attn_pools(st);

@@ -132,6 +132,28 @@ on the RTX 4090 at 450 W, all 5,100 BF16 comparison rows matched the separate bu
 Plain greedy decode matched all 600 tokens. The [elastic KV replay](../benchmarks/full-mirror.md)
 also checks live DFlash2 continuations after a million-token prompt.
 
+## QSA prefill scratch
+
+With the compact layout, QSA projects the full queries after block selection. The indexer
+and full queries share storage within each prefill instance. Selection scores reuse the
+completed KV and indexer appends. The fallback attention kernel releases its scratch before
+the output gate runs. Selection, projection batch sizes and arithmetic stay unchanged at a
+fixed chunk length. Use `--exp prefill_compact=0` to disable the compact layout.
+
+In a development A/B on an RTX 4090 at 450 W with CUTLASS, DFlash2, RAM n-grams and a full
+pinned mirror, QSA reuse saved 202.1 MiB at 4,096 tokens and 132.6 MiB at 8,192. With all
+10,240 experts resident, 20 pairs at 2,048–16,384 tokens measured 16,847.2 → 16,871.9
+prefill tok/s. Decode measured 5.502 ms/window in both runs and 181.77 → 181.74 passes/s.
+All 240 greedy tokens matched. The forced attention fallback and a 36,864-token prompt
+also matched in separate checks.
+
+On the same RTX 4090 at 450 W, restoring a 1,023,483-token checkpoint left 4,615–4,630
+GPU expert slots for follow-ups. Four alternating pairs each at 512, 2,048, 4,096, 6,145
+and 8,192 new tokens measured 7,550.0 → 7,655.3 prefill tok/s, faster in 19 of 20 pairs.
+At 4,096 new tokens, the loan shrank from 443 to 319 slots. All 240 greedy tokens matched.
+Decode took 12.766 → 12.864 ms/window (78.33 → 77.74 passes/s) over 113 → 114 windows.
+Each reply was limited to 12 tokens. Adaptive swaps and suffix drafting were off.
+
 ## The UD-IQ4_XS pack
 
 | Tensor | Format |

@@ -197,6 +197,12 @@ int main(int argc, char** argv) {
             }
             uint64_t previous = 0;
             bool reduced = false;
+            auto shape = qwada::kernels::qsa_real_shapes();
+            shape.n_head = g.n_head;
+            const int64_t cap = qwada::kernels::qsa_selection_width(qwada::kernels::kTopkMaxCells, shape);
+            const int64_t blocks = qs.max_cells / shape.idx_block + 2;
+            P::Alloc count;
+            count.count_only = true;
             for (int64_t T = 1; T <= 32768; ++T) {
                 const auto attention = P::gdn_set_bytes(T);
                 const auto fused = P::fused_layout(T, true);
@@ -205,6 +211,18 @@ int main(int argc, char** argv) {
                 const auto total = [&](const P::Scratch& s) {
                     return s.bytes(T) + (s.joined ? 0 : P::Alloc::padded(T * width * sizeof(float)));
                 };
+                bool ok = true;
+                const auto separate = P::qsa_rows(count, T, cap, blocks, 256, 32, shape, false, ok);
+                const auto shared = P::qsa_rows(count, T, cap, blocks, 256, 32, shape, true, ok);
+                const auto old_plan = P::scratch_plan(T, g.n_expert, fused, std::max(attention, separate.live), true);
+                const auto plan = P::scratch_plan(T, g.n_expert, fused, std::max(attention, shared.live), true, shared.logical);
+                ++cases;
+                if (!ok || shared.logical != separate.live || shared.live >= separate.live ||
+                    plan.batch_bytes != old_plan.batch_bytes || plan.region < shared.live || total(plan) > total(old_plan)) {
+                    std::printf("  FAIL QSA scratch layout=%s T=%lld\n", mode.c_str(), (long long) T);
+                    ++fails;
+                    break;
+                }
                 const uint64_t rows = std::min<uint64_t>(T, before.region / P::ple_row_bytes());
                 const auto floats = [&](uint64_t cols) { return P::al256(rows * cols * sizeof(float)); };
                 const auto ple = 3 * floats(g.hc * width) + floats(width) + floats(g.hc);

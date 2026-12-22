@@ -13,7 +13,7 @@ gap and end-to-end latency together.
 
 Ryzen 9 3950X, Windows, exclusive CUDA, full pinned expert mirror, RAM n-grams, −550 MiB
 reserve and CUTLASS. Flash-Next used native MTP and [7,687 GPU slots with slow decode](selective-prefill.md#cache-sizing).
-Recheck its latency with automatic sizing before deciding on concurrent use. Qwen4 used DFlash2
+The [automatic sizing repeat](#flash-next-with-automatic-sizing) isolates that effect. Qwen4 used DFlash2
 and a 1,023,483-token checkpoint. Fresh Qwen4 prompts through 16K needed no refill.
 
 In a separate four-run profile, 16K inputs spent a median 170 ms (Flash-Next) and 102 ms
@@ -63,3 +63,25 @@ balancing enabled. Five of eight Flash-Next pairs and all eight Qwen4 pairs diff
 Cache placement carried over between requests. These timings cannot establish an
 equal-work speedup. At 16K, the mean longest early gap grew from 94 to 180 ms on
 Flash-Next and from 13 to 90 ms on Qwen4.
+
+## Flash-Next with automatic sizing
+
+RTX 4090 at 450 W. Repeat the 24-token comparison with the original prototype and
+prompts, removing only `--expert-cache 7500`. Both arms use 7,587 slots and predate
+[selective transfers](selective-prefill.md). A is synchronous and B is progressive.
+
+| Input | First ms A → B | Gap ms A → B | Total ms A → B | Decode tok/s A → B | ms/window A → B | Passes/s A → B |
+|---|---:|---:|---:|---:|---:|---:|
+| 4K | 1477 → 1418 | 27 → 52 | 1709 → 1692 | 98.12 → 81.90 | 16.58 → 19.87 | 60.30 → 50.34 |
+| 8K | 1835 → 1748 | 24 → 83 | 2054 → 2056 | 103.44 → 72.82 | 16.87 → 23.97 | 59.26 → 41.72 |
+| 16K | 2118 → 1962 | 27 → 169 | 2347 → 2357 | 99.06 → 56.24 | 16.71 → 29.43 | 59.85 → 33.98 |
+
+All 288 greedy tokens matched. In all 12 pairs the first token arrived earlier and the
+longest early gap grew. The mean lead fell from 101 ms at token one to 4 ms at token eight.
+Mean engine time fell by 2 ms, while client time rose by 10 ms. At 4K, synchronous prefill
+alone ranged from 1,397 to 1,560 ms across prompts, so the small total gain is uncertain.
+
+With adaptive placement, suffix drafting and PCIe balancing enabled, all eight 64-token
+pairs showed the same tradeoff. The mean longest early gap grew from 13 to 71 ms at 8K
+and from 17 to 146 ms at 16K. Only five pairs matched all output IDs as placement carried
+over between requests. Keep these observations separate from the controlled comparison.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "hybrid.hpp"
 #include "qwada/kernels/cpu/expert_layout.hpp"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/geometry.hpp"
@@ -52,7 +53,7 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // The default threshold for streaming every expert also sizes scratch and staging. Staging every
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
-inline int64_t stream_all_min() { return g_stream_all_min; }
+inline int64_t stream_all_min() { return HybridChunk::threshold(g_stream_all_min); }
 // The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
 // next layout is laid out with.
 constexpr int kPrefillRing = 256;

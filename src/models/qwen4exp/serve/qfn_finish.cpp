@@ -5,6 +5,7 @@
 namespace qwada::models::qwen4exp::serve {
 
 Flow QfnRequest::complete_begin() {
+    runtime_.probe_windows = dec_windows;
     // the last commit (set_commit_async): the session is complete before anything reads or copies it
     if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
         std::printf("ERR %s\n", runtime_.err.c_str());

@@ -282,6 +282,8 @@ private:
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
     bool adapt_fast{};
+    int64_t probe_hybrid = -1, hybrid_rows = 0, probe_windows = 0;
+    float dmtp_min_prob = (float) qwada::core::exp_flag("dmtp_min_prob");
     float fast_decay{};
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
     bool peer_excl{};

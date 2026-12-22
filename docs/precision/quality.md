@@ -56,6 +56,14 @@ on a particular row. A changed greedy continuation alone says little about quali
 - For changes to quantization or arithmetic, run kernel parity and the full
   100-chunk gate. Test long prefill separately whenever its execution changes.
 
+The [config tuner](../probe.md#tune-a-serving-config) can extend hybrid
+Flash-Next prefill for single chunks. It runs the existing CPU and grouped
+GPU kernels on rows otherwise handled by the fused GPU path. It changes no
+weight formats. See the [long-prompt comparison](../benchmarks/hybrid-prefill.md#placement-and-quality)
+for the paired text scores. Expert placement and adaptive swaps can also
+change rounding during decode. The tuner's greedy checks and timing thresholds
+do not establish BF16 parity.
+
 ## Greedy identity
 
 Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,

@@ -551,8 +551,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
         }
         if (limit > 0 && draft->ready(next) && (!draft->uses_mtp() || runtime_.req_imgs.empty())) {
             if (draft->uses_mtp()) {
-                static const float min_prob = (float) qwada::core::exp_flag("dmtp_min_prob", 0.0);
-                dflash_count = dflash_policy.next_dmtp(previous, landed, limit, from_sfx, dprob[0], min_prob);
+                dflash_count = dflash_policy.next_dmtp(previous, landed, limit, from_sfx, dprob[0], runtime_.dmtp_min_prob);
             } else {
                 dflash_count = dflash_policy.next(previous, landed, limit, from_sfx);
             }

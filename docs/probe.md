@@ -17,6 +17,84 @@ qwada-probe --model PACK.basalt -- ENGINE FLAGS...
 | `--gpu A,B` or `auto` | the cards, as for the server; default GPU 0 |
 | `-- ARGS` | engine flags, as for `qwada-bench`; the report prints the flags it used. `--expert-profile-save FILE` is compared, never written |
 
+## Tune a serving config
+
+Build the current engine and run the tuner from the source checkout with
+the server's Python environment. Unload the serving model first so the
+benchmark has the GPU to itself. Add `--dry-run` to check the configured
+models and fixtures without loading weights or writing the output.
+
+```sh
+python tools/tune.py --config example_tuned_qwada_config.json --ple-io ram --output local.tuned.json
+```
+
+The tool loads models one at a time. It needs a single GPU and slot, the CPU
+pool and at least 6,208 context tokens. It preserves exclusive CUDA, the
+expert mirror and KV format. Trials disable prompt and conversation caching,
+use temporary cache storage and suppress profile saves. `--ple-io ram` applies
+only to the trials. Use the same override when serving the tuned file.
+
+| Option | Effect |
+|---|---|
+| `--model ALIAS` | Tune just this configured entry. |
+| `--engine BIN` | Select a build with the current probe commands. |
+| `--stages cpu hybrid draft adapt vram` | Run all stages (default). List a subset for a shorter run. |
+| `--drafter PATH` | Also compare a local DFlash2 or DMTP drafter. Requires one alias and the draft stage. Repeat for more candidates. |
+| `--reserve-mib N` | Compare a specific reserve instead of the automatic VRAM candidate. |
+| `--output FILE` | New file beside the original, default `NAME.tuned.json`. Keeping the directory preserves relative paths. |
+
+### Prefill
+
+The CPU and hybrid sweeps pin placement by disabling adaptive swaps and
+PCIe fitting. The CPU sweep warms up, measures a 2,048-token prompt with
+the configured CPU share and worker count, then tries half and three
+quarters of the active workers, CPU shares of 0, 0.25, 0.5, 0.75 and 1,
+and the best combination. Live worker limits approximate a smaller pool.
+
+Validation pairs use 1,024, 2,048, 4,096 and 6,144 token prompts and 64
+greedy outputs. The faster setting must win three pairs, improve pooled
+prefill throughput by at least 3% and lose at most 1% on decode. Worker-only
+changes must preserve the greedy outputs.
+
+The [Flash-Next hybrid sweep](benchmarks/hybrid-prefill.md) tests 6,144
+through 8,192 rows in steps of 512. Each size has four pairs in alternating
+order and 32 greedy outputs. The same speed criteria apply. Stop at the first
+loss or unavailable layout. The selected maximum applies before borrowing
+for a single eligible chunk. Larger reads keep their existing scratch plan.
+
+### Decode and memory
+
+Decode trials use the serving configuration's placement policy. With
+adaptation enabled, each sequence starts from the original placement.
+The live sweep runs conversation, prose and structured prompts with 96
+greedy outputs each. It compares MTP threshold scales or DMTP confidence
+thresholds for the configured drafter, and adaptive cadence, swaps and decay
+when experts are outside VRAM. A live pick must win twice, including the
+reverse order, by at least 3% on decode and improve total time.
+
+Loading a different drafter or changing the reserve starts a fresh engine.
+The draft stage considers plain decode, built-in MTP when available,
+another block verification width and any supplied drafters. A shared
+top-level block drafter prevents removing it from just one model.
+Fresh sessions also check live picks. The comparison adds a 2,048-token
+prompt, requires a 3% combined throughput gain, at least two thirds of
+the pairs won and no more than 1% decode loss. A winner must repeat with
+reversed session and fixture order.
+
+The VRAM stage skips fixed expert counts. Low headroom favors a larger
+reserve. Ample headroom can lower a positive reserve. A negative reserve
+never becomes more aggressive. The tuner compares free memory, slot counts
+and throughput. It discards sessions with reported migration to system
+RAM, including a drop of at least 64 MiB of dedicated memory alongside
+a shared-memory rise of at least half the drop. Where those counters are
+unavailable, low headroom and sustained slowdowns are indirect warnings.
+The tuner leaves driver settings alone.
+
+The output is a candidate config. Review changed continuations and
+[check quality](precision/quality.md#expert-placement-and-quality) before
+deployment. These are short, single-slot workloads. Retest at typical KV
+occupancy and concurrency. A short run cannot prove that paging never occurs.
+
 ## What it does
 
 1. Starts the engine and reads the rates with `PROBE rates` (GPU copy and link rates, host read rate, CPU expert time per worker count).

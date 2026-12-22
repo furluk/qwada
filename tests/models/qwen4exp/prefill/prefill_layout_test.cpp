@@ -259,6 +259,19 @@ int main(int argc, char** argv) {
             Prefill::set_stream_all_min(6144);
             Prefill::set_ring_depth(384);
             const bool flash = mode == "flash";
+            if (flash) {
+                const auto large = Prefill::bytes_needed(g, ss, 8192);
+                for (int capacity : {6144, 6656, 7168, 8192}) {
+                    qwada::prefill::HybridChunk hybrid;
+                    hybrid.enable(capacity);
+                    uint64_t used = 0, cap = 0;
+                    ++cases;
+                    if (Prefill::ring_slots_for(capacity) != 128 ||
+                        !Prefill::layout_fits(g, ss, capacity, true, &used, &cap, false)) ++fails;
+                }
+                ++cases;
+                if (Prefill::bytes_needed(g, ss, 8192) != large || Prefill::ring_slots_for(8192) != 256) ++fails;
+            }
             for (const auto [rows, prefix] : {std::pair{6143, 0}, {6144, 160}, {6400, 160}, {6401, 192},
                                               {7680, 192}, {7681, 224}, {12288, 224}, {12289, 0}}) {
                 ++cases;

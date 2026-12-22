@@ -108,7 +108,7 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
 bin\qwada.exe serve --config qwada_config.json
 ```
 
-要使用 Windows 调优配置，请传入 `--config example_tuned_qwada_config.json`，并按 GPU、模型和工作负载调整。服务器默认绑定 `127.0.0.1:8080`。能访问监听地址的 Docker 客户端若发送 `host.docker.internal:8080` 作为 Host 请求头，调优配置中的可选 `server.allowed-host` 条目会接受该请求头。
+要使用 Windows 调优配置，请传入 `--config example_tuned_qwada_config.json`。[本地配置调优工具](docs/zh/probe.md#调优服务配置)在你的硬件上逐个测试模型，并将结果写入独立的 JSON 文件。服务器默认绑定 `127.0.0.1:8080`。能访问监听地址的 Docker 客户端若发送 `host.docker.internal:8080` 作为 Host 请求头，调优配置中的可选 `server.allowed-host` 条目会接受该请求头。
 
 网页界面和两种 API 默认共用 `8080` 端口。
 

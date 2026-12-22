@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans, the split.
 #include "qwada/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "../prefill/hybrid.hpp"
 
 namespace qwada::models::qwen4exp::serve {
 
@@ -95,6 +96,23 @@ Flow QfnRequest::read_to(int64_t to) {
     }
     const SplitPlan split = split_plan(at, to, win ? "a windowed read" : resumed_chunk > 0 ? "a resumed chunked read" : nullptr);
     const int64_t split_c = split.chunk;
+    qwada::prefill::HybridChunk hybrid;
+    runtime_.hybrid_rows = 0;
+    const int64_t rows = to - at;
+    const int64_t limit = runtime_.probe_hybrid < 0 ? qwada::prefill::hybrid_limit() : runtime_.probe_hybrid;
+    if (rows >= 6144 && rows <= limit && !win && !in_slot && !split_c && !resumed_chunk &&
+        !runtime_.multi_gpu && !runtime_.peer.valid() && runtime_.o.batch <= 0 && !runtime_.o.no_pool &&
+        runtime_.pf_parts.size() == 1 && rows <= runtime_.read_cap()) {
+        const auto& part = runtime_.pf_parts.front();
+        const int64_t capacity = serve_loans::one_card_chunks(rows, runtime_.read_cap(), true,
+                                                             runtime_.o.prefill_auto_fit).first;
+        if (part.first >= 0 && part.lent.empty() && qwada::prefill::Prefill::ring_slots_for(capacity) >= 256) {
+            hybrid.enable(capacity);
+            const int64_t needed = runtime_.part_slots(part, capacity);
+            if (needed <= 0 || needed > part.cache->slots() - part.first) hybrid.cancel();
+            else runtime_.hybrid_rows = rows;
+        }
+    }
     if (!win && !lend(to - at, runtime_.err, split_c, split.head)) {
         std::printf("ERR lending the prompt path its slots failed: %s\n", runtime_.err.c_str());
         return Flow::error;

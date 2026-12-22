@@ -266,8 +266,9 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     ba_win = 0;
     xq_saturated = false;
     prof_rank = rank_new;
-    (*policy) = qwada::spec::DraftPolicy(S);
-    (*bpolicy) = qwada::spec::DraftPolicy(S);
+    if (policy) policy.emplace(S);
+    if (bpolicy) bpolicy.emplace(S);
+    block_len = {};
     // a request after this reads its whole prompt
     ckd_finish();
     live.clear();

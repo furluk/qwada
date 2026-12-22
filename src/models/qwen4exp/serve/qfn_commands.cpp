@@ -1,7 +1,9 @@
 // src/models/qwen4exp/serve/qfn_commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "models/qwen4exp/adapter.hpp"
 #include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/platform/gpu.hpp"
 #include "qfn_request.hpp"
+#include "../prefill/hybrid.hpp"
 #include "../../../program/tokenizer/unicode_flags.hpp"
 #include "../../../program/cli/tokens.hpp"
 
@@ -29,17 +31,45 @@ void QfnRuntime::script_command(const std::string& line) {
 }
 
 void QfnRuntime::probe_command(const std::string& line, std::string& perr) {
-if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F draft=F: live values for the next requests
+    if (line == "PROBE tune") {
+        size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess) { perr = "PROBE: VRAM query failed"; return; }
+        long long dedicated = -1, shared = -1;
+        std::vector<platform::GpuProcess> processes;
+        if (platform::gpu_processes(core::device_luid(0), processes, false)) {
+            for (const auto& p : processes) if (p.pid == platform::process_id()) {
+                dedicated = (long long) (p.dedicated >> 20);
+                shared = (long long) (p.shared >> 20);
+            }
+        }
+        const char* mode = dflash2 ? (dflash2->uses_mtp() ? "dmtp" : "dflash2") : mtp_on ? "mtp" : "plain";
+        std::printf("PROBE end mode=%s scale=%.9g prob=%.9g hybrid_max=%lld hybrid_rows=%lld "
+                    "adaptive=%d slots=%lld free_mib=%zu reserve=%d workers=%d share=%.9g "
+                    "misses=%d windows=%lld every=%d swaps=%d decay=%.9g dedicated=%lld shared=%lld\n",
+                    mode, (double) core::draft_cum_user_scale(), (double) dmtp_min_prob,
+                    (long long) qwada::prefill::hybrid_limit(), (long long) hybrid_rows,
+                    (int) (!drive.d.usage.empty() && adapt_fast && !host_res.empty()),
+                    (long long) xcache.slots(), free >> 20, o.vram_reserve_mib, pool.active_workers(), o.prefill_cpu_share,
+                    (int) experts_out(), (long long) probe_windows, o.adapt_every, o.adapt_swaps, (double) fast_decay,
+                    dedicated, shared);
+    } else if (line.rfind("PROBE set ", 0) == 0) {
         {
             if (ba_job) { ba_thr.join(); ba_job = false; }
             std::istringstream kvs(line.substr(10));
             for (std::string kv; kvs >> kv;) {
                 const size_t eq = kv.find('=');
                 const std::string key = eq == std::string::npos ? kv : kv.substr(0, eq);
-                const double v = eq == std::string::npos ? -1.0 : std::atof(kv.c_str() + eq + 1);
-                if (key == "workers" && v >= 1) pool.set_active_workers((int) v);
+                char* end = nullptr;
+                const char* value = eq == std::string::npos ? "" : kv.c_str() + eq + 1;
+                const double v = std::strtod(value, &end);
+                if (end == value || *end || !std::isfinite(v)) { perr = "PROBE: bad setting " + kv; break; }
+                if (key == "workers" && v >= 1 && v <= INT32_MAX) pool.set_active_workers((int) v);
                 else if (key == "share" && v >= 0 && v <= 1) sp.set_cpu_share(v);
                 else if (key == "draft" && v >= 0) qwada::core::draft_cum_user_scale() = (float) v;
+                else if (key == "hybrid" && (v == 0 || (v >= 6144 && v <= qwada::prefill::hybrid_limit())))
+                    probe_hybrid = (int64_t) v;
+                else if (key == "dmtp" && dflash2 && dflash2->uses_mtp() && v >= 0 && v <= 1)
+                    dmtp_min_prob = (float) v;
                 else perr = "PROBE: bad setting " + kv;
             }
             if (perr.empty()) std::printf("PROBE end workers=%d\n", pool.active_workers());

@@ -110,7 +110,7 @@ Both configurations use Qwen4-35B-A3B on GPU 0 and resolve the model path relati
 bin\qwada.exe serve --config qwada_config.json
 ```
 
-To use the tuned Windows configuration, pass `--config example_tuned_qwada_config.json`. Tune it for your GPU, model, and workload. The server binds to `127.0.0.1:8080` by default. The tuned file's optional `server.allowed-host` entry accepts the `host.docker.internal:8080` Host header from Docker clients that can reach the listening address.
+To use the tuned Windows configuration, pass `--config example_tuned_qwada_config.json`. The [local config tuner](docs/probe.md#tune-a-serving-config) benchmarks each model on your hardware and writes a separate JSON file. The server binds to `127.0.0.1:8080` by default. The tuned file's optional `server.allowed-host` entry accepts the `host.docker.internal:8080` Host header from Docker clients that can reach the listening address.
 
 The web UI and both APIs share port `8080` by default.
 

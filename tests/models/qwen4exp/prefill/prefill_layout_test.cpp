@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -104,6 +105,21 @@ int main(int argc, char** argv) {
             calls != 2) ++fails;
     }
     P::sync_dims(g);
+    {
+        // Exercise predicted slots in every order around a staging ring wrap.
+        int slots[] = {0, 1, P::STAGE - 1, P::STAGE, P::STAGE + 1, P::STAGE + 5};
+        do {
+            for (int count = 0; count <= 6; ++count) {
+                int predicted = -1, staged = -1;
+                for (int i = 0; i < count; ++i) {
+                    if (slots[i] < P::STAGE) staged = slots[i];
+                    else predicted = std::max(predicted, slots[i]);
+                }
+                ++cases;
+                if (P::last_staged_copy(slots, count) != (staged >= 0 ? staged : predicted)) ++fails;
+            }
+        } while (std::next_permutation(slots, slots + 6));
+    }
     {
         P::MmqPlan plan = P::mmq_plan();
         const size_t capacity = P::GEMM_SCRATCH * sizeof(uint16_t);

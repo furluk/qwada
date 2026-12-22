@@ -63,7 +63,8 @@ after each prefix through teacher-forced decode windows of three tokens. The sco
 For prefill chunks below 2,048 tokens, QwAda groups routed rows on the GPU by default when the full
 expert cache is resident on one GPU and the layer uses IQ4_XS gate/up and Q4_K down weights. MMQ then processes
 the layer in one launch per product. Use `--exp qwen4_resident_mmq=0` to restore host grouping.
-Streamed layers keep their usual path.
+With partial residency, short MMQ chunks can [read staged weights directly](../benchmarks/selective-prefill.md#short-mmq-chunks)
+without changing grouping, weight bytes or reduction order.
 
 Each tile now accumulates the whole dot product. The host path can split a reduction across blocks in a partially
 filled batch of experts. This changes FP32 rounding and can change greedy output. On an RTX 4090 at 450 W,

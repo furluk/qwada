@@ -121,6 +121,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     const uint8_t* other_card(int32_t e);
     bool stage_one(size_t j);
     void flush();
+    void release_slots();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
@@ -214,24 +215,19 @@ struct Prefill::Run::Chunk::Experts::Group {
     int stage_next = 0;
     std::vector<int> stage_of, job_of;
     Chunk::StagerDone stager_done{nullptr};
-    // In the streamed walk an MMQ group is gathered in ONE launch, after ONE wait on its last
-    // streamed copy (the copy stream is in order), and its ring slots are released by ONE event.  A
-    // wait and a record per expert would put a GPU bubble each on the compute stream.  The same bytes into the same group slots.  A ring
-    // entry the routing skipped inside an open group first gathers what the group holds so far
-    // (`flush`), so no more than a group's entries are ever held back from the issuer.
-    const bool group_gather = stream_all && use_mmq && lay.native &&
-                              MMQ_GROUP <= mmq::kGatherGroupMax;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
-    int gg_nslots = 0;   // ring slots gathered by the next flush
-    // At widths where MMQ reads no byte outside a matrix, a group buffer needs no zeroed tail, and a resident expert
-    // (one with no ring slot) whose gate and up rows lie as a group slot holds them is read where it lies: the
-    // products take its blob's address instead of a gathered copy.  Ring slots are gathered as before.
+    int gg_nslots = 0;
+    // In-place products must not read past a matrix or require repacking.
     const bool mmq_exact = use_mmq && mmq::exact_width(mmq_gt, N) && mmq::exact_width(mmq_ut, N) &&
                            mmq::exact_width(mmq_dt, FF);
     const bool mmq_in_place = mmq_exact && lay.native && lay.fmt[(size_t) l].tail == 0 &&
                               (mmq_ut != mmq_gt || lay.fmt[(size_t) l].up_off == mmq_gb) &&
                               (lay.fmt[(size_t) l].up_off | lay.fmt[(size_t) l].down_off) % 16 == 0;
+    // The short walk never reuses a slot within a group. The streamed issuer
+    // may need a slot back sooner, so it still gathers before releasing it.
+    const bool direct_stage = !stream_all && mmq_in_place && MMQ_GROUP <= mmq::kGatherGroupMax;
+    const bool group_gather = direct_stage || (stream_all && use_mmq && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax);
     const uint8_t* in_place[MMQ_GROUP] = {};   // the open group's experts read where they lie (null: gathered)
 };
 

@@ -68,8 +68,18 @@ constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 // Which layers' experts go through MMQ (both weight types covered; the Q2_0 pack always - its blob
 // is converted to GGUF Q2_0 blocks on the gather), whether any layer keeps the FP16 path (IQ1_M), and the largest
 // gate/up and down matrices a group buffer slot holds.
-constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the gather is per expert, as blobs arrive)
+constexpr int MMQ_GROUP = 16;
 static_assert(STAGE >= 2 * MMQ_GROUP, "the staging ring holds two groups");
+// Predictions are copied in increasing slot order before any on-demand copy.
+// On-demand slots wrap, but their copies follow the expert walk.
+inline int last_staged_copy(const int* slots, int count) {
+    int last = -1;
+    for (int i = count - 1; i >= 0; --i) {
+        if (slots[i] < STAGE) return slots[i];
+        last = std::max(last, slots[i]);
+    }
+    return last;
+}
 // MMQ reads up to one 256-value tile past a matrix's last row when the row length is not a multiple of it (the down
 // product: 640 values).  Those bytes meet zero activations, which is harmless only if they decode to finite numbers -
 // llama.cpp zero-pads after every tensor, and so does a group buffer: this many zeroed bytes follow its last expert.

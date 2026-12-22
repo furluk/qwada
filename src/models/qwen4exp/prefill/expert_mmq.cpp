@@ -73,9 +73,13 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
 void Prefill::Run::Chunk::Experts::Group::flush() {
     if (gg.n <= gg.first) return;
     const auto& f = lay.fmt[(size_t) l];
-    // Copy-ahead slots need not follow group order.
-    for (int i = 0; i < gg_nslots; ++i)
-        cudaStreamWaitEvent(m.cs, m.copied[gg_slots[i]], 0);
+    if (direct_stage) {
+        const int last = last_staged_copy(gg_slots, gg_nslots);
+        if (last >= 0) cudaStreamWaitEvent(m.cs, m.copied[last], 0);
+    } else {
+        for (int i = 0; i < gg_nslots; ++i)
+            cudaStreamWaitEvent(m.cs, m.copied[gg_slots[i]], 0);
+    }
     float* sc = f.tail ? grp_scales(m.grp_d) : nullptr;
     if (!mmq::gather_native_group(gg, f.up_off, mmq_gb, f.down_off, mmq_db, m.grp_gu, mmq_gub,
                                   m.grp_d, mmq_db, m.cs, sc ? f.bytes - f.tail : 0, sc, mmq_ub)) {
@@ -87,19 +91,23 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
                                sc ? b + f.bytes - f.tail : nullptr, sc ? sc + 4 * i : nullptr, mmq_ub);
         }
     }
+    if (!direct_stage) release_slots();
+    gg.first = gg.n;
+}
+
+void Prefill::Run::Chunk::Experts::Group::release_slots() {
     if (gg_nslots > 0) {
         const int rel = gg_slots[gg_nslots - 1];
         cudaEventRecord(m.used[rel], m.cs);
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
     }
     gg_nslots = 0;
-    gg.first = gg.n;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* blob_dev, int slot) {
     // gather the expert into its group slot (GGUF blocks, unchanged or converted), or read it where it lies
     const size_t q = j % MMQ_GROUP;
-    in_place[q] = mmq_in_place && slot < 0 && (uintptr_t) blob_dev % 16 == 0 ? blob_dev : nullptr;
+    in_place[q] = mmq_in_place && (slot < 0 || direct_stage) && (uintptr_t) blob_dev % 16 == 0 ? blob_dev : nullptr;
     if (group_gather) {
         gg.blob[q] = in_place[q] != nullptr ? nullptr : blob_dev;
         gg.n = (int) q + 1;
@@ -168,6 +176,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.ld_dst = N;
     place(dn, m.grp_d, mmq_db, 0, down_at);
     m.mmq_ctx->run(dn, m.cs);
+    if (direct_stage) release_slots();
     return true;
 
 }

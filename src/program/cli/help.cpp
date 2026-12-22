@@ -61,6 +61,7 @@ void usage() {
                  "  --exp flash_cutlass=0  restore full cuBLAS GDN projections\n"
 #endif
                  "  --exp prefill_partial_spare=0  disable spare VRAM for prefill with a partial GPU cache and full RAM mirror\n"
+                 "  --exp prefill_compact=0  reserve full FP32 expert scratch for unscaled native weights\n"
                  "  --exp dmtp_cache=1   preserve DMTP attention state across text conversation restores\n"
                  "  --exp dmtp_min_prob=P  skip parallel DMTP proposals below native MTP probability P (0 to 1, default 0)\n"
                  "  --exp dflash_quant=N DFlash2 only, 0 BF16, 1 Q4_K FFN (default), 2 Q4_K projections, 3 also codebooks\n"

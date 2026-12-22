@@ -80,6 +80,25 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 | CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
 
+### Prefill scratch
+
+For native experts without per-matrix scale tails, MMQ writes quantized SwiGLU activations
+directly. The fused path can share that storage. The FP32 hidden buffer only needs room
+for routing metadata. Scaled packs keep the full FP32 buffer. Use `--exp prefill_compact=0`
+to disable the smaller layout.
+
+The n-gram and draft projections keep their logical batch sizes at a fixed chunk length.
+N-gram unpacking uses the mix buffers. The draft up projection can reuse the normalized
+hidden rows after the hidden projection consumes them. When memory limits the chunk length,
+the smaller allocation can let automatic chunking choose a different boundary.
+
+In a development A/B on an RTX 4090 at 450 W with CUTLASS, native MTP, a full pinned mirror,
+RAM n-grams and 7,687 fixed slots, 8,192 tokens saved 149.9 MiB and kept 65 more experts
+resident. Prefill rose from 4,394.3 to 4,421.9 tok/s. Across 40 pairs at 4,096–16,384 tokens,
+aggregate prefill rose from 4,518.0 to 4,542.7 tok/s. All 480 greedy tokens matched.
+Decode measured 68.39 → 68.82 ms/window and 14.62 → 14.53 passes/s. Each group of four
+pairs used one warm-up followed by ABBA/BAAB, with adaptive swaps and suffix drafting off.
+
 ### Optional CUTLASS prefill
 
 The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses the FP16 QKV projection,

@@ -121,7 +121,7 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
         const auto& table = *ss.ple.table;
         const int64_t HD = qwada::kernels::ple_hc_dim();
         const uint64_t per_token = ple_row_bytes();
-        const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+        const int64_t SB = std::min<int64_t>(T, (int64_t) (m.batch_bytes / per_token));
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
             const int64_t nb = std::min(SB, T - s0);
             uint8_t* q = m.region;
@@ -131,6 +131,10 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
             float* gated = carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
+            if ((uint64_t) (q - m.region) > m.region_bytes) {
+                err = "prefill: PLE projections exceed scratch";
+                return false;
+            }
             const auto* packed = reinterpret_cast<const uint8_t*>(m.ple_emb) + table.packed_bytes((size_t) s0);
             const uint16_t* bf16 = reinterpret_cast<const uint16_t*>(packed);
             // Both mix buffers are idle until the attention half begins.

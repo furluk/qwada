@@ -74,10 +74,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     int fails = 0, cases = 0;
+    namespace P = qwada::prefill::detail;
+    P::sync_dims(g);
+    const size_t width = (size_t) g.n_embd;
+    const bool unscaled = mode == "a3b" || mode == "flash" || mode == "kquant";
+    if (P::mmq_plan().packed_hidden != unscaled) {
+        std::printf("  FAIL hidden format layout=%s\n", mode.c_str());
+        ++fails;
+    }
     if (mode == "a3b" || mode == "flash") {
-        namespace P = qwada::prefill::detail;
-        P::sync_dims(g);
-        const size_t width = (size_t) g.n_embd;
         // Stored bytes per 32 elements for IQ4_NL, Q5_0, Q8_0 and BF16.
         for (size_t block : {18, 22, 34, 64}) {
             const size_t row = width / 32 * block;
@@ -179,7 +184,26 @@ int main(int argc, char** argv) {
                 std::printf("  FAIL prediction ring layout=%s\n", mode.c_str());
             }
             uint64_t previous = 0;
+            bool reduced = false;
             for (int64_t T = 1; T <= 32768; ++T) {
+                const auto attention = P::gdn_set_bytes(T);
+                const auto fused = P::fused_layout(T, true);
+                const auto before = P::scratch_plan(T, g.n_expert, fused, attention, false);
+                const auto after = P::scratch_plan(T, g.n_expert, fused, attention, true);
+                const auto total = [&](const P::Scratch& s) {
+                    return s.bytes(T) + (s.joined ? 0 : P::Alloc::padded(T * width * sizeof(float)));
+                };
+                const uint64_t rows = std::min<uint64_t>(T, before.region / P::ple_row_bytes());
+                const auto floats = [&](uint64_t cols) { return P::al256(rows * cols * sizeof(float)); };
+                const auto ple = 3 * floats(g.hc * width) + floats(width) + floats(g.hc);
+                ++cases;
+                if (after.batch_bytes != before.region || total(after) > total(before) ||
+                    after.region < ple || after.region * 8 < before.region * 7) {
+                    std::printf("  FAIL compact scratch layout=%s T=%lld\n", mode.c_str(), (long long) T);
+                    ++fails;
+                    break;
+                }
+                reduced |= total(after) < total(before);
                 const uint64_t full = Prefill::bytes_needed(g, ss, T);
                 const uint64_t budget = full / 2;
                 uint64_t spare = budget;
@@ -193,6 +217,10 @@ int main(int argc, char** argv) {
                     break;
                 }
                 previous = full;
+            }
+            if (P::mmq_plan().any && !reduced) {
+                std::printf("  FAIL no scratch savings layout=%s\n", mode.c_str());
+                ++fails;
             }
         }
         ss.qsa_states = nullptr;

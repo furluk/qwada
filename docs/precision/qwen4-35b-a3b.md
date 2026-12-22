@@ -22,6 +22,17 @@ Long-context quality beyond the prompt checks below remains unmeasured.
 
 ## Prompt experts
 
+The [compact scratch layout](qwen38-flash-next.md#prefill-scratch) also applies to native
+IQ4_XS/Q4_K experts. Resident MMQ retains its routing tables. The early fused path shares
+the quantized hidden buffer with MMQ. Use `--exp prefill_compact=0` to opt out.
+
+In a development A/B on an RTX 4090 at 450 W with CUTLASS, DFlash2, a full pinned mirror
+and RAM n-grams, all 10,240 experts stayed resident. A 6,145-token prompt saved 93 MiB.
+Across 32 pairs at 2,048–16,384 tokens, prefill measured 16,632.9 → 16,626.0 tok/s.
+Decode measured 5.522 → 5.547 ms/window and 181.11 → 180.28 passes/s. All 384 greedy
+tokens matched. Each group of four pairs used one warm-up followed by ABBA/BAAB,
+with adaptive swaps and suffix drafting off.
+
 From 6,144 tokens per chunk the routed experts run on the fused int8 kernels (v2) instead of MMQ: int8 activations and H per
 32 values, as on [Flash-Next](qwen38-flash-next.md#where-each-stage-rounds). Q4_K's mins add one term per 32 values: the min
 times d_x and the sum of H's codes there. Against an FP64 reference, `prefill_fused_iq_test` gives the same relative RMS error

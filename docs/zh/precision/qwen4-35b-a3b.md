@@ -22,6 +22,16 @@ Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。�
 
 ## Prompt 专家
 
+[紧凑暂存布局](qwen38-flash-next.md#预填暂存空间)同样适用于原生 IQ4_XS/Q4_K 专家。
+常驻 MMQ 保留路由表。提前启用的融合路径与 MMQ 共用量化隐藏层缓冲区。
+使用 `--exp prefill_compact=0` 可关闭该布局。
+
+在功率上限为 450 W 的 RTX 4090 上进行开发对比，使用 CUTLASS、DFlash2、完整锁页镜像和内存中的
+n-gram 表，10,240 个专家全部常驻。6,145 个 token 的提示词节省了 93 MiB。对 2,048–16,384 个 token
+进行 32 对测试，预填速度从 16,632.9 变为 16,626.0 tok/s。解码每窗口耗时从 5.522 变为 5.547 毫秒，
+每秒轮数从 181.11 变为 180.28。全部 384 个贪心解码 token 均一致。每四对为一组，先预热一次，
+再按 ABBA/BAAB 顺序测试，关闭自适应交换和后缀草稿。
+
 每 chunk 6,144 token 起，路由专家改走融合 int8 kernel（v2）而不是 MMQ：激活与 H 每 32 值 int8，与
 [Flash-Next](qwen38-flash-next.md#各阶段的舍入) 相同。Q4_K 的 min 在每 32 值多出一项：min 乘以该处的 d_x 与 H 码值之和。
 相对 FP64 参考，`prefill_fused_iq_test` 给出与 MMQ 相同的相对 RMS 误差 1.442e-2；融合与 MMQ 的输出相差 3.4e-4。舍入差异可能改变贪心输出。

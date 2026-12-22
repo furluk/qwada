@@ -20,6 +20,7 @@
 #include "qwada/core/peer_experts.hpp"
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/log.hpp"
+#include "qwada/core/diag.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -116,6 +117,8 @@ const MmqPlan& mmq_plan() {
         MmqPlan p;
         const auto& lay = qwada::kernels::cpu::expert_layout();
         const bool on = mmq::built();
+        p.packed_hidden = lay.native && core::exp_flag("prefill_compact", 1) == 1 &&
+                          std::none_of(lay.fmt.begin(), lay.fmt.end(), [](const auto& f) { return f.tail != 0; });
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fallback = !on || layers <= 0;
@@ -159,7 +162,7 @@ struct ExpertRows {
     void *group, *input, *hidden;
     uint64_t combine_end, live_end, end;
 };
-ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool& ok) {
+ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool packed_hidden, bool& ok) {
     const MmqPlan& mp = mmq_plan();
     ExpertRows r{};
     // The shared expert finishes on the compute stream before routed rows are written.
@@ -181,15 +184,23 @@ ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool& 
     r.xs = mp.fallback ? a.take<uint16_t>(small * K * N, ok) : nullptr;
     r.gu = a.take<float>(gu / sizeof(float), ok);
     r.hh = mp.fallback ? a.take<uint16_t>(small * K * FF, ok) : nullptr;
+    uint64_t saved = 0;
     if (mp.any) {
         r.xq = a.take<uint8_t>(xq, ok);
-        r.h = a.take<float>(hidden / sizeof(float), ok);
-        r.hq = a.take<uint8_t>(mmq::q8_bytes((int64_t) (small * K), FF), ok);
+        const auto rows = (int64_t) (small * K);
+        const size_t hq = mmq::q8_bytes(rows, FF);
+        // Unscaled native MMQ writes SwiGLU straight to Hq. Only the resident
+        // routing table still uses H. Fused and MMQ activations are mutually exclusive.
+        const size_t h = packed_hidden ? std::min(hidden, fused::group_bytes(rows, (int) n_expert, true)) : hidden;
+        const size_t packed = packed_hidden ? std::max(hq, fused::act_bytes(rows, FF)) : hq;
+        r.h = a.take<float>(h / sizeof(float), ok);
+        r.hq = a.take<uint8_t>(packed, ok);
+        saved = Alloc::padded(hidden) + Alloc::padded(hq) - Alloc::padded(h) - Alloc::padded(packed);
     }
     // The PLE projection batch follows the logical buffer capacities. Preserve
     // its GEMM dimensions even when the physical storage overlaps. A whole
     // chunk needs at most T rows, regardless of the remaining scratch.
-    uint64_t logical = a.used + (shared.used - start) + (r.combine_end - short_end);
+    uint64_t logical = a.used + saved + (shared.used - start) + (r.combine_end - short_end);
     if (compact) {
         auto take = [&](size_t bytes, size_t mmq_bytes) {
             logical += Alloc::padded(std::max(bytes, mmq_bytes)) - Alloc::padded(mmq_bytes);
@@ -202,37 +213,37 @@ ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool& 
         // Mixed packs already reserve full-size MMQ buffers for every layer.
         r.group = r.gu;
         r.input = r.xq;
-        r.hidden = r.h;
+        r.hidden = packed_hidden ? r.hq : r.h;
     }
     r.live_end = std::max({a.used, full.used, shared.used});
-    r.end = std::max(r.live_end, std::min(logical, T * ple_row_bytes()));
+    r.end = std::max({r.live_end, a.used + saved, std::min(logical, T * ple_row_bytes())});
     return r;
 }
-struct Scratch {
-    uint64_t region, mixed_offset;
-    bool joined;
 
-    uint64_t bytes(size_t T) const {
-        return joined ? std::max(region, mixed_offset + Alloc::padded(T * N * sizeof(float))) : region;
-    }
-};
-
-Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention) {
+Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention, bool packed_hidden) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     a.take<float>(T * N, ok); a.take<float>(T, ok);
-    const ExpertRows r = expert_rows(a, T, n_expert, fused, ok);
+    const ExpertRows r = expert_rows(a, T, n_expert, fused, packed_hidden, ok);
     a.used = r.combine_end;
     // The mix reads the scales after both projections have consumed xn16. Keep
     // the scales before xn16 so the mixed expert inputs can reuse its tail.
     a.take<float>(T * HC, ok);
     const uint64_t offset = std::max(a.used, r.live_end);
     a.take<uint16_t>(T * D, ok);
-    const uint64_t region = std::max({attention, hc_set_bytes(T), r.end, a.used});
-    // Preserve the logical capacity for PLE and draft batches. Only join
-    // the buffers when their lifetimes allow some storage to be reused.
-    return {region, offset, offset < region};
+    const uint64_t live = std::max({attention, hc_set_bytes(T), r.live_end, a.used});
+    const uint64_t batch_bytes = std::max(live, r.end);
+    uint64_t region = batch_bytes;
+    if (packed_hidden && live < batch_bytes) {
+        // PLE unpacks into the separate mix buffers. Only five aligned FP32
+        // arrays occupy the region. Draft KV can release one of its four
+        // full-width rows, so cap the reduction at an eighth of its budget.
+        const uint64_t rows = std::min<uint64_t>(T, batch_bytes / ple_row_bytes());
+        const uint64_t ple = rows * (3 * qwada::kernels::ple_hc_dim() + N + HC) * sizeof(float) + 5 * 255;
+        region = std::max({live, ple, batch_bytes - batch_bytes / 8});
+    }
+    return {region, offset, batch_bytes, offset < region};
 }
 
 }
@@ -251,7 +262,7 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     const uint64_t attention = std::max(gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                         m.attn_batch, s));
     const bool fz = fused_layout(T, m.src != nullptr);
-    const Scratch plan = scratch_plan(T, g.n_expert, fz, attention);
+    const Scratch plan = scratch_plan(T, g.n_expert, fz, attention, mmq_plan().packed_hidden);
     {
         const uint64_t region = plan.region;
         // Place the largest contiguous buffer before the smaller rows can crowd it out of spare memory.
@@ -259,6 +270,7 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         if (!base) return false;
         m.region = base;
         m.region_bytes = region;
+        m.batch_bytes = plan.batch_bytes;
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
         m.qkv = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
@@ -279,7 +291,7 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
-        const ExpertRows r = expert_rows(c, T, m.g->n_expert, fz, ok);
+        const ExpertRows r = expert_rows(c, T, m.g->n_expert, fz, mmq_plan().packed_hidden, ok);
         m.sgate = r.gate; m.sup = r.up; m.sh_h = r.activation;
         m.Dm = r.dm; m.GU = r.gu; m.Xs = r.xs; m.Hh = r.hh;
         m.Xq = r.xq; m.H = r.h; m.Hq = r.hq;
@@ -393,7 +405,7 @@ static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionSt
     const int64_t cap = qwada::kernels::qsa_selection_width(qwada::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     const uint64_t attention = std::max(gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s));
-    const Scratch plan = scratch_plan(T, g.n_expert, fused_layout(T, with_source), attention);
+    const Scratch plan = scratch_plan(T, g.n_expert, fused_layout(T, with_source), attention, mmq_plan().packed_hidden);
     o.take<uint8_t>(plan.bytes(T), ok);
     f(T * D);
     f(T * HC);

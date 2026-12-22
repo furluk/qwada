@@ -62,6 +62,7 @@ constexpr size_t MMQ_TAIL = 4096;
 constexpr size_t MMQ_SCALES = (size_t) MMQ_GROUP * 16;
 struct MmqPlan {
     bool any = false, fallback = true;
+    bool packed_hidden = false;
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
 };
@@ -91,5 +92,15 @@ uint64_t hc_set_bytes(size_t T);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const qwada::kernels::QsaShapes& s);
 bool fused_layout(size_t T, bool src);
+
+struct Scratch {
+    uint64_t region, mixed_offset, batch_bytes;
+    bool joined;
+
+    uint64_t bytes(size_t T) const {
+        return joined ? std::max(region, mixed_offset + Alloc::padded(T * N * sizeof(float))) : region;
+    }
+};
+Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention, bool packed_hidden);
 
 }  // namespace qwada::prefill::detail

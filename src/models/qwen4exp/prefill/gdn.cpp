@@ -1,5 +1,8 @@
 #include "run.hpp"
 #include "gdn_projection.hpp"
+#ifdef QWADA_GDN_CUTLASS
+#include "gdn_cutlass.hpp"
+#endif
 #include "qwada/kernels/dequant_bf16.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
@@ -30,8 +33,19 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (tile) {
         // The gate projection is finished, so the entire QKV matrix can stay in scratch across batches.
         qwada::kernels::dequant_f16(wqkv->native_type, wqkv->native_data, 0, C, N, m.gemm.scratch(), m.cs);
-        gdn_project_scan(m.gemm, m.mixed_h, m.gemm.scratch(), state, conv, m.qkv, (const float*) wc->data,
-                         m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.hbuf, m.y, T);
+#ifdef QWADA_GDN_CUTLASS
+        if (core::exp_flag("qwen4_cutlass", 1) == 1) {
+            if (!gdn_cutlass_scan(m.mixed_h, m.gemm.scratch(), state, conv, m.qkv, (const float*) wc->data,
+                                  m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.hbuf, m.y, T, m.cs)) {
+                err = "prefill: fused GDN projection failed";
+                return false;
+            }
+        } else
+#endif
+        {
+            gdn_project_scan(m.gemm, m.mixed_h, m.gemm.scratch(), state, conv, m.qkv, (const float*) wc->data,
+                             m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.hbuf, m.y, T);
+        }
     } else {
         gdn_scan(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data,
                  EPS, m.hbuf, m.y, T, m.cs);

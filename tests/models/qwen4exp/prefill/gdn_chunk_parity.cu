@@ -13,6 +13,9 @@
 //   gdn_chunk_parity [--exclusive-cuda] --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
 #include "../../../exclusive_cuda.hpp"
 #include "../../../../src/models/qwen4exp/prefill/gdn_projection.hpp"
+#ifdef QWADA_GDN_CUTLASS
+#include "../../../../src/models/qwen4exp/prefill/gdn_cutlass.hpp"
+#endif
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
@@ -428,8 +431,60 @@ float median(std::vector<float> v) {
     return v.empty() ? 0.0f : v[v.size() / 2];
 }
 
+#ifdef QWADA_GDN_CUTLASS
+// Compare the full convolution and its history, including partial final tiles. Keep the reference
+// product width fixed so that the short tails cannot select a different cuBLAS reduction.
+bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* history, const float* w,
+                        float* qkv, float* h) {
+    namespace P = qwada::prefill;
+    constexpr int N = qwada::models::qwen4exp::kA3b.embd;
+    constexpr int rows = 1536;
+    const auto x = down(input, rows * N);
+    const auto weights = down(gm.scratch(), C * N);
+    const auto conv = down(w, C * 4);
+    auto fp = [](uint16_t bits) { return double(__half2float(__ushort_as_half(bits))); };
+    double worst_abs = 0, worst_rel = 0;
+    bool ok = true;
+    for (int t : {1025, 1026, 1279, rows}) {
+        fill_gauss<<<256, 128>>>(history, 3 * C, 0.5f, 22);
+        const auto initial = down(history, 3 * C);
+        gm.f16(input, gm.scratch(), qkv, rows, C, N);
+        P::gdn_conv(history, qkv, w, h, t, nullptr);
+        const auto ref = down(h, t * C);
+        const auto hist = down(history, 3 * C);
+        ck(cudaMemset(h, 0xff, t * C * sizeof(float)), "clear convolution");
+        fill_gauss<<<256, 128>>>(history, 3 * C, 0.5f, 22);
+        if (!P::detail::gdn_cutlass_conv(input, gm.scratch(), history, w, qkv, h, t, nullptr)) return false;
+        const auto got = down(h, t * C);
+        const auto tail = down(history, 3 * C);
+        ok &= std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+        ok &= std::memcmp(hist.data(), tail.data(), hist.size() * sizeof(float)) == 0;
+        for (int r : {0, 1, 2, 3, 31, 32, 127, 128, 129, 130, t - 3, t - 2, t - 1}) {
+            for (int c : {0, 1, 31, 63, 64, C / 2, C - 1}) {
+                double sum = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int p = r - 3 + k;
+                    double value = 0;
+                    if (p < 0) value = initial[3 * c + p + 3];
+                    else for (int j = 0; j < N; ++j) value += fp(x[p * N + j]) * fp(weights[c * N + j]);
+                    sum += conv[4 * c + k] * value;
+                }
+                const double cpu = sum / (1 + std::exp(-sum));
+                const double error = std::abs(got[r * C + c] - cpu);
+                worst_abs = std::max(worst_abs, error);
+                worst_rel = std::max(worst_rel, error / std::max(1e-12, std::abs(cpu)));
+                ok &= error <= 1e-5 * (1 + std::abs(cpu));
+            }
+        }
+    }
+    std::printf("CUTLASS convolution and history %s, vs CPU max abs %.3g rel %.3g\n",
+                ok ? "match" : "FAIL", worst_abs, worst_rel);
+    return ok;
+}
+#endif
+
 // Exercise the production scratch aliases and compare all values that survive the scan.
-int check_scan(int64_t T, bool timing, bool project = false) {
+int check_scan(int64_t T, bool timing, bool project = false, bool fused = false) {
     namespace P = qwada::prefill;
     constexpr int N = qwada::models::qwen4exp::kA3b.embd;
     P::Gemm gm;
@@ -460,6 +515,9 @@ int check_scan(int64_t T, bool timing, bool project = false) {
     std::vector<uint16_t> reference;
     std::vector<uint8_t> state, hist;
     bool ok = true;
+#ifdef QWADA_GDN_CUTLASS
+    if (fused && T == 8191) ok = check_cutlass_conv(gm, input, history, w, qkv, in.hn);
+#endif
     for (int rep = 0; rep < (timing ? 13 : 1); ++rep) {
         for (int j = 0; j < 2; ++j) {
             const int tiled = j ^ (rep & 1);
@@ -468,7 +526,13 @@ int check_scan(int64_t T, bool timing, bool project = false) {
             if (!project) ck(cudaMemcpy(qkv, in.h, T * C * sizeof(float), cudaMemcpyDeviceToDevice), "qkv");
             auto* out = reinterpret_cast<uint16_t*>(in.hn);
             ck(cudaEventRecord(start), "scan start");
-            if (project && tiled) {
+#ifdef QWADA_GDN_CUTLASS
+            if (fused && tiled) {
+                ok &= P::detail::gdn_cutlass_scan(input, gm.scratch(), b.state, history, qkv, w, in.gate, in.beta,
+                                                  in.z, in.gamma, EPS, in.hn, b.y, T, nullptr);
+            } else
+#endif
+            if (project && (tiled || fused)) {
                 P::detail::gdn_project_scan(gm, input, gm.scratch(), b.state, history, qkv, w, in.gate, in.beta,
                                              in.z, in.gamma, EPS, in.hn, b.y, T);
             } else if (project) {
@@ -489,7 +553,7 @@ int check_scan(int64_t T, bool timing, bool project = false) {
                 const auto y = down(out, T * HV * S);
                 const auto s = down(reinterpret_cast<uint8_t*>(b.state), S * HV * S * sizeof(float));
                 const auto h = down(reinterpret_cast<uint8_t*>(history), 3 * C * sizeof(float));
-                if (tiled) ok = reference == y && state == s && hist == h;
+                if (tiled) ok &= reference == y && state == s && hist == h;
                 else {
                     reference = y;
                     state = s;
@@ -499,9 +563,10 @@ int check_scan(int64_t T, bool timing, bool project = false) {
             }
         }
     }
-    std::printf("GDN %sscan T=%lld: output, state and history %s", project ? "QKV + " : "", (long long) T,
+    std::printf("GDN %sscan T=%lld: output, state and history %s", fused ? "CUTLASS " : project ? "QKV + " : "", (long long) T,
                 ok ? "match" : "FAIL");
-    if (timing) std::printf(", full %.3f ms, tiled %.3f ms", median(times[0]), median(times[1]));
+    if (timing) std::printf(fused ? ", cuBLAS %.3f ms, fused %.3f ms" : ", full %.3f ms, tiled %.3f ms",
+                            median(times[0]), median(times[1]));
     std::printf("\n");
     cudaEventDestroy(start);
     cudaEventDestroy(end);
@@ -572,7 +637,12 @@ int main(int argc, char** argv) {
     fails += check_tiles();
     if (HV == Q::kA3b.gdn_v) {
         for (int T : {4094, 4097, 4544, 4609, 16385}) fails += qwada::prefill::detail::gdn_tile_rows(T);
-        for (int T : {4095, 4545, 4607, 4608, 8191, 8192, 10443, 16384}) fails += check_scan(T, do_bench, true);
+        for (int T : {4095, 4545, 4607, 4608, 8191, 8192, 10443, 16384}) {
+            fails += check_scan(T, do_bench, true);
+#ifdef QWADA_GDN_CUTLASS
+            fails += check_scan(T, do_bench, true, true);
+#endif
+        }
     } else {
         fails += qwada::prefill::detail::gdn_tile_rows(8192);
     }

@@ -141,3 +141,16 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+
+set(QWADA_CUTLASS_ROOT "" CACHE PATH "CUTLASS source directory for fused Qwen4 GDN prefill")
+if(QWADA_CUTLASS_ROOT)
+  if(NOT EXISTS "${QWADA_CUTLASS_ROOT}/include/cutlass/gemm/device/gemm.h")
+    message(FATAL_ERROR "QWADA_CUTLASS_ROOT must contain include/cutlass/gemm/device/gemm.h")
+  endif()
+  set(_gdn_cutlass src/models/qwen4exp/prefill/gdn_cutlass.cu)
+  target_sources(model_qwen4exp_prefill PRIVATE ${_gdn_cutlass})
+  set_source_files_properties(${_gdn_cutlass} PROPERTIES
+    INCLUDE_DIRECTORIES "${QWADA_CUTLASS_ROOT}/include" COMPILE_OPTIONS "--expt-relaxed-constexpr")
+  set_property(SOURCE src/models/qwen4exp/prefill/gdn.cpp src/program/cli/help.cpp
+    tests/models/qwen4exp/prefill/gdn_chunk_parity.cu APPEND PROPERTY COMPILE_DEFINITIONS QWADA_GDN_CUTLASS=1)
+endif()

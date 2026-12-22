@@ -260,3 +260,25 @@ per start, alternating off/on/on/off. Follow conv with depths 4,000, 6,144, 8,00
 prefill rose from 16,161.7 to 16,239.5 tok/s (+0.48%). All seven sizes together gained
 0.31%. Conv decode varied from 470.86 to 471.68 tok/s, 5.859 to 5.845 ms/window and
 170.68 to 171.09 passes/s. The option changes prefill only.
+
+## CUTLASS GDN prefill
+
+Set `QWADA_CUTLASS_ROOT` to the directory containing `include/cutlass` when configuring CMake.
+An empty path uses cuBLAS only. The build reads local headers and downloads nothing.
+With [CUTLASS 4.9.0](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0), for example, run
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON -DQWADA_CUTLASS_ROOT=/path/to/cutlass
+cmake --build build --config Release --target qwada gdn_chunk_parity_a3b
+```
+
+Check [parity](../precision/qwen4-35b-a3b.md) on the target device before using the fused path.
+In a development run on an RTX 4090 at 450 W, `gdn_chunk_parity_a3b --exclusive-cuda --bench`
+measured 2.907 → 2.617 ms for projection and scan at 8,191 rows, counting 94.5 → 105.0 TFLOP/s
+for the projection over that interval. Medians use ten alternating runs after three warm-ups.
+
+Repeating the seven-depth comparison above with fusion off/on/on/off gave 16,164.8 → 16,494.3
+tok/s (+2.04%) on eligible prompts and 15,801.6 → 15,978.1 tok/s (+1.12%) across all depths.
+Second repetitions alone gained 1.94% at eligible lengths. Conv decode measured 473.16 → 471.85
+tok/s, 5.850 → 5.851 ms/window and 170.94 → 170.92 passes/s. All 224 greedy tokens matched
+the cuBLAS build across 14 prompts. The kernel compiled for sm_86 and sm_89. Only sm_89 ran.

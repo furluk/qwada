@@ -76,7 +76,7 @@ Forcing fallback partway through tiling also matched all 192 tokens across 12 pr
 Library choices can differ across devices and CUDA versions.
 The usual 256-token quality prefill falls outside this range.
 
-By default, Qwen4 projects GDN queries, keys and values in batches of 768 rows immediately
+With cuBLAS, Qwen4 projects GDN queries, keys and values in batches of 768 rows immediately
 before the convolution on eligible chunks. Use `--exp qwen4_gdn_tiles=0` to disable batching.
 The gate projection runs first. QKV weights
 unpack once to FP16 and each product accumulates in FP32. The last batch absorbs any short
@@ -89,6 +89,18 @@ reduction. An unrestricted prototype changed the state at 4,609 rows. On an RTX 
 history bit for bit at all eight tested eligible lengths. The warmed DFlash2 comparison
 matched all 28 continuations. The final build matched all 224 greedy tokens on 14 prompts.
 Check parity again on other devices and library versions.
+
+An optional [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) uses the same
+row restrictions and batches of 1,024. The tensor-core product feeds the four-tap convolution
+and SiLU through shared memory. Each tile saves its final three raw rows. A second kernel
+finishes the first three outputs per tile and updates the convolution history. The recurrence,
+FP16 inputs, FP32 accumulation and scratch allocation stay unchanged. Use `--exp qwen4_cutlass=0`
+to restore batched cuBLAS. Flash-Next keeps its full projection.
+
+On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, the fused convolution and history
+matched cuBLAS plus the existing convolution bit for bit, including one- and two-row tails.
+Maximum absolute and relative errors against sampled CPU double results were 1.03e-6 and
+1.68e-5. All eight scan comparisons matched the output, state and history bit for bit.
 
 With [partial GPU caching](../benchmarks/full-mirror.md), using spare VRAM by default changes which
 experts need staging. On an RTX 4090 at 450 W with 4,500 fixed slots, full pinned mirror, INT8 KV and

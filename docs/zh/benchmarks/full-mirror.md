@@ -249,3 +249,25 @@ Flash-Next 保留整块投影。
 16,239.5 tok/s（+0.48%）。七种长度合计提升 0.31%。Conv 解码速率从 470.86 变为
 471.68 tok/s，每个窗口耗时从 5.859 变为 5.845 毫秒，每秒轮数从 170.68 变为 171.09。
 该选项仅改变预填路径。
+
+## CUTLASS GDN 预填
+
+配置 CMake 时，将 `QWADA_CUTLASS_ROOT` 设置为包含 `include/cutlass` 的目录。
+路径为空时仅使用 cuBLAS。构建读取本地头文件，不下载任何内容。
+以 [CUTLASS 4.9.0](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0) 为例，可运行
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON -DQWADA_CUTLASS_ROOT=/path/to/cutlass
+cmake --build build --config Release --target qwada gdn_chunk_parity_a3b
+```
+
+使用融合路径前，在目标设备上[检查一致性](../precision/qwen4-35b-a3b.md)。在功率上限为 450 W
+的 RTX 4090 上进行开发测试，运行 `gdn_chunk_parity_a3b --exclusive-cuda --bench`，
+8,191 行的投影和扫描耗时从 2.907 降至 2.617 毫秒。按这段时间内投影的浮点运算量计算，
+吞吐量从 94.5 提高至 105.0 TFLOP/s。预热三轮后交替测试十轮，取中位数。
+
+按关、开、开、关的顺序切换融合，重复上述七种深度的对比。符合条件的提示词速率从 16,164.8
+提高至 16,494.3 tok/s（+2.04%），所有深度合计从 15,801.6 提高至 15,978.1 tok/s（+1.12%）。
+仅计第二轮，符合条件的长度提升 1.94%。Conv 解码从 473.16 变为 471.85 tok/s，每窗口耗时从
+5.850 变为 5.851 毫秒，每秒轮数从 170.94 变为 170.92。14 个提示词的 224 个贪心解码 token
+均与 cuBLAS 版本一致。内核在 sm_86 和 sm_89 上均编译通过，仅在 sm_89 上运行。

@@ -10,7 +10,7 @@ and the −550 MiB reserve. Defer FP8 and DMTP contexts beyond 262,144 positions
 
 1. **Expert transfers.** Measure host-to-device bytes, copy count, PCIe rate, GPU activity and copy/compute overlap.
    Test combining adjacent transfers where the pinned source and GPU destination are both contiguous.
-   Separate prefill staging, adaptive promotions and refilling slots on context shrink.
+   Separate prefill staging, adaptive promotions and [refill after a prompt loan](progressive-refill.md) from context shrink.
 2. **CPU experts.** Measure the longest gate/up and down tasks, worker stalls and work crossing L3 groups
    on both CCDs. Revisit prefetch handoff and task sizes for the slowest batches.
 3. **Adaptive placement.** Replay switches, related follow-ups and repeats with fixed inputs. Track expert hits,

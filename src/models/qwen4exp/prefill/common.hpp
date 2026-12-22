@@ -62,6 +62,13 @@ constexpr int kPrefillRing = 256;
 // each, grow with it.
 constexpr int kPrefillRingDeep = 384;
 constexpr int64_t kDeepRingTokens = 16384;
+// Stream through attention, then use the fused row counts to skip empty experts.
+// Shorter chunks reach the router sooner. Long chunks hide the copies already.
+inline size_t expert_stream_prefix(int64_t rows, int ring) {
+    if (!qwada::models::qwen4exp::shape_is_flash() || rows < 6144 || rows > 12288 || ring < kPrefillRing)
+        return SIZE_MAX;
+    return rows <= 6400 ? 160 : rows <= 7680 ? 192 : 224;
+}
 extern int g_ring_depth;
 bool fused_ring();
 inline int ring_slots(size_t T) {

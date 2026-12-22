@@ -170,6 +170,15 @@ int main(int argc, char** argv) {
             Prefill::set_stream_all_min(6144);
             Prefill::set_ring_depth(384);
             const bool flash = mode == "flash";
+            for (const auto [rows, prefix] : {std::pair{6143, 0}, {6144, 160}, {6400, 160}, {6401, 192},
+                                              {7680, 192}, {7681, 224}, {12288, 224}, {12289, 0}}) {
+                ++cases;
+                const size_t expected = flash && prefix ? (size_t) prefix : SIZE_MAX;
+                if (P::expert_stream_prefix(rows, 256) != expected || P::expert_stream_prefix(rows, 192) != SIZE_MAX) {
+                    ++fails;
+                    std::printf("  FAIL streamed prefix layout=%s rows=%d\n", mode.c_str(), rows);
+                }
+            }
             const auto predictions = [](int64_t capacity) {
                 return qwada::prefill::detail::prediction_slots(capacity, (int) Prefill::ring_slots_for(capacity));
             };

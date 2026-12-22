@@ -3,6 +3,7 @@
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/models/qwen4exp/prefill/moe_fused.hpp"
 #include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/core/peer_experts.hpp"
 #include <algorithm>
 #include <cmath>
@@ -28,6 +29,16 @@ bool Prefill::Run::Chunk::Experts::fused() {
     const size_t per = (size_t) std::max(1, m.ring / 3);
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
+    if (kend - k > chunk.stream_prefix) {
+        // The first grouping table holds the row counts. The issuer reads them
+        // before publishing this layer's last slot, before the next group.
+        copy_i32(m.grp_dev, static_cast<const int32_t*>(m.fused_group), m.g->n_expert, m.cs);
+        if (cudaEventRecord(m.picks_ready, m.cs) != cudaSuccess) {
+            err = "prefill: cannot record the expert counts";
+            return false;
+        }
+        chunk.counts_layer.store(l, std::memory_order_release);
+    }
     for (int32_t e = 0; e < m.g->n_expert;) {
         fused::Batch b;
         b.e0 = e;

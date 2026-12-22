@@ -159,6 +159,8 @@ struct Prefill::Run::Chunk {
     // behind a host copy of an unpinned blob (that wait would leave the GPU idle).  The same copies in the same order into the same slots, and a slot is refilled only once
     // the compute stream has recorded that it is done with it: the same results.
     std::atomic<size_t> a_issued{0}, a_consumed{0};
+    size_t stream_prefix = SIZE_MAX;
+    std::atomic<int64_t> counts_layer{-1};
     std::atomic<bool> a_stop{false};
     double iss_ms = 0;
     int64_t iss_streamed = 0, iss_dma = 0;

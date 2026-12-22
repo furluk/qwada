@@ -97,7 +97,7 @@ buffers after projection. When memory limits the chunk length, the smaller alloc
 let automatic chunking choose a different boundary.
 
 In a development A/B of hidden buffer sharing on an RTX 4090 at 450 W with CUTLASS, native MTP, a full pinned mirror,
-RAM n-grams and 7,687 fixed slots, 8,192 tokens saved 149.9 MiB and kept 65 more experts
+RAM n-grams and [7,687 fixed slots with slow decode](../benchmarks/selective-prefill.md#cache-sizing), 8,192 tokens saved 149.9 MiB and kept 65 more experts
 resident. Prefill rose from 4,394.3 to 4,421.9 tok/s. Across 40 pairs at 4,096–16,384 tokens,
 aggregate prefill rose from 4,518.0 to 4,542.7 tok/s. All 480 greedy tokens matched.
 Decode measured 68.39 → 68.82 ms/window and 14.62 → 14.53 passes/s. Each group of four
@@ -115,6 +115,8 @@ and kept two more experts resident. In a development A/B on the RTX 4090 at 450 
 the same settings, 20 pairs at 4,096–16,384 tokens measured 5,004.8 → 5,002.9 prefill
 tok/s. Decode measured 65.61 → 65.69 ms/window and 15.24 → 15.22 passes/s. All 240
 greedy tokens matched, as did separate fallback and 36,864-token checks.
+
+[Selective expert transfers](../benchmarks/selective-prefill.md) skip only zero-row copies. Routing, batch boundaries and expert kernels stay the same.
 
 ### Optional CUTLASS prefill
 

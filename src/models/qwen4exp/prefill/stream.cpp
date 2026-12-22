@@ -64,15 +64,17 @@ bool Prefill::Run::Chunk::start_stream() {
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
     if (threaded_issue) {
-        issuer = std::thread([this] {
+        // Group consecutive blobs only when all the host weights are pinned.
+        const auto* file = dynamic_cast<const core::FileExpertSource*>(m.src);
+        const bool group = T <= kDeepRingTokens && m.borrowed &&
+                           LB == 0 && LE == g.n_layers && !m.pp && !m.ring_peer && remote_device < 0 &&
+                           file && file->complement_ready() && file->pinned_bytes() == file->expert_bytes();
+        if (group && m.grp_host && fused_layout(T, true) && core::exp_flag("prefill_skip_empty", 1) == 1)
+            stream_prefix = expert_stream_prefix(T, m.ring);
+        issuer = std::thread([this, group] {
             const core::OnDevice od(m.device);
-            // With a full pinned mirror, consecutive blobs can share one pitched transfer.
-            // On longer chunks compute already hides the individual copies.
-            const auto* file = dynamic_cast<const core::FileExpertSource*>(m.src);
-            const bool group = T <= kDeepRingTokens && m.borrowed &&
-                               LB == 0 && LE == g.n_layers && !m.pp && !m.ring_peer && remote_device < 0 &&
-                               file && file->complement_ready() && file->pinned_bytes() == file->expert_bytes();
             const size_t pitch = Alloc::padded((size_t) MAXBLOB());
+            int counts = -1;
             for (size_t idx = 0; idx < seq.size();) {
                 while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                     if (a_stop.load(std::memory_order_acquire)) return;
@@ -82,13 +84,25 @@ bool Prefill::Run::Chunk::start_stream() {
                 const int sl = (int) (idx % (size_t) m.ring);
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                // The producer records the event before waiting for this layer's transfers.
+                // If the counts cannot be read, keep streaming every expert.
+                const size_t in_layer = idx - seq_start[en.l];
+                if (in_layer == stream_prefix) {
+                    while (counts_layer.load(std::memory_order_acquire) < en.l) {
+                        if (a_stop.load(std::memory_order_acquire)) return;
+                        std::this_thread::yield();
+                    }
+                    if (cudaEventSynchronize(m.picks_ready) == cudaSuccess) counts = en.l;
+                }
+                const bool omit = counts == en.l && m.grp_host[en.e] == 0;
                 int count = 1;
-                if (group && !en.pdev && en.job < 0) {
+                if (!omit && group && !en.pdev && en.job < 0) {
                     // Stay within released slots, one layer and one contiguous stretch of the ring.
                     const size_t end = std::min(seq.size(), a_consumed.load(std::memory_order_acquire) + (size_t) m.ring);
                     for (; count < 8 && sl + count < m.ring && idx + count < end; ++count) {
                         const auto& next = seq[idx + count];
-                        if (next.l != en.l || next.job >= 0 || next.pdev ||
+                        if (next.l != en.l || next.job >= 0 || next.pdev || in_layer + count == stream_prefix ||
+                            (counts == en.l && !m.grp_host[next.e]) ||
                             (uintptr_t) next.blob != (uintptr_t) en.blob + count * bytes ||
                             (uintptr_t) m.stage_dev[sl + count] != (uintptr_t) m.stage_dev[sl] + count * pitch) break;
                     }
@@ -103,24 +117,25 @@ bool Prefill::Run::Chunk::start_stream() {
                     if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
                     else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, remote_device, bytes, m.copy);
                     ++iss_dma;
-                } else if (en.job < 0) {
+                } else if (en.job >= 0) {
+                    const uint8_t* hb = m.stager->wait(en.job);
+                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
+                    m.stager->issued_one(en.job, m.copy);
+                } else if (!omit) {
                     if (count == 1 || cudaMemcpy2DAsync(m.stage_dev[sl], pitch, en.blob, bytes, bytes, count,
                                                         cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
                         for (int j = 0; j < count; ++j)
                             cudaMemcpyAsync(m.stage_dev[sl + j], seq[idx + j].blob, bytes, cudaMemcpyHostToDevice, m.copy);
                     }
                     iss_dma += count;
-                } else {
-                    const uint8_t* hb = m.stager->wait(en.job);
-                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                    m.stager->issued_one(en.job, m.copy);
                 }
+                // Empty entries keep their ring positions and completion events.
                 for (int i = sl; i < sl + count; ++i) {
                     cudaEventRecord(m.copied[i], m.copy);
                     m.stage_live[i] = true;
                 }
                 iss_ms += ms_since(th);
-                iss_streamed += count;
+                if (!omit) iss_streamed += count;
                 idx += count;
                 a_issued.store(idx, std::memory_order_release);
             }

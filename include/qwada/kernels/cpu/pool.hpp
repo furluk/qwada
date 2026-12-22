@@ -81,8 +81,8 @@ public:
     /// every core.
     ///
     /// `l3_split` on a processor with several L3 caches: every worker runs on one core, the workers spread over the
-    /// caches, and a native batch cuts every expert's rows into one share per cache, whose tasks that cache's threads
-    /// claim first.  Rows a core of the cache read just before come from the cache, not from RAM.
+    /// caches, and row-split batches give each cache a share of every expert's rows to claim first.
+    /// Whole experts use one shared queue.
     explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool l3_split = false);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
@@ -103,8 +103,8 @@ public:
     int e_cores() const { return topo_.e_cores; }
     PoolAffinity affinity() const { return affinity_; }
 
-    /// A native pack's layer (ggml-cpu arithmetic, `nact` activations): every expert split by rows across all threads.
-    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// Split experts by rows. With allow_whole, large batches can assign all rows of an expert to one thread.
+    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool allow_whole = false);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
     /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns. With `inputs` the
@@ -145,7 +145,7 @@ public:
     void set_timeline(bool on) { timeline_on_ = on; }
     Timeline take_timeline();
 
-    /// The L3 shares of a native batch (1 without `l3_split`): share `d` of `domains()` covers rows
+    /// The L3 shares of a row-split batch (1 without `l3_split`): share `d` of `domains()` covers rows
     /// [domain_row(d, rows), domain_row(d + 1, rows)) of every expert's gate/up rows (rows = n_ff) and down rows
     /// (rows = n_embd).
     int domains() const { return dom_n_; }
@@ -253,7 +253,7 @@ private:
     alignas(64) std::atomic<int> inputs_{1};
     std::atomic<int64_t> inputs_at_{0};
     int njobs_ = 0;
-    std::atomic<int> mode_{0};   // 7 idle work, 8 the native batch
+    std::atomic<int> mode_{0};   // 7 idle work, 8 split rows, 9 whole experts
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
@@ -268,6 +268,7 @@ private:
         std::atomic<int> ready{0};
     };
     std::unique_ptr<FusedExpert[]> fused_;
+    int whole_order_[kMaxSplitMulti];
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.

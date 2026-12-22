@@ -117,7 +117,8 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             }
             m.cpu_jobs.push_back(j);
         }
-        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner]() -> bool {
+        const bool allow_whole = models::qwen4exp::shape_is_flash();
+        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, allow_whole]() -> bool {
             const auto t0 = Clock::now();
             cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
             for (int64_t t = 0; t < T; ++t) {
@@ -125,7 +126,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
                 if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
                 else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * kc::kNativeActBytes);
             }
-            owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
+            owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size(), allow_whole);
             cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             return true;
         });

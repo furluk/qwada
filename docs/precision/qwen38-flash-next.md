@@ -62,7 +62,7 @@ experts run integer MMQ at every chunk size ([Ada](ada.md)).
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
 | Routed experts, fused int8 kernels (chunks from 6,144 tokens; layers with gate/up IQ2_XXS to IQ4_XS and down Q2_0, IQ4_NL or Q5_0) | int8 activations and H per 32 values, int8 mma | int8 activation rounding; the same error as MMQ against an FP64 reference ([Ada](ada.md#fused-prompt-experts-with-q5_0-down)) |
 | Routed experts, NVFP4 | E2M1 codes through a 16-entry int8 table into the tile; q8_1 activations, int8 mma, exact int32 per 16-value sub-block; the tail scales in fp32 in the SwiGLU step | int8 activation rounding, as every MMQ format |
-| Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
+| Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products as in decode's RAM tier | [CPU scheduling](../benchmarks/selective-prefill.md#whole-experts-and-yielding-together) preserves CPU/GPU placement, dot products and combine order |
 | Attention | int8 KV: q and p in fp16, one fp16 mma, fp32 accumulate | output within 1.5e-3 of an FP64 reference |
 | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
 

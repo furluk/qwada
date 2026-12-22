@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <immintrin.h>
@@ -350,8 +351,14 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].value.store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_.load(std::memory_order_relaxed) == 7) {
+        const int mode = mode_.load(std::memory_order_relaxed);
+        if (mode == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+        } else if (mode == 9) {
+            const int e = whole_order_[i];
+            native_gu_range(e, 0, (int) nfmt_->n_ff);
+            native_quantize(e);
+            native_down_range(e, 0, (int) nfmt_->n_embd);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
@@ -730,7 +737,7 @@ void ExpertPool::finish_split_multi_native() {
     pend_tasks_ = 0;
 }
 
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool allow_whole) {
     if (n <= 0) return;
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
@@ -738,7 +745,15 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
         inputs_.store(1, std::memory_order_relaxed);
-        run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+        const int tasks = split_multi_batch(f, jobs + b0, nb, gu_share);
+        if (allow_whole && nb >= 2 * (active_workers() + 1)) {
+            // Start the busiest experts first without changing the caller's job order.
+            std::iota(whole_order_, whole_order_ + nb, 0);
+            std::sort(whole_order_, whole_order_ + nb, [this](int x, int y) { return mjobs_[x].nt > mjobs_[y].nt; });
+            run_phase(9, nb);
+        } else {
+            run_phase(8, tasks);
+        }
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         ms_multi_gu += ms * gu_share;

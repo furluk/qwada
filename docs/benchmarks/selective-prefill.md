@@ -111,3 +111,85 @@ waited once per group. With native MTP and fresh prompts of 256, 512, 1,024, 2,0
 4,096, 5,120 and 6,144 tokens, prefill fell from 2,362.9 to 2,328.9 tok/s (−1.44%).
 Decode measured 88.39 → 87.50 tok/s, 17.85 → 18.03 ms/window and 56.04 → 55.47
 passes/s. All 448 tokens matched. Keep the per-expert copies on this path.
+
+## Flash-Next CPU completion
+
+Development A/B on the same Ryzen 9 3950X and RTX 4090 at 450 W with the short
+MMQ setup, 16 workers and four L3 groups. Each prototype ran against row splitting
+and blocking waits in its own session with fresh 512, 1,024, 2,048, 4,096 and 6,144-token prompts.
+All 320 greedy tokens matched in each comparison.
+
+| Prototype | Prefill tok/s | Faster pairs | Decode tok/s |
+|---|---:|---:|---:|
+| One worker per whole expert in large batches, busiest first | 2,295.0 → 2,322.7 | 12/20 | 85.42 → 84.01 |
+| New coordinating thread per layer | 2,311.1 → 2,265.2 | 8/20 | 83.74 → 84.54 |
+| Yield while checking completion for up to 25 ms per layer | 2,321.4 → 2,379.2 | 16/20 | 84.54 → 82.30 |
+
+Time the wait for CPU results separately from the subsequent CUDA upload call.
+Across 960 layer waits per variant, the delay from worker completion to the host
+resuming, capped at the wait duration, peaked at 126.4 ms on the baseline.
+Yielding reduced the average sum of these delays from 37.35 to 4.53 ms per prompt.
+Task startup averaged 1.41 ms per prompt in both arms. Upload calls took 3.84 →
+3.54 ms in total per prompt. These are host timings and exclude asynchronous DMA.
+
+With 16-token replies, yielding improved prefill by 2.49% but decode measured
+18.47 → 18.97 ms/window (54.16 → 52.73 passes/s).
+
+### Whole experts and yielding together
+
+Development runs on the same Ryzen 9 3950X and RTX 4090 at 450 W. Use the five
+prompt sizes above, a full pinned mirror, RAM n-grams and 7,587 automatic GPU
+slots. Keep adaptive swaps, suffix drafting and prefix reuse off. Flash-Next
+plans experts on the GPU. The host planner's shared PCIe fit does not run.
+
+Each session warms up at 8K then runs four different prompts per length with all
+four schedules in one process. Rotate the order so each schedule occupies each
+position once per length. Generate up to 192 greedy tokens with native MTP.
+
+- **Split** distributes each CPU expert's rows across workers.
+- **Whole** assigns the entire expert to one worker in batches of at least 34
+  experts (twice the participating threads), starting with the most routed rows.
+  Smaller batches still split rows. The prototype passed all 1,602 comparisons
+  across nine formats in `pool_native_test`.
+- **Yield** checks for completion and yields the host thread between checks for
+  up to 25 ms per layer, then falls back to a blocking wait.
+
+CPU utilization is process CPU time divided by wall time across all 32 logical
+processors. CPU seconds sum user and kernel time per prompt through the prefill
+response. Engine time sums prefill and decode. Rates use summed stage times.
+
+The first session timed each layer. Mean accumulated delay after the CPU task
+finished fell from 57.04 to 0.98 ms with yielding alone. Whole experts alone
+measured 36.37 ms and both changes together measured 1.72 ms. With yielding,
+whole experts shortened the CPU tasks by another 10.67 ms per prompt and improved
+prefill in 19 of 20 comparisons. Mean engine time fell by only 1.34 ms.
+
+The repeat removed layer timing, changed prompts and reversed length order. Split
+plus yield gained 4.70% then 2.57% over split, and whole plus yield gained 5.98%
+then 3.03%. Whole alone varied from +3.36% to −1.48%. The latter includes a
+2,127 ms prefill at 6,144 tokens against 1,642 ms on split. Across both runs,
+all four schedules matched on 7,680 greedy tokens each, verification window
+counts and GPU hit counts. These are pooled results for 40 prompts per schedule.
+
+| Schedule | Prefill tok/s | Decode tok/s | ms/window | Passes/s | Prefill CPU | CPU s/prompt, prefill | Engine ms/prompt |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Split | 2,328.0 | 110.63 | 16.45 | 60.77 | 48.3% | 18.55 | 2,923.2 |
+| Split + yield | 2,412.8 | 110.58 | 16.46 | 60.75 | 49.8% | 18.43 | 2,882.1 |
+| Whole | 2,349.6 | 110.31 | 16.50 | 60.60 | 47.9% | 18.23 | 2,917.2 |
+| Whole + yield | 2,433.0 | 110.24 | 16.51 | 60.56 | 49.9% | 18.27 | 2,878.1 |
+
+Yielding saved 41.0 ms of engine time per prompt and the short
+decode slowdown did not repeat. Adding whole experts helped prefill in 32 of 40
+comparisons but only 22 of 40 complete requests. The extra mean saving was
+9.5 ms for prefill and 4.0 ms overall. Paired 95% bootstrap intervals were
+5.1 to 14.2 ms and −11.0 to 19.3 ms respectively (4,000 resamples within
+session and length).
+
+Flash-Next prefill uses both changes by default when the CPU handles experts.
+The cutoff per batch is twice the number of participating threads, including
+the coordinator, or `2 × (active workers + 1)`. Below that cutoff the host still yields while
+workers split rows. Qwen4 and decode retain their existing schedules.
+
+The release build replayed the second session's 20 prompts on the RTX 4090
+at 450 W. All 3,840 greedy tokens matched all four schedules. This unpaired
+check measured 2,432.0 tok/s prefill and 108.32 tok/s decode.

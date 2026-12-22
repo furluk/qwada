@@ -2,8 +2,8 @@
 //
 //     build/pool_native_test [--bench]
 //
-// `run_split_multi_native` cuts a layer's experts into row ranges and hands them to the workers; whatever the
-// cut, every output row must be bitwise what one thread computes alone (the gate/up rows, the intermediate's
+// Whether workers take row ranges or whole experts, every output row must be bitwise what one thread
+// computes alone (the gate/up rows, the intermediate's
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and through the two halves (start/finish) with the pool
@@ -162,7 +162,8 @@ int main(int argc, char** argv) {
     const int hw = (int) std::thread::hardware_concurrency();
     const int W = std::max(3, std::min(15, hw - 1));
     const float kSentinel = -1.2345e30f;
-    const int ns[] = {1, 2, 3, 7, 15, 16, 33, 64, 96, 97, 130};
+    const int threshold = 2 * (W + 1);
+    const int ns[] = {1, 2, 3, 7, 15, 16, threshold - 1, threshold, threshold + 1, 64, 96, 97, 130};
     int checked = 0, bad = 0;
     std::mt19937 rng(5);
     // every check once on a pool with one claim list, once on one with the L3 shares (the same pool where the
@@ -191,16 +192,19 @@ int main(int argc, char** argv) {
                         j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
                     }
                 }
-                for (int k : {W, 1, 2, std::max(1, W / 2), W, W}) {
+                // Switch between whole and split work on the same pool, including a short final batch.
+                for (const auto [k, whole] : {std::pair<int, bool>{W, false}, {1, false}, {2, false},
+                                              {std::max(1, W / 2), false}, {W, true}, {1, true}, {W, false}}) {
                     pool.set_active_workers(k);
                     for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
-                    pool.run_split_multi_native(fm.f, jobs.data(), n);
+                    pool.run_split_multi_native(fm.f, jobs.data(), n, whole);
                     ++checked;
                     bool ok = true;
                     for (int e = 0; e < n && ok; ++e)
                         for (int t = 0; t < nts[(size_t) e]; ++t)
                             if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
-                                std::printf("MISMATCH gu %d down %d: %d experts, active workers %d, expert %d token %d\n", fm.gu, fm.d, n, k, e, t);
+                                std::printf("MISMATCH gu %d down %d: %d experts, active workers %d, whole %d, expert %d token %d\n",
+                                            fm.gu, fm.d, n, k, (int) whole, e, t);
                                 ok = false;
                                 break;
                             }

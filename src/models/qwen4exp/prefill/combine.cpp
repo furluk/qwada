@@ -2,12 +2,20 @@
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/peer_experts.hpp"
+#include <chrono>
+#include <thread>
 
 namespace qwada::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::finish() {
     if (cpu_fut.valid()) {   // CPU share: its rows into Dm's tail
+        if (models::qwen4exp::shape_is_flash()) {
+            // Avoid a long wake-up delay on short waits. Block normally if the batch runs longer.
+            const auto deadline = Clock::now() + std::chrono::milliseconds(25);
+            while (cpu_fut.wait_for(std::chrono::seconds(0)) == std::future_status::timeout && Clock::now() < deadline)
+                std::this_thread::yield();
+        }
         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
         cudaMemcpyAsync(m.Dm + (size_t) (T * K - rows_cpu) * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
                         cudaMemcpyHostToDevice, m.cs);

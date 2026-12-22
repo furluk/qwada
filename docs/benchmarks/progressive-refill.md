@@ -131,3 +131,44 @@ Live DFlash2 replies differed in all eight pairs. Decode measured 159.83 → 157
 and mean engine time rose by 8 ms. Different output sequences prevent an equal-work
 decode comparison. A separate [width replay](../precision/qwen4-35b-a3b.md) without
 CUTLASS matched all 1,536 output tokens and target logit hashes.
+
+## Smaller expert loans
+
+For unscaled native packs with MMQ on every layer, compact prefill skips the unused
+FP16 weight buffers. Grouped weights can reuse the dense projection workspace because
+the compute stream finishes the dense projection before gathering the group. Groups
+that exceed the workspace keep separate buffers. The saved space reduces the number
+of GPU experts displaced during prefill. `--exp prefill_compact=0` disables the full
+compact layout.
+
+Development A/B on an RTX 4090 at 450 W with the early ring refill setup above and
+refill enabled throughout. Only the weight layout changed. Flash-Next ran eight
+pairs per size across two runs with reversed size and variant order. Qwen4 ran four
+pairs per size extending the same 1,023,483-token checkpoint. Slots are means.
+
+| Model | Added tokens | Borrowed slots | Prefill tok/s separate → shared | Change |
+|---|---:|---:|---:|---:|
+| Flash-Next | 512 | 180 → 153 | 659.7 → 684.7 | +3.80% |
+| Flash-Next | 2,048 | 365 → 337 | 1,773.8 → 1,726.3 | −2.68% |
+| Flash-Next | 4,096 | 585 → 559 | 2,833.3 → 2,854.3 | +0.74% |
+| Flash-Next | 6,144 | 919 → 893 | 3,694.8 → 3,700.0 | +0.14% |
+| Flash-Next | 8,192 | 1,002 → 976 | 4,713.2 → 4,726.1 | +0.27% |
+| Flash-Next | 16,384 | 1,785 → 1,758 | 7,883.8 → 7,895.5 | +0.15% |
+| Qwen4 | 1,024 | 53 → 30.5 | 3,156.8 → 3,213.6 | +1.80% |
+| Qwen4 | 4,096 | 311 → 288 | 7,360.6 → 7,456.4 | +1.30% |
+| Qwen4 | 8,192 | 767.25 → 743.75 | 9,866.6 → 9,846.4 | −0.20% |
+| Qwen4 | 16,384 | 1,519 → 1,496 | 10,125.0 → 10,174.3 | +0.49% |
+
+Flash-Next saved 62.51 MiB. Aggregate prefill rose from 4,220.6 to 4,229.0 tok/s
+(+0.20%). The two runs disagreed on the overall gain (+0.47% and −0.08%). At 8K
+and 16K, 15 of 16 pairs improved. All 768 greedy tokens matched.
+
+Qwen4 saved 38.01 MiB. Aggregate prefill rose from 8,919.6 to 8,970.9 tok/s
+(+0.57%), improving in 12 of 16 pairs. Mean first-token latency fell from 845.1
+to 840.2 ms. Live DFlash2 replies matched in 14 of 16 pairs.
+Replaying the same verification widths in a separate build without CUTLASS matched
+all 512 greedy tokens and target logit hashes across 16 pairs of 32-token replies.
+
+With only 16 output tokens per timed request, decode measured 90.67 → 90.29 tok/s
+for Flash-Next and 167.77 → 169.10 tok/s for Qwen4. These short runs do not
+establish a change in sustained decode speed.

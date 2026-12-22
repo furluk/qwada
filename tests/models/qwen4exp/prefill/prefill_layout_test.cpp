@@ -104,6 +104,33 @@ int main(int argc, char** argv) {
             calls != 2) ++fails;
     }
     P::sync_dims(g);
+    {
+        P::MmqPlan plan = P::mmq_plan();
+        const size_t capacity = P::GEMM_SCRATCH * sizeof(uint16_t);
+        ++cases;
+        if ((mode == "flash" || mode == "a3b") && !plan.share_gemm()) ++fails;
+        if (plan.share_gemm() && (plan.down_offset() % 256 || plan.down_offset() < plan.gu_bytes() ||
+                                  plan.down_offset() + plan.down_bytes() > capacity)) ++fails;
+        // Include both read tails and the down projection's scale table in the fit test.
+        plan.any = true;
+        plan.fallback = false;
+        plan.packed_hidden = true;
+        plan.gu_max = 1u << 20;
+        plan.d_max = (capacity - plan.down_offset() - P::MMQ_TAIL - P::MMQ_SCALES) / P::MMQ_GROUP;
+        ++cases;
+        if (!plan.share_gemm() || plan.down_offset() + plan.down_bytes() != capacity) ++fails;
+        ++plan.d_max;
+        ++cases;
+        if (plan.share_gemm()) ++fails;
+        --plan.d_max;
+        plan.fallback = true;
+        ++cases;
+        if (plan.compact_weights() || plan.share_gemm()) ++fails;
+        plan.fallback = false;
+        plan.packed_hidden = false;
+        ++cases;
+        if (plan.compact_weights() || plan.share_gemm()) ++fails;
+    }
     const size_t width = (size_t) g.n_embd;
     const bool unscaled = mode == "a3b" || mode == "flash" || mode == "kquant";
     if (P::mmq_plan().packed_hidden != unscaled) {

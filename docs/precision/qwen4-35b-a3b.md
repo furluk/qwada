@@ -25,6 +25,7 @@ Long-context quality beyond the prompt checks below remains unmeasured.
 The [compact scratch layout](qwen38-flash-next.md#prefill-scratch) also applies to native
 IQ4_XS/Q4_K experts. Resident MMQ reuses the down output space for gate and up projections.
 The early fused path shares the routing table storage and quantized hidden buffer with MMQ.
+The [grouped weight buffers](../benchmarks/progressive-refill.md#smaller-expert-loans) reuse dense projection scratch.
 Use `--exp prefill_compact=0` to opt out.
 
 In a development A/B of hidden buffer sharing on an RTX 4090 at 450 W with CUTLASS, DFlash2, a full pinned mirror

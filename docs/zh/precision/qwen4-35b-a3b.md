@@ -24,6 +24,7 @@ Qwen4-35B-A3B 在哪里舍入。方法与参考基准：[质量](quality.md)。�
 
 [紧凑暂存布局](qwen38-flash-next.md#预填暂存空间)同样适用于原生 IQ4_XS/Q4_K 专家。
 常驻 MMQ 将下投影输出空间复用于门控和上投影。提前启用的融合路径与 MMQ 共用路由表空间和量化隐藏层缓冲区。
+[分组权重缓冲区](../benchmarks/progressive-refill.md#减少借用的专家槽位)复用稠密投影暂存空间。
 使用 `--exp prefill_compact=0` 可关闭该布局。
 
 在功率上限为 450 W 的 RTX 4090 上对隐藏层缓冲区共享进行开发对比，使用 CUTLASS、DFlash2、完整锁页镜像和内存中的

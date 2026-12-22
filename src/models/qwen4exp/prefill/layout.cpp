@@ -348,14 +348,24 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     m.mixed_bf = reinterpret_cast<uint16_t*>(m.bo);
     m.mixed_h = m.mixed_bf ? m.mixed_bf + T * N : nullptr;
     m.steps_dev = o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any) {
-        const MmqPlan& mp = mmq_plan();
+    const MmqPlan& mp = mmq_plan();
+    if (!mp.compact_weights()) {
+        for (int i = 0; i < DQ; ++i) {
+            m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
+            m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
+        }
+    }
+    if (mp.any) {
         m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
-        m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
-        // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
-        // lends them - a write now would corrupt a resident expert)
+        // The shared expert finishes on the compute stream before the first MMQ gather.
+        // The next dense projection follows the last down product on that same stream.
+        if (mp.share_gemm()) {
+            m.grp_gu = reinterpret_cast<uint8_t*>(m.gemm.scratch());
+            m.grp_d = m.grp_gu ? m.grp_gu + mp.down_offset() : nullptr;
+        } else {
+            m.grp_gu = o.take<uint8_t>(mp.gu_bytes(), ok);
+            m.grp_d = o.take<uint8_t>(mp.down_bytes(), ok);
+        }
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
     // Keep the same batching and kernel selection even when no expert needs a staging slot.
@@ -440,12 +450,16 @@ static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionSt
     if (!plan.joined) f(T * N);
     f(T * N);
     o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any) {
-        const MmqPlan& mp = mmq_plan();
+    const MmqPlan& mp = mmq_plan();
+    if (!mp.compact_weights()) {
+        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
+    }
+    if (mp.any) {
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        if (!mp.share_gemm()) {
+            o.take<uint8_t>(mp.gu_bytes(), ok);
+            o.take<uint8_t>(mp.down_bytes(), ok);
+        }
     }
     if (!resident_only)
         for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);

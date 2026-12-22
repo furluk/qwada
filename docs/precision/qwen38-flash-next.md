@@ -87,9 +87,9 @@ directly. The fused path can share that storage. The FP32 hidden buffer only nee
 for routing metadata. Scaled packs keep the full FP32 buffer. Use `--exp prefill_compact=0`
 to disable the smaller layout.
 
-When all layers support MMQ and both projections fit, each group writes gate and up
-rows into its own FP32 down output space. SwiGLU consumes them before the down projection
-overwrites them. The final sum still follows each token's router order.
+Unscaled native packs with MMQ on every layer skip FP16 expert buffers. [Grouped weights](../benchmarks/progressive-refill.md#smaller-expert-loans)
+reuse dense projection scratch when they fit. Gate and up outputs can occupy the FP32 down output
+space until SwiGLU consumes them. The sum still follows each token's router order.
 
 The n-gram and draft projections keep their logical batch sizes at a fixed chunk length.
 N-gram unpacking uses the mix buffers. Draft KV preparation reuses the embedding and hidden

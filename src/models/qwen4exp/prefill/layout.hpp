@@ -82,6 +82,13 @@ struct MmqPlan {
     bool packed_hidden = false;
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
+    bool compact_weights() const { return packed_hidden && any && !fallback; }
+    size_t gu_bytes() const { return MMQ_GROUP * gu_max + MMQ_TAIL; }
+    size_t down_bytes() const { return MMQ_GROUP * d_max + MMQ_TAIL + MMQ_SCALES; }
+    size_t down_offset() const { return Alloc::padded(gu_bytes()); }
+    bool share_gemm() const {
+        return compact_weights() && down_offset() + down_bytes() <= GEMM_SCRATCH * sizeof(uint16_t);
+    }
 };
 
 // A peer card slower than the main one takes the rows of routed-only chunks up to this size, no more.

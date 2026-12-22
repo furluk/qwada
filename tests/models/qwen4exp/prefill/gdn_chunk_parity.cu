@@ -495,7 +495,7 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
         std::string err;
         bool supported = P::detail::gdn_tile_rows(T);
 #ifdef QWADA_GDN_CUTLASS
-        if (flash && fused) supported = P::detail::flash_cutlass_rows(T);
+        if (fused) supported = supported || P::detail::flash_cutlass_rows(T) || P::detail::large_cutlass_rows(T);
 #endif
         if (!supported || !gm.init(nullptr, C * N, err)) return 1;
         std::mt19937 rng(4119);
@@ -538,7 +538,7 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
                                                   in.z, in.gamma, EPS, in.hn, b.y, T, nullptr);
             } else
 #endif
-            if (project && !flash && (tiled || fused)) {
+            if (project && P::detail::gdn_tile_rows(T) && (tiled || fused)) {
                 P::detail::gdn_project_scan(gm, input, gm.scratch(), b.state, history, qkv, w, in.gate, in.beta,
                                              in.z, in.gamma, EPS, in.hn, b.y, T);
             } else if (project) {
@@ -661,6 +661,12 @@ int main(int argc, char** argv) {
             fails += check_scan(T, do_bench, true, true);
 #endif
     }
+#ifdef QWADA_GDN_CUTLASS
+    for (int T : {16384, 16385, 16638, 32001, 32766, 32769, 33024})
+        fails += qwada::prefill::detail::large_cutlass_rows(T);
+    for (int T : {16639, 16640, 24575, 24576, 29696, 31744, 32000, 32767, 32768})
+        fails += check_scan(T, do_bench, true, true);
+#endif
     for (int64_t T : {1, 1279, 1280, 2048, 2055, 4099}) fails += check_scan(T, false);
     if (do_bench) {
         for (int64_t T : {2048, 6144, 16384}) fails += check_scan(T, true);

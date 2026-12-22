@@ -109,12 +109,14 @@ history bit for bit at all eight tested eligible lengths. The warmed DFlash2 com
 matched all 28 continuations. The final build matched all 224 greedy tokens on 14 prompts.
 Check parity again on other devices and library versions.
 
-An optional [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) uses the same
-row restrictions and batches of 1,024. The tensor-core product feeds the four-tap convolution
+An optional [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) uses batches of 1,024
+at those lengths and on [large chunks](../benchmarks/context-residency.md) from 16,639 to
+32,768 rows ending at a multiple of 256 or one row short. The tensor-core product feeds the four-tap convolution
 and SiLU through shared memory. Each tile saves its final three raw rows. A second kernel
 finishes the first three outputs per tile and updates the convolution history. The recurrence,
 FP16 inputs, FP32 accumulation and scratch allocation stay unchanged. Use `--exp qwen4_cutlass=0`
-to restore batched cuBLAS. [Flash-Next](qwen38-flash-next.md#optional-cutlass-prefill) has separate row restrictions.
+to restore cuBLAS, batched through 16,384 rows where eligible and full above it.
+[Flash-Next](qwen38-flash-next.md#optional-cutlass-prefill) has separate short-chunk restrictions.
 
 On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, the fused convolution and history
 matched cuBLAS plus the existing convolution bit for bit, including one- and two-row tails.

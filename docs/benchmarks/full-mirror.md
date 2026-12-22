@@ -265,8 +265,8 @@ prefill rose from 16,161.7 to 16,239.5 tok/s (+0.48%). All seven sizes together 
 
 ## CUTLASS GDN prefill
 
-Set `QWADA_CUTLASS_ROOT` to the directory containing `include/cutlass` when configuring CMake.
-An empty path uses cuBLAS only. The build reads local headers and downloads nothing.
+CMake enables local CUTLASS headers by default (system paths, `CUTLASS_ROOT` environment variable or `third_party/cutlass`).
+Set `QWADA_CUTLASS_ROOT` to select a checkout. Missing auto-detected headers or `-DQWADA_CUTLASS=OFF` select cuBLAS.
 With [CUTLASS 4.9.0](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0), for example, run
 
 ```sh

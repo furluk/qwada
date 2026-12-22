@@ -57,7 +57,7 @@ void usage() {
                  "  --exp qwen4_hc_tiles=0  disable tiled Qwen4 hyper-connection normalization and projections\n"
                  "  --exp qwen4_gdn_tiles=0  disable batched Qwen4 GDN QKV projections\n"
 #ifdef QWADA_GDN_CUTLASS
-                 "  --exp qwen4_cutlass=0  use cuBLAS for batched Qwen4 GDN projections\n"
+                 "  --exp qwen4_cutlass=0  use cuBLAS for Qwen4 GDN projections\n"
                  "  --exp flash_cutlass=0  restore full cuBLAS GDN projections\n"
 #endif
                  "  --exp prefill_partial_spare=0  disable spare VRAM for prefill with a partial GPU cache and full RAM mirror\n"

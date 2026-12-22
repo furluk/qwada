@@ -117,6 +117,7 @@ n-gram 表和[导致解码变慢的 7,687 个固定槽位](../benchmarks/selecti
 
 [CUTLASS 构建](../benchmarks/full-mirror.md#cutlass-gdn-预填)将 FP16 QKV 投影、四抽头卷积和 SiLU 融合，
 保留相同的 FP32 累加方式和递推网格。适用范围为每块 8,191–8,192、10,113–10,240 和 12,161–16,384 行。
+对于 16,639–32,768 行的[大分块](../benchmarks/context-residency.md)，支持 256 的倍数及比其少一行的长度。
 其他长度使用 cuBLAS 整块投影。使用 `--exp flash_cutlass=0` 可强制使用 cuBLAS。
 
 在功率上限为 450 W 的 RTX 4090 上使用 CUDA 13.3，仅改变 cuBLAS 投影矩阵的高度就会在部分长度下

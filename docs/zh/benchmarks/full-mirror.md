@@ -253,8 +253,8 @@ Flash-Next 保留整块投影。
 
 ## CUTLASS GDN 预填
 
-配置 CMake 时，将 `QWADA_CUTLASS_ROOT` 设置为包含 `include/cutlass` 的目录。
-路径为空时仅使用 cuBLAS。构建读取本地头文件，不下载任何内容。
+CMake 默认启用本地 CUTLASS 头文件（系统路径、环境变量 `CUTLASS_ROOT` 或 `third_party/cutlass`）。
+可用 `QWADA_CUTLASS_ROOT` 指定源码目录。自动检测不到头文件或设置 `-DQWADA_CUTLASS=OFF` 时使用 cuBLAS。
 以 [CUTLASS 4.9.0](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0) 为例，可运行
 
 ```sh

@@ -25,11 +25,15 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     // Consume the BF16 rows before the wide FP16 projections.
     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
-    bool tile = gdn_tile_rows(T) && core::exp_flag("qwen4_gdn_tiles", 1) == 1;
+    bool tile = gdn_tile_rows(T);
 #ifdef QWADA_GDN_CUTLASS
-    const bool flash = flash_cutlass_rows(T) && core::exp_flag("flash_cutlass", 1) == 1;
-    tile |= flash;
+    const bool large = large_cutlass_rows(T);
+    const bool fused = models::qwen4exp::shape_is_flash()
+        ? (large || flash_cutlass_rows(T)) && core::exp_flag("flash_cutlass", 1) == 1
+        : (large || tile) && core::exp_flag("qwen4_cutlass", 1) == 1;
+    tile |= fused;
 #endif
+    if (tile && !models::qwen4exp::shape_is_flash()) tile = core::exp_flag("qwen4_gdn_tiles", 1) == 1;
     tile = tile && wqkv->native_data && wqkv->ne0 == N && wqkv->ne1 == C && m.gemm.scratch_elems() >= C * N;
     if (!tile && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
@@ -38,7 +42,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         // The gate projection is finished, so the entire QKV matrix can stay in scratch across batches.
         qwada::kernels::dequant_f16(wqkv->native_type, wqkv->native_data, 0, C, N, m.gemm.scratch(), m.cs);
 #ifdef QWADA_GDN_CUTLASS
-        if (flash || core::exp_flag("qwen4_cutlass", 1) == 1) {
+        if (fused) {
             if (!gdn_cutlass_scan(m.mixed_h, m.gemm.scratch(), state, conv, m.qkv, (const float*) wc->data,
                                   m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.hbuf, m.y, T, m.cs)) {
                 err = "prefill: fused GDN projection failed";

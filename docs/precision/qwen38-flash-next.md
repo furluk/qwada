@@ -120,10 +120,10 @@ greedy tokens matched, as did separate fallback and 36,864-token checks.
 
 ### Optional CUTLASS prefill
 
-The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses the FP16 QKV projection,
-four-tap convolution and SiLU with the same FP32 accumulation and recurrence grid. It covers
-8,191–8,192, 10,113–10,240 and 12,161–16,384 rows per chunk. Other lengths use the full cuBLAS
-projection. Use `--exp flash_cutlass=0` to force cuBLAS.
+The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses FP16 QKV projection, four-tap convolution
+and SiLU with unchanged FP32 accumulation and recurrence grid. It covers 8,191–8,192, 10,113–10,240 and 12,161–16,384 rows.
+[Larger chunks](../benchmarks/context-residency.md) of 16,639–32,768 rows qualify at multiples of 256 or one row short.
+Other lengths use the full cuBLAS projection. Use `--exp flash_cutlass=0` to force cuBLAS.
 
 On an RTX 4090 at 450 W with CUDA 13.3, changing only the height of the cuBLAS projection
 changed its FP32 results at some lengths, including 2,048 and 4,545. A sweep of 4,095–16,384

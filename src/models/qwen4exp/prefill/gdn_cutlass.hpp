@@ -5,6 +5,11 @@
 
 namespace qwada::prefill::detail {
 
+// Full chunks follow the planner's grid. The final token can be left for decode.
+inline bool large_cutlass_rows(int64_t rows) {
+    return rows > 16384 && rows <= 32768 && (rows % 256 == 0 || rows % 256 == 255);
+}
+
 // Shorter full projections can select a different FP32 reduction between aligned row counts.
 inline bool flash_cutlass_rows(int64_t rows) {
     return models::qwen4exp::shape_is_flash() && rows >= 8191 && rows <= 16384 &&

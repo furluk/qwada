@@ -138,12 +138,14 @@ bool QfnRequest::refill(std::string& e) {
 }
 
 // Use spare memory first. A partial loan must include the staging ring for displaced experts.
-bool QfnRequest::reserve_prompt(const PfPart& p, int64_t chunk, uint64_t& loan_bytes, std::string& e) {
+bool QfnRequest::reserve_prompt(const PfPart& p, int64_t chunk, bool resident_only, uint64_t& loan_bytes, std::string& e) {
     using qwada::prefill::Prefill;
-    uint64_t need = Prefill::bytes_needed(runtime_.g, *p.ses, chunk, true);
-    if (need <= prompt_bytes) return true;
+    // A partial cache still needs staging when the whole scratch allocation fits outside it.
+    uint64_t need = Prefill::bytes_needed(runtime_.g, *p.ses, chunk, resident_only);
+    if (whole_prompt_space && need <= prompt_bytes) return true;
     prompt_space.reset();
     prompt_bytes = 0;
+    whole_prompt_space = false;
     if (runtime_.idle_prompt) {
         if (need <= runtime_.idle_bytes && keep_prompt(runtime_.idle_bytes, runtime_.o.vram_reserve_mib)) {
             prompt_space = std::move(runtime_.idle_prompt);
@@ -248,11 +250,15 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (p.first < 0) continue;
         uint64_t loan_bytes = 0;
         if (runtime_.pf_parts.size() == 1 && !runtime_.multi_gpu && runtime_.o.batch <= 0 &&
-            !runtime_.peer.valid() && p.lent.empty() && !runtime_.experts_out()) {
-            if (!reserve_prompt(p, want, loan_bytes, e)) return false;
-            if (prompt_space && !loan_bytes) {
+            !runtime_.peer.valid() && p.lent.empty()) {
+            const bool resident = !runtime_.experts_out();
+            const bool try_spare = resident || (qwada::core::exp_flag("prefill_partial_spare", 1) == 1 &&
+                runtime_.srcp == &runtime_.src && runtime_.src.complement_ready() &&
+                runtime_.src.pinned_bytes() == runtime_.src.expert_bytes());
+            if (try_spare && !reserve_prompt(p, want, resident, loan_bytes, e)) return false;
+            if (try_spare && whole_prompt_space) {
                 p.first_now = -1;   // force the next cache loan to rebind the layout
-                return p.sp->relayout(want, prompt_space.get(), prompt_bytes, e, true);
+                return p.sp->relayout(want, prompt_space.get(), prompt_bytes, e, resident);
             }
         }
         const int64_t slots = loan_bytes ? serve_loans::cache_slots_for(*p.cache, loan_bytes) : runtime_.part_slots(p, want);

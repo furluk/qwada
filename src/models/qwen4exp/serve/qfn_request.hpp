@@ -189,7 +189,7 @@ private:
     std::unique_ptr<void, decltype(&cudaFree)> prompt_space{nullptr, cudaFree};
     uint64_t prompt_bytes = 0;
     bool whole_prompt_space = false;
-    bool reserve_prompt(const PfPart& p, int64_t chunk, uint64_t& loan_bytes, std::string& e);
+    bool reserve_prompt(const PfPart& p, int64_t chunk, bool resident_only, uint64_t& loan_bytes, std::string& e);
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);

@@ -57,6 +57,14 @@ When the prompt fits in one chunk below 2,048 tokens, all layers use resident MM
 the GPU, QwAda runs the first two layers directly and captures each subsequent pair in a single-use CUDA graph.
 This changes launch scheduling only. Use `--exp qwen4_prefill_graph=0` to keep GPU grouping and launch layers directly.
 
+With [partial GPU caching](../benchmarks/full-mirror.md), using spare VRAM by default changes which
+experts need staging. On an RTX 4090 at 450 W with 4,500 fixed slots, full pinned mirror, INT8 KV and
+RAM n-grams, `qwada-bench --quality 20` (T 3) produced identical scores on all 5,100 rows with the
+option off and on. PPL was 7.42894, mean KL divergence 0.0624616 and BF16 top-1 agreement 89.75%.
+Plain greedy decode matched all 600 tokens over 25 requests through 8K. A separate DFlash2 test
+including million-token context matched 17 of 25 continuations. See [target verification](#target-verification)
+for a controlled replay. The short quality test does not establish long-context quality.
+
 ## The UD-IQ4_XS pack
 
 | Tensor | Format |
@@ -101,6 +109,21 @@ On an RTX 4090 at 450 W with UD-IQ4_XS, INT8 KV and all experts on the GPU, the 
 matched two replays of recorded DFlash2 widths (1,967 and 1,503 windows). All 5,100 scored rows were byte-identical,
 with PPL 7.44132, mean KLD 0.063115 and 89.86% top-1 agreement. The replays force the reference tokens and isolate
 window width. They do not exercise changes in expert placement during generation.
+
+With 4,500 fixed slots, a full mirror and adaptive swaps and PCIe balancing disabled, the host splits
+distinct cache misses across the whole verification window. Changing its width can move an expert
+between CPU and GPU for the same token. The two paths round differently.
+
+Development replay on an RTX 4090 at 450 W with INT8 KV and DFlash2, including a 1,023,483-token prefix:
+
+- Replaying the widths recorded with spare VRAM off after enabling it matched all 600 greedy tokens,
+  their target logit hashes and 1,832 draft proposals and confidences. Only widths were replayed.
+- With live timing, 10 of 25 requests changed widths. Nine first changed logits at the first different
+  width. Three later changed tokens. The proposals still matched at the first width change in all ten.
+- With spare VRAM enabled, compare width 1 against up to 4 after the first window on 12 fresh prompts
+  (257–8,192 tokens). Mixed routing changed logit hashes on all 12 and greedy tokens on seven.
+  Assigning all misses to the CPU or all to the GPU matched 288 of 288 logit hashes across widths
+  within each routing mode. These controls isolate routing and do not measure throughput.
 
 DFlash2 captures the attention hyper-connection's mixed rows at the inputs to layers 20, 24, 28, 32 and 36 (zero-based).
 The drafter keeps its intermediate rows and KV in BF16. At load time it packs the FFN gate, up and down weights from the BF16

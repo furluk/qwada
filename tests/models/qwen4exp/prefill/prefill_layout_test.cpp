@@ -126,6 +126,15 @@ int main(int argc, char** argv) {
                         }
                     }
                     const uint64_t full = Prefill::bytes_needed(g, ss, T);
+                    // Off-card experts need the full staging ring even if the resident layout would fit.
+                    const uint64_t resident = Prefill::bytes_needed(g, ss, T, true);
+                    const uint64_t staging = Prefill::ring_slots_for(T) *
+                        qwada::prefill::detail::Alloc::padded(qwada::prefill::detail::MAXBLOB());
+                    ++cases;
+                    if (full != resident + staging) {
+                        ++fails;
+                        std::printf("  FAIL staging layout=%s T=%lld\n", mode.c_str(), (long long) T);
+                    }
                     // The automatic loan planner bisects on this size.
                     if (full < previous) {
                         ++fails;
@@ -135,12 +144,13 @@ int main(int argc, char** argv) {
                     if (stream_min == 6144 && ring == 384 && kv_mode == 0 && T >= 6143)
                         std::printf("layout %s: %lld tokens, %llu bytes\n", mode.c_str(), (long long) T,
                                     (unsigned long long) full);
-                    for (uint64_t budget : {uint64_t{255}, full / 3, full / 2, full - 1}) {
+                    for (uint64_t budget : {uint64_t{255}, full / 3, full / 2, resident, full - 1, full}) {
                         uint64_t spare = budget;
                         const uint64_t loan = Prefill::bytes_needed(g, ss, T, false, &spare);
                         ++cases;
                         if (spare > budget || loan + spare != full || (budget == full / 2 && spare == 0) ||
-                            !Prefill::layout_fits(g, ss, T, true, nullptr, nullptr, false, budget)) {
+                            (budget == resident && loan < staging) ||
+                            !Prefill::layout_fits(g, ss, T, true, nullptr, nullptr, false, spare)) {
                             ++fails;
                             std::printf("  FAIL split layout=%s T=%lld budget=%llu spare=%llu loan=%llu\n",
                                         mode.c_str(), (long long) T, (unsigned long long) budget,

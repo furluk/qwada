@@ -92,3 +92,44 @@ With a fixed CPU/GPU split, replaying two branches from the same 1,023,483-token
 times per arm gave 9,268 → 9,316 tok/s for 8K and 9,837 → 9,837 for 16K. At 8K all greedy IDs
 matched per prompt. One 16K prompt varied between two single-copy runs. Live continuations also
 varied as placement and history changed. No consistent Qwen4 speedup or full-run identity claim.
+
+## Spare VRAM with a partial GPU cache · RTX 4090, 450 W
+
+With a full pinned mirror, one GPU, no peer and no batching, prefill uses available VRAM for scratch
+before borrowing expert slots by default. The staging ring remains allocated for off-card experts.
+With no headroom or a failed allocation, prefill borrows slots as usual. Use
+`--exp prefill_partial_spare=0` to disable this behavior for a partial GPU cache.
+
+Development A/B with Qwen4, DFlash2, elastic KV, fixed CPU share, adaptive swaps off and 24 greedy
+output tokens. Alternate settings on two branches of a 1,023,483-token checkpoint. Count only full
+branch reads. Medians include 3–4 runs per setting at each length and 7 at 8K.
+
+| New tokens | Slots borrowed, off → on | Prefill ms, off → on | Throughput change |
+|---:|---:|---:|---:|
+| 512 | 360 → 55 | 317.8 → 291.9 | +8.9% |
+| 1,024 | 431 → 117 | 367.5 → 343.5 | +7.0% |
+| 2,048 | 573 → 280 | 458.4 → 437.9 | +4.7% |
+| 4,096 | 730 → 415 | 599.7 → 577.9 | +3.8% |
+| 8,192 | 1,140 → 827 | 884.4 → 876.1 | +0.9% |
+| 16,384 | 1,907 → 1,592 | 1,666.1 → 1,659.1 | +0.4% |
+
+Flash-Next with native MTP and automatic placement had no spare CUDA memory on any of nine requests.
+The expert cache shrank from 7,541 to 6,090 slots as context grew to 256,627 tokens and returned to
+7,541 on a fresh 8K prompt. Neither model read expert blobs from disk during these requests.
+
+## Flash-Next with fewer GPU experts · RTX 4090, 450 W
+
+With native MTP, `--expert-cache 6000` left 812 MiB available to CUDA. Slot sizes vary by layer.
+Keep the same reserve, disable adaptive swaps and suffix drafting, and run one sequence per setting.
+After warm-up, measure 12 fresh prompts (512–16,384 tokens), a 235,520-token prompt, six branches
+and a fresh 8K prompt. Rates use total tokens divided by total stage time across the 20 requests.
+
+| Initial slots | Spare VRAM | Prefill tok/s | Decode tok/s | Client total s |
+|---:|---|---:|---:|---:|
+| 7,541 (auto) | None available | 5,871.8 | 92.0 | 74.20 |
+| 6,998 | Default | 5,863.1 | 86.0 | 75.25 |
+| 6,998 | Disabled | 5,827.7 | 86.9 | 75.46 |
+
+At 6,998 slots, using spare VRAM improved fresh-prompt prefill by 1.7% but slowed branch prefill
+by 1.3%. All 1,392 greedy tokens including warm-up matched across the two settings. Changing cache
+size changed 12 of 21 continuations. Automatic placement had the shortest total time.

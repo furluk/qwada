@@ -6,6 +6,7 @@
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "qwada/core/progress.hpp"
+#include "qwada/core/diag.hpp"
 #include "qwada/core/on_device.hpp"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/kernels/ngram.hpp"
@@ -133,6 +134,7 @@ struct Prefill::Run::Chunk {
     decltype(Run::owner)& owner = run.owner;
     int64_t c0;
     const int64_t T, p0;
+    const bool tile_hc = HcPair::supports(T) && core::exp_flag("qwen4_hc_tiles", 1) == 1;
     const int64_t draft_offset = run.draft && run.draft->uses_mtp()
         ? 0 : std::clamp(n - core::DFlash2::window - c0, int64_t{0}, T);
     bool ple_pending = ple_on;
@@ -173,6 +175,7 @@ struct Prefill::Run::Chunk {
                             ? prediction_slots(m.T, m.ring) : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
+    bool pending_write = false;   // apply the previous half's residual update as each projection tile starts
 };
 
 }  // namespace qwada::prefill

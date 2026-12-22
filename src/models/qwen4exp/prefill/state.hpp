@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "hc_pair.hpp"
 #include "staging.hpp"
 #include "peer.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
@@ -34,6 +35,7 @@ struct Prefill::Impl {
     bool hist_on = false;
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
+    HcPair hc_pair;
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;

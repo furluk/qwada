@@ -170,3 +170,68 @@ Shared slots saved a median 3.25 ms across the 48 short pairs and won 41 of them
 branches the order reversed the overall result. There was no consistent throughput gain.
 Greedy outputs matched in 71 of 72 pairs. Both variants of the remaining continuation also
 occurred on the baseline. Fully resident layouts skip the prediction buffer.
+
+## Qwen4 paired hyper-connection projections · RTX 4090, 450 W
+
+At 8,192 rows the isolated BF16 projections read 267.3 → 149.6 MB from DRAM in the tile sweep.
+The L2 read hit rate rose from 72.2% to 84.6% with 4,096-row tiles. Letting each tile choose its own
+algorithm changed rounding. Selecting algorithms for the full chunk matched every output in the
+projection tests. At 8,191 rows the latter took 368.6 → 285.2 µs per pair (94.7 → 122.4 TFLOP/s).
+
+Development ABBA with DFlash2, 10,240 GPU slots, INT8 KV, early fusion, RAM n-grams and the full
+mirror. Disable prefix reuse, adaptive swaps, suffix drafting and PCIe balancing. Run `qwada-bench`
+twice per start with seed 8731, conv followed by six prefill depths. Compare the original build
+with [tiled projections](../precision/qwen4-35b-a3b.md) enabled. Rates use summed stage times.
+
+| Workload | Original | Tiled |
+|---|---:|---:|
+| Prefill 6,283–13,777 tokens, tok/s | 15,646.0 | 15,703.1 |
+| Same depths, second repetition only, tok/s | 15,903.6 | 16,041.9 |
+| Prefill 16,687 tokens, outside tile range, tok/s | 16,026.3 | 15,988.7 |
+| Conv decode, tok/s | 473.01 | 470.73 |
+| Decode ms/window | 5.832 | 5.853 |
+| Decode passes/s | 171.46 | 170.86 |
+
+Eligible prefill improved by 0.36% overall and 0.87% on the second repetition. At 8,168 tokens
+it gained 1.36%. Decode varied by about half a percent. A separate
+Flash-Next prototype gained 0.10% across 12 pairs at 8,192–13,520 tokens and was dropped.
+
+## Tiled normalization · RTX 4090, 450 W
+
+Qwen4 now updates and normalizes each eligible tile before projecting it by default. In an isolated
+8,191-row test the attention update plus projections took 995.6 → 982.8 µs and the expert combine
+plus projections took 1,485.1 → 1,472.6 µs. Smaller tiles lost time to the projection calls.
+
+Development comparison with the same placement and drafting settings as above. Warm each size,
+then rotate four variants over four matched prompts per size, reversing size order in the second
+session. Across 48 pairs at 6,144–14,336 input tokens, adding normalization to projection tiling
+improved prefill from 16,817.8 to 16,877.9 tok/s (+0.36%). It saved a median 1.55 ms and won
+45 pairs. Both paths used the same scratch allocation.
+
+Reserving 48 MiB of L2 for the normalized rows improved the isolated stages but reduced overall
+prefill by 3.44% against projection tiling alone. Reservations of 16, 24 and 32 MiB also failed
+to beat tiled normalization without a reservation. The engine leaves cache policy unchanged.
+
+In a separate ABBA with the same `qwada-bench` settings as above, eligible prefill changed
+from 15,723.8 to 15,727.6 tok/s (+0.02%). Second repetitions alone changed from 16,019.2 to
+16,006.6 tok/s (−0.08%). Decode changed from 469.77 to 469.52 tok/s and 170.17 to 170.20 passes/s,
+both averaging 5.876 ms/window. These runs show no consistent overall speedup.
+
+### L2 timing breakdown · RTX 4090, 450 W
+
+With tiled normalization enabled, rotate four policies over matched 8,192-token prompts.
+Warm each once and average eight runs per policy with the same synchronization. CUDA reported
+a 13.5 MiB initial set-aside and rounded the 48 MiB request to 49.5 MiB. Stage times in ms
+use CUDA events summed across layers. Total prefill includes other work.
+
+| Set-aside and policy | Norm + projections | Mix + draft tap | GDN | QSA | MoE | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 MiB | 98.90 | 34.91 | 146.26 | 75.41 | 102.56 | 470.40 |
+| 13.5 MiB, default | 98.90 | 34.88 | 146.42 | 75.39 | 102.60 | 470.62 |
+| 49.5 MiB, no hint | 101.43 | 34.61 | 148.68 | 75.50 | 105.67 | 478.27 |
+| 49.5 MiB, persist 48 MiB | 92.64 | 43.62 | 158.08 | 76.55 | 107.00 | 490.32 |
+
+The prototype cleared the stream window after each projection pair but reset persistence only
+at chunk end. The normalized rows have no further use after the pair. Keeping them at high
+priority competes with the next stages. A separate control with the large set-aside took
+477.56 ms without a window and 477.77 ms with a normal-priority window.

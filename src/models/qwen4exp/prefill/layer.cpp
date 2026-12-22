@@ -30,12 +30,35 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
-        if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
-        normed = false;
-        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
-        // Both projections consume the same normalized rows. Read them before the mix streams R.
-        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
-        gr_silu(m.lo, m.lo16, T, m.cs);
+        const auto* norm = (const float*) wn->data;
+        // The expert rows still occupy the storage of lo until the last combine reads them.
+        float* lo = pending_write && half == 0 ? m.bo : m.lo;
+        int64_t written = 0;
+        auto input_rows = [&](int64_t i, int64_t count) {
+            if (!pending_write) return m.xn16 + i * D;
+            if (half == 1) {
+                gr_write_norm_rs(m.R + i * D, m.bo + i * N, m.inj + i * HC, HC, norm, EPS,
+                                 m.grs + i * HC, m.xn16, count, m.cs);
+            } else {
+                moe_combine_norm(m.Dm, m.slot_dev + i * K, m.w + i * K, m.shared + i * N, m.sg + i,
+                                 m.R + i * D, m.inj + i * HC, norm, EPS, m.grs + i * HC, m.xn16, count, m.cs);
+            }
+            written = i + count;
+            return m.xn16;
+        };
+        if (!normed && !pending_write) gr_norm_rs(m.R, norm, EPS, m.grs, m.xn16, T, m.cs);
+        if (!tile_hc || !m.hc_pair.run(m.gemm, T, input_rows, *wd, *wi, lo, m.inj)) {
+            // Never replay a residual update. Rebuild the normalized rows if a tile reused their buffer.
+            if (pending_write) {
+                const bool partial = written != 0;
+                if (written < T) input_rows(written, T - written);
+                if (partial) gr_norm_rs(m.R, norm, EPS, m.grs, m.xn16, T, m.cs);
+            }
+            if (!bf16_proj(m.gemm, wd, m.xn16, lo, T, sd, err)) return false;
+            if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+        }
+        pending_write = normed = false;
+        gr_silu(lo, m.lo16, T, m.cs);
         if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;
@@ -61,6 +84,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const int64_t nl = half == 0 ? l : l + 1;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && qwada::kernels::cvec().covers(l));
+        if (tile_hc && fuse && (half == 0 || K == models::qwen4exp::active_shape().top_k)) {
+            pending_write = true;
+            continue;
+        }
         const core::WeightRef* wnn = nullptr;
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);

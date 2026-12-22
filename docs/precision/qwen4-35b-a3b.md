@@ -57,6 +57,25 @@ When the prompt fits in one chunk below 2,048 tokens, all layers use resident MM
 the GPU, QwAda runs the first two layers directly and captures each subsequent pair in a single-use CUDA graph.
 This changes launch scheduling only. Use `--exp qwen4_prefill_graph=0` to keep GPU grouping and launch layers directly.
 
+By default, chunks of 6,143–14,336 rows run the hyper-connection down and injection projections
+together in blocks of 4,096 rows. Use `--exp qwen4_hc_tiles=0` to disable tiling for both
+normalization and projections. The last prompt token can be handled by
+decode. The down weights unpack once per layer half. Both products use BF16 inputs and FP32
+accumulation. cuBLASLt selects algorithms for the full chunk to preserve the reduction order.
+When a residual update can fuse with the next normalization, each tile performs that update
+immediately before its projections. The expert combine keeps the original indices into the full
+expert output. It stores the down result separately until all expert rows have been read.
+If tiling fails, the engine completes any pending residual updates once and projects the full
+normalized input. Flash-Next keeps the original path.
+
+On an RTX 4090 at 450 W, `prefill_hc_pair_test` matched the original FP32 outputs bit for bit with
+both BF16 and compressed down weights. Tiling just the projections matched 28 paired Qwen4 DFlash2
+continuations at 6,144–13,520 input tokens. Adding tiled normalization matched all 48 warmed pairs
+at 6,144–14,336 tokens. A separate build matched all 384 greedy tokens across 24 prompts.
+Forcing fallback partway through tiling also matched all 192 tokens across 12 prompts.
+Library choices can differ across devices and CUDA versions.
+The usual 256-token quality prefill falls outside this range.
+
 With [partial GPU caching](../benchmarks/full-mirror.md), using spare VRAM by default changes which
 experts need staging. On an RTX 4090 at 450 W with 4,500 fixed slots, full pinned mirror, INT8 KV and
 RAM n-grams, `qwada-bench --quality 20` (T 3) produced identical scores on all 5,100 rows with the

@@ -161,6 +161,7 @@ struct ExpertRows {
     void *xq, *hq;
     void *group, *input, *hidden;
     uint64_t combine_end, live_end, end;
+    bool inplace;
 };
 ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool packed_hidden, bool& ok) {
     const MmqPlan& mp = mmq_plan();
@@ -181,21 +182,25 @@ ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool p
     const size_t gu = small * K * 2 * FF * sizeof(float);
     const size_t xq = mp.any ? mmq::q8_bytes((int64_t) (small * K), N) : 0;
     const size_t hidden = small * K * FF * sizeof(float);
+    // Each MMQ group consumes its gate/up rows before writing its down rows.
+    // Keep the fused grouping table separate from the live down outputs.
+    const auto rows = (int64_t) (small * K);
+    const size_t group = compact ? 0 : fused::group_bytes(rows, (int) n_expert);
+    r.inplace = packed_hidden && mp.any && !mp.fallback && 2 * FF <= N && group <= hidden;
     r.xs = mp.fallback ? a.take<uint16_t>(small * K * N, ok) : nullptr;
-    r.gu = a.take<float>(gu / sizeof(float), ok);
+    r.gu = r.inplace ? r.dm : a.take<float>(gu / sizeof(float), ok);
     r.hh = mp.fallback ? a.take<uint16_t>(small * K * FF, ok) : nullptr;
-    uint64_t saved = 0;
+    uint64_t saved = r.inplace ? Alloc::padded(gu) : 0;
     if (mp.any) {
         r.xq = a.take<uint8_t>(xq, ok);
-        const auto rows = (int64_t) (small * K);
         const size_t hq = mmq::q8_bytes(rows, FF);
-        // Unscaled native MMQ writes SwiGLU straight to Hq. Only the resident
-        // routing table still uses H. Fused and MMQ activations are mutually exclusive.
+        // Unscaled native MMQ writes SwiGLU straight to Hq. H can hold either routing table.
         const size_t h = packed_hidden ? std::min(hidden, fused::group_bytes(rows, (int) n_expert, true)) : hidden;
         const size_t packed = packed_hidden ? std::max(hq, fused::act_bytes(rows, FF)) : hq;
-        r.h = a.take<float>(h / sizeof(float), ok);
+        const size_t tables = r.inplace ? std::max(h, group) : h;
+        r.h = a.take<float>(tables / sizeof(float), ok);
         r.hq = a.take<uint8_t>(packed, ok);
-        saved = Alloc::padded(hidden) + Alloc::padded(hq) - Alloc::padded(h) - Alloc::padded(packed);
+        saved += Alloc::padded(hidden) + Alloc::padded(hq) - Alloc::padded(tables) - Alloc::padded(packed);
     }
     // The PLE projection batch follows the logical buffer capacities. Preserve
     // its GEMM dimensions even when the physical storage overlaps. A whole
@@ -211,7 +216,7 @@ ExpertRows expert_rows(Alloc a, size_t T, int64_t n_expert, bool compact, bool p
         r.hidden = take(fused::act_bytes((int64_t) (T * K), FF), hidden);
     } else {
         // Mixed packs already reserve full-size MMQ buffers for every layer.
-        r.group = r.gu;
+        r.group = r.inplace ? r.h : r.gu;
         r.input = r.xq;
         r.hidden = packed_hidden ? r.hq : r.h;
     }
@@ -237,11 +242,11 @@ Scratch scratch_plan(size_t T, int64_t n_expert, bool fused, uint64_t attention,
     uint64_t region = batch_bytes;
     if (packed_hidden && live < batch_bytes) {
         // PLE unpacks into the separate mix buffers. Only five aligned FP32
-        // arrays occupy the region. Draft KV can release one of its four
-        // full-width rows, so cap the reduction at an eighth of its budget.
+        // arrays occupy the region. Draft KV reuses the two input branches
+        // after projection, releasing at least a third of its logical budget.
         const uint64_t rows = std::min<uint64_t>(T, batch_bytes / ple_row_bytes());
         const uint64_t ple = rows * (3 * qwada::kernels::ple_hc_dim() + N + HC) * sizeof(float) + 5 * 255;
-        region = std::max({live, ple, batch_bytes - batch_bytes / 8});
+        region = std::max({live, ple, batch_bytes - batch_bytes / (r.inplace ? 3 : 8)});
     }
     return {region, offset, batch_bytes, offset < region};
 }

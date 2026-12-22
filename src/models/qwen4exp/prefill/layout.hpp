@@ -82,6 +82,10 @@ inline size_t ple_buffer_bytes(size_t T, size_t packed_row) {
 size_t ple_buffer_bytes(size_t T, const core::SessionState& ss);
 
 const MmqPlan& mmq_plan();
+// MMQ addresses absolute rows. Keep the packed gate/up writes within this group's down rows.
+inline float* group_gu(float* gu, float* dm, int64_t first) {
+    return gu == dm ? dm + first * (N - 2 * FF) : gu;
+}
 float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const qwada::kernels::QsaShapes& s,
                 qwada::kernels::KvHostPools& st, bool& ok);

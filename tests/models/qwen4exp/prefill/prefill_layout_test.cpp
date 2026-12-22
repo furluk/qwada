@@ -183,6 +183,18 @@ int main(int argc, char** argv) {
                 ++fails;
                 std::printf("  FAIL prediction ring layout=%s\n", mode.c_str());
             }
+            // Absolute MMQ bounds must not overwrite another group's finished rows.
+            std::vector<float> dm(57 * width), gu(57 * 2 * P::FF);
+            for (int64_t first : {0, 1, 17, 56}) {
+                float* base = P::group_gu(dm.data(), dm.data(), first);
+                ++cases;
+                if (base + first * 2 * P::FF != dm.data() + first * width ||
+                    base + 57 * 2 * P::FF > dm.data() + dm.size() ||
+                    P::group_gu(gu.data(), dm.data(), first) != gu.data()) {
+                    ++fails;
+                    std::printf("  FAIL gate/up bounds layout=%s\n", mode.c_str());
+                }
+            }
             uint64_t previous = 0;
             bool reduced = false;
             for (int64_t T = 1; T <= 32768; ++T) {
@@ -198,12 +210,12 @@ int main(int argc, char** argv) {
                 const auto ple = 3 * floats(g.hc * width) + floats(width) + floats(g.hc);
                 ++cases;
                 if (after.batch_bytes != before.region || total(after) > total(before) ||
-                    after.region < ple || after.region * 8 < before.region * 7) {
+                    after.region < ple || after.region * 3 < before.region * 2) {
                     std::printf("  FAIL compact scratch layout=%s T=%lld\n", mode.c_str(), (long long) T);
                     ++fails;
                     break;
                 }
-                reduced |= total(after) < total(before);
+                reduced |= total(after) * 8 < total(before) * 7;
                 const uint64_t full = Prefill::bytes_needed(g, ss, T);
                 const uint64_t budget = full / 2;
                 uint64_t spare = budget;
@@ -218,7 +230,7 @@ int main(int argc, char** argv) {
                 }
                 previous = full;
             }
-            if (P::mmq_plan().any && !reduced) {
+            if (P::mmq_plan().any && !P::mmq_plan().fallback && !reduced) {
                 std::printf("  FAIL no scratch savings layout=%s\n", mode.c_str());
                 ++fails;
             }

@@ -72,16 +72,18 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     uint16_t* en16 = (uint16_t*) carve((size_t) B * Nn * 2);
     float* hn = (float*) carve((size_t) B * HCN * 4);
     float* h2 = (float*) carve((size_t) B * HCN * 4);
-    float* Rm = (float*) carve((size_t) B * HCN * 4);
-    // The hidden projection consumes hn before the up projection writes gated.
-    float* gated = m.batch_bytes > m.region_bytes ? hn : (float*) carve((size_t) B * HCN * 4);
+    // Projection consumes hn and hn16 before the residual and its norm.
+    // The residual consumes h2 before the up projection, and emb is dead by the mix.
+    const bool reuse = m.batch_bytes > m.region_bytes;
+    float* Rm = reuse ? hn : (float*) carve((size_t) B * HCN * 4);
+    float* gated = reuse ? h2 : (float*) carve((size_t) B * HCN * 4);
     uint16_t* hn16 = (uint16_t*) carve((size_t) B * HCN * 2);
-    uint16_t* xn16 = (uint16_t*) carve((size_t) B * HCN * 2);
+    uint16_t* xn16 = reuse ? hn16 : (uint16_t*) carve((size_t) B * HCN * 2);
     float* lo = (float*) carve((size_t) B * LR * 4);
     uint16_t* lo16 = (uint16_t*) carve((size_t) B * LR * 2);
     float* grs = (float*) carve((size_t) B * HC * 4);
-    float* mixed = (float*) carve((size_t) B * Nn * 4);
-    uint16_t* mixed_h = (uint16_t*) carve((size_t) B * Nn * 2);
+    float* mixed = reuse ? emb : (float*) carve((size_t) B * Nn * 4);
+    uint16_t* mixed_h = reuse ? en16 : (uint16_t*) carve((size_t) B * Nn * 2);
     float* Kc = (float*) carve((size_t) B * KV * 4);
     float* Vc = (float*) carve((size_t) B * KV * 4);
     int32_t* tok = (int32_t*) carve((size_t) B * 4);

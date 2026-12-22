@@ -3,6 +3,7 @@
 #include "qwada/ggml/ggml.h"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/kernels/ngram.hpp"
 #include "qwada/kernels/cpu/expert_layout.hpp"
@@ -281,6 +282,13 @@ static Scratch layer_scratch(size_t T, int64_t n_expert, bool fused, int64_t cap
 
 }
 
+// The drafter's own workspace holds a single window. Longer chunks keep all taps until the last layer.
+static uint16_t* take_dmtp(Alloc& o, const core::SessionState& ss, size_t rows, bool& ok) {
+    using Draft = core::DFlash2;
+    if (!ss.dmtp_prefill || rows <= Draft::window) return nullptr;
+    return o.take<uint16_t>(rows * Draft::capture_layers.size() * Draft::hidden, ok);
+}
+
 bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -348,6 +356,7 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     m.mixed_bf = reinterpret_cast<uint16_t*>(m.bo);
     m.mixed_h = m.mixed_bf ? m.mixed_bf + T * N : nullptr;
     m.steps_dev = o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
+    m.dmtp_features = take_dmtp(o, ss, T, ok);
     const MmqPlan& mp = mmq_plan();
     if (!mp.compact_weights()) {
         for (int i = 0; i < DQ; ++i) {
@@ -450,6 +459,7 @@ static uint64_t layout_bytes(const core::ModelGeometry& g, const core::SessionSt
     if (!plan.joined) f(T * N);
     f(T * N);
     o.take<int32_t>(T * qwada::kernels::kStepCount, ok);
+    take_dmtp(o, ss, T, ok);
     const MmqPlan& mp = mmq_plan();
     if (!mp.compact_weights()) {
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }

@@ -1,4 +1,5 @@
 #include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/core/diag.hpp"
 #include "context.hpp"
 
 namespace qwada::models::qwen4exp::generate {
@@ -442,6 +443,7 @@ int sessions(Context& context) {
         }
         if (!dflash2.load(o.dflash2, native_head, n_vocab, (int) o.max_context, draft_vocab, err, flash_next))
             return fatal_start_error(err);
+        ss.dmtp_prefill = dflash2.uses_mtp() && qwada::core::exp_flag("dmtp_prefill", 1) == 1;
         qwada::log::info("qwada dflash2", "BF16 draft checkpoint %s", o.dflash2.c_str());
         context.dflash2 = &dflash2;
     }

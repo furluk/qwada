@@ -587,15 +587,19 @@ int capture_slot(int64_t layer, bool dmtp, bool flash_next) {
 }
 }
 
-bool DFlash2::tap_prefill(int64_t layer, const uint16_t* rows, int count, void* s, std::string& err,
-                         const float* residual) {
+bool DFlash2::tap_prefill(uint16_t* features, int64_t layer, const uint16_t* rows, int count, void* s,
+                          std::string& err, const float* residual) {
     const int slot = capture_slot(layer, uses_mtp(), state_->flash_next);
     if (slot < 0 || count == 0) return true;
+    if (!features) {
+        if (count > window) { err = "DFlash2 feature buffer too small"; return false; }
+        features = state_->prefill_features;
+    }
     if (state_->flash_next) {
-        capture_mean(residual, state_->prefill_features, count, slot, (cudaStream_t) s);
+        capture_mean(residual, features, count, slot, (cudaStream_t) s);
         return true;
     }
-    const auto status = cudaMemcpy2DAsync(state_->prefill_features + slot * H, taps * H * 2,
+    const auto status = cudaMemcpy2DAsync(features + slot * H, taps * H * 2,
                                           rows, H * 2, H * 2, count, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
     if (status == cudaSuccess) return true;
     err = std::string("DFlash2 feature capture: ") + cudaGetErrorString(status);
@@ -607,9 +611,10 @@ void DFlash2::tap_verify(int64_t layer, const float* rows, int count, void* s, c
     if (state_->flash_next) capture_mean(residual, state_->verify_features, count, slot, (cudaStream_t) s);
     else capture(rows, state_->verify_features, count, slot, (cudaStream_t) s);
 }
-bool DFlash2::commit_prefill(int64_t pos, int rows, void* s, std::string& err) {
+bool DFlash2::commit_prefill(const uint16_t* features, int64_t pos, int rows, void* s, std::string& err) {
+    if (!features && rows > window) { err = "DFlash2 feature buffer too small"; return false; }
     try {
-        state_->append(state_->prefill_features, pos, rows, (cudaStream_t) s);
+        state_->append(features ? features : state_->prefill_features, pos, rows, (cudaStream_t) s);
         return true;
     } catch (const std::exception& e) {
         err = std::string("DFlash2 prompt context: ") + e.what();

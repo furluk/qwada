@@ -10,6 +10,7 @@
 #include "qwada/ggml/ggml.h"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
 #include "qwada/models/qwen4exp/decode/session.hpp"
+#include "qwada/models/qwen4exp/decode/dflash2.hpp"
 #include "qwada/kernels/cpu/expert_layout.hpp"
 #include "qwada/models/qwen4exp/geometry.hpp"
 #include "qwada/kernels/cpu/native_expert.hpp"
@@ -199,6 +200,25 @@ int main(int argc, char** argv) {
         qs.kv_int8 = true;
         qs.n_pages = 1024;
         ss.qsa_states = &qs;
+        if (mode == "a3b") {
+            using Draft = qwada::core::DFlash2;
+            for (int T : {2047, 2048, 2049, 8192, 32768}) {
+                for (bool resident : {false, true}) {
+                    const auto base = Prefill::bytes_needed(g, ss, T, resident);
+                    ss.dmtp_prefill = true;
+                    const uint64_t size = Prefill::bytes_needed(g, ss, T, resident);
+                    const uint64_t extra = T <= Draft::window ? 0 :
+                        qwada::prefill::detail::Alloc::padded(T * Draft::capture_layers.size() * Draft::hidden * sizeof(uint16_t));
+                    ++cases;
+                    if (size != base + extra || !Prefill::layout_fits(g, ss, T, true, nullptr, nullptr, resident) ||
+                        !Prefill::layout_fits(g, ss, T, true, nullptr, nullptr, resident, size / 2)) {
+                        ++fails;
+                        std::printf("  FAIL DMTP layout T=%d resident=%d\n", T, (int) resident);
+                    }
+                    ss.dmtp_prefill = false;
+                }
+            }
+        }
         for (int64_t stream_min : {int64_t{1024}, int64_t{6144}}) {
             Prefill::set_stream_all_min(stream_min);
             for (int ring : {9, 40, 256, 384}) {

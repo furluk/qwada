@@ -44,10 +44,10 @@ public:
     bool restore_context(const ConversationCheckpoint& checkpoint);
     bool wait(std::string& err);
 
-    bool tap_prefill(int64_t layer, const uint16_t* rows, int count, void* stream, std::string& err,
+    bool tap_prefill(uint16_t* features, int64_t layer, const uint16_t* rows, int count, void* stream, std::string& err,
                      const float* residual = nullptr);
     void tap_verify(int64_t layer, const float* rows, int count, void* stream, const float* residual = nullptr);
-    bool commit_prefill(int64_t pos, int rows, void* stream, std::string& err);
+    bool commit_prefill(const uint16_t* features, int64_t pos, int rows, void* stream, std::string& err);
     bool commit_verify(int64_t pos, int rows, std::string& err);
     /// `conf` (or null): each draft's softmax share among its selector candidates; with DMTP, conf[0] is the caller's
     /// (the MTP draft's) and is kept.

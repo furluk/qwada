@@ -147,10 +147,10 @@ bool Prefill::Run::Chunk::execute() {
         gr_silu(m.lo, m.lo16, T, m.cs);
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, norm,
                nullptr, m.mixed_bf, nullptr, T, m.cs);
-        if (!run.draft->tap_prefill(LE, m.mixed_bf, (int) T, m.cs, err)) return false;
+        if (!run.draft->tap_prefill(m.dmtp_features, LE, m.mixed_bf, (int) T, m.cs, err)) return false;
     }
     return !run.draft || T == draft_offset ||
-           run.draft->commit_prefill(p0 + draft_offset, (int) (T - draft_offset), m.cs, err);
+           run.draft->commit_prefill(m.dmtp_features, p0 + draft_offset, (int) (T - draft_offset), m.cs, err);
 }
 
 }  // namespace qwada::prefill

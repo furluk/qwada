@@ -32,6 +32,7 @@ namespace vmm { class Transfer; }
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
+    bool dmtp_prefill = false;     ///< budget the draft features in the prompt loan
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)

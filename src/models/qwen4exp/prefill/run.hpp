@@ -40,7 +40,8 @@ struct Prefill::Run {
     int64_t chunk_len(int64_t at) {
         const int64_t cap = at == 0 && head > 0 ? head : m.T;
         const int64_t rows = std::min(cap, n - at);
-        return draft && draft->uses_mtp() ? std::min<int64_t>(rows, core::DFlash2::window) : rows;
+        if (draft && draft->uses_mtp() && !m.dmtp_features) return std::min<int64_t>(rows, core::DFlash2::window);
+        return rows;
     }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 

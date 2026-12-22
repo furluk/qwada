@@ -68,7 +68,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                                       (const float*) wn->data, half == 0 ? nullptr : m.mixed, m.mixed_bf,
                                       m.mixed_h, T, m.cs, half != 0 && experts.fused_nat);
         if (half == 0 && run.draft &&
-            !run.draft->tap_prefill(l, m.mixed_bf + draft_offset * N, (int) (T - draft_offset), m.cs, err,
+            !run.draft->tap_prefill(m.dmtp_features, l, m.mixed_bf + draft_offset * N, (int) (T - draft_offset), m.cs, err,
                                     m.R + draft_offset * D)) return false;
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {

@@ -46,10 +46,10 @@ allocations beyond the initial 32,768 cells were 11.41 and 12.53 GiB respectivel
 The DFlash2 run retained 45% of all 10,240 slots and served 92% of routed entries from VRAM.
 Plain decode kept the most slots. Slot count alone is a poor guide to decode speed.
 
-DMTP caps each prefill chunk at the draft window of 2,048 rows even when the planner
-reserves 32,768. At 253,952 tokens it logged 420,762 RAM expert accesses against 26,633
-for DFlash2. Its rate fell despite a high decode hit rate. The larger GDN sizes below
-do not apply to this path. Only native-range DMTP contexts were tested.
+This sweep used the 2,048-row DMTP control even when the planner reserved 32,768 rows.
+At 253,952 tokens it logged 420,762 RAM expert accesses against 26,633 for DFlash2.
+The [larger DMTP chunks](dmtp-prefill.md) can also use fused GDN.
+Only native-range DMTP contexts were tested.
 
 ### Flash-Next · RTX 4090 at 450 W
 

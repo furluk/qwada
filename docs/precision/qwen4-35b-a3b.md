@@ -95,7 +95,7 @@ row restrictions and batches of 1,024. The tensor-core product feeds the four-ta
 and SiLU through shared memory. Each tile saves its final three raw rows. A second kernel
 finishes the first three outputs per tile and updates the convolution history. The recurrence,
 FP16 inputs, FP32 accumulation and scratch allocation stay unchanged. Use `--exp qwen4_cutlass=0`
-to restore batched cuBLAS. Flash-Next keeps its full projection.
+to restore batched cuBLAS. [Flash-Next](qwen38-flash-next.md#optional-cutlass-prefill) has separate row restrictions.
 
 On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, the fused convolution and history
 matched cuBLAS plus the existing convolution bit for bit, including one- and two-row tails.

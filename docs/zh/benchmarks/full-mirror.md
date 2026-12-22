@@ -258,7 +258,7 @@ Flash-Next 保留整块投影。
 
 ```sh
 cmake -S . -B build -DBUILD_TESTING=ON -DQWADA_CUTLASS_ROOT=/path/to/cutlass
-cmake --build build --config Release --target qwada gdn_chunk_parity_a3b
+cmake --build build --config Release --target qwada gdn_chunk_parity_a3b gdn_chunk_parity
 ```
 
 使用融合路径前，在目标设备上[检查一致性](../precision/qwen4-35b-a3b.md)。在功率上限为 450 W
@@ -271,3 +271,17 @@ cmake --build build --config Release --target qwada gdn_chunk_parity_a3b
 仅计第二轮，符合条件的长度提升 1.94%。Conv 解码从 473.16 变为 471.85 tok/s，每窗口耗时从
 5.850 变为 5.851 毫秒，每秒轮数从 170.94 变为 170.92。14 个提示词的 224 个贪心解码 token
 均与 cuBLAS 版本一致。内核在 sm_86 和 sm_89 上均编译通过，仅在 sm_89 上运行。
+
+### Flash-Next · RTX 4090，450 W
+
+在 8,191 行时，`gdn_chunk_parity --exclusive-cuda --bench` 测得耗时从 4.566 降至 4.063 毫秒
+（按扫描期间的投影计算量折算为 94.1 → 105.7 TFLOP/s）。参见[精度](../precision/qwen38-flash-next.md#可选的-cutlass-预填)。
+开发测试使用完整镜像、RAM n-gram 表，借用前有 7,687 个槽位，专家放置固定。
+对 8,192、10,240、12,288 和 13,520 个 token 各预热一次，再按 ABBA/BAAB 顺序各测试四对，
+速率从 5,670.9 提高至 5,691.7 tok/s（+0.37%）。解码每窗口耗时从 65.94 变为 65.61 毫秒
+（每秒从 15.17 变为 15.24 轮）。集成版本的 256 个贪心解码 token 全部一致。
+
+另一次预热后的 ABBA 跟踪显示，CPU 计算的专家数为零。在 8,192 个 token 时，cuBLAS 路径传输了
+44.36 GB 专家权重，整个复制区间的吞吐量为 25.55 GB/s，探测值为 26.3 GB/s。
+在 12,288 个 token 时，融合使 GDN 耗时从 424 降至 399 毫秒，计算流等待专家的时间从 400 增至
+421 毫秒。传输与计算的时间区间有重叠。

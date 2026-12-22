@@ -37,6 +37,8 @@ namespace {
 #define GDN_TEST_HV 48
 #endif
 constexpr int S = 128, HK = 16, HV = GDN_TEST_HV, C = 2 * HK * S + HV * S;
+constexpr bool flash = HV == qwada::models::qwen4exp::kFlash.gdn_v;
+constexpr int projection_width = flash ? qwada::models::qwen4exp::kFlash.embd : qwada::models::qwen4exp::kA3b.embd;
 static_assert(HV == qwada::models::qwen4exp::kFlash.gdn_v || HV == qwada::models::qwen4exp::kA3b.gdn_v, "a built shape's value heads");
 constexpr float EPS = 1e-6f;
 
@@ -437,8 +439,8 @@ float median(std::vector<float> v) {
 bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* history, const float* w,
                         float* qkv, float* h) {
     namespace P = qwada::prefill;
-    constexpr int N = qwada::models::qwen4exp::kA3b.embd;
-    constexpr int rows = 1536;
+    constexpr int N = projection_width;
+    constexpr int rows = flash ? 8191 : 1536;
     const auto x = down(input, rows * N);
     const auto weights = down(gm.scratch(), C * N);
     const auto conv = down(w, C * 4);
@@ -486,12 +488,16 @@ bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* 
 // Exercise the production scratch aliases and compare all values that survive the scan.
 int check_scan(int64_t T, bool timing, bool project = false, bool fused = false) {
     namespace P = qwada::prefill;
-    constexpr int N = qwada::models::qwen4exp::kA3b.embd;
+    constexpr int N = projection_width;
     P::Gemm gm;
     uint16_t* input = nullptr;
     if (project) {
         std::string err;
-        if (!P::detail::gdn_tile_rows(T) || !gm.init(nullptr, C * N, err)) return 1;
+        bool supported = P::detail::gdn_tile_rows(T);
+#ifdef QWADA_GDN_CUTLASS
+        if (flash && fused) supported = P::detail::flash_cutlass_rows(T);
+#endif
+        if (!supported || !gm.init(nullptr, C * N, err)) return 1;
         std::mt19937 rng(4119);
         auto fill = [&](uint16_t* dst, size_t count) {
             std::vector<uint16_t> data(count);
@@ -532,7 +538,7 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
                                                   in.z, in.gamma, EPS, in.hn, b.y, T, nullptr);
             } else
 #endif
-            if (project && (tiled || fused)) {
+            if (project && !flash && (tiled || fused)) {
                 P::detail::gdn_project_scan(gm, input, gm.scratch(), b.state, history, qkv, w, in.gate, in.beta,
                                              in.z, in.gamma, EPS, in.hn, b.y, T);
             } else if (project) {
@@ -636,6 +642,9 @@ int main(int argc, char** argv) {
     int fails = 0;
     fails += check_tiles();
     if (HV == Q::kA3b.gdn_v) {
+#ifdef QWADA_GDN_CUTLASS
+        fails += qwada::prefill::detail::flash_cutlass_rows(8191);
+#endif
         for (int T : {4094, 4097, 4544, 4609, 16385}) fails += qwada::prefill::detail::gdn_tile_rows(T);
         for (int T : {4095, 4545, 4607, 4608, 8191, 8192, 10443, 16384}) {
             fails += check_scan(T, do_bench, true);
@@ -645,6 +654,12 @@ int main(int argc, char** argv) {
         }
     } else {
         fails += qwada::prefill::detail::gdn_tile_rows(8192);
+#ifdef QWADA_GDN_CUTLASS
+        for (int T : {2048, 4545, 8190, 8193, 8704, 10112, 10241, 11904, 16385})
+            fails += qwada::prefill::detail::flash_cutlass_rows(T);
+        for (int T : {8191, 8192, 10113, 10239, 10240, 12161, 12287, 13519, 16383, 16384})
+            fails += check_scan(T, do_bench, true, true);
+#endif
     }
     for (int64_t T : {1, 1279, 1280, 2048, 2055, 4099}) fails += check_scan(T, false);
     if (do_bench) {

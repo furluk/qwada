@@ -58,7 +58,7 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 
 | 路径 | 格式 | 舍入 |
 |---|---|---|
-| 稠密投影 | fp16 权重与激活，cuBLAS，fp32 累加 | fp16 激活 |
+| 稠密投影 | fp16 权重与激活，cuBLAS，GDN QKV 也可用 CUTLASS，fp32 累加 | fp16 激活 |
 | 路由专家，MMQ | q8_1 激活，int8 mma | int8 激活舍入（每种 MMQ 格式） |
 | 路由专家，融合 int8 kernel（6,144 token 起的 chunk；gate/up 为 IQ2_XXS 至 IQ4_XS、down 为 Q2_0、IQ4_NL 或 Q5_0 的层） | 激活与 H 每 32 值 int8，int8 mma | int8 激活舍入；相对 FP64 参考的误差与 MMQ 相同（[Ada](ada.md#q5_0-down-的融合-prompt-专家)） |
 | 路由专家，NVFP4 | E2M1 码经 16 项 int8 表进入 tile；q8_1 激活，int8 mma，每 16 值子块精确 int32；尾部缩放因子在 SwiGLU 步骤中以 fp32 施加 | int8 激活舍入，与其他 MMQ 格式相同 |
@@ -68,8 +68,9 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 
 舍入随分块移动：`--prefill auto` 每个 chunk 至多读 16,384 个 token（NVFP4 为 32,768），K/V 的舍入跟随 chunk 边界。
 超过上限的 prompt 先读一个 16,384 token 的 chunk。与解码槽位并行的一次读取取它的 RAM 支撑借额所允许的 chunk（仅当
-没有 RAM 副本时封顶在 1,216 个槽位），所以同一段 prompt 的 K/V 末位可能与独占读取不同。CPU 计算流式 prompt 专家中
-固定的 0.6 份额。跨卡切分的读取与主卡读取相同：KLD 均值 0.0008（65,535 token）与 0.0005（122,879），两者 top-1 都是
+没有 RAM 副本时封顶在 1,216 个槽位），所以同一段 prompt 的 K/V 末位可能与独占读取不同。CPU 份额适用于短提示词的分组计算。
+单卡融合路径从 RAM 流式传输缺少的专家，所有专家均在 GPU 上计算。
+跨卡切分的读取与主卡读取相同：KLD 均值 0.0008（65,535 token）与 0.0005（122,879），两者 top-1 都是
 64/64。
 
 实测的 prefill 数字（NVIDIA-checkpoint NVFP4 pack，400 W + 180 W，T 3，int8 KV，除非注明均为 100-chunk 门槛）：
@@ -78,6 +79,18 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 |---|---|
 | CPU 份额 0（全 GPU）对 1（全 CPU），NVFP4 DQ6_K，20 个 chunk | PPL 2.3046 / 2.3068，KLD 0.07337 / 0.07085，top-1 93.04% / 93.12%；配对 +0.0025 [-0.0005, +0.0055] |
 | K-quant MMQ 对 FP16 路径 | 相对 RMS 1.08e-2 对 5e-4（MMQ 带 int8 激活舍入）；100-chunk 门槛在运行噪声内 |
+
+### 可选的 CUTLASS 预填
+
+[CUTLASS 构建](../benchmarks/full-mirror.md#cutlass-gdn-预填)将 FP16 QKV 投影、四抽头卷积和 SiLU 融合，
+保留相同的 FP32 累加方式和递推网格。适用范围为每块 8,191–8,192、10,113–10,240 和 12,161–16,384 行。
+其他长度使用 cuBLAS 整块投影。使用 `--exp flash_cutlass=0` 可强制使用 cuBLAS。
+
+在功率上限为 450 W 的 RTX 4090 上使用 CUDA 13.3，仅改变 cuBLAS 投影矩阵的高度就会在部分长度下
+改变 FP32 结果，包括 2,048 和 4,545 行。遍历 4,095–16,384 行，将投影的前 16 行与 16,384 行时的结果
+比较，启用范围内均一致。使用 CUTLASS 4.9.0 运行 `gdn_chunk_parity --exclusive-cuda`，十种长度的
+扫描输出、状态和历史均与整块计算逐位一致。与 CPU 双精度采样参考值相比，卷积最大绝对误差和相对误差
+分别为 1.33e-6 和 4.70e-4。更换设备或库后应重新验证。
 
 ### 视觉
 

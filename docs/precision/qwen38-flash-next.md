@@ -58,7 +58,7 @@ experts run integer MMQ at every chunk size ([Ada](ada.md)).
 
 | Path | Format | Rounding |
 |---|---|---|
-| Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
+| Dense projections | fp16 weights and activations, cuBLAS or optional CUTLASS for GDN QKV, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
 | Routed experts, fused int8 kernels (chunks from 6,144 tokens; layers with gate/up IQ2_XXS to IQ4_XS and down Q2_0, IQ4_NL or Q5_0) | int8 activations and H per 32 values, int8 mma | int8 activation rounding; the same error as MMQ against an FP64 reference ([Ada](ada.md#fused-prompt-experts-with-q5_0-down)) |
 | Routed experts, NVFP4 | E2M1 codes through a 16-entry int8 table into the tile; q8_1 activations, int8 mma, exact int32 per 16-value sub-block; the tail scales in fp32 in the SwiGLU step | int8 activation rounding, as every MMQ format |
@@ -69,7 +69,8 @@ experts run integer MMQ at every chunk size ([Ada](ada.md)).
 Rounding moves with the chunking: `--prefill auto` reads at most 16,384 tokens per chunk (32,768 for NVFP4), and the K/V
 rounding follows the chunk boundaries. Prompts above the cap read a first chunk of 16,384 tokens. A read beside decoding slots takes
 the chunk its RAM-backed loan allows (capped at 1,216 slots only without RAM copies), so the same prompt's K/V can differ in the last
-bits from a read that runs alone. The CPU computes a fixed 0.6 of streamed prompt experts.
+bits from a read that runs alone. The CPU share applies to grouped short prompts. The fused
+single-GPU path streams missing experts from RAM and computes them all on the GPU.
 Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens) and 0.0005 (122,879), top-1 64 of 64 in both.
 
 Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):
@@ -78,6 +79,20 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 |---|---|
 | CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
+
+### Optional CUTLASS prefill
+
+The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses the FP16 QKV projection,
+four-tap convolution and SiLU with the same FP32 accumulation and recurrence grid. It covers
+8,191–8,192, 10,113–10,240 and 12,161–16,384 rows per chunk. Other lengths use the full cuBLAS
+projection. Use `--exp flash_cutlass=0` to force cuBLAS.
+
+On an RTX 4090 at 450 W with CUDA 13.3, changing only the height of the cuBLAS projection
+changed its FP32 results at some lengths, including 2,048 and 4,545. A sweep of 4,095–16,384
+rows compared the first 16 projected rows against the 16,384-row result. All enabled sizes
+matched. With CUTLASS 4.9.0, `gdn_chunk_parity --exclusive-cuda` matched the full scan output,
+state and history bit for bit at ten sizes. Maximum absolute and relative convolution errors
+against sampled CPU double results were 1.33e-6 and 4.70e-4. Recheck on other devices and libraries.
 
 ### Vision
 

@@ -85,7 +85,7 @@ cuBLASLt 按完整分块的尺寸选择算法，以保留归约顺序。残差�
 可选的 [CUTLASS 构建](../benchmarks/full-mirror.md#cutlass-gdn-预填) 沿用相同的行数限制，每批
 1,024 行。张量核心的矩阵乘积经共享内存送入四抽头卷积与 SiLU。每个分块保留末三行原始投影结果。
 第二个内核补齐各分块的前三行输出并更新卷积历史。递推、FP16 输入、FP32 累加及暂存空间分配保持不变。
-使用 `--exp qwen4_cutlass=0` 可恢复 cuBLAS 分批投影。Flash-Next 保留整块投影。
+使用 `--exp qwen4_cutlass=0` 可恢复 cuBLAS 分批投影。[Flash-Next](qwen38-flash-next.md#可选的-cutlass-预填) 有独立的行数限制。
 
 在功率上限为 450 W 的 RTX 4090 上使用 CUDA 13.3 和 CUTLASS 4.9.0，融合卷积及历史与 cuBLAS
 加原有卷积路径逐位一致，包括尾块只剩一行或两行的情况。与 CPU 双精度参考值抽样比较，

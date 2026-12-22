@@ -269,7 +269,7 @@ With [CUTLASS 4.9.0](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0), for
 
 ```sh
 cmake -S . -B build -DBUILD_TESTING=ON -DQWADA_CUTLASS_ROOT=/path/to/cutlass
-cmake --build build --config Release --target qwada gdn_chunk_parity_a3b
+cmake --build build --config Release --target qwada gdn_chunk_parity_a3b gdn_chunk_parity
 ```
 
 Check [parity](../precision/qwen4-35b-a3b.md) on the target device before using the fused path.
@@ -282,3 +282,17 @@ tok/s (+2.04%) on eligible prompts and 15,801.6 → 15,978.1 tok/s (+1.12%) acro
 Second repetitions alone gained 1.94% at eligible lengths. Conv decode measured 473.16 → 471.85
 tok/s, 5.850 → 5.851 ms/window and 170.94 → 170.92 passes/s. All 224 greedy tokens matched
 the cuBLAS build across 14 prompts. The kernel compiled for sm_86 and sm_89. Only sm_89 ran.
+
+### Flash-Next · RTX 4090, 450 W
+
+At 8,191 rows, `gdn_chunk_parity --exclusive-cuda --bench` measured 4.566 → 4.063 ms
+(94.1 → 105.7 TFLOP/s for projection over the scan interval). See [precision](../precision/qwen38-flash-next.md#optional-cutlass-prefill).
+Development runs used a full mirror, RAM n-grams, 7,687 slots before borrowing and frozen placement.
+After one warm-up per length, four pairs in ABBA/BAAB order at 8,192, 10,240, 12,288 and 13,520
+tokens gave 5,670.9 → 5,691.7 tok/s (+0.37%). Decode measured 65.94 → 65.61 ms/window
+(15.17 → 15.24 passes/s). The integrated build matched all 256 greedy tokens.
+
+Separate ABBA traces after warm-up showed zero CPU experts. At 8,192 tokens, 44.36 GB of
+expert transfers sustained 25.55 GB/s over the cuBLAS copy interval against a 26.3 GB/s probe.
+At 12,288 tokens, fusion cut GDN time from 424 to 399 ms while compute-stream waits for
+experts rose from 400 to 421 ms. The transfer and compute intervals overlap.

@@ -8,11 +8,8 @@
 namespace qwada::prefill::detail {
 namespace {
 
-constexpr auto shape = models::qwen4exp::kA3b;
-constexpr int K = shape.embd, C = shape.conv();
 constexpr int M = 128, N = 64, WM = 64, WN = 32;
 constexpr int threads = (M / WM) * (N / WN) * 32;
-static_assert(K % 32 == 0 && C % N == 0 && C % threads == 0);
 
 using namespace cutlass::gemm;
 using Half = cutlass::half_t;
@@ -37,7 +34,9 @@ __device__ __forceinline__ int pair_index(int row, int pair) {
     return row * (N / 2) + (pair ^ ((row & 3) * 4));
 }
 
+template<int K, int C>
 __global__ void project_conv(const Half* input, const Half* weights, const float4* conv, float* h, float* tails, int rows) {
+    static_assert(K % 32 == 0 && C % N == 0 && C % threads == 0);
     const int tid = threadIdx.x, warp = cutlass::canonical_warp_idx_sync(), lane = tid % 32;
     const int start = blockIdx.x * M, base = blockIdx.y * N;
     extern __shared__ __align__(16) char buf[];
@@ -94,6 +93,7 @@ __global__ void project_conv(const Half* input, const Half* weights, const float
 }
 
 // Only the first tile reads and updates history. Other tiles read the preceding tile's raw rows.
+template<int C>
 __global__ void finish_edges(float* history, const float* tails, float* h, const float4* weights, int rows) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, tile = blockIdx.y, pos = tile * M;
     const float4 w = weights[c];
@@ -122,30 +122,39 @@ __global__ void finish_edges(float* history, const float* tails, float* h, const
     }
 }
 
-}  // namespace
-
-bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* history, const float* conv_w,
-                      float* scratch, float* h, int rows, void* stream) {
+template<int K, int C>
+bool launch_conv(const uint16_t* input, const uint16_t* weights, float* history, const float* conv_w,
+                 float* scratch, float* h, int rows, void* stream) {
     if (rows < 3) return false;
     const int tiles = (rows + M - 1) / M;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* conv = reinterpret_cast<const float4*>(conv_w);
-    project_conv<<<dim3(tiles, C / N), threads, shared_bytes, s>>>(reinterpret_cast<const Half*>(input),
+    project_conv<K, C><<<dim3(tiles, C / N), threads, shared_bytes, s>>>(reinterpret_cast<const Half*>(input),
         reinterpret_cast<const Half*>(weights), conv, h, scratch, rows);
     if (cudaGetLastError() != cudaSuccess) return false;
-    finish_edges<<<dim3(C / threads, tiles), threads, 0, s>>>(history, scratch, h, conv, rows);
+    finish_edges<C><<<dim3(C / threads, tiles), threads, 0, s>>>(history, scratch, h, conv, rows);
     return cudaGetLastError() == cudaSuccess;
+}
+
+}  // namespace
+
+bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* history, const float* conv_w,
+                      float* scratch, float* h, int rows, void* stream) {
+    using namespace models::qwen4exp;
+    const auto launch = shape_is_flash() ? launch_conv<kFlash.embd, kFlash.conv()> : launch_conv<kA3b.embd, kA3b.conv()>;
+    return launch(input, weights, history, conv_w, scratch, h, rows, stream);
 }
 
 bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* state, float* history, float* qkv,
                       const float* conv_w, const float* gate, const float* beta, const float* z, const float* gamma,
                       float eps, float* h, float* y, int64_t rows, void* stream) {
     constexpr int64_t batch = 1024;
+    const auto& shape = models::qwen4exp::active_shape();
     static_assert(batch % 16 == 0);
     for (int64_t t = 0; t < rows;) {
         const int n = int(rows - t < 2 * batch ? rows - t : batch);
         float* block = h + t * shape.value() / 2;
-        if (!gdn_cutlass_conv(input + t * K, weights, history, conv_w, qkv, block, n, stream)) return false;
+        if (!gdn_cutlass_conv(input + t * shape.embd, weights, history, conv_w, qkv, block, n, stream)) return false;
         // The recurrence can overwrite the tails and pack its output over consumed convolution rows.
         gdn_recurrence(state, block, gate + t * shape.gdn_v, beta + t * shape.gdn_v, z + t * shape.value(),
                        gamma, eps, qkv, y, reinterpret_cast<uint16_t*>(block), n, stream);

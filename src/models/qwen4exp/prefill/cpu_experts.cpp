@@ -1,5 +1,6 @@
 #include "experts.hpp"
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
+#include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/progress.hpp"
 #include "qwada/kernels/cpu/expert_layout.hpp"
@@ -17,13 +18,14 @@
 namespace qwada::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
+bool Prefill::Run::Chunk::Experts::Group::cpu_prepare() {
     const size_t want = (size_t) T * N;
     if (m.cpu_x_n < want) {
         if (m.cpu_x) cudaFreeHost(m.cpu_x);
         m.cpu_x = nullptr;
         m.cpu_x_n = 0;
-        if (cudaHostAlloc((void**) &m.cpu_x, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        const unsigned flags = grp_mapped && models::qwen4exp::shape_is_flash() ? cudaHostAllocMapped : cudaHostAllocDefault;
+        if (cudaHostAlloc((void**) &m.cpu_x, want * sizeof(float), flags) != cudaSuccess) {
             err = "prefill: cannot allocate the CPU experts' activations";
             return false;
         }
@@ -33,9 +35,19 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
         cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking);
         cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming);
     }
+    // A selective download needs the source rows built by group() after this call.
+    if (grp_mapped && K >= 2 && models::qwen4exp::shape_is_flash() && T >= 768 && rows_cpu < T &&
+        core::exp_flag("prefill_cpu_gather", 1) == 1) {
+        if (cudaHostGetDevicePointer((void**) &cpu_dst, m.cpu_x, 0) == cudaSuccess) return true;
+        cudaGetLastError();
+        cpu_dst = nullptr;
+    }
     // The host already waited for the picks, which follow the activation writes.
-    cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
-    cudaEventRecord(m.cpu_ev_x, m.cpu_s);
+    if (cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s) != cudaSuccess ||
+        cudaEventRecord(m.cpu_ev_x, m.cpu_s) != cudaSuccess) {
+        err = "prefill: CPU activation transfer failed";
+        return false;
+    }
     return true;
 }
 
@@ -93,13 +105,24 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             m.cpu_rows_n = cap;
         }
         const int64_t r0c = T * K - rows_cpu;
+        int64_t cpu_tokens = T;
+        if (cpu_dst) {
+            // The routing IDs are dead. Reuse their mapped space for both directions of the row map.
+            cpu_tokens = compact_cpu_rows(src_h + r0c, rows_cpu, T, ids_h, ids_h + T);
+            // Copy the FP32 bits as pairs of 16-bit words, with no conversion.
+            gather_rows16(reinterpret_cast<const uint16_t*>(m.mixed), m.grp_dev + T, cpu_dst, cpu_tokens, 2 * N, m.cpu_s);
+            if (cudaEventRecord(m.cpu_ev_x, m.cpu_s) != cudaSuccess) {
+                err = "prefill: cannot record the CPU activation transfer";
+                return false;
+            }
+        }
         const qwada::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
         namespace kc = qwada::kernels::cpu;
         const bool q2 = kc::q2_native_kernels(cf.gu_type);
         if (q2 && m.cpu_actq.size() < (size_t) T) m.cpu_actq.resize((size_t) T);
         if (!q2 && m.cpu_nact.size() < (size_t) T * kc::kNativeActBytes) m.cpu_nact.resize((size_t) T * kc::kNativeActBytes);
         // the jobs are built here: the source's blob() is not for two threads at once
-        m.cpu_need.assign((size_t) T, 0);   // the tokens the CPU's experts read
+        m.cpu_need.assign((size_t) cpu_tokens, 0);
         m.cpu_jobs.clear();
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;
@@ -109,7 +132,8 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             j.nt = m.cnt[(size_t) e];
             for (int r = 0; r < j.nt; ++r) {
                 const int64_t pr = (int64_t) m.off[(size_t) e] + r;
-                const int32_t tk = src_h[(size_t) pr];
+                const int32_t src = src_h[(size_t) pr];
+                const int32_t tk = cpu_dst ? ids_h[src] : src;
                 m.cpu_need[(size_t) tk] = 1;
                 if (q2) j.act[r] = &m.cpu_actq[(size_t) tk];
                 else j.nact[r] = m.cpu_nact.data() + (size_t) tk * kc::kNativeActBytes;
@@ -118,10 +142,10 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             m.cpu_jobs.push_back(j);
         }
         const bool allow_whole = models::qwen4exp::shape_is_flash();
-        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, allow_whole]() -> bool {
+        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, cpu_tokens, &owner = owner, allow_whole]() -> bool {
             const auto t0 = Clock::now();
-            cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
-            for (int64_t t = 0; t < T; ++t) {
+            if (cudaEventSynchronize(m.cpu_ev_x) != cudaSuccess) return false;
+            for (int64_t t = 0; t < cpu_tokens; ++t) {
                 if (!m.cpu_need[(size_t) t]) continue;
                 if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
                 else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * kc::kNativeActBytes);

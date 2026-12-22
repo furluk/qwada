@@ -16,7 +16,7 @@ bool Prefill::Run::Chunk::Experts::finish() {
             while (cpu_fut.wait_for(std::chrono::seconds(0)) == std::future_status::timeout && Clock::now() < deadline)
                 std::this_thread::yield();
         }
-        if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
+        if (!cpu_fut.get()) { err = "prefill: CPU activation transfer failed"; return false; }
         cudaMemcpyAsync(m.Dm + (size_t) (T * K - rows_cpu) * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
                         cudaMemcpyHostToDevice, m.cs);
         owner.stats_.experts_cpu += n_cpu;

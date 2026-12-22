@@ -106,6 +106,24 @@ int main(int argc, char** argv) {
     }
     P::sync_dims(g);
     {
+        // Repeated picks share a row. A fresh layer must discard the previous inverse map.
+        int32_t table[12] = {};
+        const int32_t picks[] = {5, 0, 5, 3, 1, 3, 0, 2, 4};
+        for (int n = 9; n >= 0; --n) {
+            ++cases;
+            int32_t* unique = table + 6;
+            const int count = P::compact_cpu_rows(picks, n, 6, table, unique);
+            std::vector<int32_t> expected;
+            for (int i = 0; i < n; ++i)
+                if (std::find(expected.begin(), expected.end(), picks[i]) == expected.end()) expected.push_back(picks[i]);
+            if (count != (int) expected.size() || !std::equal(expected.begin(), expected.end(), unique)) ++fails;
+            for (int t = 0; t < 6; ++t) {
+                const auto at = std::find(expected.begin(), expected.end(), t);
+                if (table[t] != (at == expected.end() ? -1 : (int) (at - expected.begin()))) ++fails;
+            }
+        }
+    }
+    {
         // Exercise predicted slots in every order around a staging ring wrap.
         int slots[] = {0, 1, P::STAGE - 1, P::STAGE, P::STAGE + 1, P::STAGE + 5};
         do {

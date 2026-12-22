@@ -112,7 +112,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     Group(Experts& experts) : experts(experts) {}
     bool execute();
     bool group();
-    bool cpu_download();
+    bool cpu_prepare();
     void cpu_select();
     bool cpu_start();
     void prepare_products();
@@ -199,6 +199,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::n_stream)& n_stream = experts.n_stream;
 
     const bool grp_mapped = m.grp_host != nullptr;
+    uint16_t* cpu_dst = nullptr;   // mapped host destination for a selective activation download
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();

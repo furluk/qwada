@@ -193,3 +193,52 @@ workers split rows. Qwen4 and decode retain their existing schedules.
 The release build replayed the second session's 20 prompts on the RTX 4090
 at 450 W. All 3,840 greedy tokens matched all four schedules. This unpaired
 check measured 2,432.0 tok/s prefill and 108.32 tok/s decode.
+
+### Preparing CPU activations
+
+Development A/B on the same Ryzen 9 3950X and RTX 4090 at 450 W. Keep whole
+experts and yielding enabled. After an 8K warm-up, use four pairs per length
+in ABBA/BAAB order at 1,024, 4,096, 512, 6,144 and 2,048 tokens, with 64 greedy
+output tokens. Time the wait for the activation download, quantization and
+CPU expert work separately. These overlap GPU work.
+
+Dividing quantization into 16-token tasks for the CPU pool cut mean quantization
+time from 21.05 to 7.96 ms per prompt. Prefill rose from 2,441.3 to 2,446.2 tok/s
+(+0.20%, 12 of 20 pairs faster). Decode measured 103.28 → 104.65 tok/s,
+17.17 → 16.94 ms/window and 58.26 → 59.03 passes/s. All 1,280 greedy tokens
+matched. Both arms downloaded the full activation matrix. The baseline spent
+100.24 ms per prompt waiting for this transfer.
+
+### Selective activation downloads
+
+For grouped Flash-Next prefill with at least 768 chunk rows, mapped host
+buffers, at least two picks per token and fewer CPU picks than tokens, send
+each token's activation to the CPU only once if a CPU expert needs it. Reuse
+the routing ID buffer for the token list and its inverse. The gather copies
+FP32 bits into pinned RAM. Other cases use the full download. Use
+`--exp prefill_cpu_gather=0` for the full download on every layer.
+
+In the same development setup on the RTX 4090 at 450 W, the prototype used
+selective downloads even at 512 tokens. The mean wait for the activation
+transfer fell from 100.62 to 2.94 ms per prompt. Prefill rose from 2,428.0
+to 2,548.4 tok/s (+4.96%, 19 of 20 pairs faster). Decode measured 103.23 →
+102.73 tok/s, 17.17 → 17.26 ms/window and 58.23 → 57.95 passes/s. All 1,280
+greedy tokens matched. At 512 tokens the mean prefill time rose by 8.9 ms.
+
+The integrated version used different prompts, BAAB/ABBA order, 96 greedy
+outputs and no layer timers on the same RTX 4090 at 450 W. The final prompt
+token enters verification, so a 768-token prompt has 767 prefill rows.
+
+| Prompt tokens | Full download tok/s | Selective tok/s | Faster pairs |
+|---:|---:|---:|---:|
+| 769 | 913.2 | 981.1 | 4/4 |
+| 1,024 | 1,159.2 | 1,197.6 | 4/4 |
+| 2,048 | 1,920.3 | 1,945.2 | 3/4 |
+| 4,096 | 3,050.1 | 3,220.9 | 4/4 |
+| 6,144 | 3,869.3 | 4,111.6 | 4/4 |
+
+Across these 20 pairs prefill rose from 2,460.5 to 2,580.0 tok/s (+4.86%).
+Mean time to first token fell by 50.1 ms. Decode measured 106.08 → 106.66 tok/s,
+16.53 → 16.44 ms/window and 60.50 → 60.83 passes/s. Four more pairs at 768
+tokens used full downloads in both arms. All 2,304 greedy tokens and verification
+window counts matched across the 24 pairs.

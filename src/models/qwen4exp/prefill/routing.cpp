@@ -98,7 +98,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         rows_local = T * K - rows_peer;
     }
     cpu_select();
-    if (rows_cpu && !cpu_download()) return false;
+    if (rows_cpu && !cpu_prepare()) return false;
     {
         int32_t r = 0;
         for (int32_t e = 0; e < m.g->n_expert; ++e)

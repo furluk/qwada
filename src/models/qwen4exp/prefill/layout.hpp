@@ -70,6 +70,20 @@ constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 // gate/up and down matrices a group buffer slot holds.
 constexpr int MMQ_GROUP = 16;
 static_assert(STAGE >= 2 * MMQ_GROUP, "the staging ring holds two groups");
+
+// Each source token needs one host row even if several CPU experts read it.
+inline int compact_cpu_rows(const int32_t* src, int64_t rows, int64_t tokens, int32_t* index, int32_t* unique) {
+    std::fill_n(index, tokens, -1);
+    int count = 0;
+    for (int64_t i = 0; i < rows; ++i) {
+        const int32_t t = src[i];
+        if (index[t] >= 0) continue;
+        index[t] = count;
+        unique[count++] = t;
+    }
+    return count;
+}
+
 // Predictions are copied in increasing slot order before any on-demand copy.
 // On-demand slots wrap, but their copies follow the expert walk.
 inline int last_staged_copy(const int* slots, int count) {

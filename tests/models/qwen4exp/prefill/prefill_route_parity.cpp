@@ -27,6 +27,40 @@ namespace {
 
 int g_fail = 0;
 
+// Gather FP32 activations into mapped memory, including repeated and out-of-order rows.
+void check_cpu_download() {
+    const int width = Q::active_shape().embd;
+    constexpr int tokens = 1023, rows = 293;
+    std::mt19937 rng(51);
+    std::vector<uint32_t> bits((size_t) tokens * width);
+    for (auto& x : bits) x = rng();
+    uint16_t* x = nullptr;
+    int32_t *ids = nullptr, *src = nullptr;
+    uint32_t* out = nullptr;
+    uint16_t* dst = nullptr;
+    const size_t bytes = (size_t) width * sizeof(uint32_t);
+    bool ok = cudaMalloc(&x, tokens * bytes) == cudaSuccess &&
+              cudaMemcpy(x, bits.data(), tokens * bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaHostAlloc(&ids, rows * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
+              cudaHostAlloc(&out, rows * bytes, cudaHostAllocMapped) == cudaSuccess &&
+              cudaHostGetDevicePointer((void**) &src, ids, 0) == cudaSuccess &&
+              cudaHostGetDevicePointer((void**) &dst, out, 0) == cudaSuccess;
+    if (ok) {
+        for (int i = 0; i < rows; ++i) ids[i] = (int) (rng() % tokens);
+        ids[0] = ids[rows - 1] = tokens - 1;
+        ids[1] = 0;
+        P::gather_rows16(x, src, dst, rows, width * 2, nullptr);
+        ok = cudaDeviceSynchronize() == cudaSuccess;
+        for (int i = 0; ok && i < rows; ++i)
+            ok = std::memcmp(out + i * width, bits.data() + ids[i] * width, bytes) == 0;
+    }
+    if (out) cudaFreeHost(out);
+    if (ids) cudaFreeHost(ids);
+    if (x) cudaFree(x);
+    std::printf("mapped CPU activation rows: %s\n", ok ? "bitwise match" : "FAIL");
+    g_fail += !ok;
+}
+
 void cpu_route(const float* logits, int ne, int kt, int* ids, double* w) {
     double m = -INFINITY;
     for (int e = 0; e < ne; ++e) m = std::max(m, (double) logits[e]);
@@ -323,6 +357,7 @@ int main(int argc, char** argv) {
         Q::active_shape_index_ref() = i;
         const Q::Shape& s = Q::active_shape();
         std::printf("-- hidden %d, %d experts picking %d\n", s.embd, s.n_expert, s.top_k);
+        if (Q::shape_is_flash()) check_cpu_download();
         for (int T : {1, 37, 4096}) route_case(s.n_expert, s.top_k, T, rng);
         route_case(s.n_expert, s.top_k == 10 ? 8 : 10, 37, rng);   // the generic top-k kernel
         for (int T : {1, 37, 1024}) combine_case(s.top_k, T, rng);

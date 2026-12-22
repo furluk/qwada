@@ -27,7 +27,9 @@ with native MTP. Leave space for generation. Include a long continuation and a f
 Report prefill and decode tokens/s, ms per verification window, first-token and total latency.
 Use repeated alternating runs for decisions. Compare identical token sequences and placements where possible.
 Check greedy identity for arithmetic-preserving changes and use the [quality gate](../precision/quality.md)
-if arithmetic or expert assignment changes. A faster individual step alone is insufficient.
+if arithmetic or expert assignment changes. A kernel speedup alone does not justify changing the single-slot default.
+If another bottleneck masks a gain, record the shape, timings, bottleneck and repro steps for later multi-slot tests.
+Keep scratch and state safe for independent slots. Recheck aggregate throughput and per-request latency under load.
 
 ## Development baseline · RTX 4090, 450 W
 

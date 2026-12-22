@@ -133,7 +133,7 @@ bool Prefill::Run::Chunk::execute() {
     ++owner.stats_.chunks;
     if (!inputs()) return false;
     if (!start_stream()) return false;
-    m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
+    m.ahead_layer = m.guess_layer = -1;
     if (!layers()) return false;
     if (run.draft && run.draft->uses_mtp()) {
         const auto* wn = m.wt->find("output_hc_norm.weight");

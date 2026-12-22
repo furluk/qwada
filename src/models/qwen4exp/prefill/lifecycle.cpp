@@ -159,7 +159,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         } else {
             cudaGetLastError();   // no guess: no copies ahead
         }
-        for (int b = 0; b < 2; ++b) m.ahead_slot[b].assign((size_t) m.g->n_expert, -1);
+        m.ahead_slot.assign((size_t) m.g->n_expert, -1);
     }
     if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;

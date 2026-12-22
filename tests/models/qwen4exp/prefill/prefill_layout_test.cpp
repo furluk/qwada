@@ -160,13 +160,26 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // Check every step where the fixed short-chunk temporaries give way
-        // to long-chunk rows and the mixed inputs start sharing storage.
+        // Check the prediction slots, the short fused layout and the streamed ring transitions.
         if (kv_mode == 0 && (mode == "flash" || mode == "a3b")) {
             Prefill::set_stream_all_min(6144);
             Prefill::set_ring_depth(384);
+            const bool flash = mode == "flash";
+            const auto predictions = [](int64_t capacity) {
+                return qwada::prefill::detail::prediction_slots(capacity, (int) Prefill::ring_slots_for(capacity));
+            };
+            ++cases;
+            if (Prefill::ring_slots_for(1024) != 64 ||
+                Prefill::ring_slots_for(2048) != (flash ? 96 : 160) ||
+                Prefill::ring_slots_for(4095) != (flash ? 96 : 160) ||
+                Prefill::ring_slots_for(4096) != (flash ? 128 : 160) ||
+                Prefill::ring_slots_for(6144) != 256 || predictions(4096) != (flash ? 96 : 64) ||
+                predictions(6144) != 112 || predictions(16384) != 176) {
+                ++fails;
+                std::printf("  FAIL prediction ring layout=%s\n", mode.c_str());
+            }
             uint64_t previous = 0;
-            for (int64_t T = 6143; T <= 32768; ++T) {
+            for (int64_t T = 1; T <= 32768; ++T) {
                 const uint64_t full = Prefill::bytes_needed(g, ss, T);
                 const uint64_t budget = full / 2;
                 uint64_t spare = budget;

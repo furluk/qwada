@@ -170,7 +170,7 @@ struct Prefill::Run::Chunk {
     bool peer_async = false;
     const int ahead_n = !m.resident_only && !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
-                            ? (m.ring - STAGE) / 2 : 0;
+                            ? prediction_slots(m.T, m.ring) : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
 };

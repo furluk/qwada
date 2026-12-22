@@ -56,8 +56,8 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const int32_t e = order[j];
     const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
     if (resident) return true;
-    if (ahead_n > 0 && m.ahead_layer[l & 1] == l && m.ahead_slot[l & 1][(size_t) e] >= 0) {
-        stage_of[j] = m.ahead_slot[l & 1][(size_t) e];   // copied ahead of the routing
+    if (ahead_n > 0 && m.ahead_layer == l && m.ahead_slot[(size_t) e] >= 0) {
+        stage_of[j] = m.ahead_slot[(size_t) e];   // copied ahead of the routing
         return true;
     }
     const int sl = stage_next;

@@ -133,3 +133,40 @@ and a fresh 8K prompt. Rates use total tokens divided by total stage time across
 At 6,998 slots, using spare VRAM improved fresh-prompt prefill by 1.7% but slowed branch prefill
 by 1.3%. All 1,392 greedy tokens including warm-up matched across the two settings. Changing cache
 size changed 12 of 21 continuations. Automatic placement had the shortest total time.
+
+## Reusing predicted expert slots · RTX 4090, 450 W
+
+The copy stream waits until the compute stream has finished reading the previous layer's predictions.
+Both layers can therefore use the same slots. For short Flash-Next layouts from 4,096 tokens, prefetch
+up to 96 experts in a 128-slot ring. Qwen4 keeps its short fused ring. A short tail in a streamed layout
+keeps half the slots beyond the staging area for predictions.
+
+Development A/B with Flash-Next, native MTP, 7,587 GPU slots, no adaptive swaps, suffix drafting or
+prefix reuse. Three prompts per length after warm-up, 24 greedy tokens each. Rates use summed stage times.
+
+| Input tokens | Requests | Prefill tok/s, separate → shared | Change |
+|---:|---:|---:|---:|
+| 512–3,840 | 15 | 1,839 → 1,830 | −0.5% |
+| 4,096–5,888 | 12 | 3,026 → 3,206 | +5.9% |
+| 6,144 | 3 | 3,679 → 3,696 | +0.4% |
+| 8,192 | 3 | 4,413 → 4,412 | <0.1% |
+
+Across all 33 requests prefill rose from 2,829 to 2,892 tok/s, decode was 91.9 → 91.8 tok/s and
+client time fell from 56.23 to 55.27 s. All 816 greedy IDs including warm-up matched.
+
+Qwen4 with DFlash2 used elastic KV, a fixed CPU share and no adaptive swaps or suffix drafting.
+Run the builds in ABBA order. After an 8K warm-up and a 1,023,488-token prompt, replay six branches
+per length from the same 1,023,483-token prefix, generating eight tokens each. GPU slot counts
+matched across builds at every step (4,600–4,678 on branches). Rates include all stage timings.
+
+| New tokens | Requests per build | Prefill tok/s, separate → shared | Change |
+|---:|---:|---:|---:|
+| 512–1,792 | 48 | 3,386.3 → 3,405.2 | +0.56% |
+| 2,048 and 4,096 | 24 | 6,125.4 → 6,087.2 | −0.62% |
+| All branches | 72 | 4,512.5 → 4,515.7 | +0.07% |
+| 1,023,488 | 2 | 13,191.9 → 13,191.5 | <0.01% |
+
+Shared slots saved a median 3.25 ms across the 48 short pairs and won 41 of them. Across all
+branches the order reversed the overall result. There was no consistent throughput gain.
+Greedy outputs matched in 71 of 72 pairs. Both variants of the remaining continuation also
+occurred on the baseline. Fully resident layouts skip the prediction buffer.

@@ -40,10 +40,11 @@ inline int64_t MAXBLOB() { return (int64_t) qwada::kernels::cpu::expert_layout()
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
 // copied into again only once the group that read it has run
 constexpr int STAGE = 32;
-// Such a chunk also holds, per layer parity, slots for the next layer's experts copied ahead of its routing, after the
-// STAGE slots: about as many as the link moves while a layer's attention half runs, which grows with the chunk.
-constexpr int kAheadSlots = 64;
-inline int ahead_slots(size_t T) { return (int) std::min<size_t>(kAheadSlots, T / 32); }
+// One set of slots after STAGE holds the next layer's predicted experts.
+inline int ahead_slots(size_t T) {
+    if (qwada::models::qwen4exp::shape_is_flash() && T >= 4096) return 96;
+    return (int) std::min<size_t>(64, T / 32);
+}
 // From the chunk size stream_all_min() on, every non-resident expert of every layer streams in a fixed order through a
 // ring_slots()-slot ring (nearly every expert is routed at such a chunk), so the copy engine keeps working through the
 // attention halves instead of waiting for each layer's routing.
@@ -64,9 +65,18 @@ constexpr int64_t kDeepRingTokens = 16384;
 extern int g_ring_depth;
 bool fused_ring();
 inline int ring_slots(size_t T) {
-    if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
+    if ((int64_t) T < stream_all_min()) {
+        // Short Qwen4 chunks can also stream fused batches through this ring.
+        const bool fused = !qwada::models::qwen4exp::shape_is_flash() && T >= 2048;
+        return std::min(g_ring_depth, fused ? 160 : STAGE + ahead_slots(T));
+    }
     const bool deep = (int64_t) T >= kDeepRingTokens;
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
+}
+inline int prediction_slots(int64_t capacity, int ring) {
+    // A short tail in a streamed layout can use half the extra slots for predictions.
+    if (capacity >= stream_all_min()) return (ring - STAGE) / 2;
+    return std::min(ring - STAGE, ahead_slots((size_t) capacity));
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }

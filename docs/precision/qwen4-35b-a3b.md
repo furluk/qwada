@@ -65,6 +65,11 @@ Plain greedy decode matched all 600 tokens over 25 requests through 8K. A separa
 including million-token context matched 17 of 25 continuations. See [target verification](#target-verification)
 for a controlled replay. The short quality test does not establish long-context quality.
 
+Reusing predicted expert slots changes the staging footprint. With the same 4,500-slot setup
+on the RTX 4090 at 450 W, all 5,100 BF16 comparison rows matched the separate buffers exactly.
+Plain greedy decode matched all 600 tokens. The [elastic KV replay](../benchmarks/full-mirror.md)
+also checks live DFlash2 continuations after a million-token prompt.
+
 ## The UD-IQ4_XS pack
 
 | Tensor | Format |

@@ -105,14 +105,14 @@ struct Prefill::Impl {
     // An MMQ group or fused batch releases its slots with the last slot's event.
     int used_of[RING_MAX] = {};
     // A chunk below stream_all_min(): the next layer's routing guessed from this layer's FFN rows (the next layer's router
-    // on them; on the device and in mapped host memory), the rows it gives each expert, and per layer parity the
+    // on them; on the device and in mapped host memory), the rows it gives each expert, and the
     // layer whose experts were copied ahead and each one's ring slot (-1: not copied ahead).
     int32_t *guess_ids = nullptr, *guess_host = nullptr, *guess_host_dev = nullptr;
     float* guess_w = nullptr;
     int64_t guess_cap = 0, guess_layer = -1;
     std::vector<int32_t> guess_rows;
-    std::vector<int32_t> ahead_slot[2];
-    int64_t ahead_layer[2] = {-1, -1};
+    std::vector<int32_t> ahead_slot;
+    int64_t ahead_layer = -1;
     cudaEvent_t ahead_ev = nullptr;          // where on the compute stream the copies ahead may start
     // PLE
     size_t ple_host_bytes = 0, ple_device_bytes = 0;

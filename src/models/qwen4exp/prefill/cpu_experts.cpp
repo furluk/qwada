@@ -141,16 +141,14 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             }
             m.cpu_jobs.push_back(j);
         }
-        const bool allow_whole = models::qwen4exp::shape_is_flash();
-        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, cpu_tokens, &owner = owner, allow_whole]() -> bool {
+        const bool flash = models::qwen4exp::shape_is_flash();
+        const bool parallel = flash && core::exp_flag("prefill_cpu_quant", cpu_dst ? 1 : 0) == 1;
+        const kc::PromptInputs inputs{cf, m.cpu_x, m.cpu_need.data(), (int) cpu_tokens, m.cpu_nact.data(), m.cpu_actq.data()};
+        cpu_fut = std::async(std::launch::async, [&m = m, &cpu_ms = cpu_ms, inputs, &owner = owner, flash, parallel]() -> bool {
             const auto t0 = Clock::now();
             if (cudaEventSynchronize(m.cpu_ev_x) != cudaSuccess) return false;
-            for (int64_t t = 0; t < cpu_tokens; ++t) {
-                if (!m.cpu_need[(size_t) t]) continue;
-                if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
-                else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * kc::kNativeActBytes);
-            }
-            owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size(), allow_whole);
+            owner.cpu_pool_->quantize_prompt(inputs, parallel);
+            owner.cpu_pool_->run_split_multi_native(inputs.fmt, m.cpu_jobs.data(), (int) m.cpu_jobs.size(), flash);
             cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             return true;
         });

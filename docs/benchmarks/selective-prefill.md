@@ -242,3 +242,47 @@ Mean time to first token fell by 50.1 ms. Decode measured 106.08 → 106.66 tok/
 16.53 → 16.44 ms/window and 60.50 → 60.83 passes/s. Four more pairs at 768
 tokens used full downloads in both arms. All 2,304 greedy tokens and verification
 window counts matched across the 24 pairs.
+
+### Parallel quantization with selective downloads
+
+The CPU pool quantizes independent groups of 16 rows after the download
+finishes. All groups finish before the first expert job starts. Unused rows
+stay untouched. With selective downloads, the number of rows is the number of
+distinct tokens routed to the CPU in that layer. Flash-Next uses the pool by
+default for selective downloads and stays serial for full downloads. Use
+`--exp prefill_cpu_quant=0` for serial or `--exp prefill_cpu_quant=1` to
+also parallelize full downloads. Fewer than 64 input rows always run serially.
+This scheduling change leaves Qwen4 and decode alone.
+
+Development measurements on the Ryzen 9 3950X and RTX 4090 at 450 W.
+`pool_native_test --bench` matched the serial quantizers byte for byte across
+nine formats, with and without L3 splitting. For 256 cached rows, 15 workers
+and the coordinator, IQ4_XS took 255.8 → 19.6 µs (10.2 →
+133.7 GB/s of input, median of 51 runs). This measures cache throughput.
+
+The engine used 16 workers, whole experts, yielding and selective downloads.
+After an 8K warm-up, compare serial and parallel quantization in four pairs
+per length at 256, 512, 769, 1,024, 2,048, 4,096 and 6,144 prompt tokens.
+The first session used BAAB/ABBA and 96 greedy outputs (32 at 256 and 512).
+Across the five lengths eligible for selective downloads, mean quantization
+time fell from 18.32 to 7.23 ms per prompt. A repeat used different prompts,
+ABBA/BAAB, 48 greedy outputs and no layer timers. A third session repeated
+the five longer sizes with new prompts and 192 greedy outputs.
+
+| Output tokens | Prefill tok/s, serial → pool | Decode tok/s | ms/window | Passes/s |
+|---:|---:|---:|---:|---:|
+| 96 | 2,580.3 → 2,586.9 | 107.04 → 105.14 | 16.38 → 16.68 | 61.05 → 59.96 |
+| 48 | 2,529.5 → 2,521.0 | 98.82 → 98.30 | 16.69 → 16.78 | 59.91 → 59.60 |
+| 192 | 2,551.9 → 2,554.0 | 111.66 → 111.52 | 16.26 → 16.28 | 61.50 → 61.42 |
+
+The table covers 60 pairs at 769–6,144 tokens. Prefill was flat (2,553.7 tok/s
+in both arms). Mean time to first token was 1,126.5 ms in both. Process CPU
+time through prefill was 17.99 → 18.06 s per prompt. Decode measured 108.32 →
+107.59 tok/s. Paired 95% bootstrap intervals for the changes were −0.44% to
++0.39% for prefill and −1.70% to +0.44% for decode (4,000 resamples within
+session and length). The faster quantization may help under concurrency,
+which these single-slot runs did not measure.
+
+For the 16 pairs at 256 and 512 tokens, forcing parallel quantization increased
+mean time to first token from 673.8 to 682.8 ms. All 7,360 greedy output tokens,
+verification window counts and GPU hit counts matched across the 76 pairs.

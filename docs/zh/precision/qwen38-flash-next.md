@@ -62,7 +62,7 @@ chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
 | 路由专家，MMQ | q8_1 激活，int8 mma | int8 激活舍入（每种 MMQ 格式） |
 | 路由专家，融合 int8 kernel（6,144 token 起的 chunk；gate/up 为 IQ2_XXS 至 IQ4_XS、down 为 Q2_0、IQ4_NL 或 Q5_0 的层） | 激活与 H 每 32 值 int8，int8 mma | int8 激活舍入；相对 FP64 参考的误差与 MMQ 相同（[Ada](ada.md#q5_0-down-的融合-prompt-专家)） |
 | 路由专家，NVFP4 | E2M1 码经 16 项 int8 表进入 tile；q8_1 激活，int8 mma，每 16 值子块精确 int32；尾部缩放因子在 SwiGLU 步骤中以 fp32 施加 | int8 激活舍入，与其他 MMQ 格式相同 |
-| 路由专家，CPU 池（小于 6,144 token 的 chunk） | [选择性下载激活](../benchmarks/selective-prefill.md#选择性下载激活)逐位保留 FP32 数值。 | [CPU 调度](../benchmarks/selective-prefill.md#整专家调度与让出执行权的组合)保持 CPU/GPU 分配、RAM 层的 ggml 点积和合并顺序不变 |
+| 路由专家，CPU 池（小于 6,144 token 的 chunk） | [选择性下载激活](../benchmarks/selective-prefill.md#选择性下载激活)逐位保留 FP32 数值。[并行量化](../benchmarks/selective-prefill.md#选择性下载与并行量化)与串行结果逐字节一致。 | [CPU 调度](../benchmarks/selective-prefill.md#整专家调度与让出执行权的组合)保持 CPU/GPU 分配、RAM 层的 ggml 点积和合并顺序不变 |
 | Attention | int8 KV：q 与 p 取 fp16，一次 fp16 mma，fp32 累加 | 输出与 FP64 参考相差在 1.5e-3 以内 |
 | GDN | 分块 delta 规则，每 chunk 16 个 token；状态与门为 fp32；BF16 与 TF32 tensor core | 输出取决于 16-token 网格落在哪里（约 1e-3 相对） |
 

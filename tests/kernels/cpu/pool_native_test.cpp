@@ -122,6 +122,47 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+bool prompt_inputs(cpu::ExpertPool& pool, const Format& fm, int n, bool sparse, bool bench) {
+    const bool q2 = cpu::q2_native_kernels(fm.gu);
+    std::vector<float> x((size_t) n * H);
+    std::vector<char> need(n);
+    std::vector<uint8_t> want((size_t) n * cpu::kNativeActBytes, 0xab), got(want);
+    std::vector<cpu::ActQ> aq(n), ref(n);
+    std::memset(aq.data(), 0xab, n * sizeof(cpu::ActQ));
+    std::memset(ref.data(), 0xab, n * sizeof(cpu::ActQ));
+    for (int t = 0; t < n; ++t) {
+        const auto& row = fm.x[(size_t) t % MAXT];
+        std::copy(row.begin(), row.end(), x.data() + (size_t) t * H);
+        need[t] = !sparse || t % 5 == 0 || t == n - 1;
+        if (!need[t]) continue;
+        if (q2) cpu::act_quant_any(row.data(), H, ref[t]);
+        else cpu::native_quant_act(fm.f, row.data(), want.data() + (size_t) t * cpu::kNativeActBytes);
+    }
+    const cpu::PromptInputs inputs{fm.f, x.data(), need.data(), n, got.data(), aq.data()};
+    for (bool parallel : {false, true}) {
+        std::fill(got.begin(), got.end(), 0xab);
+        std::memset(aq.data(), 0xab, n * sizeof(cpu::ActQ));
+        pool.quantize_prompt(inputs, parallel);
+        if (got != want || std::memcmp(ref.data(), aq.data(), n * sizeof(cpu::ActQ)) != 0) {
+            std::printf("MISMATCH prompt gu %d: %d rows, sparse %d, parallel %d\n", fm.gu, n, (int) sparse, (int) parallel);
+            return false;
+        }
+        if (bench) {
+            std::vector<double> us;
+            for (int r = 0; r < 51; ++r) {
+                const double start = now_ms();
+                pool.quantize_prompt(inputs, parallel);
+                us.push_back((now_ms() - start) * 1e3);
+            }
+            std::sort(us.begin(), us.end());
+            const double median = us[us.size() / 2];
+            std::printf("prompt gu %d: %d rows, %s, %.1f us, %.1f GB/s input\n", fm.gu, n,
+                        parallel ? "pool" : "serial", median, x.size() * sizeof(float) / (median * 1e3));
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -172,6 +213,12 @@ int main(int argc, char** argv) {
         cpu::ExpertPool pool(W, cpu::PoolAffinity::All, l3);
         if (l3) std::printf("pool_native_test: the L3 shares: %d\n", pool.domains());
         for (const Format& fm : formats) {
+            for (int n : {1, 63, 64, 65, 256, 513}) {
+                for (bool sparse : {false, true}) {
+                    if (!prompt_inputs(pool, fm, n, sparse, bench && l3 && n == 256 && !sparse)) ++bad;
+                    ++checked;
+                }
+            }
             for (int n : ns) {
                 std::vector<int> nts((size_t) n), idx((size_t) n);
                 for (int e = 0; e < n; ++e) { nts[(size_t) e] = 1 + (int) (rng() % MAXT); idx[(size_t) e] = (int) (rng() % kBlobs); }

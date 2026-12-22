@@ -59,6 +59,16 @@ struct BatchInputs {
     ActQ* act[MAXT] = {};
 };
 
+/// Contiguous prompt rows. Only the output corresponding to the gate format is written.
+struct PromptInputs {
+    const NativeFmt& fmt;
+    const float* x;
+    const char* needed;
+    int count;
+    uint8_t* nact;
+    ActQ* act;
+};
+
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
 /// hybrid-aware ones are opt-in (--pool-affinity auto|p-cores).
 using PoolAffinity = platform::CpuAffinity;
@@ -103,6 +113,8 @@ public:
     int e_cores() const { return topo_.e_cores; }
     PoolAffinity affinity() const { return affinity_; }
 
+    /// Finish quantizing all requested rows before publishing any expert jobs that read them.
+    void quantize_prompt(const PromptInputs& inputs, bool parallel);
     /// Split experts by rows. With allow_whole, large batches can assign all rows of an expert to one thread.
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool allow_whole = false);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
@@ -253,7 +265,8 @@ private:
     alignas(64) std::atomic<int> inputs_{1};
     std::atomic<int64_t> inputs_at_{0};
     int njobs_ = 0;
-    std::atomic<int> mode_{0};   // 7 idle work, 8 split rows, 9 whole experts
+    std::atomic<int> mode_{0};   // 7 idle work, 8 split rows, 9 whole experts, 10 prompt activations
+    const PromptInputs* prompt_ = nullptr;
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

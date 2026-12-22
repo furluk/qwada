@@ -338,6 +338,32 @@ void ExpertPool::wait_ready(int e) {
     }
 }
 
+namespace {
+constexpr int kPromptRows = 16;
+
+void quantize_prompt_rows(const PromptInputs& in, int first, int end) {
+    const int width = (int) in.fmt.n_embd;
+    const bool q2 = q2_native_kernels(in.fmt.gu_type);
+    for (int t = first; t < end; ++t) {
+        if (!in.needed[t]) continue;
+        const float* x = in.x + (size_t) t * width;
+        if (q2) act_quant_any(x, width, in.act[t]);
+        else native_quant_act(in.fmt, x, in.nact + (size_t) t * kNativeActBytes);
+    }
+}
+}  // namespace
+
+void ExpertPool::quantize_prompt(const PromptInputs& inputs, bool parallel) {
+    if (!parallel || inputs.count < 4 * kPromptRows) {
+        quantize_prompt_rows(inputs, 0, inputs.count);
+        return;
+    }
+    prompt_ = &inputs;
+    run_phase(10, (inputs.count + kPromptRows - 1) / kPromptRows);
+    prompt_ = nullptr;
+    mode_.store(0, std::memory_order_relaxed);
+}
+
 void ExpertPool::drain(int id, uint32_t epoch) {
     // A late worker can see a later mode. Only a claim with its own epoch
     // lets it read the batch description.
@@ -354,6 +380,9 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const int mode = mode_.load(std::memory_order_relaxed);
         if (mode == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+        } else if (mode == 10) {
+            const int first = ci * kPromptRows;
+            quantize_prompt_rows(*prompt_, first, std::min(first + kPromptRows, prompt_->count));
         } else if (mode == 9) {
             const int e = whole_order_[i];
             native_gu_range(e, 0, (int) nfmt_->n_ff);

@@ -192,7 +192,9 @@ NVFP4 pack 的默认 `DQ6_K` 把 attention 的 q/k/v/o、GDN 的 qkv/z/out 与�
 [可选草稿模型](../models/qwen38-flash-next.md#drafting) 读取第 5、15、25、35、45 层（从 0 开始）之后四条残差流的均值。
 五个草稿层各有 32 个查询头和 8 个 KV 头，头宽 128，旋转位置编码的基数为 10,000。
 注意力使用 2,048 个 token 的滑动窗口。即使验证器只需要部分提案，所有八行也会参与注意力计算。
-目标模型保留原有权重和 KV 格式。此可选草稿模型与 Qwen4 共用[窗口规则](../models/qwen4-35b-a3b.md#drafting)。原生 MTP 使用独立的规则。
+目标模型保留原有权重和 KV 格式。
+[Q4_K 前馈投影](draft-projections.md)在四个输出行之间共享 Q8_1 输入，保持通用核的 FP32 归约顺序和 BF16 舍入方式。
+DFlash2 与 Qwen4 共用[窗口规则](../models/qwen4-35b-a3b.md#drafting)。原生 MTP 使用独立的规则。
 草稿精度可能改变专家放置和自适应交换顺序。比较贪心输出时请固定专家放置并关闭交换。
 
 ## 起草不改变输出

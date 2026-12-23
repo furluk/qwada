@@ -1227,6 +1227,31 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
 }
 
+// Each XOR step leaves two copies of a partial sum. Keep a different
+// token in each half so the remaining steps reduce all tokens together.
+template<int NCOLS, class T>
+__device__ __forceinline__ void store_warp_sums(float (&sum)[NCOLS], T* y, int row, int rows, int lane) {
+    static_assert(NCOLS >= 1 && NCOLS <= 8);
+    constexpr int groups = NCOLS > 4 ? 8 : NCOLS > 2 ? 4 : NCOLS > 1 ? 2 : 1;
+    constexpr int lanes = WARP / groups;
+#pragma unroll
+    for (int step = groups / 2; step > 0; step /= 2) {
+        const int mask = step * lanes;
+#pragma unroll
+        for (int j = 0; j < step; ++j) {
+            const float a = sum[j], b = j + step < NCOLS ? sum[j + step] : a;
+            const float peer = __shfl_xor_sync(0xffffffff, lane & mask ? a : b, mask);
+            sum[j] = (lane & mask ? b : a) + peer;
+        }
+    }
+    float value = sum[0];
+#pragma unroll
+    for (int mask = lanes / 2; mask > 0; mask /= 2)
+        value += __shfl_xor_sync(0xffffffff, value, mask);
+    const int token = lane / lanes;
+    if (lane % lanes == 0 && token < NCOLS) y[std::size_t(token) * rows + row] = mmvq_result<T>(value);
+}
+
 // Short Q8_0 rows have one block per active lane. Fold the original warps in order
 // within a single warp, rounding each dot before the addition.
 template<int Width, int NCOLS>
@@ -1248,26 +1273,7 @@ __device__ __forceinline__ void q80_down_row(const Q80Block* __restrict__ w, con
             }
         }
     }
-    // Each XOR step leaves two copies of a partial sum. Keep a different
-    // token in each half so the remaining steps reduce all tokens together.
-    constexpr int groups = NCOLS > 4 ? 8 : NCOLS > 2 ? 4 : NCOLS > 1 ? 2 : 1;
-    constexpr int lanes = WARP / groups;
-#pragma unroll
-    for (int step = groups / 2; step > 0; step /= 2) {
-        const int mask = step * lanes;
-#pragma unroll
-        for (int j = 0; j < step; ++j) {
-            const float a = sum[j], b = j + step < NCOLS ? sum[j + step] : a;
-            const float peer = __shfl_xor_sync(0xffffffff, lane & mask ? a : b, mask);
-            sum[j] = (lane & mask ? b : a) + peer;
-        }
-    }
-    float value = sum[0];
-#pragma unroll
-    for (int mask = lanes / 2; mask > 0; mask /= 2)
-        value += __shfl_xor_sync(0xffffffff, value, mask);
-    const int token = lane / lanes;
-    if (lane % lanes == 0 && token < NCOLS) y[token * rows + row] = value;
+    store_warp_sums(sum, y, row, rows, lane);
 }
 
 template<int Width, int NCOLS>
@@ -1286,17 +1292,19 @@ bool launch_q80_down(const Q80Block* w, const Q81Block* x, float* y, int n_in, i
 }
 
 // Share each activation across output rows and let one warp finish each row.
-template<int Tiles>
+template<int blocks, int rows, int warps>
 __device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x,
                                                 uint16_t* __restrict__ y, int n_out, int first, int warp, int lane) {
-    constexpr int cols = 8, rows = WARPS, blocks = Tiles * Q4KTraits::BPI;
+    constexpr int cols = 8, step = warps * WARP / Q4KTraits::T;
+    static_assert(rows <= warps && blocks >= step);
+    static_assert(warps == WARPS || (warps == WARPS + 1 && blocks == step));
     const int tid = warp * WARP + lane, kqs = Q4KTraits::kqs(tid);
     float sum[cols][rows] = {};
     pdl_wait();
-    // Keep the long feature reduction compact while unrolling the short draft projections.
-#pragma unroll (Tiles > 2 ? 1 : Tiles)
-    for (int tile = 0; tile < Tiles; ++tile) {
-        const int kbx = tile * Q4KTraits::BPI + tid / Q4KTraits::T;
+#pragma unroll (blocks > 2 * step ? 1 : blocks / step)
+    for (int base = 0; base < blocks; base += step) {
+        const int kbx = base + tid / Q4KTraits::T;
+        if (kbx >= blocks) continue;
         Q4KTraits::W weights[rows];
 #pragma unroll
         for (int i = 0; i < rows; ++i)
@@ -1309,26 +1317,38 @@ __device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, 
                 sum[j][i] += Q4KTraits::apply(weights[i], activation, kqs);
         }
     }
-    __shared__ float partial[rows][WARPS][cols][WARP];
+    __shared__ float partial[rows][warps][cols][WARP];
 #pragma unroll
     for (int j = 0; j < cols; ++j)
 #pragma unroll
         for (int i = 0; i < rows; ++i) partial[i][warp][j][lane] = sum[j][i];
     __syncthreads();
+    if (warp >= rows) return;
+    float result[cols];
 #pragma unroll
     for (int j = 0; j < cols; ++j) {
         float v = partial[warp][0][j][lane];
+        // The fifth warp handles the two blocks that follow warp zero's first pair.
+        if constexpr (warps > WARPS) v += partial[warp][WARPS][j][lane];
 #pragma unroll
         for (int i = 1; i < WARPS; ++i) v += partial[warp][i][j][lane];
-        v = warp_sum(v);
-        if (lane == j) y[std::size_t(j) * n_out + first + warp] = mmvq_result<uint16_t>(v);
+        result[j] = v;
     }
+    store_warp_sums(result, y, first + warp, n_out, lane);
 }
 
-template<int Tiles>
-__global__ void __launch_bounds__(WARPS * WARP) q4_k_draft_kernel(
+template<int Width, int Rows, int Warps>
+__global__ void __launch_bounds__(Warps * WARP, Rows == 4 ? 3 : 4) q4_k_draft_kernel(
     const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
-    q4_k_draft_rows<Tiles>(w, x, y, n_out, blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
+    q4_k_draft_rows<Width / QK, Rows, Warps>(w, x, y, n_out, blockIdx.x * Rows, threadIdx.y, threadIdx.x);
+}
+
+template<int Width>
+void launch_q4_k_draft(const Q4KBlock* w, const Q81Block* x, uint16_t* y, int n_out, cudaStream_t s) {
+    constexpr int rows = Width == 2560 || Width == 7680 ? 4 : 2;
+    constexpr int warps = Width == 2560 ? 5 : WARPS;
+    launch_pdl(q4_k_draft_kernel<Width, rows, warps>, dim3(unsigned(n_out / rows)), dim3(WARP, warps),
+               0, s, w, x, y, n_out);
 }
 
 template<int Tiles>
@@ -1336,8 +1356,8 @@ __global__ void __launch_bounds__(WARPS * WARP, Tiles == 5 ? 3 : 4) q4_k_prompt_
     const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
     constexpr int stride = Tiles * Q4KTraits::BPI * Q4KTraits::KBY;
     const std::size_t col = blockIdx.y * 8;
-    q4_k_draft_rows<Tiles>(w, x + col * stride, y + col * n_out, n_out,
-                           blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
+    q4_k_draft_rows<Tiles * Q4KTraits::BPI, WARPS, WARPS>(
+        w, x + col * stride, y + col * n_out, n_out, blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
 }
 
 // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
@@ -1461,10 +1481,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int
                        s, w, x, y, n_in, n_out, nullptr, nullptr, nullptr);
             return;
         }
-        if ((n_in == tile || n_in == 2 * tile) && n_out >= 1024 && n_out % WARPS == 0) {
-            const auto kernel = n_in == tile ? q4_k_draft_kernel<1> : q4_k_draft_kernel<2>;
-            launch_pdl(kernel, dim3(unsigned(n_out / WARPS)), dim3(WARP, WARPS), 0, s, w, x, y, n_out);
-            return;
+        if (n_out >= 1024 && n_out % WARPS == 0) {
+            switch (n_in) {
+            case 2048: return launch_q4_k_draft<2048>(w, x, y, n_out, s);
+            case 2560: return launch_q4_k_draft<2560>(w, x, y, n_out, s);
+            case 4096: return launch_q4_k_draft<4096>(w, x, y, n_out, s);
+            case 6144: return launch_q4_k_draft<6144>(w, x, y, n_out, s);
+            case 7680: return launch_q4_k_draft<7680>(w, x, y, n_out, s);
+            }
         }
     }
     const dim3 threads(WARP, WARPS);

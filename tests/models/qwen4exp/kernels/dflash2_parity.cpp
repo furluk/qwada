@@ -1511,5 +1511,8 @@ int main(int argc, char** argv) {
     quantized_projection(c, "Flash-Next Q4_K FFN down", flash.width, flash.intermediate);
     rotary_attention(c, true);
     selector(c, true);
+    draft_q4_rows(c, ff, {H - 1, H}, 0x18a24c5703b5fd1full);
+    draft_q4_rows(c, flash.width, {2 * flash.intermediate - 1, 2 * flash.intermediate}, 0x8bb543255b0466b0ull);
+    draft_q4_rows(c, flash.intermediate, {flash.width - 1, flash.width}, 0x14ee212ff6c22570ull);
     return c.ok ? 0 : 1;
 }

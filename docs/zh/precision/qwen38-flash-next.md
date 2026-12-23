@@ -54,7 +54,7 @@ GPU 专家在每个层级上运行同样的 kernel，所以同一个专家在任
 ### Prefill
 
 prefill 与 decode 是不同的计算：fp16 与 BF16 GEMM，以及 int8 MMQ。门槛给 decode 路径打分。NVFP4 prompt 专家在任何
-chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。
+chunk 尺寸下都走整数 MMQ（[Ada](ada.md)）。支持 CUTLASS 的构建对符合条件的分块默认使用 [HC 融合投影](hc-cutlass.md)，会改变 FP32 归约顺序。
 
 | 路径 | 格式 | 舍入 |
 |---|---|---|

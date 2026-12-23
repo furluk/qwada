@@ -1,4 +1,7 @@
 #include "experts.hpp"
+#ifdef QWADA_HC_CUTLASS
+#include "hc_cutlass.hpp"
+#endif
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/progress.hpp"
@@ -47,7 +50,27 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             return m.xn16;
         };
         if (!normed && !pending_write) gr_norm_rs(m.R, norm, EPS, m.grs, m.xn16, T, m.cs);
-        if (!tile_hc || !m.hc_pair.run(m.gemm, T, input_rows, *wd, *wi, lo, m.inj)) {
+        bool activated = false;
+#ifdef QWADA_HC_CUTLASS
+        // Tiled normalization can still have live expert rows in the activation buffer.
+        if (!tile_hc && T >= (models::qwen4exp::shape_is_flash() ? 4096 : 14337) && T <= 32768 &&
+            core::exp_flag("hc_cutlass", 1) == 1 &&
+            wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
+            wi->kind == core::WeightKind::Bf16InF32 && wi->data && wi->ne0 == D && wi->ne1 == HC) {
+            // Only one matrix can occupy the unpack scratch.
+            kernels::Hc8View view;
+            if (!kernels::hc8_view(wi->data, view) || !view.owned) {
+                if (const auto* down = m.gemm.bf16_rows((const uint16_t*) wd->data, LR, D)) {
+                    if (!hc_cutlass(m.xn16, down, (const uint16_t*) wi->data, m.lo16, m.inj, (int) T, m.cs)) {
+                        err = "prefill: hyper-connection CUTLASS launch failed";
+                        return false;
+                    }
+                    activated = true;
+                }
+            }
+        }
+#endif
+        if (!activated && (!tile_hc || !m.hc_pair.run(m.gemm, T, input_rows, *wd, *wi, lo, m.inj))) {
             // Never replay a residual update. Rebuild the normalized rows if a tile reused their buffer.
             if (pending_write) {
                 const bool partial = written != 0;
@@ -58,7 +81,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
         }
         pending_write = normed = false;
-        gr_silu(lo, m.lo16, T, m.cs);
+        if (!activated) gr_silu(lo, m.lo16, T, m.cs);
         if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;

@@ -54,7 +54,7 @@ change rounding.
 ### Prefill
 
 Prefill is a different computation from decode: fp16 and BF16 GEMMs and int8 MMQ. The gate scores the decode path. NVFP4 prompt
-experts run integer MMQ at every chunk size ([Ada](ada.md)).
+experts run integer MMQ at every chunk size ([Ada](ada.md)). CUTLASS builds default to [fused HC projections](hc-cutlass.md) on eligible chunks, changing FP32 reduction order.
 
 | Path | Format | Rounding |
 |---|---|---|

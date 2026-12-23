@@ -85,7 +85,7 @@ When a residual update can fuse with the next normalization, each tile performs 
 immediately before its projections. The expert combine keeps the original indices into the full
 expert output. It stores the down result separately until all expert rows have been read.
 If tiling fails, the engine completes any pending residual updates once and projects the full
-normalized input. Flash-Next keeps the original path.
+normalized input. Eligible larger chunks use [fused CUTLASS projections](hc-cutlass.md) by default in CUTLASS builds.
 
 On an RTX 4090 at 450 W, `prefill_hc_pair_test` matched the original FP32 outputs bit for bit with
 both BF16 and compressed down weights. Tiling just the projections matched 28 paired Qwen4 DFlash2

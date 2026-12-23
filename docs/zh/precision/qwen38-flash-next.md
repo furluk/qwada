@@ -118,7 +118,7 @@ n-gram 表和[导致解码变慢的 7,687 个固定槽位](../benchmarks/selecti
 [CUTLASS 构建](../benchmarks/full-mirror.md#cutlass-gdn-预填)在 4,095–32,768 行时
 融合 FP16 QKV 投影、四抽头卷积和 SiLU。根据[完整分块的行数](../benchmarks/gdn-reductions.md)
 选择单个 FP32 累加和，或每 32 个输入通道交替更新两个累加和，以匹配实测的 cuBLAS 顺序。
-递推网格保持不变。
+将每组 32 个通道成对处理，归约顺序与递推网格保持不变。
 [融合门投影和输出归一化](../benchmarks/gdn-gate.md)根据完整分块行数独立选择 FP32 归约方式。
 在上述范围内，4,225–4,288 和 4,865–4,959 行时门投影沿用 cuBLAS。
 使用 `--exp flash_cutlass=0` 可强制使用 cuBLAS。

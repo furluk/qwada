@@ -120,12 +120,10 @@ greedy tokens matched, as did separate fallback and 36,864-token checks.
 
 ### Optional CUTLASS prefill
 
-The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses FP16 QKV projection,
-four-tap convolution and SiLU for 4,095–32,768 rows. The [full chunk height](../benchmarks/gdn-reductions.md)
-selects one FP32 sum or two sums over alternating groups of 32 input channels to match
-the measured cuBLAS order. The recurrence grid is unchanged.
-The [fused gate and output norm](../benchmarks/gdn-gate.md) chooses its FP32 reduction
-independently at the full chunk height. Within this range the gate stays on cuBLAS at
+The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses FP16 QKV, four-tap convolution and SiLU
+for 4,095–32,768 rows. The [full height](../benchmarks/gdn-reductions.md) selects one FP32 sum or two alternating
+sums matching cuBLAS. Pairing 32-channel panels preserves the reduction order and recurrence grid.
+The [fused gate](../benchmarks/gdn-gate.md) selects its reduction independently and keeps cuBLAS at
 4,225–4,288 and 4,865–4,959 rows. Use `--exp flash_cutlass=0` to force cuBLAS.
 
 On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, `gdn_chunk_parity`

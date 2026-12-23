@@ -45,7 +45,7 @@ output with the sampled CPU double reference.
 | Qwen4 | 1,222.66 → 1,036.16 | 112.42 → 132.66 | 0.0004875 / 0.0004685 |
 | Flash-Next | 2,184.19 → 1,892.35 | 118.00 → 136.20 | 0.0009171 / 0.0004730 |
 
-The sm_89 gate uses 96 registers per thread for one sum and 158 for two,
+The sm_89 gate at `d1a93f39` used 96 registers per thread for one sum and 158 for two,
 without spills. Isolated `nvcc --time` took 20.38 s for `gdn_cutlass.cu`
 and 7.95 s for `gdn_chunk_parity.cu`. The sm_86 kernel compiled in 20.95 s.
 Runtime tests used sm_89 only.
@@ -80,6 +80,65 @@ At 49,152 context, separate greedy comparisons against `187df6ca` matched
 all 768 generated tokens per model across 12 prompts of 4,095–32,767 tokens.
 These included fallback heights and the Flash-Next reduction change near
 17,040 rows. The standard 256-row quality prefill bypasses this fusion.
+
+## Paired panels · RTX 4090 at 450 W
+
+The gate and QKV use two FP32 sums at selected heights. With CUTLASS
+`PublicPipeState`, each iteration updates the even panel and then the odd
+panel in separate registers. The final addition and ordering within each
+sum stay unchanged. Builds without that interface rotate the fragments.
+Pairing single-sum iterations did not consistently improve timing, so they
+keep the standard CUTLASS loop.
+
+Windows development comparison against `d1a93f39`, CUDA 13.3, CUTLASS 4.9.0,
+exclusive CUDA. Alternate the committed, paired and forced fallback paths.
+Use 24 timed rounds of 28 launches after two warm-up rounds. Rates count
+matrix work only. Gate times include normalization. QKV times include
+convolution, SiLU and history. The table shows the regular batch and largest
+tail. Intermediate batches of 1,279 and 1,536 rows also improved.
+
+| Model | Projection | Rows | Median µs | TFLOP/s | Time saved |
+|---|---|---:|---:|---:|---:|
+| Qwen4 | Gate | 1,024 | 125.65 → 110.68 | 136.73 → 155.22 | 11.91% |
+| Qwen4 | Gate | 2,047 | 261.34 → 224.84 | 131.41 → 152.74 | 13.97% |
+| Flash-Next | Gate | 1,024 | 232.70 → 205.09 | 138.43 → 157.06 | 11.87% |
+| Flash-Next | Gate | 2,047 | 493.93 → 418.65 | 130.37 → 153.81 | 15.24% |
+| Qwen4 | QKV | 1,024 | 229.96 → 224.24 | 149.42 → 153.23 | 2.49% |
+| Qwen4 | QKV | 2,047 | 464.22 → 457.01 | 147.96 → 150.29 | 1.55% |
+| Flash-Next | QKV | 1,024 | 361.98 → 354.04 | 148.31 → 151.64 | 2.19% |
+| Flash-Next | QKV | 2,047 | 717.11 → 712.21 | 149.66 → 150.69 | 0.68% |
+
+Registers per thread fell from 158 to 128 for the gate and 242 to 218
+for QKV with no spills. Isolated `nvcc --time` for `gdn_cutlass.cu`
+was 22.73 s for sm_89 and 22.64 s for sm_86. Only sm_89 was run.
+All three paths matched bitwise at all four batch sizes. The production
+parity suites matched output, state and history in 37 Qwen4 and 43 Flash-Next
+cases. Sampled CPU errors remained as reported above for the gate and on
+the [Qwen4](../precision/qwen4-35b-a3b.md) and [Flash-Next](../precision/qwen38-flash-next.md)
+precision pages for QKV.
+
+The engine comparison uses the same ABBA setup as the wider gate test,
+against `d1a93f39`. Select `-p 8080,11110,16200` for Qwen4 and
+`-p 8091,4475,8475,16211` for Flash-Next to exercise two-sum heights.
+The table gives tokens/s from median prompt time and the repeat-only change.
+
+| Model | Tokens | Two sums | All | Repeats | Repeat change |
+|---|---:|---|---:|---:|---:|
+| Qwen4 | 8,250 | Both | 14,613 → 14,809 | 16,250 → 16,474 | +1.38% |
+| Qwen4 | 11,328 | Both | 16,459 → 16,694 | 16,446 → 16,611 | +1.00% |
+| Qwen4 | 16,500 | Gate | 16,148 → 16,252 | 16,154 → 16,257 | +0.64% |
+| Flash-Next | 8,250 | Gate | 4,481 → 4,499 | 4,671 → 4,687 | +0.34% |
+| Flash-Next | 4,576 | Both | 3,393 → 3,404 | 3,439 → 3,438 | −0.03% |
+| Flash-Next | 8,640 | QKV | 4,861 → 4,888 | 4,874 → 4,891 | +0.33% |
+| Flash-Next | 16,500 | Gate | 7,854 → 7,879 | 7,783 → 7,801 | +0.22% |
+
+Qwen4 improved in both orders on repeats. Flash-Next changes were small
+relative to timing variation. These selected lengths cannot predict
+average gains across prompts. Qwen4 decode measured 5.780 → 5.773 ms/window,
+173.03 → 173.21 passes/s and 450.70 → 450.69 tokens/s. Flash-Next measured
+19.626 → 19.586 ms/window, 50.95 → 51.06 passes/s and 98.94 → 99.15 tokens/s.
+Repeating the 12 greedy prompts at 49,152 context reproduced all 768
+saved token IDs per model from `d1a93f39`.
 
 ## Arithmetic and development checks · RTX 4090 at 450 W
 

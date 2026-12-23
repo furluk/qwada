@@ -61,8 +61,8 @@ matched on Qwen4 and the two sums matched on Flash-Next.
 
 The CUTLASS path covers all 4,095–32,768 rows on both models. It chooses
 the reduction once from the full chunk height, including for the final
-partial batch. In the ranges above, two FP32 register fragments exchange
-roles after each 32-channel panel. Their sum feeds the existing convolution.
+partial batch. In the ranges above, two FP32 register fragments accumulate
+alternating 32-channel panels. Their sum feeds the existing convolution.
 Other heights in the interval use one fragment. No repacking or extra global
 scratch is needed. The [gate](gdn-gate.md) retains its own limits.
 
@@ -84,8 +84,8 @@ and use the same precomputed gate. Projection rates count matrix work only.
 | Flash-Next | 8,363 | 1 | — | 4.660 → 4.133 |
 | Flash-Next | 16,949 | 1 | — | 9.381 → 8.369 |
 
-The sm_89 projection used 144 registers per thread with one sum and
-242 with two, with zero spills. Isolated `nvcc --time` was 20.05 s for
+Before [panel pairing](gdn-gate.md#paired-panels--rtx-4090-at-450-w), the sm_89 projection used 144
+registers per thread with one sum and 242 with two, with zero spills. Isolated `nvcc --time` was 20.05 s for
 `gdn_cutlass.cu` and 8.28 s for `gdn_chunk_parity.cu`. The sm_86 kernel
 compile took 20.06 s. Only sm_89 was run.
 

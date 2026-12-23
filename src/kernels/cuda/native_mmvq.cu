@@ -1227,6 +1227,40 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
 }
 
+// Short Q8_0 rows have one block per active lane. Fold the original warps in order
+// within a single warp, rounding each dot before the addition.
+template<int Width, int NCOLS>
+__device__ __forceinline__ void q80_down_row(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                             float* __restrict__ y, int row, int lane) {
+    constexpr int blocks = Width / Q8K, rows = 4 * Width;
+    using F = SmallTraits<Q80Block, 8>;
+    static_assert(blocks <= F::BPI);
+    float sum[NCOLS] = {};
+#pragma unroll
+    for (int base = 0; base < blocks; base += WARP / F::T) {
+        const int block = base + lane / F::T;
+        if (block < blocks) {
+            const Q80Block* weight = w + row * blocks + block;
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const float dot = small_q8_dot(weight, x + j * blocks + block, F::kqs(lane));
+                sum[j] = __fadd_rn(sum[j], dot);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float value = warp_sum(sum[j]);
+        if (lane == 0) y[j * rows + row] = value;
+    }
+}
+
+template<int Width, int NCOLS>
+__global__ void q80_down_kernel(const Q80Block* w, const Q81Block* x, float* y) {
+    pdl_wait();
+    q80_down_row<Width, NCOLS>(w, x, y, blockIdx.x * WARPS + threadIdx.y, threadIdx.x);
+}
+
 // Share each activation across output rows and let one warp finish each row.
 template<int Tiles>
 __device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x,
@@ -1392,6 +1426,13 @@ void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int
     }
     if constexpr (std::is_same_v<F, Q6KTraits>) {
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        if ((n_in == 512 || n_in == 640) && n_out == 4 * n_in) {
+            const auto kernel = n_in == 512 ? q80_down_kernel<512, NCOLS> : q80_down_kernel<640, NCOLS>;
+            launch_pdl(kernel, dim3(unsigned(n_out / WARPS)), dim3(WARP, WARPS), 0, s, w, x, y);
+            return;
+        }
     }
     if constexpr (std::is_same_v<F, Q4KTraits> && std::is_same_v<T, uint16_t> && NCOLS == 8) {
         constexpr int tile = F::DIV * F::BPI;

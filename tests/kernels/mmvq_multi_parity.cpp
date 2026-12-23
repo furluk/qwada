@@ -37,9 +37,10 @@
 // alignment; the launch counter must move on every tensor-core call, or the check checked nothing.  With
 // MMVQ_MMA=1 in the environment the sweeps above take it for their IQ4_XS case as well.
 //
-//     build/mmvq_multi_parity [--bench] [--pair-bench --power-limit-w W]
+//     build/mmvq_multi_parity [--exclusive-cuda] [--bench] [--pair-bench --power-limit-w W]
 //     --bench: the existing dp4a and tensor-core kernels timed at the model's shapes
 //     --pair-bench: paired and separate gate/up MMVQ calls at N=2560, M=640, T=8; W labels the enforced limit
+#include "../exclusive_cuda.hpp"
 #include "qwada/kernels/iq_kernels.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/artifact/dequant.hpp"
@@ -257,7 +258,12 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
     }
     std::normal_distribution<float> normal(0.0f, 0.7f);
     std::vector<float> x(std::size_t(ncols) * n_in);
-    for (float& value : x) value = normal(rng);
+    const bool down = type == 8 && (n_in == 512 || n_in == 640) && n_out == 4 * n_in;
+    // Fix the first token and the hash fixture. Vary the other tokens' block scales.
+    for (std::size_t i = 0; i < x.size(); ++i)
+        x[i] = down && (i < std::size_t(n_in) || ncols == 8)
+                   ? (i % 32 == 0 ? 127 : int(rng() % 255) - 127) / 128.f
+                   : normal(rng);
     if (ncols > 1)
         std::copy_n(x.begin(), n_in, x.begin() + std::size_t(ncols - 1) * n_in);
 
@@ -328,7 +334,7 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
     static int frozen_n_out = 0;
     static std::vector<uint8_t> frozen_q;
     static std::vector<float> frozen_a, frozen_b;
-    const bool track_positions = n_in == 2560 && n_out == 640;
+    const bool track_positions = down || (n_in == 2560 && n_out == 640);
     bool same_row_position = true;
     if (track_positions && ncols == 1) {
         frozen_type = type;
@@ -352,6 +358,8 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
                 for (int token : {0, ncols - 1}) {
                     const std::size_t at = std::size_t(token) * n_out + row + 1;
                     same_row_position = same_row_position &&
+                                        std::memcmp(&base_a[at], &frozen_a[row], sizeof(float)) == 0 &&
+                                        std::memcmp(&base_b[at], &frozen_b[row], sizeof(float)) == 0 &&
                                         std::memcmp(&single_a[at], &frozen_a[row], sizeof(float)) == 0 &&
                                         std::memcmp(&single_b[at], &frozen_b[row], sizeof(float)) == 0 &&
                                         std::memcmp(&pair_a[at], &frozen_a[row], sizeof(float)) == 0 &&
@@ -372,9 +380,8 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
     for (int matrix = 0; matrix < 2; ++matrix) {
         const auto& packed = matrix == 0 ? wa : wb;
         const auto& pair_result = matrix == 0 ? pair_a : pair_b;
-        const auto& previous = matrix == 0 ? base_a : base_b;
+        const auto& unpaired = matrix == 0 ? base_a : base_b;
         const auto& one_col = matrix == 0 ? single_a : single_b;
-        const auto& candidate = ncols == 1 ? previous : pair_result;
         if (ncols == 1) {
             for (std::size_t i = 1; i <= output_count; ++i)
                 parity = parity && std::memcmp(&pair_result[i], &guard, sizeof(guard)) == 0;
@@ -398,17 +405,26 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
                 double reference = 0.0;
                 for (int i = 0; i < n_in; ++i) reference += double(weight_row[i]) * input_row[i];
                 const std::size_t at = std::size_t(token) * n_out + row + 1;
-                const float value = candidate[at];
+                const float value = unpaired[at];
                 const double error = std::abs(double(value) - reference);
                 max_abs_cpu = std::max(max_abs_cpu, error);
                 max_rel_cpu = std::max(max_rel_cpu, error / std::max(std::abs(reference), 1.0e-30));
                 parity = parity && std::isfinite(value) &&
-                         std::memcmp(&candidate[at], &previous[at], sizeof(float)) == 0 &&
-                         std::memcmp(&candidate[at], &one_col[at], sizeof(float)) == 0 &&
-                         (ncols == 1 || std::memcmp(&pair_result[at], &previous[at], sizeof(float)) == 0) &&
+                         std::memcmp(&unpaired[at], &one_col[at], sizeof(float)) == 0 &&
+                         (ncols == 1 || std::memcmp(&pair_result[at], &unpaired[at], sizeof(float)) == 0) &&
                          error <= 5.0e-4 * std::max(1.0, std::abs(reference));
             }
         }
+    }
+    if (down && ncols == 8) {
+        uint64_t hash = 14695981039346656037ull;
+        for (const auto* values : {&base_a, &base_b}) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(values->data() + 1);
+            for (std::size_t i = 0; i < output_count * sizeof(float); ++i)
+                hash = (hash ^ bytes[i]) * 1099511628211ull;
+        }
+        std::printf("Q8_0 down N=%d hash=%016llx\n", n_in, (unsigned long long) hash);
+        parity = parity && hash == (n_in == 512 ? 0x090a63e6000cbaa1ull : 0x852daf24def0c393ull);
     }
     std::printf("native_mmvq_pair: type=%s N=%d M=%d T=%d %s same_row_position=%s "
                 "previous_max_abs=0 previous_max_rel=0 "
@@ -423,6 +439,9 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
 
 int pair_section(cudaStream_t stream) {
     int failures = 0;
+    for (int width : {512, 640})
+        for (int ncols = 1; ncols <= 8; ++ncols)
+            failures += !pair_case(8, width, 4 * width, ncols, stream);
     for (int type : {8, 14}) {
         for (int ncols = 1; ncols <= 8; ++ncols)
             failures += !pair_case(type, 2560, 640, ncols, stream);
@@ -645,7 +664,7 @@ struct Q80Geom {
     int n_in, n_out;
 };
 const Q80Geom Q80_GEOMS[] = {{2560, 12288}, {2560, 40525}, {6144, 2560}, {2560, 512}, {2560, 2048}, {512, 640},
-                            {992, 7}, {1024, 130}, {2560, 1}};
+                            {512, 2048}, {640, 2560}, {992, 7}, {1024, 130}, {2560, 1}};
 
 double half_to_double(uint16_t h) {
     const int e = (h >> 10) & 31, m = h & 1023;
@@ -773,6 +792,49 @@ void bench_q80(cudaStream_t s) {
     cudaEventDestroy(e1);
 }
 
+// Replay enough distinct matrices to cycle the weights through L2 without timing host submission.
+bool bench_q80_down(cudaStream_t s, int width) {
+    namespace k = qwada::kernels;
+    constexpr int calls = 192;
+    const int rows = 4 * width;
+    const auto bytes = k::native_mmvq_weight_bytes(8, width, rows);
+    uint8_t *weights = nullptr, *input = nullptr;
+    float* output = nullptr;
+    cudaEvent_t begin, end;
+    if (!ck(cudaMalloc(&weights, bytes * calls), "down weights") ||
+        !ck(cudaMalloc(&input, k::native_q8_1_bytes(width, 8)), "down input") ||
+        !ck(cudaMalloc(&output, sizeof(float) * rows * 8), "down output") ||
+        !ck(cudaMemset(weights, 0x11, bytes * calls), "fill down weights") ||
+        !ck(cudaMemset(input, 0x22, k::native_q8_1_bytes(width, 8)), "fill down input") ||
+        !ck(cudaEventCreate(&begin), "down begin") || !ck(cudaEventCreate(&end), "down end")) return false;
+    for (int cols = 2; cols <= 8; ++cols) {
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        if (!ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture down")) return false;
+        for (int i = 0; i < calls; ++i)
+            k::native_mmvq(8, weights + i * bytes, input, output, width, rows, cols, s);
+        if (!ck(cudaStreamEndCapture(s, &graph), "finish down") ||
+            !ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate down")) return false;
+        float times[12];
+        for (int i = -2; i < 12; ++i) {
+            if (!ck(cudaEventRecord(begin, s), "start down") || !ck(cudaGraphLaunch(exec, s), "launch down") ||
+                !ck(cudaEventRecord(end, s), "stop down") || !ck(cudaEventSynchronize(end), "sync down")) return false;
+            if (i >= 0 && !ck(cudaEventElapsedTime(&times[i], begin, end), "time down")) return false;
+        }
+        std::sort(times, times + 12);
+        const double us = 500.0 * (times[5] + times[6]) / calls;
+        std::printf("Q8_0 down %d -> %d T=%d: %.3f us %.1f GB/s\n", width, rows, cols, us, bytes / us / 1e3);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+    }
+    cudaEventDestroy(begin);
+    cudaEventDestroy(end);
+    cudaFree(weights);
+    cudaFree(input);
+    cudaFree(output);
+    return true;
+}
+
 void bench_pair(cudaStream_t stream, int power_limit_w) {
     namespace k = qwada::kernels;
     constexpr int n_in = 2560, n_out = 640, ncols = 8, repeats = 100, rounds = 8;
@@ -848,6 +910,7 @@ int main(int argc, char** argv) {
     int power_limit_w = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "--exclusive-cuda" && !qwada::test::claim_cuda()) return 2;
         do_bench |= arg == "--bench";
         do_pair_bench |= arg == "--pair-bench";
         if (arg == "--power-limit-w" && i + 1 < argc) power_limit_w = std::atoi(argv[++i]);
@@ -866,7 +929,11 @@ int main(int argc, char** argv) {
     const int bad_pair = pair_section(s);
     const int bad_mma = mma_section(s);
     const int bad_q80 = q80_section(s);
-    if (do_bench) { bench(s); bench_q80(s); }
+    if (do_bench) {
+        if (!bench_q80_down(s, 512) || !bench_q80_down(s, 640)) return 1;
+        bench(s);
+        bench_q80(s);
+    }
     if (do_pair_bench) bench_pair(s, power_limit_w);
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",

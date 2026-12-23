@@ -120,17 +120,17 @@ greedy tokens matched, as did separate fallback and 36,864-token checks.
 
 ### Optional CUTLASS prefill
 
-The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses FP16 QKV projection, four-tap convolution
-and SiLU with unchanged FP32 accumulation and recurrence grid. It covers 8,191–8,192, 10,113–10,240 and 12,161–16,384 rows.
-[Larger chunks](../benchmarks/context-residency.md) of 16,639–32,768 rows qualify at multiples of 256 or one row short.
+The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses FP16 QKV projection,
+four-tap convolution and SiLU for 4,095–32,768 rows. The [full chunk height](../benchmarks/gdn-reductions.md)
+selects one FP32 sum or two sums over alternating groups of 32 input channels to match
+the measured cuBLAS order. The recurrence grid is unchanged.
 The [fused gate and output norm](../benchmarks/gdn-gate.md) has a narrower range. Use `--exp flash_cutlass=0` to force cuBLAS.
 
-On an RTX 4090 at 450 W with CUDA 13.3, changing only the height of the cuBLAS projection
-changed its FP32 results at some lengths, including 2,048 and 4,545. A sweep of 4,095–16,384
-rows compared the first 16 projected rows against the 16,384-row result. All enabled sizes
-matched. With CUTLASS 4.9.0, `gdn_chunk_parity --exclusive-cuda` matched the full scan output,
-state and history bit for bit at ten sizes. Maximum absolute and relative convolution errors
-against sampled CPU double results were 1.33e-6 and 4.70e-4. Recheck on other devices and libraries.
+On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, `gdn_chunk_parity`
+matched the full scan output, state and history bitwise at all 32 tested heights.
+Maximum absolute and relative convolution errors against sampled CPU double results
+were 1.33e-6 and 4.70e-4 for one sum and 1.45e-6 and 5.39e-5 for two sums.
+Recheck on other devices and libraries.
 
 ### Vision
 

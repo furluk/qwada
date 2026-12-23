@@ -436,11 +436,12 @@ float median(std::vector<float> v) {
 
 #ifdef QWADA_GDN_CUTLASS
 constexpr int projection_rows = 8191;
+constexpr int two_sum_rows = flash ? 8577 : 8193;
 
 // Alternate the full products and the scan's regular batch and largest tail.
 template<class Run>
-bool time_projection(const char* name, int width, Run run) {
-    constexpr int heights[] = {projection_rows, projection_rows, 1024, 2047};
+bool time_projection(const char* name, int width, Run run, int full_rows = projection_rows) {
+    const int heights[] = {full_rows, full_rows, 1024, 2047};
     constexpr int cases = std::size(heights);
     std::vector<float> times[cases];
     cudaEvent_t start, end;
@@ -471,10 +472,10 @@ bool time_projection(const char* name, int width, Run run) {
 // Compare the full convolution and its history, including partial final tiles. Keep the reference
 // product width fixed so that the short tails cannot select a different cuBLAS reduction.
 bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* history, const float* w,
-                        float* qkv, float* h, bool timing) {
+                        float* qkv, float* h, bool timing, bool two_sums) {
     namespace P = qwada::prefill;
     constexpr int N = projection_width;
-    constexpr int rows = flash ? projection_rows : 1536;
+    const int rows = two_sums ? two_sum_rows : (flash ? projection_rows : 1536);
     const auto x = down(input, rows * N);
     const auto weights = down(gm.scratch(), C * N);
     const auto conv = down(w, C * 4);
@@ -490,7 +491,7 @@ bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* 
         const auto hist = down(history, 3 * C);
         ck(cudaMemset(h, 0xff, t * C * sizeof(float)), "clear convolution");
         fill_gauss<<<256, 128>>>(history, 3 * C, 0.5f, 22);
-        if (!P::detail::gdn_cutlass_conv(input, gm.scratch(), history, w, qkv, h, t, nullptr)) return false;
+        if (!P::detail::gdn_cutlass_conv(input, gm.scratch(), history, w, qkv, h, t, two_sums, nullptr)) return false;
         const auto got = down(h, t * C);
         const auto tail = down(history, 3 * C);
         ok &= std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
@@ -513,14 +514,14 @@ bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* 
             }
         }
     }
-    std::printf("CUTLASS convolution and history %s, vs CPU max abs %.3g rel %.3g\n",
-                ok ? "match" : "FAIL", worst_abs, worst_rel);
-    if (timing) ok &= time_projection("QKV", C, [&](bool fused, int n) {
-        if (fused) return P::detail::gdn_cutlass_conv(input, gm.scratch(), history, w, qkv, h, n, nullptr);
+    std::printf("CUTLASS convolution and history T=%d %s, vs CPU max abs %.3g rel %.3g\n",
+                rows, ok ? "match" : "FAIL", worst_abs, worst_rel);
+    if (timing) ok &= time_projection(two_sums ? "QKV alternating" : "QKV", C, [&](bool fused, int n) {
+        if (fused) return P::detail::gdn_cutlass_conv(input, gm.scratch(), history, w, qkv, h, n, two_sums, nullptr);
         gm.f16(input, gm.scratch(), qkv, n, C, N);
         P::gdn_conv(history, qkv, w, h, n, nullptr);
         return true;
-    });
+    }, two_sums ? two_sum_rows : projection_rows);
     return ok;
 }
 
@@ -589,7 +590,7 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
         std::string err;
         bool supported = P::detail::gdn_tile_rows(T);
 #ifdef QWADA_GDN_CUTLASS
-        if (fused) supported = supported || P::detail::flash_cutlass_rows(T) || P::detail::large_cutlass_rows(T);
+        if (fused) supported = P::detail::gdn_cutlass_rows(T);
 #endif
         if (!supported || !gm.init(nullptr, C * N, err)) return 1;
         std::mt19937 rng(4119);
@@ -617,8 +618,9 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
     bool ok = true;
     bool project_gate = false;
 #ifdef QWADA_GDN_CUTLASS
+    if (fused && (T == projection_rows || T == two_sum_rows))
+        ok &= check_cutlass_conv(gm, input, history, w, qkv, in.hn, timing, T == two_sum_rows);
     if (fused && T == projection_rows) {
-        ok &= check_cutlass_conv(gm, input, history, w, qkv, in.hn, timing);
         ok &= check_gate(gm, input, b.y, in.z, in.gamma, b.y16, timing);
     }
     project_gate = fused && P::detail::gdn_gate_rows(T);
@@ -744,7 +746,8 @@ int main(int argc, char** argv) {
     fails += check_tiles();
     if (HV == Q::kA3b.gdn_v) {
 #ifdef QWADA_GDN_CUTLASS
-        fails += qwada::prefill::detail::flash_cutlass_rows(8191);
+        for (int T : {4097, 4224, 8193, 8194, 11392, 11393, 11787, 11788, 12353, 14976, 14977})
+            fails += check_scan(T, do_bench, true, true);
 #endif
         for (int T : {4094, 4097, 4544, 4609, 16385}) fails += qwada::prefill::detail::gdn_tile_rows(T);
         for (int T : {4095, 4545, 4607, 4608, 8191, 8192, 10443, 16384}) {
@@ -756,8 +759,8 @@ int main(int argc, char** argv) {
     } else {
         fails += qwada::prefill::detail::gdn_tile_rows(8192);
 #ifdef QWADA_GDN_CUTLASS
-        for (int T : {2048, 4545, 8190, 8193, 8704, 10112, 10241, 11904, 16385})
-            fails += qwada::prefill::detail::flash_cutlass_rows(T);
+        for (int T : {4095, 4481, 4608, 8577, 8578, 10689, 11859, 11904, 11905})
+            fails += check_scan(T, do_bench, true, true);
         for (int T : {8191, 8192, 10113, 10239, 10240, 12161, 12287, 13519, 16383, 16384})
             fails += check_scan(T, do_bench, true, true);
 #endif
@@ -767,8 +770,19 @@ int main(int argc, char** argv) {
         fails += qwada::prefill::detail::gdn_gate_rows(T);
     for (int T : {8191, 8192, 16383, 16384, 24575, 24576, 31999, 32000, 32767, 32768})
         fails += !qwada::prefill::detail::gdn_gate_rows(T);
-    for (int T : {16384, 16385, 16638, 32001, 32766, 32769, 33024})
-        fails += qwada::prefill::detail::large_cutlass_rows(T);
+    // FNV-1a over the measured cuBLAS reduction choices in ascending row order.
+    uint64_t hash = 14695981039346656037ull;
+    for (int T = 4095; T <= 32768; ++T) {
+        fails += !qwada::prefill::detail::gdn_cutlass_rows(T);
+        hash = (hash ^ uint64_t(qwada::prefill::detail::gdn_two_sums(T))) * 1099511628211ull;
+    }
+    if (hash != (flash ? 0xa7932e45c126a063ull : 0x45a05ca64a47b436ull)) {
+        std::printf("FAIL QKV reduction choices %016llx\n", (unsigned long long) hash);
+        ++fails;
+    }
+    for (int T : {4094, 32769}) fails += qwada::prefill::detail::gdn_cutlass_rows(T);
+    for (int T : {8363, 16385, 16949, 32766})
+        fails += check_scan(T, do_bench, true, true);
     for (int T : {16639, 16640, 24575, 24576, 29696, 31744, 32000, 32767, 32768})
         fails += check_scan(T, do_bench, true, true);
 #endif

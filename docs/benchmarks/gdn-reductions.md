@@ -5,7 +5,7 @@
 ## Projection sweep · RTX 4090 at 450 W
 
 Windows development test at `317f06af`, CUDA 13.3, CUTLASS 4.9.0,
-exclusive CUDA. The experiment leaves production dispatch unchanged.
+exclusive CUDA. The enabled counts below refer to that build.
 For every integer height from 4,095 through 32,768, compare all FP32
 QKV elements from the engine's full-height cuBLAS call to the same rows
 of a 32,768-row CUTLASS product before convolution. Use the four-stage
@@ -57,9 +57,77 @@ The pattern has limits. At 256 rows the two-sum version matched on Qwen4,
 but neither order matched on Flash-Next. At 2,048 rows the single sum
 matched on Qwen4 and the two sums matched on Flash-Next.
 
+## Fused QKV scan · RTX 4090 at 450 W
+
+The CUTLASS path covers all 4,095–32,768 rows on both models. It chooses
+the reduction once from the full chunk height, including for the final
+partial batch. In the ranges above, two FP32 register fragments exchange
+roles after each 32-channel panel. Their sum feeds the existing convolution.
+Other heights in the interval use one fragment. No repacking or extra global
+scratch is needed. The [gate](gdn-gate.md) retains its own limits.
+
+Development checks with the same GPU and libraries. Both parity binaries
+check the selection against a hash of all 28,674 measured choices per model.
+With `--exclusive-cuda --bench`, all 32 full-scan cases per model matched
+the reference bitwise on output, recurrent state and convolution history.
+The [Qwen4](../precision/qwen4-35b-a3b.md) and [Flash-Next](../precision/qwen38-flash-next.md)
+precision pages give the sampled CPU errors. Timings below compare full
+cuBLAS plus convolution with fusion. Scan times include the recurrence
+and use the same precomputed gate. Projection rates count matrix work only.
+
+| Model | Rows | Sums | Projection + convolution µs (TFLOP/s) | Scan ms |
+|---|---:|---:|---:|---:|
+| Qwen4 | 8,193 | 2 | 2,313.12 (118.85) → 1,759.97 (156.20) | 3.127 → 2.724 |
+| Qwen4 | 8,363 | 1 | — | 3.132 → 2.694 |
+| Qwen4 | 16,949 | 1 | — | 6.336 → 5.457 |
+| Flash-Next | 8,577 | 2 | 3,515.10 (127.93) → 2,854.91 (157.51) | 4.891 → 4.364 |
+| Flash-Next | 8,363 | 1 | — | 4.660 → 4.133 |
+| Flash-Next | 16,949 | 1 | — | 9.381 → 8.369 |
+
+The sm_89 projection used 144 registers per thread with one sum and
+242 with two, with zero spills. Isolated `nvcc --time` was 20.05 s for
+`gdn_cutlass.cu` and 8.28 s for `gdn_chunk_parity.cu`. The sm_86 kernel
+compile took 20.06 s. Only sm_89 was run.
+
+An additional sweep ran the fused convolution in production batches for
+every two-sum height on random operands (seed 4119), carrying history
+between calls. Every FP32 output and history element matched full cuBLAS
+plus the original convolution at all 2,421 Qwen4 and 1,390 Flash-Next heights.
+
+## Engine comparison · RTX 4090 at 450 W
+
+Development A/B against `317f06af`, four fresh processes per model in ABBA order.
+Run `qwada-bench -t conv --seed 47 -r 2` with `-p 8080,8192,16643` for Qwen4
+DFlash2 and `-p 8475,8203,16654` for Flash-Next MTP. Use IQ4_XS, INT8 KV,
+32,768 context, automatic prefill, exclusive CUDA, RAM n-grams, full pinned mirror,
+16 workers, 45% prefill CPU share, fixed placement and no prefix reuse.
+Qwen4 held 10,240 GPU slots and Flash-Next held 7,233. The first prefill in each
+process also pays initialization costs. Rates divide actual prompt tokens by
+median engine time across four requests per build or just the two repeats.
+
+| Model | Prompt tokens | All, tokens/s | Change | Repeats, tokens/s |
+|---|---:|---:|---:|---:|
+| Qwen4 | 8,250 | 14,179 → 14,467 | +2.03% | 15,891 → 16,237 |
+| Qwen4 | 8,364 | 16,866 → 17,233 | +2.17% | 16,871 → 17,245 |
+| Qwen4 | 16,950 | 15,831 → 16,196 | +2.31% | 15,756 → 16,201 |
+| Flash-Next | 8,640 | 4,650 → 4,652 | +0.02% | 4,885 → 4,886 |
+| Flash-Next | 8,364 | 4,741 → 4,733 | −0.17% | 4,742 → 4,737 |
+| Flash-Next | 16,950 | 7,869 → 7,928 | +0.76% | 7,869 → 7,811 |
+
+Qwen4 improved at all three lengths. Flash-Next had no consistent single-request
+gain. The decode control on Qwen4 went from 5.773 to 5.781 ms/window,
+173.23 to 172.99 passes/s and 451.23 to 450.61 tokens/s. Flash-Next went from
+19.706 to 19.778 ms/window, 50.75 to 50.56 passes/s and 98.55 to 98.18 tokens/s.
+
+Separate greedy runs with 49,152 context matched all 576 generated tokens
+per model across nine prompts of 4,095–32,767 tokens. Both Flash-Next
+builds went from 7,233 to 7,131 GPU slots as KV grew. The diagnostic
+rounding tests below deliberately use a different reduction at selected
+heights. The fused path above preserves the measured order.
+
 ## Paired text test · RTX 4090 at 450 W
 
-A diagnostic build alternated the production path and forced QKV fusion
+A diagnostic build alternated the original cuBLAS path and forced single-sum QKV fusion
 on the same token IDs. Count fused calls to verify the switch at all 30
 Qwen4 or 36 Flash-Next GDN layers. Keep the GDN gate product unchanged.
 Use IQ4_XS, INT8 KV, automatic prefill, 32,768 context, RAM n-grams, full

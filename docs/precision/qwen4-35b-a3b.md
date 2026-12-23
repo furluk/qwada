@@ -109,19 +109,20 @@ history bit for bit at all eight tested eligible lengths. The warmed DFlash2 com
 matched all 28 continuations. The final build matched all 224 greedy tokens on 14 prompts.
 Check parity again on other devices and library versions.
 
-An optional [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) uses batches of 1,024
-at those lengths and on [large chunks](../benchmarks/context-residency.md) from 16,639 to
-32,768 rows ending at a multiple of 256 or one row short. The tensor-core product feeds the four-tap convolution
-and SiLU through shared memory. Each tile saves its final three raw rows. A second kernel
-finishes the first three outputs per tile and updates the convolution history. The recurrence,
-FP16 inputs, FP32 accumulation and scratch allocation stay unchanged. Use `--exp qwen4_cutlass=0`
-to restore cuBLAS, batched through 16,384 rows where eligible and full above it.
-The [fused gate and output norm](../benchmarks/gdn-gate.md) and [Flash-Next](qwen38-flash-next.md#optional-cutlass-prefill) have separate row limits.
+The optional [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses
+QKV projection, four-tap convolution and SiLU for 4,095–32,768 rows in batches of 1,024.
+The [full chunk height](../benchmarks/gdn-reductions.md) selects either a single FP32
+sum or two FP32 sums over alternating groups of 32 input channels. This follows the
+measured cuBLAS order. Each tile saves its final three raw rows. A second kernel
+finishes the first three outputs per tile and updates convolution history. FP16 inputs,
+recurrence and scratch allocation stay unchanged. Use `--exp qwen4_cutlass=0` to restore
+cuBLAS with the batching rules above. The [fused gate and output norm](../benchmarks/gdn-gate.md)
+has a narrower range.
 
-On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, the fused convolution and history
-matched cuBLAS plus the existing convolution bit for bit, including one- and two-row tails.
-Maximum absolute and relative errors against sampled CPU double results were 1.03e-6 and
-1.68e-5. All eight scan comparisons matched the output, state and history bit for bit.
+On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, `gdn_chunk_parity_a3b`
+matched the reference output, state and history bitwise at all 32 tested heights.
+Maximum absolute and relative convolution errors against sampled CPU double results
+were 1.03e-6 and 1.68e-5 for one sum and 5.67e-7 and 7.33e-5 for two sums.
 
 With [partial GPU caching](../benchmarks/full-mirror.md), using spare VRAM by default changes which
 experts need staging. On an RTX 4090 at 450 W with 4,500 fixed slots, full pinned mirror, INT8 KV and

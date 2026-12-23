@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 #include <cutlass/gemm/device/gemm.h>
+#include <type_traits>
 
 namespace qwada::prefill::detail {
 namespace {
@@ -24,6 +25,33 @@ constexpr size_t tile_bytes = M * N * sizeof(float);
 constexpr size_t shared_bytes = sizeof(Mma::SharedStorage) > tile_bytes ? sizeof(Mma::SharedStorage) : tile_bytes;
 static_assert(shared_bytes <= 48 * 1024);
 
+// Two MMA instructions consume one 32-element panel. Rotate the two register
+// fragments after each panel so the next update always targets the first one.
+template<class Op>
+struct TwoSumMma : Op {
+    using Panel = typename Op::FragmentC;
+    using FragmentC = cutlass::Array<float, 2 * Panel::kElements>;
+    int step = 0;
+
+    __device__ void operator()(FragmentC& dst, const typename Op::TransformedFragmentA& a,
+                               const typename Op::TransformedFragmentB& b, const FragmentC& src) {
+        auto* sums = reinterpret_cast<Panel*>(&dst);
+        Op::operator()(sums[0], a, b, reinterpret_cast<const Panel*>(&src)[0]);
+        if (step++ & 1) {
+            const Panel tmp = sums[0];
+            sums[0] = sums[1];
+            sums[1] = tmp;
+        }
+    }
+};
+
+struct TwoSumPolicy : Mma::Policy {
+    using Operator = TwoSumMma<Mma::Policy::Operator>;
+};
+using SplitMma = threadblock::MmaMultistage<Mma::Shape, Mma::IteratorA, Mma::SmemIteratorA, Mma::kCacheOpA,
+    Mma::IteratorB, Mma::SmemIteratorB, Mma::kCacheOpB, float, Row, TwoSumPolicy, Product::kStages>;
+static_assert(sizeof(SplitMma::SharedStorage) <= shared_bytes);
+
 __device__ __forceinline__ float convolve(float a, float b, float c, float x, float4 w) {
     const float s = a * w.x + b * w.y + c * w.z + x * w.w;
     return s / (1.0f + __expf(-s));
@@ -34,7 +62,7 @@ __device__ __forceinline__ int pair_index(int row, int pair) {
     return row * (N / 2) + (pair ^ ((row & 3) * 4));
 }
 
-template<int K, int C>
+template<int K, int C, bool TwoSums>
 __global__ void project_conv(const Half* input, const Half* weights, const float4* conv, float* h, float* tails, int rows) {
     static_assert(K % 32 == 0 && C % N == 0 && C % threads == 0);
     const int tid = threadIdx.x, warp = cutlass::canonical_warp_idx_sync(), lane = tid % 32;
@@ -44,11 +72,17 @@ __global__ void project_conv(const Half* input, const Half* weights, const float
     Mma::IteratorB::Params pb{Col(K)};
     Mma::IteratorA a(pa, const_cast<Half*>(input), {rows, K}, tid, {start, 0});
     Mma::IteratorB b(pb, const_cast<Half*>(weights), {K, C}, tid, {0, base});
-    Mma mma(*reinterpret_cast<Mma::SharedStorage*>(buf), tid, warp, lane);
-    Mma::FragmentC acc;
-    static_assert(Mma::FragmentC::kElements == WM * WN / 32);
+    using Mainloop = std::conditional_t<TwoSums, SplitMma, Mma>;
+    Mainloop mma(*reinterpret_cast<typename Mainloop::SharedStorage*>(buf), tid, warp, lane);
+    typename Mainloop::FragmentC acc;
+    constexpr int count_per_sum = WM * WN / 32;
+    static_assert(Mainloop::FragmentC::kElements == (TwoSums ? 2 : 1) * count_per_sum);
     acc.clear();
     mma(K / 32, acc, a, b, acc);
+    if constexpr (TwoSums) {
+#pragma unroll
+        for (int i = 0; i < count_per_sum; ++i) acc[i] += acc[i + count_per_sum];
+    }
     __syncthreads();
 
     // Reuse the operand buffers for the FP32 accumulators. Each 16x8 instruction gives
@@ -122,14 +156,14 @@ __global__ void finish_edges(float* history, const float* tails, float* h, const
     }
 }
 
-template<int K, int C>
+template<int K, int C, bool TwoSums>
 bool launch_conv(const uint16_t* input, const uint16_t* weights, float* history, const float* conv_w,
                  float* scratch, float* h, int rows, void* stream) {
     if (rows < 3) return false;
     const int tiles = (rows + M - 1) / M;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* conv = reinterpret_cast<const float4*>(conv_w);
-    project_conv<K, C><<<dim3(tiles, C / N), threads, shared_bytes, s>>>(reinterpret_cast<const Half*>(input),
+    project_conv<K, C, TwoSums><<<dim3(tiles, C / N), threads, shared_bytes, s>>>(reinterpret_cast<const Half*>(input),
         reinterpret_cast<const Half*>(weights), conv, h, scratch, rows);
     if (cudaGetLastError() != cudaSuccess) return false;
     finish_edges<C><<<dim3(C / threads, tiles), threads, 0, s>>>(history, scratch, h, conv, rows);
@@ -222,9 +256,11 @@ bool gdn_cutlass_gate(const uint16_t* input, const uint16_t* weights, const floa
 }
 
 bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* history, const float* conv_w,
-                      float* scratch, float* h, int rows, void* stream) {
+                      float* scratch, float* h, int rows, bool two_sums, void* stream) {
     using namespace models::qwen4exp;
-    const auto launch = shape_is_flash() ? launch_conv<kFlash.embd, kFlash.conv()> : launch_conv<kA3b.embd, kA3b.conv()>;
+    const auto launch = shape_is_flash()
+        ? (two_sums ? launch_conv<kFlash.embd, kFlash.conv(), true> : launch_conv<kFlash.embd, kFlash.conv(), false>)
+        : (two_sums ? launch_conv<kA3b.embd, kA3b.conv(), true> : launch_conv<kA3b.embd, kA3b.conv(), false>);
     return launch(input, weights, history, conv_w, scratch, h, rows, stream);
 }
 
@@ -234,11 +270,12 @@ bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* sta
                       float eps, float* h, float* y, int64_t rows, void* stream) {
     constexpr int64_t batch = 1024;
     const auto& shape = models::qwen4exp::active_shape();
+    const bool two_sums = gdn_two_sums(rows);
     static_assert(batch % 16 == 0);
     for (int64_t t = 0; t < rows;) {
         const int n = int(rows - t < 2 * batch ? rows - t : batch);
         float* block = h + t * shape.value() / 2;
-        if (!gdn_cutlass_conv(input + t * shape.embd, weights, history, conv_w, qkv, block, n, stream)) return false;
+        if (!gdn_cutlass_conv(input + t * shape.embd, weights, history, conv_w, qkv, block, n, two_sums, stream)) return false;
         // The recurrence can overwrite the tails and pack its output over consumed convolution rows.
         auto* output = reinterpret_cast<uint16_t*>(block);
         gdn_recurrence(state, block, gate + t * shape.gdn_v, beta + t * shape.gdn_v,

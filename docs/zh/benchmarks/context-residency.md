@@ -84,10 +84,10 @@ DMTP 只测试了原生上下文长度范围。
 
 ## 融合 GDN 预填 · RTX 4090，功率上限 450 W
 
-[CUTLASS 构建](full-mirror.md#cutlass-gdn-预填)可对超过 16,384 行的自动分块融合 QKV 投影、
-卷积和 SiLU。行数须为不超过 32,768 的 256 的倍数或比其少一行。
-[Qwen4](../precision/qwen4-35b-a3b.md) 和 [Flash-Next](../precision/qwen38-flash-next.md)
-的短分块规则保持不变。CMake 找到本地 CUTLASS 头文件时默认启用融合。
+最初支持大分块的 [CUTLASS 构建](full-mirror.md#cutlass-gdn-预填)对超过 16,384 行的自动分块
+融合 QKV 投影、卷积和 SiLU。行数须为不超过 32,768 的 256 的倍数或比其少一行。
+[当前分派规则](gdn-reductions.md)对两个模型也覆盖中间的行数。
+CMake 找到本地 CUTLASS 头文件时默认启用融合。
 
 在 CUDA 13.3 和 CUTLASS 4.9.0 下，开发测试将每个模型在全部 128 种新长度下的每个 FP32 投影元素
 与两次 16,384 行 cuBLAS 投影的对应行进行比较，结果逐位一致。一致性测试在九种大分块长度下
@@ -200,4 +200,4 @@ Flash-Next 为 1.33e−6 / 4.70e−4。
 
 在 8,193 行下，Qwen4 的 33,558,528 个 FP16 元素中有 5,825,133 个不同，
 状态和卷积历史也不同。Flash-Next 一致。在 16,385 行下两个模型均一致。
-这些测试未改变正式版本的适用行数规则。
+[双累加和投影](gdn-reductions.md)复现了 Qwen4 在 8,193 行时的归约顺序。

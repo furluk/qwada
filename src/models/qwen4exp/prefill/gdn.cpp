@@ -27,10 +27,8 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     bool tile = gdn_tile_rows(T);
 #ifdef QWADA_GDN_CUTLASS
-    const bool large = large_cutlass_rows(T);
-    const bool fused = models::qwen4exp::shape_is_flash()
-        ? (large || flash_cutlass_rows(T)) && core::exp_flag("flash_cutlass", 1) == 1
-        : (large || tile) && core::exp_flag("qwen4_cutlass", 1) == 1;
+    const bool fused = gdn_cutlass_rows(T) &&
+        core::exp_flag(models::qwen4exp::shape_is_flash() ? "flash_cutlass" : "qwen4_cutlass", 1) == 1;
     tile |= fused;
 #endif
     if (tile && !models::qwen4exp::shape_is_flash()) tile = core::exp_flag("qwen4_gdn_tiles", 1) == 1;

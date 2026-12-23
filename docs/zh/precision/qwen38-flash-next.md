@@ -115,16 +115,16 @@ n-gram 表和[导致解码变慢的 7,687 个固定槽位](../benchmarks/selecti
 
 ### 可选的 CUTLASS 预填
 
-[CUTLASS 构建](../benchmarks/full-mirror.md#cutlass-gdn-预填)将 FP16 QKV 投影、四抽头卷积和 SiLU 融合，
-保留相同的 FP32 累加方式和递推网格。适用范围为每块 8,191–8,192、10,113–10,240 和 12,161–16,384 行。
-对于 16,639–32,768 行的[大分块](../benchmarks/context-residency.md)，支持 256 的倍数及比其少一行的长度。
+[CUTLASS 构建](../benchmarks/full-mirror.md#cutlass-gdn-预填)在 4,095–32,768 行时
+融合 FP16 QKV 投影、四抽头卷积和 SiLU。根据[完整分块的行数](../benchmarks/gdn-reductions.md)
+选择单个 FP32 累加和，或每 32 个输入通道交替更新两个累加和，以匹配实测的 cuBLAS 顺序。
+递推网格保持不变。
 [融合门投影和输出归一化](../benchmarks/gdn-gate.md)的适用范围更窄。使用 `--exp flash_cutlass=0` 可强制使用 cuBLAS。
 
-在功率上限为 450 W 的 RTX 4090 上使用 CUDA 13.3，仅改变 cuBLAS 投影矩阵的高度就会在部分长度下
-改变 FP32 结果，包括 2,048 和 4,545 行。遍历 4,095–16,384 行，将投影的前 16 行与 16,384 行时的结果
-比较，启用范围内均一致。使用 CUTLASS 4.9.0 运行 `gdn_chunk_parity --exclusive-cuda`，十种长度的
-扫描输出、状态和历史均与整块计算逐位一致。与 CPU 双精度采样参考值相比，卷积最大绝对误差和相对误差
-分别为 1.33e-6 和 4.70e-4。更换设备或库后应重新验证。
+在功率上限为 450 W 的 RTX 4090 上使用 CUDA 13.3 和 CUTLASS 4.9.0，`gdn_chunk_parity`
+在全部 32 种测试长度下的扫描输出、状态和历史均与整块计算逐位一致。与 CPU 双精度采样参考值相比，
+单累加和的卷积最大绝对误差和相对误差分别为 1.33e-6 和 4.70e-4，双累加和分别为 1.45e-6 和 5.39e-5。
+更换设备或库后应重新验证。
 
 ### 视觉
 

@@ -91,11 +91,11 @@ including CPU reads. NVML samples exceeded the link capacity and are excluded.
 
 ## Fused GDN prefill · RTX 4090 at 450 W
 
-The [CUTLASS build](full-mirror.md#cutlass-gdn-prefill) fuses QKV projection,
-convolution and SiLU on the automatic chunk grid above 16,384 rows. Each multiple of
-256 up to 32,768 and the row count immediately below it qualify. The short-chunk rules
-for [Qwen4](../precision/qwen4-35b-a3b.md) and [Flash-Next](../precision/qwen38-flash-next.md)
-are unchanged. Fusion is on by default when CMake finds the local CUTLASS headers.
+The initial [CUTLASS build](full-mirror.md#cutlass-gdn-prefill) for large chunks
+fused QKV projection, convolution and SiLU on the automatic grid above 16,384 rows.
+Each multiple of 256 up to 32,768 and the row count immediately below it qualified.
+[Current dispatch](gdn-reductions.md) also covers intermediate heights on both models.
+Fusion is on by default when CMake finds the local CUTLASS headers.
 
 With CUDA 13.3 and CUTLASS 4.9.0, a development sweep checked every FP32 projection
 element at all 128 new sizes against the corresponding rows of two 16,384-row cuBLAS
@@ -219,4 +219,4 @@ immediate neighbors on both models.
 
 At 8,193 rows Qwen4 differed in 5,825,133 of 33,558,528 FP16 elements,
 state and history. Flash-Next matched. Both matched at 16,385 rows.
-These probes leave the production eligibility rules unchanged.
+The [two-sum projection](gdn-reductions.md) reproduces the 8,193-row Qwen4 reduction.

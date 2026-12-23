@@ -55,12 +55,9 @@ The table uses K → N.
 | DMTP features | Final HC down and mix, layer taps, sidecar projection | Include feature-buffer lifetime and the reduction in available expert slots |
 | Vision | FP32 768 → 1,152 patch. BF16 QKV, output, MLP 1,152 ↔ 4,304 and merged projector | Include full 16-pixel patch grid, then a quarter as many merged rows. Compare bias, GELU and residual epilogues |
 
-The large GDN path accepts 16,385–32,768 rows when the count is divisible by 256 or
-one less. Short Qwen4 chunks need 4,095–16,384 rows and `(M-1)%256 >= 192`.
-Flash-Next needs 8,191–16,384 rows and either at least 12,287 or `(M-1)%2048 >= 1920`.
-These are eligibility tests. Scratch, build and projection requirements still apply.
-The [parity sweep](context-residency.md#fused-gdn-prefill--rtx-4090-at-450-w) covers the
-large grid. It gives no guarantee for intermediate lengths.
+Both models use [fused GDN QKV](gdn-reductions.md) for 4,095–32,768 rows.
+The full chunk height selects the FP32 reduction order. The [GDN gate](gdn-gate.md)
+has separate eligibility rules. Scratch, build and projection requirements still apply.
 
 ## Custom CUDA and fusion boundaries
 

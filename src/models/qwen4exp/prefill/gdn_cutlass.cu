@@ -136,7 +136,87 @@ bool launch_conv(const uint16_t* input, const uint16_t* weights, float* history,
     return cudaGetLastError() == cudaSuccess;
 }
 
+constexpr int gate_rows = 64, head = 128;
+using GateMma = device::Gemm<Half, Row, Half, Col, float, Row, float, cutlass::arch::OpClassTensorOp,
+    cutlass::arch::Sm80, GemmShape<gate_rows, head, 32>, GemmShape<gate_rows, WN, 32>, GemmShape<16, 8, 16>,
+    cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
+    threadblock::GemmIdentityThreadblockSwizzle<1>, 3>::GemmKernel::Mma;
+static_assert(sizeof(GateMma::SharedStorage) <= shared_bytes && gate_rows * head * sizeof(float) <= shared_bytes);
+static_assert(threads == 32 * (head / WN));
+
+// One warp owns a head. Reproduce the four independent XOR trees before adding their sums in order.
+__device__ __forceinline__ ushort4 normalize_head(float4 v, float4 z, float4 g, float eps) {
+    float a = v.x * v.x, b = v.y * v.y, c = v.z * v.z, d = v.w * v.w;
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        a += __shfl_xor_sync(0xffffffffu, a, offset);
+        b += __shfl_xor_sync(0xffffffffu, b, offset);
+        c += __shfl_xor_sync(0xffffffffu, c, offset);
+        d += __shfl_xor_sync(0xffffffffu, d, offset);
+    }
+    const float sp = (a + c) + (b + d);
+    const float ss = __shfl_sync(0xffffffffu, sp, 0) + __shfl_sync(0xffffffffu, sp, 8)
+                   + __shfl_sync(0xffffffffu, sp, 16) + __shfl_sync(0xffffffffu, sp, 24);
+    const float scale = rsqrtf(ss / head + eps);
+    auto gated = [=](float x, float weight, float gate) {
+        const float sig = 1.0f / (1.0f + __expf(-gate));
+        return __half_as_ushort(__float2half_rn(x * scale * weight * sig));
+    };
+    return make_ushort4(gated(v.x, g.x, z.x), gated(v.y, g.y, z.y), gated(v.z, g.z, z.z), gated(v.w, g.w, z.w));
+}
+
+__global__ void project_gate(const Half* input, const Half* weights, const float4* y, const float4* gamma,
+                             float eps, ushort4* output, int rows, int k, int width) {
+    const int tid = threadIdx.x, warp = cutlass::canonical_warp_idx_sync(), lane = tid % 32;
+    const int start = blockIdx.y * gate_rows, base = blockIdx.x * head;
+    extern __shared__ __align__(16) char buf[];
+    GateMma::IteratorA::Params pa{Row(k)};
+    GateMma::IteratorB::Params pb{Col(k)};
+    GateMma::IteratorA a(pa, const_cast<Half*>(input), {rows, k}, tid, {start, 0});
+    GateMma::IteratorB b(pb, const_cast<Half*>(weights), {k, width}, tid, {0, base});
+    GateMma mma(*reinterpret_cast<GateMma::SharedStorage*>(buf), tid, warp, lane);
+    GateMma::FragmentC acc;
+    acc.clear();
+    mma(k / 32, acc, a, b, acc);
+    __syncthreads();
+
+    // Exchange channel stripes for whole heads through the operand buffers.
+    auto* tile = reinterpret_cast<float2*>(buf);
+#pragma unroll
+    for (int n = 0; n < WN / 8; ++n) {
+#pragma unroll
+        for (int m = 0; m < gate_rows / 16; ++m) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int row = m * 16 + lane / 4 + i * 8;
+                const int pair = warp * WN / 2 + n * 4 + lane % 4;
+                const int p = (n * (gate_rows / 16) + m) * 4 + 2 * i;
+                tile[row * (head / 2) + (pair ^ ((row & 3) * 4))] = make_float2(acc[p], acc[p + 1]);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll 2
+    for (int r = warp; r < gate_rows; r += threads / 32) {
+        if (start + r >= rows) continue;
+        const int at = ((start + r) * width + base) / 4 + lane;
+        const float4 z = reinterpret_cast<float4*>(buf)[r * (head / 4) + (lane ^ ((r & 3) * 2))];
+        output[at] = normalize_head(y[at], z, gamma[lane], eps);
+    }
+}
+
 }  // namespace
+
+bool gdn_cutlass_gate(const uint16_t* input, const uint16_t* weights, const float* y, const float* gamma,
+                      float eps, uint16_t* output, int rows, void* stream) {
+    const auto& shape = models::qwen4exp::active_shape();
+    const dim3 grid(shape.gdn_v, (rows + gate_rows - 1) / gate_rows);
+    project_gate<<<grid, threads, shared_bytes, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const Half*>(input), reinterpret_cast<const Half*>(weights),
+        reinterpret_cast<const float4*>(y), reinterpret_cast<const float4*>(gamma), eps,
+        reinterpret_cast<ushort4*>(output), rows, shape.embd, shape.value());
+    return cudaGetLastError() == cudaSuccess;
+}
 
 bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* history, const float* conv_w,
                       float* scratch, float* h, int rows, void* stream) {
@@ -146,7 +226,8 @@ bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* his
 }
 
 bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* state, float* history, float* qkv,
-                      const float* conv_w, const float* gate, const float* beta, const float* z, const float* gamma,
+                      const float* conv_w, const float* gate, const float* beta, const float* z,
+                      const uint16_t* gate_weights, const float* gamma,
                       float eps, float* h, float* y, int64_t rows, void* stream) {
     constexpr int64_t batch = 1024;
     const auto& shape = models::qwen4exp::active_shape();
@@ -156,8 +237,12 @@ bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* sta
         float* block = h + t * shape.value() / 2;
         if (!gdn_cutlass_conv(input + t * shape.embd, weights, history, conv_w, qkv, block, n, stream)) return false;
         // The recurrence can overwrite the tails and pack its output over consumed convolution rows.
-        gdn_recurrence(state, block, gate + t * shape.gdn_v, beta + t * shape.gdn_v, z + t * shape.value(),
-                       gamma, eps, qkv, y, reinterpret_cast<uint16_t*>(block), n, stream);
+        auto* output = reinterpret_cast<uint16_t*>(block);
+        gdn_recurrence(state, block, gate + t * shape.gdn_v, beta + t * shape.gdn_v,
+                       gate_weights ? nullptr : z + t * shape.value(), gamma, eps, qkv, y,
+                       gate_weights ? nullptr : output, n, stream);
+        if (gate_weights && !gdn_cutlass_gate(input + t * shape.embd, gate_weights, y, gamma, eps, output, n, stream))
+            return false;
         t += n;
     }
     return true;

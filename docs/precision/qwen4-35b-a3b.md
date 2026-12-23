@@ -116,7 +116,7 @@ and SiLU through shared memory. Each tile saves its final three raw rows. A seco
 finishes the first three outputs per tile and updates the convolution history. The recurrence,
 FP16 inputs, FP32 accumulation and scratch allocation stay unchanged. Use `--exp qwen4_cutlass=0`
 to restore cuBLAS, batched through 16,384 rows where eligible and full above it.
-[Flash-Next](qwen38-flash-next.md#optional-cutlass-prefill) has separate short-chunk restrictions.
+The [fused gate and output norm](../benchmarks/gdn-gate.md) and [Flash-Next](qwen38-flash-next.md#optional-cutlass-prefill) have separate row limits.
 
 On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, the fused convolution and history
 matched cuBLAS plus the existing convolution bit for bit, including one- and two-row tails.

@@ -400,7 +400,7 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
         Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
         gdn_prepare_kernel<<<(unsigned) (HV * chunks), NTH, 0, s>>>(h, gate, beta, eps, (int) T, qk, ctl);
         gdn_chunk_kernel<<<HV * (S / DV), REC_THREADS, 0, s>>>(state, h, qk, ctl, y, (int) T);
-        gdn_out_norm_kernel<<<(unsigned) (T * HV), S, 0, s>>>(z, gamma, eps, y, y16);
+        if (y16) gdn_out_norm_kernel<<<(unsigned) (T * HV), S, 0, s>>>(z, gamma, eps, y, y16);
     }
     check("gdn_recurrence");
 }

@@ -58,7 +58,8 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 uint64_t gdn_work_bytes(int64_t T);
 /// The recurrence over the chunk in 16-token chunks (src/models/qwen4exp/prefill/gdn_chunked.cu): q/k L2-normalized (eps) and
 /// rounded to BF16, the state [key][value head][value] kept in FP32; y16[t] = rmsnorm(o) * gamma * sigmoid(z) in FP16
-/// (what the out projection reads); y is FP32 scratch, work gdn_work_bytes(T) bytes.
+/// (what the out projection reads). A null y16 leaves normalization to the caller and ignores z and gamma.
+/// y is FP32 scratch, work gdn_work_bytes(T) bytes.
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream);
 

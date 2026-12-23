@@ -483,6 +483,80 @@ bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* 
                 ok ? "match" : "FAIL", worst_abs, worst_rel);
     return ok;
 }
+
+bool check_gate(qwada::prefill::Gemm& gm, const uint16_t* input, float* y, float* z, const float* gamma,
+                uint16_t* out, bool timing) {
+    constexpr int K = projection_width, width = HV * S, rows = 8191;
+    fill_gauss<<<256, 128>>>(y, rows * width, 0.5f, 372);
+    auto run = [&](bool fused, int n, int offset = 0) {
+        if (fused) return qwada::prefill::detail::gdn_cutlass_gate(input + offset * K, gm.scratch(), y + offset * width,
+                                                                  gamma, EPS, out, n, nullptr);
+        gm.f16(input, gm.scratch(), z, rows, width, K);
+        gdn_out_norm_kernel<<<dim3(n, HV), S>>>(z, gamma, EPS, y, out);
+        return true;
+    };
+    run(false, rows);
+    const auto ref = down(out, rows * width);
+    uint64_t hash = 14695981039346656037ull;
+    for (uint16_t v : ref) hash = (hash ^ v) * 1099511628211ull;
+    std::printf("GDN gate reference hash %016llx\n", (unsigned long long) hash);
+    bool ok = true;
+    for (int n : {1, 63, 64, 65, 1024, 2047, rows}) {
+        const int offset = n == rows ? 0 : 7;
+        const int count = (n + (n < rows)) * width;
+        ck(cudaMemset(out, 0xff, count * sizeof(uint16_t)), "clear gate");
+        ok &= run(true, n, offset);
+        const auto got = down(out, count);
+        ok &= std::equal(got.begin(), got.begin() + n * width, ref.begin() + offset * width);
+        ok &= std::all_of(got.begin() + n * width, got.end(), [](uint16_t v) { return v == 0xffff; });
+    }
+    const auto g = down(gamma, S);
+    auto fp = [](uint16_t v) { return double(__half2float(__ushort_as_half(v))); };
+    double worst_abs = 0, worst_rel = 0;
+    for (int row : {0, 64, rows - 1}) {
+        const auto x = down(input + row * K, K);
+        for (int h : {0, HV / 2, HV - 1}) {
+            const auto w = down(gm.scratch() + h * S * K, S * K);
+            const int at = row * width + h * S;
+            const auto v = down(y + at, S);
+            const auto actual = down(out + at, S);
+            double ss = 0;
+            for (float a : v) ss += double(a) * a;
+            for (int j = 0; j < S; ++j) {
+                double dot = 0;
+                for (int i = 0; i < K; ++i) dot += fp(x[i]) * fp(w[j * K + i]);
+                const double cpu = v[j] / std::sqrt(ss / S + EPS) * g[j] / (1 + std::exp(-dot));
+                const double err = std::abs(fp(actual[j]) - cpu);
+                worst_abs = std::max(worst_abs, err);
+                worst_rel = std::max(worst_rel, err / std::max(1e-8, std::abs(cpu)));
+                ok &= err < 0.001 * (1 + std::abs(cpu));
+            }
+        }
+    }
+    std::printf("CUTLASS gate %s, vs CPU max abs %.4g rel %.4g\n", ok ? "match" : "FAIL", worst_abs, worst_rel);
+    if (timing) {
+        cudaEvent_t start, end;
+        ck(cudaEventCreate(&start), "gate start");
+        ck(cudaEventCreate(&end), "gate end");
+        std::vector<float> times[2];
+        for (int i = 0; i < 13; ++i) for (int j = 0; j < 2; ++j) {
+            const int fused = j ^ (i & 1);
+            ck(cudaEventRecord(start), "gate start");
+            ok &= run(fused, rows);
+            ck(cudaEventRecord(end), "gate end");
+            ck(cudaEventSynchronize(end), "gate sync");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, start, end), "gate time");
+            if (i >= 3) times[fused].push_back(ms);
+        }
+        const double work = 2.0 * rows * width * K / 1e9;
+        for (int i : {0, 1}) std::printf("GDN gate %s T=%d %.2f us %.2f TFLOP/s\n", i ? "fused" : "cuBLAS",
+                                        rows, 1000 * median(times[i]), work / median(times[i]));
+        cudaEventDestroy(start);
+        cudaEventDestroy(end);
+    }
+    return ok;
+}
 #endif
 
 // Exercise the production scratch aliases and compare all values that survive the scan.
@@ -521,8 +595,11 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
     std::vector<uint16_t> reference;
     std::vector<uint8_t> state, hist;
     bool ok = true;
+    bool project_gate = false;
 #ifdef QWADA_GDN_CUTLASS
     if (fused && T == 8191) ok = check_cutlass_conv(gm, input, history, w, qkv, in.hn);
+    if (fused && T == 8191) ok &= check_gate(gm, input, b.y, in.z, in.gamma, b.y16, timing);
+    project_gate = fused && P::detail::gdn_gate_rows(T);
 #endif
     for (int rep = 0; rep < (timing ? 13 : 1); ++rep) {
         for (int j = 0; j < 2; ++j) {
@@ -532,10 +609,12 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
             if (!project) ck(cudaMemcpy(qkv, in.h, T * C * sizeof(float), cudaMemcpyDeviceToDevice), "qkv");
             auto* out = reinterpret_cast<uint16_t*>(in.hn);
             ck(cudaEventRecord(start), "scan start");
+            if (project_gate && !tiled) gm.f16(input, gm.scratch(), in.z, T, HV * S, N);
 #ifdef QWADA_GDN_CUTLASS
             if (fused && tiled) {
                 ok &= P::detail::gdn_cutlass_scan(input, gm.scratch(), b.state, history, qkv, w, in.gate, in.beta,
-                                                  in.z, in.gamma, EPS, in.hn, b.y, T, nullptr);
+                                                  project_gate ? nullptr : in.z, project_gate ? gm.scratch() : nullptr,
+                                                  in.gamma, EPS, in.hn, b.y, T, nullptr);
             } else
 #endif
             if (project && P::detail::gdn_tile_rows(T) && (tiled || fused)) {
@@ -662,6 +741,10 @@ int main(int argc, char** argv) {
 #endif
     }
 #ifdef QWADA_GDN_CUTLASS
+    for (int T : {4094, 4545, 8363, 10443, 16385, 16949, 32766, 32769})
+        fails += qwada::prefill::detail::gdn_gate_rows(T);
+    for (int T : {8191, 8192, 16383, 16384, 24575, 24576, 31999, 32000, 32767, 32768})
+        fails += !qwada::prefill::detail::gdn_gate_rows(T);
     for (int T : {16384, 16385, 16638, 32001, 32766, 32769, 33024})
         fails += qwada::prefill::detail::large_cutlass_rows(T);
     for (int T : {16639, 16640, 24575, 24576, 29696, 31744, 32000, 32767, 32768})

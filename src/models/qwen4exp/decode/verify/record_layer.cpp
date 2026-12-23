@@ -246,7 +246,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (sh_fork) {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
-        if (sh_read) cudaStreamWaitEvent(v_.sh_hi2_, v_.ev_fork_, 0);
     }
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
@@ -364,10 +363,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
-            if (sh_read)
-                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
+            if (sh_read) {
+                const bool pair = nsw.gate_type == nsw.up_type &&
+                                  native_mmvq_prefer_pair(nsw.gate_type, (int) N, (int) g.n_ff, n);
+                cudaStream_t up_stream = pair ? nullptr : v_.sh_hi2_;
+                if (up_stream) cudaStreamWaitEvent(up_stream, v_.ev_fork_, 0);
+                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, up_stream,
                                          v_.ev_sh2_);
-            else
+            } else
                 shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
         } catch (const std::exception& e) {

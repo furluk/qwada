@@ -237,7 +237,7 @@ uint16_t pair_sane_half(std::mt19937& rng) {
     return (uint16_t)(((r >> 31) << 15) | ((5u + (r >> 10) % 5u) << 10) | (r & 0x3ffu));
 }
 
-bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
+bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream, bool repeat = true) {
     namespace k = qwada::kernels;
     const int block_elems = type == 8 ? 32 : 256;
     const int block_bytes = type == 8 ? 34 : 210;
@@ -264,7 +264,7 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
         x[i] = down && (i < std::size_t(n_in) || ncols == 8)
                    ? (i % 32 == 0 ? 127 : int(rng() % 255) - 127) / 128.f
                    : normal(rng);
-    if (ncols > 1)
+    if (repeat && ncols > 1)
         std::copy_n(x.begin(), n_in, x.begin() + std::size_t(ncols - 1) * n_in);
 
     void *dwa = nullptr, *dwb = nullptr, *dxq = nullptr;
@@ -341,7 +341,10 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
     static int frozen_n_out = 0;
     static std::vector<uint8_t> frozen_q;
     static std::vector<float> frozen_a, frozen_b;
-    const bool track_positions = down || (n_in == 2560 && n_out == 640);
+    const bool gate_up = (type == 8 && n_in == 2048 && n_out == 512) ||
+                         (type == 14 && n_in == 2560 && n_out == 640);
+    parity &= k::native_mmvq_prefer_pair(type, n_in, n_out, ncols) == (gate_up && ncols >= (type == 8 ? 5 : 2));
+    const bool track_positions = repeat && (down || gate_up || (n_in == 2560 && n_out == 640));
     bool same_row_position = true;
     if (track_positions && ncols == 1) {
         frozen_type = type;
@@ -463,6 +466,13 @@ int pair_section(cudaStream_t stream) {
             }
         }
     }
+    for (int ncols = 1; ncols <= 8; ++ncols)
+        failures += !pair_case(8, 2048, 512, ncols, stream);
+    // Distinct tokens expose swaps of the first and last columns.
+    for (int ncols = 2; ncols <= 8; ++ncols) {
+        failures += !pair_case(8, 2048, 512, ncols, stream, false);
+        failures += !pair_case(14, 2560, 640, ncols, stream, false);
+    }
     for (int type : {8, 14}) {
         for (int ncols = 1; ncols <= 8; ++ncols)
             failures += !pair_case(type, 2560, 640, ncols, stream);
@@ -476,6 +486,8 @@ int pair_section(cudaStream_t stream) {
         }
     }
     qwada::kernels::native_mmvq_set_multi_exact(false);
+    failures += qwada::kernels::native_mmvq_prefer_pair(8, 2048, 512, 8);
+    failures += qwada::kernels::native_mmvq_prefer_pair(14, 2560, 640, 2);
     bool unexpected_launch = false;
     float *ya = nullptr, *yb = nullptr;
     void *wa = nullptr, *wb = nullptr, *xq = nullptr;
@@ -814,37 +826,45 @@ void bench_q80(cudaStream_t s) {
 }
 
 // Replay enough distinct matrices to cycle the weights through L2 without timing host submission.
-bool bench_q80_down(cudaStream_t s, int width) {
+bool bench_shared(cudaStream_t s, int type, int width, bool pair) {
     namespace k = qwada::kernels;
-    constexpr int calls = 192;
-    const int rows = 4 * width;
-    const auto bytes = k::native_mmvq_weight_bytes(8, width, rows);
+    const int calls = pair ? 64 : 192;
+    const int rows = pair ? width / 4 : 4 * width;
+    const auto bytes = k::native_mmvq_weight_bytes(type, width, rows) * (pair ? 2 : 1);
     uint8_t *weights = nullptr, *input = nullptr;
     float* output = nullptr;
     cudaEvent_t begin, end;
-    if (!ck(cudaMalloc(&weights, bytes * calls), "down weights") ||
-        !ck(cudaMalloc(&input, k::native_q8_1_bytes(width, 8)), "down input") ||
-        !ck(cudaMalloc(&output, sizeof(float) * rows * 8), "down output") ||
-        !ck(cudaMemset(weights, 0x11, bytes * calls), "fill down weights") ||
-        !ck(cudaMemset(input, 0x22, k::native_q8_1_bytes(width, 8)), "fill down input") ||
-        !ck(cudaEventCreate(&begin), "down begin") || !ck(cudaEventCreate(&end), "down end")) return false;
-    for (int cols = 1; cols <= 8; ++cols) {
+    if (!ck(cudaMalloc(&weights, bytes * calls), "shared weights") ||
+        !ck(cudaMalloc(&input, k::native_q8_1_bytes(width, 8)), "shared input") ||
+        !ck(cudaMalloc(&output, sizeof(float) * rows * (pair ? 16 : 8)), "shared output") ||
+        !ck(cudaMemset(weights, 0x11, bytes * calls), "fill shared weights") ||
+        !ck(cudaMemset(input, 0x22, k::native_q8_1_bytes(width, 8)), "fill shared input") ||
+        !ck(cudaEventCreate(&begin), "shared begin") || !ck(cudaEventCreate(&end), "shared end")) return false;
+    for (int cols = pair ? 2 : 1; cols <= 8; ++cols) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
-        if (!ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture down")) return false;
-        for (int i = 0; i < calls; ++i)
-            k::native_mmvq(8, weights + i * bytes, input, output, width, rows, cols, s);
-        if (!ck(cudaStreamEndCapture(s, &graph), "finish down") ||
-            !ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate down")) return false;
+        if (!ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture shared")) return false;
+        for (int i = 0; i < calls; ++i) {
+            auto* w = weights + i * bytes;
+            if (pair) {
+                if (!k::native_mmvq_pair(type, w, w + bytes / 2, input, output, output + rows * cols,
+                                         width, rows, cols, s)) return false;
+            } else {
+                k::native_mmvq(type, w, input, output, width, rows, cols, s);
+            }
+        }
+        if (!ck(cudaStreamEndCapture(s, &graph), "finish shared") ||
+            !ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate shared")) return false;
         float times[12];
         for (int i = -2; i < 12; ++i) {
-            if (!ck(cudaEventRecord(begin, s), "start down") || !ck(cudaGraphLaunch(exec, s), "launch down") ||
-                !ck(cudaEventRecord(end, s), "stop down") || !ck(cudaEventSynchronize(end), "sync down")) return false;
-            if (i >= 0 && !ck(cudaEventElapsedTime(&times[i], begin, end), "time down")) return false;
+            if (!ck(cudaEventRecord(begin, s), "start shared") || !ck(cudaGraphLaunch(exec, s), "launch shared") ||
+                !ck(cudaEventRecord(end, s), "stop shared") || !ck(cudaEventSynchronize(end), "sync shared")) return false;
+            if (i >= 0 && !ck(cudaEventElapsedTime(&times[i], begin, end), "time shared")) return false;
         }
         std::sort(times, times + 12);
         const double us = 500.0 * (times[5] + times[6]) / calls;
-        std::printf("Q8_0 down %d -> %d T=%d: %.3f us %.1f GB/s\n", width, rows, cols, us, bytes / us / 1e3);
+        std::printf("%s %s %d -> %d T=%d: %.3f us %.1f GB/s\n", type == 8 ? "Q8_0" : "Q6_K",
+                    pair ? "gate/up" : "down", width, rows, cols, us, bytes / us / 1e3);
         cudaGraphExecDestroy(exec);
         cudaGraphDestroy(graph);
     }
@@ -951,7 +971,8 @@ int main(int argc, char** argv) {
     const int bad_mma = mma_section(s);
     const int bad_q80 = q80_section(s);
     if (do_bench) {
-        if (!bench_q80_down(s, 512) || !bench_q80_down(s, 640)) return 1;
+        if (!bench_shared(s, 8, 512, false) || !bench_shared(s, 8, 640, false) ||
+            !bench_shared(s, 8, 2048, true) || !bench_shared(s, 14, 2560, true)) return 1;
         bench(s);
         bench_q80(s);
     }

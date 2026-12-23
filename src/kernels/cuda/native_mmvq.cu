@@ -1314,29 +1314,35 @@ __global__ void q4_k_draft_short_kernel(const Q4KBlock* __restrict__ w, const Q8
 }
 
 // Share each activation across output rows and let one warp finish each row.
-template<int blocks, int rows, int warps, int cols>
-__device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x,
-                                                uint16_t* __restrict__ y, int n_out, int first, int warp, int lane) {
-    constexpr int step = warps * WARP / Q4KTraits::T;
+template<int blocks, int rows, int warps, int cols, class F = Q4KTraits, class T>
+__device__ __forceinline__ void mmvq_rows(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                           T* __restrict__ y, int n_out, int first, int warp, int lane) {
+    constexpr int step = warps * WARP / F::T;
     static_assert(rows <= warps && blocks >= step);
     static_assert(warps == WARPS || (warps == WARPS + 1 && blocks == step));
-    const int tid = warp * WARP + lane, kqs = Q4KTraits::kqs(tid);
+    const int tid = warp * WARP + lane, kqs = F::kqs(tid);
     float sum[cols][rows] = {};
     pdl_wait();
-#pragma unroll (blocks > 2 * step ? 1 : blocks / step)
+    constexpr int trips = (blocks + step - 1) / step;
+    constexpr int unroll = std::is_same_v<F, Q4KTraits> ? (blocks > 2 * step ? 1 : blocks / step) : trips;
+#pragma unroll (unroll)
     for (int base = 0; base < blocks; base += step) {
-        const int kbx = base + tid / Q4KTraits::T;
+        const int kbx = base + tid / F::T;
         if (kbx >= blocks) continue;
-        Q4KTraits::W weights[rows];
+        typename F::W weights[rows];
 #pragma unroll
         for (int i = 0; i < rows; ++i)
-            weights[i] = Q4KTraits::load(w + std::size_t(first + i) * blocks + kbx, kqs);
+            weights[i] = F::load(w + std::size_t(first + i) * blocks + kbx, kqs);
 #pragma unroll
         for (int j = 0; j < cols; ++j) {
-            const Q81Block* activation = x + (j * blocks + kbx) * Q4KTraits::KBY;
+            const Q81Block* activation = x + (j * blocks + kbx) * F::KBY;
 #pragma unroll
-            for (int i = 0; i < rows; ++i)
-                sum[j][i] += Q4KTraits::apply<true>(weights[i], activation, kqs);
+            for (int i = 0; i < rows; ++i) {
+                if constexpr (std::is_same_v<F, Q4KTraits>)
+                    sum[j][i] += Q4KTraits::apply<true>(weights[i], activation, kqs);
+                else
+                    sum[j][i] += F::apply(weights[i], activation, kqs);
+            }
         }
     }
     // Transfer adjacent tokens together without padding partial windows.
@@ -1372,10 +1378,18 @@ __device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, 
     store_warp_sums(result, y, first + warp, n_out, lane);
 }
 
+template<class F, int Width, int Cols>
+__global__ void __launch_bounds__(WARP * WARPS, 4) shared_gu_kernel(
+    const typename F::Block* gate, const Q81Block* x, float* y_gate, const typename F::Block* up, float* y_up) {
+    // A second grid row projects the other matrix when both share a stream.
+    mmvq_rows<Width / F::DIV, 2, WARPS, Cols, F>(blockIdx.y ? up : gate, x, blockIdx.y ? y_up : y_gate,
+                                                Width / 4, blockIdx.x * 2, threadIdx.y, threadIdx.x);
+}
+
 template<int Width, int Rows, int Warps, int Cols>
 __global__ void __launch_bounds__(Warps * WARP, Rows == 4 ? 3 : 4) q4_k_draft_kernel(
     const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
-    q4_k_draft_rows<Width / QK, Rows, Warps, Cols>(w, x, y, n_out, blockIdx.x * Rows, threadIdx.y, threadIdx.x);
+    mmvq_rows<Width / QK, Rows, Warps, Cols>(w, x, y, n_out, blockIdx.x * Rows, threadIdx.y, threadIdx.x);
 }
 
 template<int Width, int Cols = 8>
@@ -1391,7 +1405,7 @@ __global__ void __launch_bounds__(WARPS * WARP, Tiles == 5 ? 3 : 4) q4_k_prompt_
     const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
     constexpr int stride = Tiles * Q4KTraits::BPI * Q4KTraits::KBY;
     const std::size_t col = blockIdx.y * 8;
-    q4_k_draft_rows<Tiles * Q4KTraits::BPI, WARPS, WARPS, 8>(
+    mmvq_rows<Tiles * Q4KTraits::BPI, WARPS, WARPS, 8>(
         w, x + col * stride, y + col * n_out, n_out, blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
 }
 
@@ -1574,9 +1588,26 @@ void launch_pair_rows(const void* weights_a, const void* weights_b, const void* 
                threads, 0, stream, wa, x, y_a, n_in, n_out, wb, y_b, nullptr);
 }
 
+// Short Q8_0 windows overlap routed work better with one row per block.
+constexpr int shared_gu_width(int type, int cols) {
+    if (cols < 2 || cols > 8) return 0;
+    if (type == 8 && cols >= 5) return 2048;
+    return type == 14 ? 2560 : 0;
+}
+
 template<typename F, int NCOLS>
 void launch_pair_n(const void* weights_a, const void* weights_b, const void* x_q8_1,
                    float* y_a, float* y_b, int n_in, int n_out, cudaStream_t stream) {
+    constexpr int type = std::is_same_v<F, Q6KTraits> ? 14 : 8;
+    constexpr int width = shared_gu_width(type, NCOLS);
+    if constexpr (width != 0) {
+        if (n_in == width && n_out == width / 4) {
+            launch_pdl(shared_gu_kernel<F, width, NCOLS>, dim3(width / 8, 2), dim3(WARP, WARPS), 0, stream,
+                       static_cast<const typename F::Block*>(weights_a), static_cast<const Q81Block*>(x_q8_1), y_a,
+                       static_cast<const typename F::Block*>(weights_b), y_b);
+            return;
+        }
+    }
     if (n_in / F::DIV < F::BPI)
         launch_pair_rows<F, NCOLS, 2>(weights_a, weights_b, x_q8_1, y_a, y_b, n_in, n_out, stream);
     else
@@ -2375,6 +2406,11 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
+}
+
+bool native_mmvq_prefer_pair(int type, int n_in, int n_out, int ncols) noexcept {
+    const int width = shared_gu_width(type, ncols);
+    return g_multi_exact && width != 0 && n_in == width && n_out == width / 4;
 }
 
 bool native_mmvq_pair(int ggml_type, const void* weights_a, const void* weights_b, const void* x_q8_1,

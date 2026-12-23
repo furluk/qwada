@@ -1147,11 +1147,24 @@ void draft_q4_rows(Check& c, int in, std::initializer_list<int> sizes, uint64_t 
     };
     uint64_t hash = 14695981039346656037ull;
     bool same = true;
+    if (in == dmtp_ff) {
+        // The last block of the short projection has one unused warp.
+        check(cudaMemsetAsync(out.gpu, 0xa5, out.cpu.size() * sizeof(uint16_t), stream));
+        run(rows - 1, B);
+        check(cudaStreamSynchronize(stream));
+        out.download();
+        for (int j = 0; j < B; ++j)
+            for (int i = 0; i < rows - 1; ++i)
+                same &= out.cpu[j * (rows - 1) + i] == bf16_from_f32(ref.cpu[j * rows + i]);
+        same &= std::all_of(out.cpu.end() - B, out.cpu.end(), [](uint16_t v) { return v == 0xa5a5; });
+    }
     for (int n : sizes) {
         for (int width = 1; width <= B; ++width) {
+            check(cudaMemsetAsync(out.gpu, 0xff, out.cpu.size() * sizeof(uint16_t), stream));
             run(n, width);
             check(cudaStreamSynchronize(stream));
             out.download();
+            same &= std::all_of(out.cpu.begin() + width * n, out.cpu.end(), [](uint16_t v) { return v == 0xffff; });
             for (int j = 0; j < width; ++j)
                 for (int i = 0; i < n; ++i) {
                     const auto bits = out.cpu[j * n + i];
@@ -1184,6 +1197,22 @@ void draft_q4_rows(Check& c, int in, std::initializer_list<int> sizes, uint64_t 
     const auto full = out.cpu;
     out.download();
     same &= out.cpu == full;
+    if (in == dmtp_ff) {
+        // With a negative zero weight scale the first dot can be negative zero.
+        std::vector<uint8_t> zero(stride);
+        const uint16_t dm[] = {0x8000, 0x3c00};
+        for (size_t off = 0; off < stride; off += ggml_row_size(GGML_TYPE_Q4_K, 256))
+            std::memcpy(zero.data() + off, dm, sizeof(dm));
+        BF result(B);
+        check(cudaMemcpyAsync(w.gpu, zero.data(), stride, cudaMemcpyHostToDevice, stream));
+        native_q4_k_mmvq(w.gpu, q8.gpu, ref.gpu, in, 1, B, stream);
+        native_q4_k_mmvq_bf16(w.gpu, q8.gpu, result.gpu, in, 1, B, stream);
+        check(cudaStreamSynchronize(stream));
+        ref.download();
+        result.download();
+        for (int j = 0; j < B; ++j)
+            same &= result.cpu[j] == 0 && result.cpu[j] == bf16_from_f32(ref.cpu[j]);
+    }
     check(cudaStreamDestroy(stream));
     struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };
     static_assert(sizeof(Q81) == 36);
@@ -1514,5 +1543,6 @@ int main(int argc, char** argv) {
     draft_q4_rows(c, ff, {H - 1, H}, 0x18a24c5703b5fd1full);
     draft_q4_rows(c, flash.width, {2 * flash.intermediate - 1, 2 * flash.intermediate}, 0x8bb543255b0466b0ull);
     draft_q4_rows(c, flash.intermediate, {flash.width - 1, flash.width}, 0x14ee212ff6c22570ull);
+    draft_q4_rows(c, taps * H, {H - 1, H}, 0x28f72d4ad4305582ull);
     return c.ok ? 0 : 1;
 }

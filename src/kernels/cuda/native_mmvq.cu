@@ -531,7 +531,9 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
     }
 }
 
-// Exact pinned vec_dot_q4_K_q8_1_impl_vmmq expression and integer dot order.
+// The sum of eight signed bytes times a half scale is exact in FP32.
+// Reuse it across output rows before applying the integral minimum.
+template<bool ShareMin = false>
 __device__ __forceinline__ float q4_q8_dot_impl(
     const int* __restrict__ v, const int* __restrict__ u,
     const uint32_t scm, const half2& dm4,
@@ -545,7 +547,10 @@ __device__ __forceinline__ float q4_q8_dot_impl(
         const int dot1 = DP4A(v1i, u[2 * i + 1], DP4A(v0i, u[2 * i], 0));
         const int dot2 = DP4A(0x01010101, u[2 * i + 1], DP4A(0x01010101, u[2 * i], 0));
         sumf_d += d8[i] * (dot1 * (int) packed_byte(scm, i));
-        sumf_m += d8[i] * (dot2 * (int) packed_byte(scm, 2 + i));
+        if constexpr (ShareMin)
+            sumf_m += (d8[i] * float(dot2)) * float(packed_byte(scm, 2 + i));
+        else
+            sumf_m += d8[i] * (dot2 * (int) packed_byte(scm, 2 + i));
     }
     const float2 dm4f = __half22float2(dm4);
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
@@ -1018,6 +1023,7 @@ struct Q4KTraits {
         r.dm = bq4->dm;
         return r;
     }
+    template<bool ShareMin = false>
     __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
         int u[4];
         float d8[2];
@@ -1029,7 +1035,7 @@ struct Q4KTraits {
             u[2 * i] = q8[0];
             u[2 * i + 1] = q8[4];
         }
-        return q4_q8_dot_impl(r.v, u, pack_scale_min(r.aux), r.dm, d8);
+        return q4_q8_dot_impl<ShareMin>(r.v, u, pack_scale_min(r.aux), r.dm, d8);
     }
 };
 struct Q20Traits {
@@ -1291,11 +1297,27 @@ bool launch_q80_down(const Q80Block* w, const Q81Block* x, float* y, int n_in, i
     return true;
 }
 
+// Two weight blocks fit in one warp, with no cross-warp partial sums.
+__global__ void q4_k_draft_short_kernel(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                         uint16_t* __restrict__ y, int n_out) {
+    pdl_wait();
+    const int row = blockIdx.x * WARPS + threadIdx.y;
+    if (row >= n_out) return;
+    const int lane = threadIdx.x, part = lane / Q4KTraits::T, kqs = Q4KTraits::kqs(lane);
+    const auto weight = Q4KTraits::load(w + std::size_t(row) * 2 + part, kqs);
+    // Preserve the single-column accumulator's addition to positive zero.
+    float sum[8] = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        sum[j] += Q4KTraits::apply(weight, x + (2 * j + part) * Q4KTraits::KBY, kqs);
+    store_warp_sums(sum, y, row, n_out, lane);
+}
+
 // Share each activation across output rows and let one warp finish each row.
-template<int blocks, int rows, int warps>
+template<int blocks, int rows, int warps, int cols>
 __device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x,
                                                 uint16_t* __restrict__ y, int n_out, int first, int warp, int lane) {
-    constexpr int cols = 8, step = warps * WARP / Q4KTraits::T;
+    constexpr int step = warps * WARP / Q4KTraits::T;
     static_assert(rows <= warps && blocks >= step);
     static_assert(warps == WARPS || (warps == WARPS + 1 && blocks == step));
     const int tid = warp * WARP + lane, kqs = Q4KTraits::kqs(tid);
@@ -1314,40 +1336,53 @@ __device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, 
             const Q81Block* activation = x + (j * blocks + kbx) * Q4KTraits::KBY;
 #pragma unroll
             for (int i = 0; i < rows; ++i)
-                sum[j][i] += Q4KTraits::apply(weights[i], activation, kqs);
+                sum[j][i] += Q4KTraits::apply<true>(weights[i], activation, kqs);
         }
     }
-    __shared__ float partial[rows][warps][cols][WARP];
+    // Transfer adjacent tokens together without padding partial windows.
+    constexpr int pack = cols % 4 == 0 ? 4 : cols % 2 == 0 ? 2 : 1;
+    struct alignas(pack * sizeof(float)) Partial { float v[pack]; };
+    __shared__ Partial partial[rows][warps][cols / pack][WARP];
 #pragma unroll
-    for (int j = 0; j < cols; ++j)
+    for (int j = 0; j < cols; j += pack) {
 #pragma unroll
-        for (int i = 0; i < rows; ++i) partial[i][warp][j][lane] = sum[j][i];
+        for (int i = 0; i < rows; ++i) {
+            Partial p;
+#pragma unroll
+            for (int t = 0; t < pack; ++t) p.v[t] = sum[j + t][i];
+            partial[i][warp][j / pack][lane] = p;
+        }
+    }
     __syncthreads();
     if (warp >= rows) return;
     float result[cols];
 #pragma unroll
-    for (int j = 0; j < cols; ++j) {
-        float v = partial[warp][0][j][lane];
-        // The fifth warp handles the two blocks that follow warp zero's first pair.
-        if constexpr (warps > WARPS) v += partial[warp][WARPS][j][lane];
+    for (int j = 0; j < cols; j += pack) {
+        const Partial p = partial[warp][0][j / pack][lane];
 #pragma unroll
-        for (int i = 1; i < WARPS; ++i) v += partial[warp][i][j][lane];
-        result[j] = v;
+        for (int t = 0; t < pack; ++t) {
+            float v = p.v[t];
+            // The fifth warp computes warp zero's second pair.
+            if constexpr (warps > WARPS) v += partial[warp][WARPS][j / pack][lane].v[t];
+#pragma unroll
+            for (int i = 1; i < WARPS; ++i) v += partial[warp][i][j / pack][lane].v[t];
+            result[j + t] = v;
+        }
     }
     store_warp_sums(result, y, first + warp, n_out, lane);
 }
 
-template<int Width, int Rows, int Warps>
+template<int Width, int Rows, int Warps, int Cols>
 __global__ void __launch_bounds__(Warps * WARP, Rows == 4 ? 3 : 4) q4_k_draft_kernel(
     const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
-    q4_k_draft_rows<Width / QK, Rows, Warps>(w, x, y, n_out, blockIdx.x * Rows, threadIdx.y, threadIdx.x);
+    q4_k_draft_rows<Width / QK, Rows, Warps, Cols>(w, x, y, n_out, blockIdx.x * Rows, threadIdx.y, threadIdx.x);
 }
 
-template<int Width>
+template<int Width, int Cols = 8>
 void launch_q4_k_draft(const Q4KBlock* w, const Q81Block* x, uint16_t* y, int n_out, cudaStream_t s) {
-    constexpr int rows = Width == 2560 || Width == 7680 ? 4 : 2;
+    constexpr int rows = Width == 2560 || Width == 7680 || Width == 10240 ? 4 : 2;
     constexpr int warps = Width == 2560 ? 5 : WARPS;
-    launch_pdl(q4_k_draft_kernel<Width, rows, warps>, dim3(unsigned(n_out / rows)), dim3(WARP, warps),
+    launch_pdl(q4_k_draft_kernel<Width, rows, warps, Cols>, dim3(unsigned(n_out / rows)), dim3(WARP, warps),
                0, s, w, x, y, n_out);
 }
 
@@ -1356,7 +1391,7 @@ __global__ void __launch_bounds__(WARPS * WARP, Tiles == 5 ? 3 : 4) q4_k_prompt_
     const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
     constexpr int stride = Tiles * Q4KTraits::BPI * Q4KTraits::KBY;
     const std::size_t col = blockIdx.y * 8;
-    q4_k_draft_rows<Tiles * Q4KTraits::BPI, WARPS, WARPS>(
+    q4_k_draft_rows<Tiles * Q4KTraits::BPI, WARPS, WARPS, 8>(
         w, x + col * stride, y + col * n_out, n_out, blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
 }
 
@@ -1474,20 +1509,26 @@ void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
         if (launch_q80_down<NCOLS>(w, x, y, n_in, n_out, s)) return;
     }
-    if constexpr (std::is_same_v<F, Q4KTraits> && std::is_same_v<T, uint16_t> && NCOLS == 8) {
-        constexpr int tile = F::DIV * F::BPI;
-        if (n_in == tile / WARPS) {
-            launch_pdl(native_mmvq_multi_kernel<F, NCOLS, 1, 1, false, T>, dim3(unsigned(n_out)), dim3(WARP), 0,
-                       s, w, x, y, n_in, n_out, nullptr, nullptr, nullptr);
-            return;
+    if constexpr (std::is_same_v<F, Q4KTraits> && std::is_same_v<T, uint16_t>) {
+        if (n_in == 2048 && n_out == 1024) return launch_q4_k_draft<2048, NCOLS>(w, x, y, n_out, s);
+        if constexpr (NCOLS >= 5) {
+            if (n_in == 10240 && n_out == 2048) return launch_q4_k_draft<10240, NCOLS>(w, x, y, n_out, s);
         }
-        if (n_out >= 1024 && n_out % WARPS == 0) {
-            switch (n_in) {
-            case 2048: return launch_q4_k_draft<2048>(w, x, y, n_out, s);
-            case 2560: return launch_q4_k_draft<2560>(w, x, y, n_out, s);
-            case 4096: return launch_q4_k_draft<4096>(w, x, y, n_out, s);
-            case 6144: return launch_q4_k_draft<6144>(w, x, y, n_out, s);
-            case 7680: return launch_q4_k_draft<7680>(w, x, y, n_out, s);
+        if constexpr (NCOLS == 8) {
+            if (n_in == 512) {
+                const unsigned blocks = (unsigned(n_out) + WARPS - 1) / WARPS;
+                launch_pdl(q4_k_draft_short_kernel, dim3(blocks), dim3(WARP, WARPS), 0, s, w, x, y, n_out);
+                return;
+            }
+            if (n_in == 2048 && n_out == 512) return launch_q4_k_draft<2048>(w, x, y, n_out, s);
+            if (n_out >= 1024 && n_out % WARPS == 0) {
+                switch (n_in) {
+                case 2048: return launch_q4_k_draft<2048>(w, x, y, n_out, s);
+                case 2560: return launch_q4_k_draft<2560>(w, x, y, n_out, s);
+                case 4096: return launch_q4_k_draft<4096>(w, x, y, n_out, s);
+                case 6144: return launch_q4_k_draft<6144>(w, x, y, n_out, s);
+                case 7680: return launch_q4_k_draft<7680>(w, x, y, n_out, s);
+                }
             }
         }
     }

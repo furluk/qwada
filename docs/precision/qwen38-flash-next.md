@@ -110,9 +110,9 @@ At 12,288 and 16,384 tokens, the expert outputs and mix buffers set the peak. Ac
 at 2,048–16,384 tokens, prefill measured 3,991.2 → 4,016.1 tok/s. Decode measured
 66.96 → 66.77 ms/window and 14.93 → 14.98 passes/s. All 480 greedy tokens matched.
 
-The [QSA layout](qwen4-35b-a3b.md#qsa-prefill-scratch) saved 4.2 MiB at 8,192 tokens
-and kept two more experts resident. In a development A/B on the RTX 4090 at 450 W with
-the same settings, 20 pairs at 4,096–16,384 tokens measured 5,004.8 → 5,002.9 prefill
+CUTLASS builds support [fused queries](qsa-projection.md). The [QSA layout](qwen4-35b-a3b.md#qsa-prefill-scratch)
+saved 4.2 MiB at 8,192 tokens and kept two more experts resident. In a development A/B on the RTX 4090 at 450 W,
+20 pairs at 4,096–16,384 tokens with the same settings measured 5,004.8 → 5,002.9 prefill
 tok/s. Decode measured 65.61 → 65.69 ms/window and 15.24 → 15.22 passes/s. All 240
 greedy tokens matched, as did separate fallback and 36,864-token checks.
 

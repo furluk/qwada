@@ -1,4 +1,8 @@
 #include "run.hpp"
+#ifdef QWADA_QSA_CUTLASS
+#include "qsa_cutlass.hpp"
+#include "qwada/kernels/dequant_bf16.hpp"
+#endif
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/models/qwen4exp/decode/layout.hpp"
@@ -41,7 +45,27 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
     // The compact layout reuses the indexer rows for Q. The half input stays live through selection.
     const bool defer_q = m.Qf == m.q_idx;
-    const auto project_q = [&] { return native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err); };
+    bool fused_q = false;
+    const auto project_q = [&] {
+#ifdef QWADA_QSA_CUTLASS
+        const auto& scaling = qwada::kernels::rope_scaling();
+        if (qsa_q_cutlass_rows(T) && core::exp_flag("qsa_cutlass", 1) == 1 && wq->native_data &&
+            wq->ne0 == N && wq->ne1 == NH * 512 && m.gemm.scratch() && m.gemm.scratch_elems() >= N * wq->ne1 &&
+            !qwada::kernels::rope_scaling_invalid(scaling)) {
+            auto* weights = m.gemm.scratch();
+            qwada::kernels::dequant_f16(wq->native_type, wq->native_data, 0, wq->ne1, N, weights, m.cs);
+            // The attention buffer is idle on either side of selection.
+            if (!qsa_q_cutlass(m.mixed_h, weights, (const float*) wqn->data, m.Qf, m.q, m.attn,
+                               (int) T, p0, EPS, scaling, m.cs)) {
+                err = "prefill: fused QSA query projection failed";
+                return false;
+            }
+            fused_q = true;
+            return true;
+        }
+#endif
+        return native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err);
+    };
     if (!defer_q && !project_q()) return false;
     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
     rope(m.Kc, T, 2, 256, 512, p0, qwada::kernels::rope_scaling(), m.cs);
@@ -75,7 +99,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       host_w, staged ? &m.stage : nullptr);
     }
     const auto prepare_q = [&] {
-        q_norm_rope(m.Qf, (const float*) wqn->data, EPS, m.q, T, p0, qwada::kernels::rope_scaling(), m.cs);
+        if (!fused_q)
+            q_norm_rope(m.Qf, (const float*) wqn->data, EPS, m.q, T, p0, qwada::kernels::rope_scaling(), m.cs);
         if (st.kv_rot) qwada::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
     };
     if (!defer_q) prepare_q();

@@ -59,6 +59,7 @@ void usage() {
 #ifdef QWADA_GDN_CUTLASS
                  "  --exp qwen4_cutlass=0  use cuBLAS for Qwen4 GDN projections\n"
                  "  --exp flash_cutlass=0  restore full cuBLAS GDN projections\n"
+                 "  --exp qsa_cutlass=0  use cuBLAS for prefill query projections on both models\n"
 #endif
                  "  --exp prefill_partial_spare=0  disable spare VRAM for prefill with a partial GPU cache and full RAM mirror\n"
                  "  --exp prefill_compact=0  reserve full FP32 expert scratch for unscaled native weights\n"

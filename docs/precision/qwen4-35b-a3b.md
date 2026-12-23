@@ -137,6 +137,7 @@ also checks live DFlash2 continuations after a million-token prompt.
 
 ## QSA prefill scratch
 
+CUTLASS builds can [fuse query projection, normalization and rotation](qsa-projection.md) in either layout.
 With the compact layout, QSA projects the full queries after block selection. The indexer
 and full queries share storage within each prefill instance. Selection scores reuse the
 completed KV and indexer appends. The fallback attention kernel releases its scratch before

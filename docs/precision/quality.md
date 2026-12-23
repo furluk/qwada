@@ -56,6 +56,13 @@ on a particular row. A changed greedy continuation alone says little about quali
 - For changes to quantization or arithmetic, run kernel parity and the full
   100-chunk gate. Test long prefill separately whenever its execution changes.
 
+For a [different QKV reduction order](../benchmarks/gdn-reductions.md),
+keep the expert placement fixed and check which kernel actually ran. Compare
+both paths on the same continuation. A change in the model's preferred
+token measures disagreement. Perplexity measures how well it predicts the
+text, and KL divergence from BF16 measures how closely it follows the
+reference distribution. Set an acceptable loss before testing equivalence.
+
 The [config tuner](../probe.md#tune-a-serving-config) can extend hybrid
 Flash-Next prefill for single chunks. It runs the existing CPU and grouped
 GPU kernels on rows otherwise handled by the fused GPU path. It changes no

@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <vector>
 
@@ -538,20 +539,26 @@ bool check_gate(qwada::prefill::Gemm& gm, const uint16_t* input, float* y, float
         cudaEvent_t start, end;
         ck(cudaEventCreate(&start), "gate start");
         ck(cudaEventCreate(&end), "gate end");
-        std::vector<float> times[2];
-        for (int i = 0; i < 13; ++i) for (int j = 0; j < 2; ++j) {
-            const int fused = j ^ (i & 1);
+        // Time the full product and the scan's regular batch and largest tail separately.
+        constexpr int heights[] = {rows, rows, 1024, 2047};
+        constexpr int cases = std::size(heights);
+        std::vector<float> times[cases];
+        for (int i = 0; i < 13; ++i) for (int j = 0; j < cases; ++j) {
+            const int index = (i & 1) ? cases - 1 - j : j;
             ck(cudaEventRecord(start), "gate start");
-            ok &= run(fused, rows);
+            ok &= run(index != 0, heights[index]);
             ck(cudaEventRecord(end), "gate end");
             ck(cudaEventSynchronize(end), "gate sync");
             float ms = 0;
             ck(cudaEventElapsedTime(&ms, start, end), "gate time");
-            if (i >= 3) times[fused].push_back(ms);
+            if (i >= 3) times[index].push_back(ms);
         }
-        const double work = 2.0 * rows * width * K / 1e9;
-        for (int i : {0, 1}) std::printf("GDN gate %s T=%d %.2f us %.2f TFLOP/s\n", i ? "fused" : "cuBLAS",
-                                        rows, 1000 * median(times[i]), work / median(times[i]));
+        for (int i = 0; i < cases; ++i) {
+            const double work = 2.0 * heights[i] * width * K / 1e9;
+            const float ms = median(times[i]);
+            std::printf("GDN gate %s T=%d %.2f us %.2f TFLOP/s\n", i ? "fused" : "cuBLAS",
+                        heights[i], 1000 * ms, work / ms);
+        }
         cudaEventDestroy(start);
         cudaEventDestroy(end);
     }

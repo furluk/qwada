@@ -33,7 +33,8 @@ state and convolution history matched the GPU references bitwise.
 CPU errors use double products and normalization on sampled heads with a
 relative denominator floor of 1e−8. Gate timings include normalization,
 using medians of ten alternating samples after three warm-ups at 8,191 rows.
-Throughput counts the matrix product only.
+Throughput counts the matrix product only. The following two comparisons
+use the four-warp gate from `9f0a35fd`.
 
 | Model | cuBLAS + norm, µs | Fused, µs | TFLOP/s | CPU max abs / rel |
 |---|---:|---:|---:|---:|
@@ -83,3 +84,65 @@ A separate greedy pair per model used the [WikiText prefix](context-residency.md
 and conversation fixture with 8,192, 12,288, 16,384, 24,576, 32,000, 32,768
 and 8,364 prompt tokens, in that order. All 448 output IDs per model matched.
 The Flash-Next 32,768-token prompt took 4,000 → 3,978 ms in this pair.
+
+## Eight warps per gate tile · RTX 4090 at 450 W
+
+The 64 × 128 block uses eight 32 × 32 warp tiles in place of four 64 × 32
+tiles. Each thread holds half as many accumulators. The normalization loop
+unrolls four rows at a time. The shared buffer, VRAM use, accumulation
+order and eligible heights stay the same.
+
+Development comparison against `9f0a35fd` with both kernels in one process,
+exclusive CUDA and identical random inputs. At each height, alternate the
+order of the two kernels. After two warm-up rounds, take the median of
+20 samples of 24 launches each. All FP16 outputs matched bitwise.
+The parity tests also time the regular 1,024-row batch and the largest
+2,047-row tail with `--bench`.
+
+| Model | Rows | Four warps, µs | Eight warps, µs | Time saved |
+|---|---:|---:|---:|---:|
+| Qwen4 | 1,024 | 113.195 | 110.079 | 2.75% |
+| Qwen4 | 1,279 | 140.651 | 137.438 | 2.28% |
+| Qwen4 | 1,536 | 168.106 | 164.622 | 2.07% |
+| Qwen4 | 2,047 | 223.637 | 220.498 | 1.40% |
+| Flash-Next | 1,024 | 208.548 | 204.671 | 1.86% |
+| Flash-Next | 1,279 | 275.749 | 271.403 | 1.58% |
+| Flash-Next | 1,536 | 316.731 | 311.035 | 1.80% |
+| Flash-Next | 2,047 | 435.835 | 429.696 | 1.41% |
+
+Nsight Compute sampled the second 1,024-row launch of each kernel without
+flushing caches or controlling clocks. Registers per thread fell from 140
+to 96 with no spills. The extra warps increased occupancy and barrier stalls.
+Math pipeline throttling still accounted for 66–69% of active warp cycles.
+
+| Model | Active warps, % of peak | Barrier stalls, % | L2 hits, % | Tensor pipe active, % |
+|---|---:|---:|---:|---:|
+| Qwen4 | 14.87 → 29.56 | 1.51 → 10.76 | 96.13 → 96.14 | 43.70 → 45.22 |
+| Flash-Next | 15.37 → 30.68 | 1.34 → 10.37 | 96.22 → 96.21 | 45.79 → 46.80 |
+
+The engine ABBA used the same setup as above with `-p 24148,31455` for
+Qwen4 and `-p 16097,31466` for Flash-Next. The rates include KV resizing.
+
+| Model | Prompt tokens | Four warps, tok/s | Eight warps, tok/s | Change |
+|---|---:|---:|---:|---:|
+| Qwen4 | 24,576 | 15,588.5 | 15,617.2 | +0.18% |
+| Qwen4 | 32,000 | 15,805.2 | 15,834.9 | +0.19% |
+| Flash-Next | 16,384 | 7,572.0 | 7,554.9 | −0.23% |
+| Flash-Next | 32,000 | 8,194.5 | 8,189.2 | −0.07% |
+
+At 32,000 tokens KV grew to 49,144 cells. Qwen4 kept all experts, with
+one 68.4 ms resize in the eight-warp runs. Flash-Next dropped from 7,233
+to 7,142 slots each time. Subtracting each resize before taking the median
+gives 2,017.10 → 2,017.25 ms and 3,890.60 → 3,892.10 ms respectively.
+The kernel improvement is too small to separate from engine timing variation.
+
+| Decode | ms/window | Passes/s | tok/s |
+|---|---:|---:|---:|
+| Qwen4 | 5.761 → 5.750 | 173.58 → 173.93 | 452.1 → 453.0 |
+| Flash-Next | 19.584 → 19.882 | 51.06 → 50.30 | 99.2 → 97.7 |
+
+The 38-token Flash-Next decode fixture skips the gate fusion. The eight-warp
+build ranged from 92.8 to 99.2 tok/s on that fixture.
+The same seven greedy prompts matched all 448 IDs per model against
+`9f0a35fd`. Isolated sm_89 `nvcc --time` totals were 16.28 s for
+`gdn_cutlass.cu` and 7.50 s for `gdn_chunk_parity.cu`.

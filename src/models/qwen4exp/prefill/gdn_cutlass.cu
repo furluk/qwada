@@ -136,13 +136,15 @@ bool launch_conv(const uint16_t* input, const uint16_t* weights, float* history,
     return cudaGetLastError() == cudaSuccess;
 }
 
-constexpr int gate_rows = 64, head = 128;
+constexpr int gate_rows = 64, head = 128, gate_warp_rows = 32;
+constexpr int gate_row_groups = gate_rows / gate_warp_rows;
+constexpr int gate_warps = gate_row_groups * (head / WN);
 using GateMma = device::Gemm<Half, Row, Half, Col, float, Row, float, cutlass::arch::OpClassTensorOp,
-    cutlass::arch::Sm80, GemmShape<gate_rows, head, 32>, GemmShape<gate_rows, WN, 32>, GemmShape<16, 8, 16>,
+    cutlass::arch::Sm80, GemmShape<gate_rows, head, 32>, GemmShape<gate_warp_rows, WN, 32>, GemmShape<16, 8, 16>,
     cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
     threadblock::GemmIdentityThreadblockSwizzle<1>, 3>::GemmKernel::Mma;
 static_assert(sizeof(GateMma::SharedStorage) <= shared_bytes && gate_rows * head * sizeof(float) <= shared_bytes);
-static_assert(threads == 32 * (head / WN));
+static_assert(GateMma::FragmentC::kElements == gate_warp_rows * WN / 32);
 
 // One warp owns a head. Reproduce the four independent XOR trees before adding their sums in order.
 __device__ __forceinline__ ushort4 normalize_head(float4 v, float4 z, float4 g, float eps) {
@@ -185,19 +187,19 @@ __global__ void project_gate(const Half* input, const Half* weights, const float
 #pragma unroll
     for (int n = 0; n < WN / 8; ++n) {
 #pragma unroll
-        for (int m = 0; m < gate_rows / 16; ++m) {
+        for (int m = 0; m < gate_warp_rows / 16; ++m) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const int row = m * 16 + lane / 4 + i * 8;
-                const int pair = warp * WN / 2 + n * 4 + lane % 4;
-                const int p = (n * (gate_rows / 16) + m) * 4 + 2 * i;
+                const int row = warp % gate_row_groups * gate_warp_rows + m * 16 + lane / 4 + i * 8;
+                const int pair = warp / gate_row_groups * (WN / 2) + n * 4 + lane % 4;
+                const int p = (n * (gate_warp_rows / 16) + m) * 4 + 2 * i;
                 tile[row * (head / 2) + (pair ^ ((row & 3) * 4))] = make_float2(acc[p], acc[p + 1]);
             }
         }
     }
     __syncthreads();
-#pragma unroll 2
-    for (int r = warp; r < gate_rows; r += threads / 32) {
+#pragma unroll 4
+    for (int r = warp; r < gate_rows; r += gate_warps) {
         if (start + r >= rows) continue;
         const int at = ((start + r) * width + base) / 4 + lane;
         const float4 z = reinterpret_cast<float4*>(buf)[r * (head / 4) + (lane ^ ((r & 3) * 2))];
@@ -211,7 +213,7 @@ bool gdn_cutlass_gate(const uint16_t* input, const uint16_t* weights, const floa
                       float eps, uint16_t* output, int rows, void* stream) {
     const auto& shape = models::qwen4exp::active_shape();
     const dim3 grid(shape.gdn_v, (rows + gate_rows - 1) / gate_rows);
-    project_gate<<<grid, threads, shared_bytes, static_cast<cudaStream_t>(stream)>>>(
+    project_gate<<<grid, gate_warps * 32, shared_bytes, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const Half*>(input), reinterpret_cast<const Half*>(weights),
         reinterpret_cast<const float4*>(y), reinterpret_cast<const float4*>(gamma), eps,
         reinterpret_cast<ushort4*>(output), rows, shape.embd, shape.value());

@@ -185,10 +185,12 @@ With automatic PCIe balancing, adaptive draft lengths and up to 160 expert swaps
 ### Fused prompt experts with Q5_0 down
 
 UD-IQ4_XS has 33 layers with Q5_0 down rows. On MMQ, such a layer's streamed chunk adds a host sync for the grouping, a gather into 16-expert group buffers and q8_1 of every routed slot.
-`prefill_fused_iq_test` timed one layer at 16,384 tokens with 512 experts in VRAM:
+`prefill_fused_iq_test` covers one layer at 16,384 tokens with 512 experts in VRAM. Development measurements on an RTX 4090 at **450 W** include grouping and quantization.
 
 - IQ3_XXS / Q5_0: 16.5 ms on MMQ, 8.4 ms fused on v2.
-- IQ4_XS / Q5_0: 16.8 ms on MMQ, 11.8 ms fused.
+- IQ4_XS / Q5_0 took 11.82 ms with native gate/up and 8.17 ms with aligned v2 gate/up, keeping v2 down fixed.
+
+For Q5_0 and IQ4_NL down, Flash-Next IQ4_XS gate/up rounds the FP32 product of both scales before multiplying by the integer dot. The aligned and unaligned paths [match bit for bit](../benchmarks/expert-prefetch.md#flash-next-iq4_xs-gateup). Qwen4 retains its own rounding order.
 
 With every layer covered, a 32,768-token chunk borrows 3,573 cache slots (8.2 GiB) instead of 4,798 (11.0 GiB).
 Reads remain bound by expert copies over PCIe. Shorter MoE halves help where the 384-slot ring keeps the copy engine busy: at 16,384 tokens and above.

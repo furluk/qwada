@@ -24,8 +24,8 @@
 // come by ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the
 // epilogues (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 //
-// v2 (IQ3_XXS gate/up, IQ4_NL or Q5_0 down at Flash-Next's widths; IQ4_XS gate/up and Q4_K down at Qwen4-35B-A3B's,
-// the only kernels built for that shape).  The kernels above decode a stage's weights into shared
+// v2 (IQ3_XXS or aligned IQ4_XS gate/up, IQ4_NL or Q5_0 down at Flash-Next's widths; IQ4_XS gate/up and
+// Q4_K down at Qwen4-35B-A3B's, the only kernels built for that shape). The kernels above decode a stage's weights into shared
 // memory for 64 routed rows, read each weight from global memory with 16-bit loads that touch one line per row, and
 // pay three float operations per output and 32 values.  v2 instead:
 //   - copies each weight row's raw GGUF bytes with 16-byte cp.async (from the 16-byte aligned chunks around them;
@@ -37,7 +37,7 @@
 //     weight is decoded once per item and no warp waits for another's decode;
 //   - takes the dot's scale in one fma: d_w is a half times a small integer, so 1.5 * 2^23 * d_w is exact and
 //     fma(as_float(D), d_w, -1.5 * 2^23 * d_w) is round(dot * d_w); then acc = fma(that, d_x, acc) (Q4_K: then
-//     acc = fma(-m_w, S_x, acc));
+//     acc = fma(-m_w, S_x, acc)). Flash-Next IQ4_XS keeps the native scale product instead;
 //   - hands out items through an atomic counter (items differ in size: their routed rows).
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
@@ -901,10 +901,19 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                             mma32(d, a[i], bq[2 * nn], bq[2 * nn + 1]);
                             float* ac = acc[i][2 * np + nn];
                             // D = 1.5 * 2^23 + dot (rows g, g + 8 x columns 2t, 2t + 1)
-                            ac[0] = __fmaf_rn(__fmaf_rn(__int_as_float(d[0]), dw[i][0], nm[i][0]), dx.x, ac[0]);
-                            ac[1] = __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw[i][0], nm[i][0]), dx.y, ac[1]);
-                            ac[2] = __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw[i][1], nm[i][1]), dx.x, ac[2]);
-                            ac[3] = __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw[i][1], nm[i][1]), dx.y, ac[3]);
+                            if constexpr (SH == kFlashShape && WT == T_IQ4_XS) {
+                                // Match the scale rounding of the unaligned path before quantizing H.
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    const float p = dw[i][q >> 1] * ((q & 1) ? dx.y : dx.x);
+                                    ac[q] = __fmaf_rn(p, dotf(d[q]), ac[q]);
+                                }
+                            } else {
+                                ac[0] = __fmaf_rn(__fmaf_rn(__int_as_float(d[0]), dw[i][0], nm[i][0]), dx.x, ac[0]);
+                                ac[1] = __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw[i][0], nm[i][0]), dx.y, ac[1]);
+                                ac[2] = __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw[i][1], nm[i][1]), dx.x, ac[2]);
+                                ac[3] = __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw[i][1], nm[i][1]), dx.y, ac[3]);
+                            }
                             if constexpr (C::MN) {
                                 ac[0] = __fmaf_rn(mw[i][0], sx.x, ac[0]);
                                 ac[1] = __fmaf_rn(mw[i][0], sx.y, ac[1]);
@@ -1103,7 +1112,8 @@ int v2_occ() {
     if (d.v2 < 0) {
         d.v2 = 0;
         int occ = 1 << 20;
-        if (setup_v2<true, T_IQ3_XXS>(occ) && setup_v2<false, T_IQ4_NL>(occ) && setup_v2<false, T_Q5_0>(occ)) {
+        if (setup_v2<true, T_IQ3_XXS>(occ) && setup_v2<true, T_IQ4_XS>(occ) &&
+            setup_v2<false, T_IQ4_NL>(occ) && setup_v2<false, T_Q5_0>(occ)) {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
@@ -1213,10 +1223,14 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+    auto aligned_blobs = [&] {
+        for (int e = b.e0; e < b.e1; ++e)
+            if ((uintptr_t) b.blob[e - b.e0] & 15) return false;
+        return true;
+    };
     if (models::qwen4exp::shape_index() == kA3bShape) {   // IQ4_XS gate/up and Q4_K down on v2, rows 16-byte aligned
         const int occ = a3b_occ();
-        bool aligned = ((g.gu_row | g.d_row | g.up_off | g.down_off) & 15) == 0;
-        for (int e = b.e0; e < b.e1; ++e) aligned = aligned && ((uintptr_t) b.blob[e - b.e0] & 15) == 0;
+        const bool aligned = ((g.gu_row | g.d_row | g.up_off | g.down_off) & 15) == 0 && aligned_blobs();
         if (occ < 1 || mix || g.gu_type != T_IQ4_XS || g.d_type != T_Q4_K || !aligned) {
             qwada::log::error("qwada", "prefill fused experts (native): types %d / %d / %d%s are not covered at this "
                                "shape", g.gu_type, g.up_type, g.d_type, aligned ? "" : " (rows not 16-byte aligned)");
@@ -1242,10 +1256,12 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     const int ww = pick_ww(n, n_expert);
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t) d.sms * (mix ? d.mix_occ : d.occ));
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t) d.sms * d.occ);
-    // v2: IQ3_XXS gate/up and IQ4_NL or Q5_0 down, each on its own (H is the same either way)
+    // IQ4_XS reads paired windows from a common aligned stride for gate and up.
     const bool d2 = g.d_type == T_IQ4_NL || g.d_type == T_Q5_0;
     const int occ2 = (g.gu_type == T_IQ3_XXS || d2) ? v2_occ() : 0;
-    const bool v2_gu = occ2 > 0 && g.gu_type == T_IQ3_XXS && !mix, v2_d = occ2 > 0 && d2;
+    const bool v2_iq3 = occ2 > 0 && g.gu_type == T_IQ3_XXS && !mix, v2_d = occ2 > 0 && d2;
+    const bool v2_iq4 = v2_d && g.gu_type == T_IQ4_XS && !mix && g.gu_row == g.up_row &&
+                        ((g.gu_row | g.up_off) & 15) == 0 && aligned_blobs();
     int* ctr = nullptr;
     if (occ2 > 0) {
         ctr = v2_counters(scratch, n, n_expert);
@@ -1254,9 +1270,12 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         if (!said.exchange(true))
             qwada::log::info("qwada", "prompt experts on the v2 native kernels");
     }
-    if (v2_gu) {
-        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<true, T_IQ3_XXS, kFlashShape>::NFB, (int64_t) d.sms * occ2);
-        launch_v2<true, T_IQ3_XXS>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s);
+    if (v2_iq3 || v2_iq4) {
+        constexpr int nfb = V2<true, T_IQ3_XXS, kFlashShape>::NFB;
+        static_assert(nfb == V2<true, T_IQ4_XS, kFlashShape>::NFB);
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * nfb, (int64_t) d.sms * occ2);
+        if (v2_iq4) launch_v2<true, T_IQ4_XS>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s);
+        else launch_v2<true, T_IQ3_XXS>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s);
     } else if (mix) {
         switch (g.gu_type * 100 + g.up_type) {
 #define MIX_GO(TG, TU) case TG * 100 + TU: launch<TG, true, TU>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;

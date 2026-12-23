@@ -38,7 +38,7 @@ TFLOP/s counts `6 × tokens × top_k × embedding × FF` operations per layer.
 
 Qwen4 timings come from a repeat after compilation finished. At 16,384
 tokens one comparison during compilation took 6.8% longer. All three
-repeats saved time (4.1–4.7%). Flash-Next IQ4_XS uses v2 only for down.
+repeats saved time (4.1–4.7%). Both arms used v2 only for down on Flash-Next IQ4_XS.
 
 ## Engine · development A/B, RTX 4090 at 450 W
 
@@ -91,3 +91,67 @@ expert slots as KV grew in both builds.
 The change preserves arithmetic, reduction order and scratch sizes.
 Standalone `nvcc --time` for `moe_fused_iq.cu` took 19.5 s for sm_89 and
 22.5 s for sm_86. Only sm_89 was tested on hardware.
+
+## Flash-Next IQ4_XS gate/up
+
+### Routed layer · development A/B, RTX 4090 at 450 W
+
+The Flash-Next UD-IQ4_XS pack has 17 IQ4_XS gate/up layers, 13 with
+Q5_0 down and four with IQ4_NL down. With either down format, a batch
+whose gate and up rows share a stride and are all 16-byte aligned uses
+v2 for gate/up. It decodes weights directly into MMA fragments for up
+to 128 routed rows. Other layouts keep the native gate/up kernel.
+
+The same isolated layer method compares `1eea5b43` with aligned v2
+gate/up. Both arms use v2 down. The scale product rounds before the
+integer dot is applied. Applying the weight scale to the dot first
+reduced Q5_0 layer time further from 15.58 to 14.46 ms at 32,767
+tokens, but changed every tested output hash. That variant is excluded.
+
+| Down | Tokens | µs before → after | Useful TFLOP/s before → after |
+|---|---:|---:|---:|
+| Q5_0 | 6,144 | 5,036.4 → 3,635.2 | 119.9 → 166.1 |
+| Q5_0 | 8,192 | 6,348.7 → 4,714.0 | 126.8 → 170.8 |
+| Q5_0 | 16,384 | 11,820.4 → 8,174.1 | 136.3 → 197.0 |
+| Q5_0 | 32,767 | 22,700.4 → 15,581.2 | 141.9 → 206.7 |
+| IQ4_NL | 6,144 | 4,989.9 → 3,567.5 | 121.0 → 169.3 |
+| IQ4_NL | 8,192 | 6,302.7 → 4,660.7 | 127.8 → 172.8 |
+| IQ4_NL | 16,384 | 11,637.8 → 8,031.2 | 138.4 → 200.5 |
+| IQ4_NL | 32,767 | 22,319.5 → 15,108.6 | 144.3 → 213.2 |
+
+### Parity
+
+All output hashes matched at the four sizes above and at 1,024 and
+3,072 tokens. `prefill_fused_iq_test` compares the same random weights
+at aligned and two-byte-offset addresses with v2 down fixed. It checks
+every output bit, then drops the first token to change batch width and
+position. Maximum absolute and relative differences were zero.
+
+| Down | CPU reference max absolute error | Worst row relative error | Relative RMS |
+|---|---:|---:|---:|
+| Q5_0 | 32.87 | 2.645% | 1.455% |
+| IQ4_NL | 37.88 | 2.556% | 1.474% |
+
+These are errors on synthetic quantized inputs against CPU accumulation
+in double precision. The standalone CUDA compile took 23.9 s for sm_89
+and 20.0 s for sm_86. Only sm_89 ran on hardware.
+
+### Flash-Next MTP · development A/B, RTX 4090 at 450 W
+
+Using the engine method above with 7,233 GPU slots, the four 24,576-token
+prompts took 2,957–2,988 ms before and 2,886–2,892 ms after. The smaller
+prompts gained little. All runs showed zero expert blob reads from disk.
+
+| Tokens | Median prompt ms | Tokens/s | Change |
+|---:|---:|---:|---:|
+| 8,250 | 1,834.40 → 1,835.00 | 4,497 → 4,496 | −0.03% |
+| 16,384 | 2,095.60 → 2,090.10 | 7,818 → 7,839 | +0.26% |
+| 24,576 | 2,981.65 → 2,890.65 | 8,242 → 8,502 | +3.15% |
+
+Median decode was 19.547 → 19.611 ms/window, 51.16 → 50.99 passes/s
+and 99.35 → 99.02 tokens/s for 868 output tokens. Mean window time
+moved the other way (19.651 → 19.610 ms). The kernel runs only in prefill.
+
+Repeating the 12 greedy prompts per model against `1eea5b43` matched
+all 1,536 generated tokens. The 32,767-token Flash-Next prompt displaced
+102 GPU experts as KV grew. This single prompt took 3,996 → 3,883 ms.

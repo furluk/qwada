@@ -184,10 +184,12 @@ Windows 开发版 A/B 测试使用 Ryzen 9 3950X 和功耗上限为 **450 W** �
 ### Q5_0 down 的融合 prompt 专家
 
 UD-IQ4_XS 有 33 层的 down 行是 Q5_0。在 MMQ 上，这样一层的流式 chunk 多出一次用于分组的主机同步、一次收集到 16 专家组缓冲的 gather，以及每个路由槽位的 q8_1。
-`prefill_fused_iq_test` 在 16,384 token、512 个专家都在 VRAM 中时为一层计时：
+`prefill_fused_iq_test` 在 16,384 词元、512 个专家都在 VRAM 中时测试单层。RTX 4090（功率上限 **450 W**）上的开发测试计入了分组与量化。
 
 - IQ3_XXS / Q5_0：MMQ 16.5 毫秒，v2 上融合 8.4 毫秒。
-- IQ4_XS / Q5_0：MMQ 16.8 毫秒，融合 11.8 毫秒。
+- IQ4_XS / Q5_0 固定使用 v2 下投影，原生 gate/up 耗时 11.82 毫秒，对齐的 v2 gate/up 耗时 8.17 毫秒。
+
+下投影为 Q5_0 或 IQ4_NL 时，Flash-Next IQ4_XS gate/up 先将两个缩放因子的乘积舍入到 FP32，再乘整数点积。对齐与未对齐路径[逐位一致](../benchmarks/expert-prefetch.md#flash-next-iq4_xs-门控与上投影)。Qwen4 保留自己的舍入顺序。
 
 各层都被覆盖后，一个 32,768 token 的 chunk 借用 3,573 个缓存槽（8.2 GiB），而不是 4,798 个（11.0 GiB）。
 读取仍受 PCIe 上的专家拷贝限制。更短的 MoE 半层只在 384 槽环让拷贝引擎保持忙碌时才有用：16,384 token 及以上。

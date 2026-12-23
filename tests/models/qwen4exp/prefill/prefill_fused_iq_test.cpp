@@ -276,7 +276,7 @@ void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, 
 }
 
 struct Err {
-    double rms = 0, worst = 0;   // RMS error / RMS of the reference; the worst row's max |error| / its max |ref|
+    double rms = 0, worst = 0, max_abs = 0;
 };
 // y_a[row_a(i)] against y_b[row_b(i)] for every pair i (rows of N values)
 template <typename RA, typename RB>
@@ -295,6 +295,7 @@ Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, 
             me = std::max(me, std::fabs(d));
             mr = std::max(mr, (double) std::fabs(yb[o]));
         }
+        out.max_abs = std::max(out.max_abs, me);
         if (mr > 0) out.worst = std::max(out.worst, me / mr);
         else if (me > 0) out.worst = 1e30;   // a zero row must stay exactly zero
     }
@@ -318,13 +319,14 @@ void reference_part(const Pair& p, cudaStream_t s) {
     constexpr int T = 256, E = 64, ZERO = 77;
     const Geo geo(p);
     std::mt19937 rng(136 + (unsigned) p.gu * 7 + (unsigned) p.d);
+    const bool iq4 = p.gu == GGML_TYPE_IQ4_XS && (p.d == GGML_TYPE_Q5_0 || p.d == GGML_TYPE_IQ4_NL);
     std::vector<std::vector<uint8_t>> host((size_t) E);
     std::vector<std::unique_ptr<Dev>> dev;
     std::vector<const uint8_t*> blob((size_t) E);
     for (int e = 0; e < E; ++e) {
         host[(size_t) e] = make_blob(p, geo, rng);
         dev.push_back(std::make_unique<Dev>(geo.bytes + 4096 * (size_t) (e % 3) + 64));   // unrelated addresses
-        uint8_t* q = dev.back()->as<uint8_t>() + 256 * (size_t) (e % 3) + (size_t) ALIGN * (size_t) (e % 2);
+        uint8_t* q = dev.back()->as<uint8_t>() + 256 * (size_t) (e % 3) + (iq4 ? 2 : (size_t) ALIGN * (size_t) (e % 2));
         ck(cudaMemcpy(q, host[(size_t) e].data(), geo.bytes, cudaMemcpyHostToDevice), "blob");
         blob[(size_t) e] = q;
     }
@@ -423,7 +425,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
 
-    // v2 (the v2 kernels: IQ3_XXS gate/up, IQ4_NL or Q5_0 down): against the reference as above, and next to the
+    // v2 against the reference as above, and next to the
     // kernels above it differs only in the rounding order (H's int8 codes may move by one)
     if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL || p.d == GGML_TYPE_Q5_0) {
         fused::native_v2_override(1);
@@ -439,6 +441,30 @@ void reference_part(const Pair& p, cudaStream_t s) {
             auto frow2 = [&](size_t i) { return (int64_t) slot2[i]; };
             const Err e2 = compare(y_2, frow2, ref, pair, (size_t) rows);
             const Err e21 = compare(y_2, frow2, y_f, frow, (size_t) rows);
+            if (iq4) {
+                // Keep v2 down fixed. Align the same weights to switch only gate/up, then shift every token.
+                for (int e = 0; e < E; ++e) {
+                    auto* q = dev[e]->as<uint8_t>();
+                    ck(cudaMemcpy(q, host[e].data(), geo.bytes, cudaMemcpyHostToDevice), "aligned blob");
+                    blob[e] = q;
+                }
+                for (int skip : {0, 1}) {
+                    const size_t count = (size_t) (T - skip) * K;
+                    ck(cudaMemcpy(fb.ids.p, ids.data() + skip * K, count * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
+                    ck(cudaMemset(fb.dm.p, 0xff, count * N * sizeof(float)), "sentinel");
+                    ck(cudaDeviceSynchronize(), "uploads");
+                    run_fused(p, geo, fb, x_dev.as<float>() + skip * N, T - skip, E, {0, E}, blob, s);
+                    ck(cudaStreamSynchronize(s), "aligned sync");
+                    const auto y = download(fb.dm, count * N);
+                    const auto slots = download_i(fb.slot, count);
+                    for (size_t i = 0; i < count; ++i) {
+                        const size_t old = (size_t) slot2[i + skip * K], now = (size_t) slots[i];
+                        if (now >= count || std::memcmp(y.data() + now * N, y_2.data() + old * N, N * sizeof(float)))
+                            throw std::runtime_error(std::string(p.name) + ": aligned IQ4_XS changed a routed row");
+                    }
+                }
+                std::printf("  aligned IQ4_XS identical to unaligned, CPU reference max abs %.3e\n", e2.max_abs);
+            }
             std::printf("  v2    vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", e2.rms, e2.worst);
             std::printf("  v2    vs fused         : rel RMS %.3e  worst row max rel %.3e\n", e21.rms, e21.worst);
             double z2 = 0;
@@ -672,7 +698,8 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
             {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S+IQ2_XXS / Q2_0", GGML_TYPE_IQ2_XXS},
-            {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q5_0, "IQ3_XXS / Q5_0"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_0, "IQ4_XS / Q5_0"}};
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q5_0, "IQ3_XXS / Q5_0"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_0, "IQ4_XS / Q5_0"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, "IQ4_XS / IQ4_NL"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
@@ -700,8 +727,8 @@ int main(int argc, char** argv) {
         }
         if (timing) {
             // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's,
-            // the UD-IQ4_XS pack's Q5_0 down layers (20 IQ3_XXS / Q5_0, 13 IQ4_XS / Q5_0)
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[7], pairs[8]}) {
+            // the UD-IQ4_XS pack's Q5_0 down layers and IQ4_XS gate/up layers
+            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[7], pairs[8], pairs[9]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }

@@ -93,6 +93,7 @@ the original FP32 keys for rescoring. Avoid a persistent cache reservation.
   Compare against the quantized paths with packing and scatter included.
   Test a down-output layout that simplifies the existing combine and norm.
   Keep the mixed Flash formats compressed and measure barriers separately.
+  See the [routed expert L2 prefetch measurements](expert-prefetch.md).
 - **HC** can share input tiles for down and injection. Compare against Lt
   where active. Preserve HC8 unpacking, four stream scales, the current
   fused up/mix and residual write. Check strides and partial tiles.

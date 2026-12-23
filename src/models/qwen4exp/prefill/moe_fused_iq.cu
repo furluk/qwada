@@ -38,8 +38,7 @@
 //   - takes the dot's scale in one fma: d_w is a half times a small integer, so 1.5 * 2^23 * d_w is exact and
 //     fma(as_float(D), d_w, -1.5 * 2^23 * d_w) is round(dot * d_w); then acc = fma(that, d_x, acc) (Q4_K: then
 //     acc = fma(-m_w, S_x, acc));
-//   - hands out items through an atomic counter (items differ in size: their routed rows), and prefetches the next
-//     item's first weights into L2 while the current one runs.
+//   - hands out items through an atomic counter (items differ in size: their routed rows).
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
 
@@ -643,7 +642,6 @@ constexpr int V2_THREADS = 256;
 constexpr int V2_WR = 256;                                  // weight rows per item
 constexpr int V2_NR = kV2TileRows;                          // routed rows per item
 constexpr int V2_CSTR = 144;                                // bytes per routed row of a chunk: 128 codes + 16
-constexpr int V2_PF = 2;                                    // raw units into L2 ahead
 static_assert(V2_THREADS == V2_WR, "a thread per weight row for the L2 prefetches");
 // GU: gate/up rows of format WT (IQ3_XXS, IQ4_XS), else down rows of format WT (IQ4_NL, Q5_0, Q4_K); SH: the shape
 // whose widths the kernel is built for
@@ -657,7 +655,6 @@ template <bool GU, int WT, int SH> struct V2 {
     static constexpr bool MN = WT == T_Q4_K;                // a min per 32 values: the extra term - m_w S_x
     static constexpr int RB = WT == T_IQ3_XXS ? DB : HEAD ? 64 : 4 * DB;   // a row's raw (HEAD: code) bytes per unit
     static constexpr int CPR = WT == T_IQ3_XXS ? 2 : 1;     // chunks per unit
-    static constexpr int NU = NC / CPR;
     // bytes per row of a raw buffer: a multiple of 16 that holds a unit's lines, 20 or 28 words (rows g = 0..7 of a
     // decode load fall in distinct banks)
     static constexpr int SLOT = HEAD ? 80 : 112;
@@ -715,16 +712,6 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         else
             return bl + geo.down_off + (size_t) (V2_WR * f + r) * geo.d_row;
     };
-    auto prefetch_unit = [&](const uint8_t* p, int u) {   // a unit spans at most two lines (HEAD: its codes, and the
-        if constexpr (C::HEAD) {                          // header with the super-block's first chunk)
-            const uint8_t* q = p + C::DB * (u >> 1) + C::HB + 64 * (u & 1);
-            pf_l2((u & 1) ? q : q - C::HB);
-            pf_l2(q + 63);
-        } else {
-            pf_l2(p + u * C::RB);
-            pf_l2(p + u * C::RB + C::RB - 1);
-        }
-    };
 
     if (tid == 0) misc[0] = atomicAdd(ctr, 1);
     __syncthreads();                                            // misc[0], the codebook
@@ -751,7 +738,12 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh)
                 lo4[i][hh] = (uint32_t) (uintptr_t) row_ptr(blob, fb, 32 * warp + 16 * i + 8 * hh + g) & 15u;
-        const uint8_t* myrow = row_ptr(blob, fb, tid);
+        // Short gate/up tiles leave little time to hide the next IQ4_XS block's header load.
+        auto prefetch_header = [&](int u) {
+            if constexpr (GU && WT == T_IQ4_XS) {
+                if ((u & 1) == 0 && u < C::NC) pf_l2(row_ptr(blob, fb, tid) + C::DB * (u >> 1));
+            }
+        };
         __syncthreads();                                        // srow
 
         auto load_raw = [&](int u) {                            // unit u of every row into buffer u & 1
@@ -793,9 +785,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         load_raw(0);
         load_act(0);
         cp_commit();
-#pragma unroll
-        for (int u = 1; u <= V2_PF; ++u)
-            if (u < C::NU) prefetch_unit(myrow, u);
+        prefetch_header(2);
 
         float acc[2][16][4];
 #pragma unroll
@@ -817,22 +807,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 if ((c + 1) % C::CPR == 0) {
                     const int u = (c + 1) / C::CPR;
                     load_raw(u);
-                    if (u + V2_PF < C::NU) prefetch_unit(myrow, u + V2_PF);
+                    prefetch_header(u + 2);
                 }
             }
             cp_commit();
-            if (c == 1) {                                       // the next item's first units into L2
-                const int wn = misc[1];
-                if (wn < nwork) {
-                    const int2 tn = tb.tiles[t0 + wn / C::NFB];
-                    if (SH == kA3bShape || ((tn.y - tb.off[tn.x]) & (V2_NR - 1)) == 0) {
-                        const uint8_t* nrow = row_ptr(b.blob[tn.x - b.e0], wn % C::NFB, tid);
-#pragma unroll
-                        for (int u = 0; u < V2_PF; ++u)
-                            if (u < C::NU) prefetch_unit(nrow, u);
-                    }
-                }
-            }
             if (c % C::CPR == 0) {
                 const int u = c / C::CPR;
 #pragma unroll

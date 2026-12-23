@@ -45,7 +45,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                     const int32_t* src, void* ha, float* dm, void* stream);
 
 /// experts_native() uses v2 for IQ3_XXS gate/up and IQ4_NL or Q5_0 down. With either down format,
-/// IQ4_XS gate/up also uses v2 for 16-byte aligned rows, preserving the native scale rounding.
+/// IQ4_XS gate/up uses v2 for 16-byte aligned rows. It applies the weight scale to the dot first.
 /// v2 copies raw weights with cp.async and decodes into MMA fragments. Qwen4-35B-A3B's layers run on v2
 /// only.  Tests: native_v2_override(1 / 0) forces v2 on / off at Flash-Next's widths, -1 returns to the variable.
 void native_v2_override(int mode);

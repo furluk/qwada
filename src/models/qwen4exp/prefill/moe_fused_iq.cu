@@ -37,7 +37,7 @@
 //     weight is decoded once per item and no warp waits for another's decode;
 //   - takes the dot's scale in one fma: d_w is a half times a small integer, so 1.5 * 2^23 * d_w is exact and
 //     fma(as_float(D), d_w, -1.5 * 2^23 * d_w) is round(dot * d_w); then acc = fma(that, d_x, acc) (Q4_K: then
-//     acc = fma(-m_w, S_x, acc)). Flash-Next IQ4_XS keeps the native scale product instead;
+//     acc = fma(-m_w, S_x, acc));
 //   - hands out items through an atomic counter (items differ in size: their routed rows).
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "qwada/models/qwen4exp/prefill/moe_fused_iq.hpp"
@@ -901,19 +901,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                             mma32(d, a[i], bq[2 * nn], bq[2 * nn + 1]);
                             float* ac = acc[i][2 * np + nn];
                             // D = 1.5 * 2^23 + dot (rows g, g + 8 x columns 2t, 2t + 1)
-                            if constexpr (SH == kFlashShape && WT == T_IQ4_XS) {
-                                // Match the scale rounding of the unaligned path before quantizing H.
-#pragma unroll
-                                for (int q = 0; q < 4; ++q) {
-                                    const float p = dw[i][q >> 1] * ((q & 1) ? dx.y : dx.x);
-                                    ac[q] = __fmaf_rn(p, dotf(d[q]), ac[q]);
-                                }
-                            } else {
-                                ac[0] = __fmaf_rn(__fmaf_rn(__int_as_float(d[0]), dw[i][0], nm[i][0]), dx.x, ac[0]);
-                                ac[1] = __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw[i][0], nm[i][0]), dx.y, ac[1]);
-                                ac[2] = __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw[i][1], nm[i][1]), dx.x, ac[2]);
-                                ac[3] = __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw[i][1], nm[i][1]), dx.y, ac[3]);
-                            }
+                            ac[0] = __fmaf_rn(__fmaf_rn(__int_as_float(d[0]), dw[i][0], nm[i][0]), dx.x, ac[0]);
+                            ac[1] = __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw[i][0], nm[i][0]), dx.y, ac[1]);
+                            ac[2] = __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw[i][1], nm[i][1]), dx.x, ac[2]);
+                            ac[3] = __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw[i][1], nm[i][1]), dx.y, ac[3]);
                             if constexpr (C::MN) {
                                 ac[0] = __fmaf_rn(mw[i][0], sx.x, ac[0]);
                                 ac[1] = __fmaf_rn(mw[i][0], sx.y, ac[1]);

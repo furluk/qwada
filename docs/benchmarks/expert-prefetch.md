@@ -102,11 +102,10 @@ whose gate and up rows share a stride and are all 16-byte aligned uses
 v2 for gate/up. It decodes weights directly into MMA fragments for up
 to 128 routed rows. Other layouts keep the native gate/up kernel.
 
-The same isolated layer method compares `1eea5b43` with aligned v2
-gate/up. Both arms use v2 down. The scale product rounds before the
-integer dot is applied. Applying the weight scale to the dot first
-reduced Q5_0 layer time further from 15.58 to 14.46 ms at 32,767
-tokens, but changed every tested output hash. That variant is excluded.
+The first comparison isolates tiling. It compares `1eea5b43` with aligned
+v2 gate/up at `bd6672b0`. Both arms use v2 down and round the product of
+the scales first. The separate scale-order comparison below covers the
+current default.
 
 | Down | Tokens | µs before → after | Useful TFLOP/s before → after |
 |---|---:|---:|---:|
@@ -122,10 +121,9 @@ tokens, but changed every tested output hash. That variant is excluded.
 ### Parity
 
 All output hashes matched at the four sizes above and at 1,024 and
-3,072 tokens. `prefill_fused_iq_test` compares the same random weights
-at aligned and two-byte-offset addresses with v2 down fixed. It checks
-every output bit, then drops the first token to change batch width and
-position. Maximum absolute and relative differences were zero.
+3,072 tokens. At `bd6672b0`, `prefill_fused_iq_test` compared the same
+random weights at aligned and two-byte-offset addresses with v2 down
+fixed. Maximum absolute and relative differences were zero.
 
 | Down | CPU reference max absolute error | Worst row relative error | Relative RMS |
 |---|---:|---:|---:|
@@ -155,3 +153,94 @@ moved the other way (19.651 → 19.610 ms). The kernel runs only in prefill.
 Repeating the 12 greedy prompts per model against `1eea5b43` matched
 all 1,536 generated tokens. The 32,767-token Flash-Next prompt displaced
 102 GPU experts as KV grew. This single prompt took 3,996 → 3,883 ms.
+
+## IQ4_XS scale order · development A/B, RTX 4090 at 450 W
+
+Only aligned Flash-Next IQ4_XS gate/up changes. The baseline at
+`bd6672b0` rounds the product of weight and activation scales.
+The default rounds the product of the integer dot and weight scale.
+Both use the same INT8 inputs, FP32 accumulation and down projection.
+
+### Isolated layer
+
+The same alternating layer test includes grouping and both projections.
+Against the baseline, maximum absolute differences were 0.710
+for Q5_0 and 1.438 for IQ4_NL. Worst row relative differences were
+0.060% and 0.140%. Relative RMS errors against the CPU reference were
+1.455% and 1.474%, unchanged at this precision.
+
+Dropping the first token preserved every output bit of the remaining
+aligned rows. Standalone `nvcc --time` took 17.1 s for sm_89 and 27.1 s
+for sm_86. Only sm_89 ran on hardware.
+
+| Down | Tokens | µs baseline → default | Time saved |
+|---|---:|---:|---:|
+| Q5_0 | 8,192 | 4,757.5 → 4,481.0 | 5.81% |
+| Q5_0 | 16,384 | 8,183.3 → 7,663.4 | 6.35% |
+| Q5_0 | 32,767 | 15,548.3 → 14,509.6 | 6.68% |
+| IQ4_NL | 8,192 | 5,248.5 → 4,907.8 | 6.49% |
+| IQ4_NL | 16,384 | 8,155.1 → 7,631.4 | 6.42% |
+| IQ4_NL | 32,767 | 15,458.3 → 14,399.5 | 6.85% |
+
+### Flash-Next MTP engine
+
+Use the same engine settings as above, with three repetitions in each
+of two processes per build. Exclude a default-build process that overlapped
+compilation and repeat it last. The retained process order was A/B/A/B.
+All four runs held 7,233 GPU expert slots and read zero expert blobs
+from disk. The table uses median prompt time across six samples per arm.
+
+| Tokens | Prompt ms | Tokens/s | Change |
+|---:|---:|---:|---:|
+| 8,250 | 1,761.85 → 1,761.80 | 4,682.6 → 4,682.7 | +0.003% |
+| 16,384 | 2,080.90 → 2,080.10 | 7,873.5 → 7,876.5 | +0.038% |
+| 24,576 | 2,899.85 → 2,890.75 | 8,474.9 → 8,501.6 | +0.315% |
+| 32,000 | 3,776.45 → 3,767.75 | 8,473.6 → 8,493.1 | +0.231% |
+
+At 24,576 tokens the first process pair slowed down and the second sped
+up. At 32,000 both pairs improved, by 2.1 and 11.5 ms per prompt at the
+process medians. Decode controls measured 20.056 → 19.749 ms/window,
+49.86 → 50.64 passes/s and 96.82 → 98.33 tokens/s. The code under test
+does not execute during decode.
+
+### Long prompts
+
+Score 96 subsequent tokens in three-token decode windows on each of
+21 disjoint WikiText-2 training passages. Twelve prompts had 8,250
+tokens, six had 16,384 and three had 24,576. Each pair used identical
+tokens and ran all 17 affected layers. Resample whole passage pairs
+10,000 times for the 95% intervals.
+
+- Text perplexity was 6.19018 → 6.20058, +0.168% [−0.281%, +0.602%].
+- Next-token accuracy was 57.738% → 58.135%, +0.397 percentage points
+  [−0.198, +0.992]. Top predictions differed on 72 of 2,016 positions.
+- Mean KL(baseline ‖ default) was 0.005924 nats. This compares the
+  two engine distributions. The BF16 reference covers short prompts only.
+
+### BF16 gate
+
+The [standard gate](../precision/quality.md) normally uses MMQ for the
+256-token prefix. In a diagnostic build only, lower the streaming threshold
+to 256 for both arms. Count the first aligned IQ4_XS batch per affected
+layer. All 100 chunks in both arms recorded 17 layers. This comparison
+isolates the scale order within fused prefill. It does not measure the
+default short-prompt dispatch.
+
+Use `qwada-bench --quality 100 --quality-t 3` with the checksum-verified
+[Flash-Next BF16 base](https://huggingface.co/datasets/jesdga/basalt-kld-bases),
+spec 5 and the same fixed placement. Base perplexity on the 25,500 scored
+positions was 3.27327. Resample 100 paired chunks 10,000 times.
+
+| Metric | Baseline | Default | Change and paired 95% interval |
+|---|---:|---:|---:|
+| Perplexity | 3.22615 | 3.22785 | +0.053% [−0.157%, +0.252%] |
+| Mean KL(BF16 ‖ engine) | 0.081429 | 0.081724 | +0.000294 [−0.000635, +0.001202] |
+| Top-1 agreement with BF16 | 90.439% | 90.345% | −0.094 pp [−0.294, +0.110] |
+
+Top predictions differed on 850 positions. All intervals include zero.
+For this experiment the chosen limits on loss were +0.5% perplexity,
++0.001 mean KL and −0.5 percentage points of top-1 agreement. Only the
+KL interval extended past its limit. Its point estimate was small, and
+the interval still allows a loss above 0.001. The default accepts this
+uncertainty for a 5.8–6.9% reduction in isolated layer time. The largest
+single-request prefill throughput gain in this sweep was 0.32%.

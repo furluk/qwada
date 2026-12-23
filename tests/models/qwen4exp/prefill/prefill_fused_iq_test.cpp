@@ -40,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -425,8 +426,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
 
-    // v2 against the reference as above, and next to the
-    // kernels above it differs only in the rounding order (H's int8 codes may move by one)
+    // Scale rounding in v2 can move H's int8 codes by one.
     if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL || p.d == GGML_TYPE_Q5_0) {
         fused::native_v2_override(1);
         if (!fused::native_v2_ready()) {
@@ -448,22 +448,36 @@ void reference_part(const Pair& p, cudaStream_t s) {
                     ck(cudaMemcpy(q, host[e].data(), geo.bytes, cudaMemcpyHostToDevice), "aligned blob");
                     blob[e] = q;
                 }
-                for (int skip : {0, 1}) {
+                auto aligned_run = [&](int skip) {
                     const size_t count = (size_t) (T - skip) * K;
                     ck(cudaMemcpy(fb.ids.p, ids.data() + skip * K, count * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
                     ck(cudaMemset(fb.dm.p, 0xff, count * N * sizeof(float)), "sentinel");
                     ck(cudaDeviceSynchronize(), "uploads");
                     run_fused(p, geo, fb, x_dev.as<float>() + skip * N, T - skip, E, {0, E}, blob, s);
                     ck(cudaStreamSynchronize(s), "aligned sync");
-                    const auto y = download(fb.dm, count * N);
                     const auto slots = download_i(fb.slot, count);
-                    for (size_t i = 0; i < count; ++i) {
-                        const size_t old = (size_t) slot2[i + skip * K], now = (size_t) slots[i];
-                        if (now >= count || std::memcmp(y.data() + now * N, y_2.data() + old * N, N * sizeof(float)))
-                            throw std::runtime_error(std::string(p.name) + ": aligned IQ4_XS changed a routed row");
-                    }
+                    for (int32_t index : slots)
+                        if ((size_t) index >= count) throw std::runtime_error("invalid aligned IQ4_XS slot");
+                    return std::make_pair(download(fb.dm, count * N), slots);
+                };
+                const auto [aligned, full_slots] = aligned_run(0);
+                auto aligned_row = [&](size_t i) { return full_slots[i]; };
+                const Err cpu = compare(aligned, aligned_row, ref, pair, (size_t) rows);
+                const Err native = compare(aligned, aligned_row, y_2, frow2, (size_t) rows);
+                std::printf("  aligned IQ4_XS vs CPU: max abs %.3e  worst row %.3e  rel RMS %.3e\n",
+                            cpu.max_abs, cpu.worst, cpu.rms);
+                std::printf("  aligned IQ4_XS vs unaligned: max abs %.3e  worst row %.3e  rel RMS %.3e\n",
+                            native.max_abs, native.worst, native.rms);
+                if (cpu.rms > 1.5 * em.rms || cpu.worst > 2.0 * em.worst || native.rms > 0.1 * ef.rms)
+                    throw std::runtime_error(std::string(p.name) + ": aligned IQ4_XS disagrees with reference");
+
+                const auto [shifted, shifted_slots] = aligned_run(1);
+                for (size_t i = 0; i < shifted_slots.size(); ++i) {
+                    const auto* before = aligned.data() + (size_t) full_slots[i + K] * N;
+                    const auto* after = shifted.data() + (size_t) shifted_slots[i] * N;
+                    if (std::memcmp(before, after, N * sizeof(float)))
+                        throw std::runtime_error(std::string(p.name) + ": shifted IQ4_XS row changed");
                 }
-                std::printf("  aligned IQ4_XS identical to unaligned, CPU reference max abs %.3e\n", e2.max_abs);
             }
             std::printf("  v2    vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", e2.rms, e2.worst);
             std::printf("  v2    vs fused         : rel RMS %.3e  worst row max rel %.3e\n", e21.rms, e21.worst);

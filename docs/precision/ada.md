@@ -188,9 +188,9 @@ UD-IQ4_XS has 33 layers with Q5_0 down rows. On MMQ, such a layer's streamed chu
 `prefill_fused_iq_test` covers one layer at 16,384 tokens with 512 experts in VRAM. Development measurements on an RTX 4090 at **450 W** include grouping and quantization.
 
 - IQ3_XXS / Q5_0: 16.5 ms on MMQ, 8.4 ms fused on v2.
-- IQ4_XS / Q5_0 took 11.82 ms with native gate/up and 8.17 ms with aligned v2 gate/up, keeping v2 down fixed.
+- IQ4_XS / Q5_0 took 8.18 ms with the scale product rounded first and 7.66 ms with the weighted dot rounded first, both on v2.
 
-For Q5_0 and IQ4_NL down, Flash-Next IQ4_XS gate/up rounds the FP32 product of both scales before multiplying by the integer dot. The aligned and unaligned paths [match bit for bit](../benchmarks/expert-prefetch.md#flash-next-iq4_xs-gateup). Qwen4 retains its own rounding order.
+With Q5_0 or IQ4_NL down, aligned Flash-Next IQ4_XS gate/up rounds the weight scale times the integer dot, then applies the activation scale in an FP32 FMA. Unaligned batches still round the product of both scales first. Qwen4 is unchanged. In the [100-chunk BF16 comparison](../benchmarks/expert-prefetch.md#bf16-gate) forcing fused prefill, PPL went from 3.22615 to 3.22785, mean KL from 0.081429 to 0.081724 and top-1 agreement from 90.439% to 90.345%.
 
 With every layer covered, a 32,768-token chunk borrows 3,573 cache slots (8.2 GiB) instead of 4,798 (11.0 GiB).
 Reads remain bound by expert copies over PCIe. Shorter MoE halves help where the 384-slot ring keeps the copy engine busy: at 16,384 tokens and above.

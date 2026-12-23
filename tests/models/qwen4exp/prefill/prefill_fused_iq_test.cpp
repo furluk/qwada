@@ -416,7 +416,8 @@ void reference_part(const Pair& p, cudaStream_t s) {
     const Err ef = compare(y_f, frow, ref, pair, (size_t) rows);
     const Err efm = compare(y_f, frow, y_mmq, mrow, (size_t) rows);
     std::printf("  MMQ   vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", em.rms, em.worst);
-    std::printf("  fused vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", ef.rms, ef.worst);
+    std::printf("  fused vs FP32 reference: rel RMS %.3e  worst row max rel %.3e  max abs %.3e\n",
+                ef.rms, ef.worst, ef.max_abs);
     std::printf("  fused vs MMQ           : rel RMS %.3e  worst row max rel %.3e\n", efm.rms, efm.worst);
     double zmax = 0;
     for (int k = 0; k < K; ++k)
@@ -425,6 +426,30 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (zmax != 0) throw std::runtime_error(std::string(p.name) + ": the all-zero token's outputs are not zero");
     if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
+
+    auto aligned_run = [&](int skip) {
+        const size_t count = (size_t) (T - skip) * K;
+        ck(cudaMemcpy(fb.ids.p, ids.data() + skip * K, count * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
+        ck(cudaMemset(fb.dm.p, 0xff, count * N * sizeof(float)), "sentinel");
+        ck(cudaDeviceSynchronize(), "uploads");
+        run_fused(p, geo, fb, x_dev.as<float>() + skip * N, T - skip, E, {0, E}, blob, s);
+        ck(cudaStreamSynchronize(s), "aligned sync");
+        const auto slots = download_i(fb.slot, count);
+        for (int32_t index : slots)
+            if ((size_t) index >= count) throw std::runtime_error("invalid aligned slot");
+        return std::make_pair(download(fb.dm, count * N), slots);
+    };
+    // Dropping one token moves the surviving rows across tile boundaries.
+    auto check_shifted = [&](const std::vector<float>& aligned, const std::vector<int32_t>& full_slots) {
+        const auto [shifted, shifted_slots] = aligned_run(1);
+        for (size_t i = 0; i < shifted_slots.size(); ++i) {
+            const auto* before = aligned.data() + (size_t) full_slots[i + K] * N;
+            const auto* after = shifted.data() + (size_t) shifted_slots[i] * N;
+            if (std::memcmp(before, after, N * sizeof(float)))
+                throw std::runtime_error(std::string(p.name) + ": shifted row changed");
+        }
+    };
+    if (p.d == GGML_TYPE_Q4_K) check_shifted(y_f, slot);
 
     // Scale rounding in v2 can move H's int8 codes by one.
     if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL || p.d == GGML_TYPE_Q5_0) {
@@ -448,18 +473,6 @@ void reference_part(const Pair& p, cudaStream_t s) {
                     ck(cudaMemcpy(q, host[e].data(), geo.bytes, cudaMemcpyHostToDevice), "aligned blob");
                     blob[e] = q;
                 }
-                auto aligned_run = [&](int skip) {
-                    const size_t count = (size_t) (T - skip) * K;
-                    ck(cudaMemcpy(fb.ids.p, ids.data() + skip * K, count * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
-                    ck(cudaMemset(fb.dm.p, 0xff, count * N * sizeof(float)), "sentinel");
-                    ck(cudaDeviceSynchronize(), "uploads");
-                    run_fused(p, geo, fb, x_dev.as<float>() + skip * N, T - skip, E, {0, E}, blob, s);
-                    ck(cudaStreamSynchronize(s), "aligned sync");
-                    const auto slots = download_i(fb.slot, count);
-                    for (int32_t index : slots)
-                        if ((size_t) index >= count) throw std::runtime_error("invalid aligned IQ4_XS slot");
-                    return std::make_pair(download(fb.dm, count * N), slots);
-                };
                 const auto [aligned, full_slots] = aligned_run(0);
                 auto aligned_row = [&](size_t i) { return full_slots[i]; };
                 const Err cpu = compare(aligned, aligned_row, ref, pair, (size_t) rows);
@@ -471,13 +484,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
                 if (cpu.rms > 1.5 * em.rms || cpu.worst > 2.0 * em.worst || native.rms > 0.1 * ef.rms)
                     throw std::runtime_error(std::string(p.name) + ": aligned IQ4_XS disagrees with reference");
 
-                const auto [shifted, shifted_slots] = aligned_run(1);
-                for (size_t i = 0; i < shifted_slots.size(); ++i) {
-                    const auto* before = aligned.data() + (size_t) full_slots[i + K] * N;
-                    const auto* after = shifted.data() + (size_t) shifted_slots[i] * N;
-                    if (std::memcmp(before, after, N * sizeof(float)))
-                        throw std::runtime_error(std::string(p.name) + ": shifted IQ4_XS row changed");
-                }
+                check_shifted(aligned, full_slots);
             }
             std::printf("  v2    vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", e2.rms, e2.worst);
             std::printf("  v2    vs fused         : rel RMS %.3e  worst row max rel %.3e\n", e21.rms, e21.worst);

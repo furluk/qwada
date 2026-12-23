@@ -666,7 +666,7 @@ template <bool GU, int WT, int SH> struct V2 {
     static constexpr int OFF_RAW = 2 * ACT;
     static constexpr int RAWBUF = V2_WR * SLOT;
     static constexpr int OFF_SROW = OFF_RAW + 2 * RAWBUF;
-    static constexpr int OFF_GRID = OFF_SROW + V2_NR * 4;
+    static constexpr int OFF_GRID = OFF_SROW + (GU ? V2_NR * 4 : 0);
     static constexpr int OFF_MISC = OFF_GRID + (WT == T_IQ3_XXS ? 1024 : 0);
     static constexpr int SMEM = OFF_MISC + 16;
     static_assert(GU ? WT == T_IQ3_XXS || WT == T_IQ4_XS : WT == T_IQ4_NL || WT == T_Q5_0 || WT == T_Q4_K, "v2 formats");
@@ -688,7 +688,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     using C = V2<GU, WT, SH>;
     static_assert(GU || !SUMS, "S_x is written with H");
     extern __shared__ __align__(16) uint8_t smem[];
-    int* srow = (int*) (smem + C::OFF_SROW);                   // the activation row of each routed row
+    int* srow = (int*) (smem + C::OFF_SROW);                   // gate/up gathers token rows
     int* misc = (int*) (smem + C::OFF_MISC);                   // [0] an item, [1] the next item
     [[maybe_unused]] const uint32_t* sgrid = (const uint32_t*) (smem + C::OFF_GRID);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
@@ -709,8 +709,11 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     auto row_ptr = [&](const uint8_t* bl, int f, int r) -> const uint8_t* {
         if constexpr (GU)
             return bl + ((r & 8) ? geo.up_off : 0) + (size_t) (128 * f + 8 * (r >> 4) + (r & 7)) * geo.gu_row;
-        else
+        else {
+            // Pair the two halves of each Q4_K m16 tile so a lane writes adjacent features.
+            if constexpr (WT == T_Q4_K) r = (r & ~15) + 2 * (r & 7) + ((r >> 3) & 1);
             return bl + geo.down_off + (size_t) (V2_WR * f + r) * geo.d_row;
+        }
     };
 
     if (tid == 0) misc[0] = atomicAdd(ctr, 1);
@@ -730,7 +733,9 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         const uint8_t* blob = b.blob[e - b.e0];
         int nxt = 0;
         if (tid == 0) nxt = atomicAdd(ctr, 1);                  // the next item, read after the first chunk
-        if (tid < V2_NR) srow[tid] = tid < nrows ? (GU ? src[row0 + tid] : row0 + tid) : 0;
+        if constexpr (GU) {
+            if (tid < V2_NR) srow[tid] = tid < nrows ? src[row0 + tid] : 0;
+        }
         // this lane's weight rows (m tile i, half hh: local row 32 warp + 16 i + 8 hh + g): their offset within 16
         uint32_t lo4[2][2];
 #pragma unroll
@@ -744,7 +749,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 if ((u & 1) == 0 && u < C::NC) pf_l2(row_ptr(blob, fb, tid) + C::DB * (u >> 1));
             }
         };
-        __syncthreads();                                        // srow
+        if constexpr (GU) __syncthreads();                      // srow
 
         auto load_raw = [&](int u) {                            // unit u of every row into buffer u & 1
             const int dst = C::OFF_RAW + (u & 1) * C::RAWBUF;
@@ -770,14 +775,14 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
             for (int k = 0; k < V2_NR * 8 / V2_THREADS; ++k) {
                 const int r = tid / 8 + k * (V2_THREADS / 8), p = tid & 7;
                 if (r >= nrows) break;
-                const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (2 * c + (p >> 2)) * AB;
+                const uint8_t* s = act + (size_t) (GU ? srow[r] : row0 + r) * C::ACT_LD + (2 * c + (p >> 2)) * AB;
                 cp16(smem + so + r * V2_CSTR + 16 * p, s + 16 * (p & 3));
             }
 #pragma unroll
             for (int k = 0; k < V2_NR * (C::NA - 8) / V2_THREADS; ++k) {
                 const int idx = tid + k * V2_THREADS, r = idx / (C::NA - 8), p = idx % (C::NA - 8);
                 if (r >= nrows) break;
-                const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (2 * c + ((p >> 1) & 1)) * AB;
+                const uint8_t* s = act + (size_t) (GU ? srow[r] : row0 + r) * C::ACT_LD + (2 * c + ((p >> 1) & 1)) * AB;
                 cp4(smem + so + V2_NR * V2_CSTR + 4 * (p * V2_NR + r),
                     s + 64 + 8 * (p >> 2) + 4 * (p & 1));
             }
@@ -994,16 +999,22 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
             }
         } else {
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
+            for (int n = 0; n < 16; ++n)
 #pragma unroll
-                for (int n = 0; n < 16; ++n)
+                for (int c = 0; c < 2; ++c) {
+                    const int r = 8 * n + 2 * (int) t + c;
+                    if (r >= nrows) continue;
+                    float* dst = dm + (size_t) (row0 + r) * kShapes[SH].embd + V2_WR * fb + 32 * warp;
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const int r = 8 * n + 2 * (int) t + (q & 1);
-                        if (r < nrows)
-                            dm[(size_t) (row0 + r) * kShapes[SH].embd + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) +
-                               g] = acc[i][n][q];
+                    for (int i = 0; i < 2; ++i) {
+                        if constexpr (WT == T_Q4_K) {
+                            reinterpret_cast<float2*>(dst)[8 * i + g] = make_float2(acc[i][n][c], acc[i][n][2 + c]);
+                        } else {
+                            dst[16 * i + g] = acc[i][n][c];
+                            dst[16 * i + g + 8] = acc[i][n][2 + c];
+                        }
                     }
+                }
         }
         __syncthreads();                                        // the item is done with every buffer; misc[1]
         w = misc[1];
@@ -1221,7 +1232,8 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     };
     if (models::qwen4exp::shape_index() == kA3bShape) {   // IQ4_XS gate/up and Q4_K down on v2, rows 16-byte aligned
         const int occ = a3b_occ();
-        const bool aligned = ((g.gu_row | g.d_row | g.up_off | g.down_off) & 15) == 0 && aligned_blobs();
+        const bool aligned = ((g.gu_row | g.d_row | g.up_off | g.down_off) & 15) == 0 && aligned_blobs() &&
+                             (uintptr_t) dm % alignof(float2) == 0;
         if (occ < 1 || mix || g.gu_type != T_IQ4_XS || g.d_type != T_Q4_K || !aligned) {
             qwada::log::error("qwada", "prefill fused experts (native): types %d / %d / %d%s are not covered at this "
                                "shape", g.gu_type, g.up_type, g.d_type, aligned ? "" : " (rows not 16-byte aligned)");

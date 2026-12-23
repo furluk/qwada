@@ -40,7 +40,8 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 
 /// experts() for native blobs: b.blob[e - e0] is the native blob of expert e (gate at 0, up at g.up_off, down at
 /// g.down_off; 2-byte aligned, and every row 16-byte aligned at Qwen4-35B-A3B's widths).  `xa` from
-/// quantize_act_native; H in `ha` (act_bytes(n, n_ff)); down into `dm` at the rows of `group`.
+/// quantize_act_native; H in `ha` (act_bytes(n, n_ff)); down into `dm` at the rows of `group`
+/// (8-byte aligned for Q4_K).
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream);
 

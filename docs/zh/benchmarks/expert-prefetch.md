@@ -1,6 +1,6 @@
 # 预填阶段的路由专家预取
 
-[English](../../benchmarks/expert-prefetch.md) · [CUTLASS 审查](cutlass-audit.md)
+[English](../../benchmarks/expert-prefetch.md) · [CUTLASS 审查](cutlass-audit.md) · [下投影](expert-down.md)
 
 ## 预取哪些数据
 

@@ -1,6 +1,6 @@
 # Routed expert prefetch during prompt processing
 
-[简体中文](../zh/benchmarks/expert-prefetch.md) · [CUTLASS audit](cutlass-audit.md)
+[简体中文](../zh/benchmarks/expert-prefetch.md) · [CUTLASS audit](cutlass-audit.md) · [Down projection](expert-down.md)
 
 ## What to prefetch
 

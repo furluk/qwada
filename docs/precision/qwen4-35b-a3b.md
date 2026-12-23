@@ -117,10 +117,11 @@ measured cuBLAS order. Each tile saves its final three raw rows. A second kernel
 finishes the first three outputs per tile and updates convolution history. FP16 inputs,
 recurrence and scratch allocation stay unchanged. Use `--exp qwen4_cutlass=0` to restore
 cuBLAS with the batching rules above. The [fused gate and output norm](../benchmarks/gdn-gate.md)
-has a narrower range.
+chooses its FP32 reduction independently at the full chunk height. Within this range
+the gate stays on cuBLAS at 4,097–4,224 and 4,353–4,416 rows.
 
 On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, `gdn_chunk_parity_a3b`
-matched the reference output, state and history bitwise at all 32 tested heights.
+matched the reference output, state and history bitwise at all 37 tested heights.
 Maximum absolute and relative convolution errors against sampled CPU double results
 were 1.03e-6 and 1.68e-5 for one sum and 5.67e-7 and 7.33e-5 for two sums.
 

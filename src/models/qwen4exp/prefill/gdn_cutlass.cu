@@ -45,12 +45,23 @@ struct TwoSumMma : Op {
     }
 };
 
-struct TwoSumPolicy : Mma::Policy {
-    using Operator = TwoSumMma<Mma::Policy::Operator>;
+template<class Base>
+struct TwoSumPolicy : Base::Policy {
+    using Operator = TwoSumMma<typename Base::Policy::Operator>;
 };
-using SplitMma = threadblock::MmaMultistage<Mma::Shape, Mma::IteratorA, Mma::SmemIteratorA, Mma::kCacheOpA,
-    Mma::IteratorB, Mma::SmemIteratorB, Mma::kCacheOpB, float, Row, TwoSumPolicy, Product::kStages>;
-static_assert(sizeof(SplitMma::SharedStorage) <= shared_bytes);
+template<class Base>
+using SplitMma = threadblock::MmaMultistage<typename Base::Shape, typename Base::IteratorA,
+    typename Base::SmemIteratorA, Base::kCacheOpA, typename Base::IteratorB, typename Base::SmemIteratorB,
+    Base::kCacheOpB, float, Row, TwoSumPolicy<Base>, Base::kStages>;
+static_assert(sizeof(SplitMma<Mma>::SharedStorage) <= shared_bytes);
+
+template<class Base, class Fragment>
+__device__ __forceinline__ void combine_sums(Fragment& acc) {
+    constexpr int count = Base::FragmentC::kElements;
+    static_assert(Base::kWarpGemmIterations == 2 && Fragment::kElements == 2 * count);
+#pragma unroll
+    for (int i = 0; i < count; ++i) acc[i] += acc[i + count];
+}
 
 __device__ __forceinline__ float convolve(float a, float b, float c, float x, float4 w) {
     const float s = a * w.x + b * w.y + c * w.z + x * w.w;
@@ -72,17 +83,13 @@ __global__ void project_conv(const Half* input, const Half* weights, const float
     Mma::IteratorB::Params pb{Col(K)};
     Mma::IteratorA a(pa, const_cast<Half*>(input), {rows, K}, tid, {start, 0});
     Mma::IteratorB b(pb, const_cast<Half*>(weights), {K, C}, tid, {0, base});
-    using Mainloop = std::conditional_t<TwoSums, SplitMma, Mma>;
+    using Mainloop = std::conditional_t<TwoSums, SplitMma<Mma>, Mma>;
     Mainloop mma(*reinterpret_cast<typename Mainloop::SharedStorage*>(buf), tid, warp, lane);
     typename Mainloop::FragmentC acc;
-    constexpr int count_per_sum = WM * WN / 32;
-    static_assert(Mainloop::FragmentC::kElements == (TwoSums ? 2 : 1) * count_per_sum);
+    static_assert(Mma::FragmentC::kElements == WM * WN / 32);
     acc.clear();
     mma(K / 32, acc, a, b, acc);
-    if constexpr (TwoSums) {
-#pragma unroll
-        for (int i = 0; i < count_per_sum; ++i) acc[i] += acc[i + count_per_sum];
-    }
+    if constexpr (TwoSums) combine_sums<Mma>(acc);
     __syncthreads();
 
     // Reuse the operand buffers for the FP32 accumulators. Each 16x8 instruction gives
@@ -180,6 +187,7 @@ using GateMma = device::Gemm<Half, Row, Half, Col, float, Row, float, cutlass::a
 constexpr size_t gate_shared_bytes = sizeof(GateMma::SharedStorage);
 static_assert(gate_rows * head * sizeof(float) <= gate_shared_bytes && gate_shared_bytes <= 48 * 1024);
 static_assert(GateMma::FragmentC::kElements == gate_warp_rows * WN / 32);
+static_assert(sizeof(SplitMma<GateMma>::SharedStorage) <= gate_shared_bytes);
 
 // One warp owns a head. Reproduce the four independent XOR trees before adding their sums in order.
 __device__ __forceinline__ ushort4 normalize_head(float4 v, float4 z, float4 g, float eps) {
@@ -202,6 +210,7 @@ __device__ __forceinline__ ushort4 normalize_head(float4 v, float4 z, float4 g, 
     return make_ushort4(gated(v.x, g.x, z.x), gated(v.y, g.y, z.y), gated(v.z, g.z, z.z), gated(v.w, g.w, z.w));
 }
 
+template<bool TwoSums>
 __global__ void project_gate(const Half* input, const Half* weights, const float4* y, const float4* gamma,
                              float eps, ushort4* output, int rows, int k, int width) {
     const int tid = threadIdx.x, warp = cutlass::canonical_warp_idx_sync(), lane = tid % 32;
@@ -211,10 +220,12 @@ __global__ void project_gate(const Half* input, const Half* weights, const float
     GateMma::IteratorB::Params pb{Col(k)};
     GateMma::IteratorA a(pa, const_cast<Half*>(input), {rows, k}, tid, {start, 0});
     GateMma::IteratorB b(pb, const_cast<Half*>(weights), {k, width}, tid, {0, base});
-    GateMma mma(*reinterpret_cast<GateMma::SharedStorage*>(buf), tid, warp, lane);
-    GateMma::FragmentC acc;
+    using Mainloop = std::conditional_t<TwoSums, SplitMma<GateMma>, GateMma>;
+    Mainloop mma(*reinterpret_cast<typename Mainloop::SharedStorage*>(buf), tid, warp, lane);
+    typename Mainloop::FragmentC acc;
     acc.clear();
     mma(k / 32, acc, a, b, acc);
+    if constexpr (TwoSums) combine_sums<GateMma>(acc);
     __syncthreads();
 
     // Exchange channel stripes for whole heads through the operand buffers.
@@ -245,10 +256,11 @@ __global__ void project_gate(const Half* input, const Half* weights, const float
 }  // namespace
 
 bool gdn_cutlass_gate(const uint16_t* input, const uint16_t* weights, const float* y, const float* gamma,
-                      float eps, uint16_t* output, int rows, void* stream) {
+                      float eps, uint16_t* output, int rows, bool two_sums, void* stream) {
     const auto& shape = models::qwen4exp::active_shape();
     const dim3 grid(shape.gdn_v, (rows + gate_rows - 1) / gate_rows);
-    project_gate<<<grid, gate_warps * 32, gate_shared_bytes, static_cast<cudaStream_t>(stream)>>>(
+    const auto kernel = two_sums ? project_gate<true> : project_gate<false>;
+    kernel<<<grid, gate_warps * 32, gate_shared_bytes, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const Half*>(input), reinterpret_cast<const Half*>(weights),
         reinterpret_cast<const float4*>(y), reinterpret_cast<const float4*>(gamma), eps,
         reinterpret_cast<ushort4*>(output), rows, shape.embd, shape.value());
@@ -271,6 +283,7 @@ bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* sta
     constexpr int64_t batch = 1024;
     const auto& shape = models::qwen4exp::active_shape();
     const bool two_sums = gdn_two_sums(rows);
+    const bool gate_two_sums = gate_weights && gdn_gate_two_sums(rows);
     static_assert(batch % 16 == 0);
     for (int64_t t = 0; t < rows;) {
         const int n = int(rows - t < 2 * batch ? rows - t : batch);
@@ -281,7 +294,8 @@ bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* sta
         gdn_recurrence(state, block, gate + t * shape.gdn_v, beta + t * shape.gdn_v,
                        gate_weights ? nullptr : z + t * shape.value(), gamma, eps, qkv, y,
                        gate_weights ? nullptr : output, n, stream);
-        if (gate_weights && !gdn_cutlass_gate(input + t * shape.embd, gate_weights, y, gamma, eps, output, n, stream))
+        if (gate_weights && !gdn_cutlass_gate(input + t * shape.embd, gate_weights, y, gamma, eps, output, n,
+                                             gate_two_sums, stream))
             return false;
         t += n;
     }

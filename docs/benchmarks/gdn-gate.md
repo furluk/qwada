@@ -9,19 +9,79 @@ RMS normalization, the learned scale and the sigmoid gate, then writes FP16.
 The buffer normally used for the FP32 gate holds its unpacked FP16 weights.
 The activation, state, convolution history and scratch sizes are unchanged.
 
-The gate path requires the fused QKV scan and a height divisible by 2,048 or
-equal to 32,000, including one row short in either case. The lower full heights
-are 4,096 for Qwen4 and 8,192 for Flash-Next. The upper limit is 32,768.
-Other heights keep the full cuBLAS gate product. To disable both GDN fusions
-use `--exp qwen4_cutlass=0` or `--exp flash_cutlass=0`.
+The gate requires a [fused QKV scan](gdn-reductions.md), 4,095–32,768 rows.
+It uses the same one-sum and alternating two-sum FP32 accumulation as QKV.
+The output widths differ, so the full chunk height
+selects each reduction independently. Every batch, including the tail,
+inherits that choice. When neither matches, only the gate stays on cuBLAS.
+Use `--exp qwen4_cutlass=0` or `--exp flash_cutlass=0` to disable both fusions.
+
+## Gate reduction sweep · RTX 4090 at 450 W
+
+Windows development test with CUDA 13.3 and CUTLASS 4.9.0 under exclusive
+CUDA. Compare every FP32 projection element at every height in the interval
+with the corresponding rows of both candidate products. Use the parity
+fixture's FP16 distribution and seed 4119. In the two-sum case, alternate
+32-channel panels between two register fragments, then add them in FP32.
+
+| Model | One sum | Two sums | cuBLAS only | cuBLAS-only rows, inclusive |
+|---|---:|---:|---:|---|
+| Qwen4 | 21,600 | 6,882 | 192 | 4,097–4,224 and 4,353–4,416 |
+| Flash-Next | 24,464 | 4,051 | 159 | 4,225–4,288 and 4,865–4,959 |
+
+These are counts of heights, independent of request frequency. Flash-Next
+used two sums at 17,039–17,040, one at 17,041–17,042 and two at 17,043.
+Both tests check the entire selection against the sweep hash.
+Recheck after GPU or library changes. A second sweep verified the normalized
+FP16 output of the production batches for all 10,933 two-sum heights against
+cuBLAS and the original normalization. All elements matched.
+
+At 8,193 rows the gate timings include normalization. The throughput
+counts the projection only. The last column compares the fused FP16
+output with the sampled CPU double reference.
+
+| Model | cuBLAS → fused, µs | TFLOP/s | CPU max abs / rel |
+|---|---:|---:|---:|
+| Qwen4 | 1,222.66 → 1,036.16 | 112.42 → 132.66 | 0.0004875 / 0.0004685 |
+| Flash-Next | 2,184.19 → 1,892.35 | 118.00 → 136.20 | 0.0009171 / 0.0004730 |
+
+The sm_89 gate uses 96 registers per thread for one sum and 158 for two,
+without spills. Isolated `nvcc --time` took 20.38 s for `gdn_cutlass.cu`
+and 7.95 s for `gdn_chunk_parity.cu`. The sm_86 kernel compiled in 20.95 s.
+Runtime tests used sm_89 only.
+
+## Wider gate fusion · RTX 4090 at 450 W
+
+Development ABBA against `187df6ca`. QKV fusion stays enabled on both builds.
+Use the [QKV comparison setup](gdn-reductions.md) with `-p 8080,8192,16643`
+for Qwen4 DFlash2 and `-p 8091,8203,16654` for Flash-Next MTP. Each build
+ran two processes per model with two repetitions each. Divide prompt tokens
+by median engine time. The first 8,250-token request includes initialization.
+The last two columns use only the second repetition in each process.
+
+| Model | Tokens | Gate sums | All, tokens/s | Repeats, tokens/s | Repeat change |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 | 8,250 | 2 | 14,298 → 14,545 | 16,213 → 16,227 | +0.09% |
+| Qwen4 | 8,364 | 2 | 17,171 → 17,235 | 17,178 → 17,217 | +0.23% |
+| Qwen4 | 16,950 | 1 | 16,174 → 16,333 | 16,175 → 16,291 | +0.72% |
+| Flash-Next | 8,250 | 2 | 4,448 → 4,489 | 4,666 → 4,691 | +0.54% |
+| Flash-Next | 8,364 | 1 | 4,750 → 4,742 | 4,751 → 4,746 | −0.12% |
+| Flash-Next | 16,950 | 1 | 7,916 → 7,956 | 7,923 → 7,962 | +0.50% |
+
+The longest prompt improved in both process orders for each model. Shorter
+prompts had smaller or mixed repeat gains. The decode control was stable.
+
+| Model | ms/window | Passes/s | Tokens/s |
+|---|---:|---:|---:|
+| Qwen4 | 5.785 → 5.776 | 172.87 → 173.14 | 450.28 → 450.40 |
+| Flash-Next | 19.585 → 19.581 | 51.06 → 51.07 | 99.16 → 99.17 |
+
+At 49,152 context, separate greedy comparisons against `187df6ca` matched
+all 768 generated tokens per model across 12 prompts of 4,095–32,767 tokens.
+These included fallback heights and the Flash-Next reduction change near
+17,040 rows. The standard 256-row quality prefill bypasses this fusion.
 
 ## Arithmetic and development checks · RTX 4090 at 450 W
-
-Windows, CUDA 13.3, CUTLASS 4.9.0. A height sweep compared the first 1,024
-FP32 output rows of the gate product at full heights and one row short.
-The selected heights matched for both models. Other heights can change
-the cuBLAS reduction, including 4,545 on Qwen4 and 8,960 on Flash-Next.
-Recheck when changing GPU or library versions.
 
 Each lane reads four adjacent values. XOR distances 4, 2 and 1 reproduce
 the original distances 16, 8 and 4. The two remaining sums run within

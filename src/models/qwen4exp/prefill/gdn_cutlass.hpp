@@ -23,11 +23,46 @@ inline bool gdn_two_sums(int64_t rows) {
            band(12353, 14976, 512, 64);
 }
 
-// The full gate product uses a different reduction at some intermediate heights.
+// Leave the gate with cuBLAS where neither fused reduction matches the full projection.
 inline bool gdn_gate_rows(int64_t rows) {
-    const int64_t chunk = rows + (rows & 1);
-    return chunk >= (models::qwen4exp::shape_is_flash() ? 8192 : 4096) && chunk <= 32768 &&
-           (chunk % 2048 == 0 || chunk == 32000);
+    if (!gdn_cutlass_rows(rows)) return false;
+    if (models::qwen4exp::shape_is_flash())
+        return !(rows >= 4225 && rows <= 4288) && !(rows >= 4865 && rows <= 4959);
+    return !(rows >= 4097 && rows <= 4224) && !(rows >= 4353 && rows <= 4416);
+}
+
+// The gate has a different output width from QKV and selects its reduction independently.
+inline bool gdn_gate_two_sums(int64_t rows) {
+    struct Range { int first, last; };
+    auto contains = [rows](const auto& ranges) {
+        for (const auto& range : ranges) {
+            if (rows < range.first) break;
+            if (rows <= range.last) return true;
+        }
+        return false;
+    };
+    if (models::qwen4exp::shape_is_flash()) {
+        if (rows >= 8193 && rows <= 16512) {
+            const int offset = (rows - 1) % 2048;
+            return offset < 128 || (offset >= 640 && offset < 768) || (offset >= 1344 && offset < 1536);
+        }
+        constexpr Range ranges[] = {
+            {4095, 4224}, {4289, 4352}, {4417, 4480}, {4545, 4608}, {4737, 4864},
+            {4960, 5120}, {5185, 5248}, {5441, 5632}, {5697, 5760}, {6145, 6272},
+            {6337, 6400}, {6785, 6912}, {7105, 7168}, {7489, 7680},
+            {17039, 17040}, {17043, 17152}, {17729, 17920}, {18497, 18560},
+            {19137, 19200}, {19777, 19840}, {19905, 19968}, {20545, 20608},
+        };
+        return contains(ranges);
+    }
+    if (rows >= 7169 && rows <= 25856 && (rows - 1) % 1024 < 256) return true;
+    constexpr Range ranges[] = {
+        {4225, 4352}, {4417, 4608}, {4673, 4864}, {5121, 5376}, {5407, 5504},
+        {5697, 5760}, {5825, 5888}, {6145, 6400}, {6465, 6528}, {6593, 6656},
+        {6849, 6912}, {7617, 7680}, {26689, 26880}, {27713, 27776}, {27841, 27904},
+        {28737, 28800}, {28865, 28928}, {29889, 29952},
+    };
+    return contains(ranges);
 }
 
 // QKV projection through convolution and SiLU. Scratch holds three rows per tile and the final history.
@@ -36,7 +71,7 @@ bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* his
 
 // Project the gate and normalize complete heads from the FP32 recurrence output.
 bool gdn_cutlass_gate(const uint16_t* input, const uint16_t* weights, const float* y, const float* gamma,
-                      float eps, uint16_t* output, int rows, void* stream);
+                      float eps, uint16_t* output, int rows, bool two_sums, void* stream);
 
 // Supply either precomputed z or the gate weights for a supported row count.
 bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* state, float* history, float* qkv,

@@ -124,10 +124,12 @@ The [CUTLASS build](../benchmarks/full-mirror.md#cutlass-gdn-prefill) fuses FP16
 four-tap convolution and SiLU for 4,095–32,768 rows. The [full chunk height](../benchmarks/gdn-reductions.md)
 selects one FP32 sum or two sums over alternating groups of 32 input channels to match
 the measured cuBLAS order. The recurrence grid is unchanged.
-The [fused gate and output norm](../benchmarks/gdn-gate.md) has a narrower range. Use `--exp flash_cutlass=0` to force cuBLAS.
+The [fused gate and output norm](../benchmarks/gdn-gate.md) chooses its FP32 reduction
+independently at the full chunk height. Within this range the gate stays on cuBLAS at
+4,225–4,288 and 4,865–4,959 rows. Use `--exp flash_cutlass=0` to force cuBLAS.
 
 On an RTX 4090 at 450 W with CUDA 13.3 and CUTLASS 4.9.0, `gdn_chunk_parity`
-matched the full scan output, state and history bitwise at all 32 tested heights.
+matched the full scan output, state and history bitwise at all 43 tested heights.
 Maximum absolute and relative convolution errors against sampled CPU double results
 were 1.33e-6 and 4.70e-4 for one sum and 1.45e-6 and 5.39e-5 for two sums.
 Recheck on other devices and libraries.

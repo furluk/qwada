@@ -437,6 +437,7 @@ float median(std::vector<float> v) {
 #ifdef QWADA_GDN_CUTLASS
 constexpr int projection_rows = 8191;
 constexpr int two_sum_rows = flash ? 8577 : 8193;
+constexpr int gate_two_sum_rows = 8193;
 
 // Alternate the full products and the scan's regular batch and largest tail.
 template<class Run>
@@ -526,12 +527,13 @@ bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* 
 }
 
 bool check_gate(qwada::prefill::Gemm& gm, const uint16_t* input, float* y, float* z, const float* gamma,
-                uint16_t* out, bool timing) {
-    constexpr int K = projection_width, width = HV * S, rows = projection_rows;
+                uint16_t* out, bool timing, bool two_sums) {
+    constexpr int K = projection_width, width = HV * S;
+    const int rows = two_sums ? gate_two_sum_rows : projection_rows;
     fill_gauss<<<256, 128>>>(y, rows * width, 0.5f, 372);
     auto run = [&](bool fused, int n, int offset = 0) {
         if (fused) return qwada::prefill::detail::gdn_cutlass_gate(input + offset * K, gm.scratch(), y + offset * width,
-                                                                  gamma, EPS, out, n, nullptr);
+                                                                  gamma, EPS, out, n, two_sums, nullptr);
         gm.f16(input, gm.scratch(), z, rows, width, K);
         gdn_out_norm_kernel<<<dim3(n, HV), S>>>(z, gamma, EPS, y, out);
         return true;
@@ -540,7 +542,7 @@ bool check_gate(qwada::prefill::Gemm& gm, const uint16_t* input, float* y, float
     const auto ref = down(out, rows * width);
     uint64_t hash = 14695981039346656037ull;
     for (uint16_t v : ref) hash = (hash ^ v) * 1099511628211ull;
-    std::printf("GDN gate reference hash %016llx\n", (unsigned long long) hash);
+    std::printf("GDN gate reference T=%d hash %016llx\n", rows, (unsigned long long) hash);
     bool ok = true;
     for (int n : {1, 63, 64, 65, 1024, 2047, rows}) {
         const int offset = n == rows ? 0 : 7;
@@ -575,7 +577,7 @@ bool check_gate(qwada::prefill::Gemm& gm, const uint16_t* input, float* y, float
         }
     }
     std::printf("CUTLASS gate %s, vs CPU max abs %.4g rel %.4g\n", ok ? "match" : "FAIL", worst_abs, worst_rel);
-    if (timing) ok &= time_projection("gate", width, run);
+    if (timing) ok &= time_projection(two_sums ? "gate alternating" : "gate", width, run, rows);
     return ok;
 }
 #endif
@@ -620,9 +622,8 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
 #ifdef QWADA_GDN_CUTLASS
     if (fused && (T == projection_rows || T == two_sum_rows))
         ok &= check_cutlass_conv(gm, input, history, w, qkv, in.hn, timing, T == two_sum_rows);
-    if (fused && T == projection_rows) {
-        ok &= check_gate(gm, input, b.y, in.z, in.gamma, b.y16, timing);
-    }
+    if (fused && (T == projection_rows || T == gate_two_sum_rows))
+        ok &= check_gate(gm, input, b.y, in.z, in.gamma, b.y16, timing, T == gate_two_sum_rows);
     project_gate = fused && P::detail::gdn_gate_rows(T);
 #endif
     for (int rep = 0; rep < (timing ? 13 : 1); ++rep) {
@@ -746,7 +747,7 @@ int main(int argc, char** argv) {
     fails += check_tiles();
     if (HV == Q::kA3b.gdn_v) {
 #ifdef QWADA_GDN_CUTLASS
-        for (int T : {4097, 4224, 8193, 8194, 11392, 11393, 11787, 11788, 12353, 14976, 14977})
+        for (int T : {4097, 4224, 4225, 4353, 4417, 5406, 5407, 8193, 8194, 11392, 11393, 11787, 11788, 12353, 14976, 14977})
             fails += check_scan(T, do_bench, true, true);
 #endif
         for (int T : {4094, 4097, 4544, 4609, 16385}) fails += qwada::prefill::detail::gdn_tile_rows(T);
@@ -759,22 +760,30 @@ int main(int argc, char** argv) {
     } else {
         fails += qwada::prefill::detail::gdn_tile_rows(8192);
 #ifdef QWADA_GDN_CUTLASS
-        for (int T : {4095, 4481, 4608, 8577, 8578, 10689, 11859, 11904, 11905})
+        for (int T : {4095, 4225, 4289, 4481, 4608, 4865, 8193, 8194, 8577, 8578, 8960, 10689, 11859, 11904, 11905})
             fails += check_scan(T, do_bench, true, true);
+        for (int T : {4959, 4960, 17040, 17041, 17043}) fails += check_scan(T, do_bench, true, true);
         for (int T : {8191, 8192, 10113, 10239, 10240, 12161, 12287, 13519, 16383, 16384})
             fails += check_scan(T, do_bench, true, true);
 #endif
     }
 #ifdef QWADA_GDN_CUTLASS
-    for (int T : {4094, 4545, 8363, 10443, 16385, 16949, 32766, 32769})
+    for (int T : {4094, 32769})
         fails += qwada::prefill::detail::gdn_gate_rows(T);
     for (int T : {8191, 8192, 16383, 16384, 24575, 24576, 31999, 32000, 32767, 32768})
         fails += !qwada::prefill::detail::gdn_gate_rows(T);
     // FNV-1a over the measured cuBLAS reduction choices in ascending row order.
-    uint64_t hash = 14695981039346656037ull;
+    uint64_t hash = 14695981039346656037ull, gate_hash = hash;
     for (int T = 4095; T <= 32768; ++T) {
         fails += !qwada::prefill::detail::gdn_cutlass_rows(T);
         hash = (hash ^ uint64_t(qwada::prefill::detail::gdn_two_sums(T))) * 1099511628211ull;
+        const int sums = qwada::prefill::detail::gdn_gate_rows(T)
+            ? 1 + int(qwada::prefill::detail::gdn_gate_two_sums(T)) : 0;
+        gate_hash = (gate_hash ^ uint64_t(sums)) * 1099511628211ull;
+    }
+    if (gate_hash != (flash ? 0x159e5d710b0b64afull : 0x2304bc9fade37985ull)) {
+        std::printf("FAIL gate reduction choices %016llx\n", (unsigned long long) gate_hash);
+        ++fails;
     }
     if (hash != (flash ? 0xa7932e45c126a063ull : 0x45a05ca64a47b436ull)) {
         std::printf("FAIL QKV reduction choices %016llx\n", (unsigned long long) hash);

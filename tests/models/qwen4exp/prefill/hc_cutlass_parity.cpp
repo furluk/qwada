@@ -114,6 +114,7 @@ bool run(int shape, bool bench) {
     };
     const auto wi = weight(inject, 4);
     bool ok = true;
+    uint64_t hash = 14695981039346656037ull;
     for (bool packed : {false, true}) {
         const auto wd = weight(packed ? qwada::kernels::hc8_adopt(down, rank, width) : down, rank);
         if (!wd.data) return false;
@@ -147,6 +148,8 @@ bool run(int shape, bool bench) {
             product(true);
             const auto low = download(lo16, (t + 1) * rank);
             const auto scale = download(inj, (t + 1) * 4);
+            for (int i = 0; i < t * rank; ++i) hash = (hash ^ low[i]) * 1099511628211ull;
+            for (int i = 0; i < t * 4; ++i) hash = (hash ^ std::bit_cast<uint32_t>(scale[i])) * 1099511628211ull;
             ok &= std::all_of(low.end() - rank, low.end(), [](uint16_t v) { return v == 0xffff; });
             ok &= std::all_of(scale.end() - 4, scale.end(), [](float v) { return std::bit_cast<uint32_t>(v) == 0xffffffffu; });
 
@@ -184,6 +187,7 @@ bool run(int shape, bool bench) {
             std::printf("\n");
         }
     }
+    std::printf("K=%d fused output hash %016llx\n", width, (unsigned long long) hash);
     check(cudaFree(input));
     check(cudaFree(down));
     check(cudaFree(inject));

@@ -11,7 +11,7 @@ can run in decode.
 
 | Model | Rows | Input width | Down + injection | Tile |
 |---|---:|---:|---:|---:|
-| Qwen4 | 14,337–32,768 | 8,192 | 256 + 4 | 64 × 96 |
+| Qwen4 | 14,337–32,768 | 8,192 | 256 + 4 | 64 × 88 |
 | Flash-Next | 4,096–32,768 | 10,240 | 320 + 4 | 64 × 112 |
 
 Qwen4 retains [tiled normalization](qwen4-35b-a3b.md) on medium
@@ -27,6 +27,11 @@ cover a group of 64 rows. The last block computes both projections.
 No weight concatenation, extra per-request allocation or cross-stream
 coordination is needed. Compressed down weights expand once via the
 existing HC8 path. The up projection and residual updates are unchanged.
+
+Each warp handles 16 rows. Qwen4 stages 96 columns in shared memory
+and multiplies 88. Five paired loads supply 80 columns and one smaller
+load supplies the last eight. Three blocks now compute 264 columns for
+260 outputs. Flash-Next uses 112 columns per block throughout.
 
 Both paths multiply BF16 inputs with FP32 accumulation. CUTLASS uses a
 fixed reduction order across heights. cuBLAS can partition the dot product
@@ -53,11 +58,14 @@ of the largest error divided by the largest absolute reference in that row.
 
 All 32 cases preserved the guard rows. Dropping the first token kept
 both remaining outputs bitwise identical. The tiled HC pair test passed.
-Standalone `nvcc --time` took 14.9 s for sm_89 and 15.5 s for sm_86.
-Only sm_89 ran on hardware.
+The fused output hashes match the 96-column Qwen4 build on both models,
+`537a907596722e01` for Qwen4 and `274200132d3cb313` for Flash-Next.
+Standalone `nvcc --time` took 16.4 s for sm_89 and 16.6 s for sm_86.
+Neither target spilled registers. Only sm_89 ran on hardware.
 
 ## Isolated projection pair · development A/B, RTX 4090 at 450 W
 
+The following fusion comparison uses the 96-column Qwen4 tile.
 Include HC8 unpack, both products and activation. Alternate order for
 18 CUDA event samples per arm after four warmups. Report median time
 and useful TFLOP/s from `2 × rows × width × (rank + 4)`. At 8,191 rows
@@ -94,7 +102,8 @@ competition for L2 from other requests.
 
 ## Engine · development A/B, RTX 4090 at 450 W
 
-Compare `hc_cutlass=0` and `hc_cutlass=1` with `qwada-bench -t conv`
+Compare `hc_cutlass=0` and `hc_cutlass=1` with the 96-column Qwen4
+tile. Run `qwada-bench -t conv`
 in A/B/B/A order, two repetitions per process, with exclusive CUDA,
 RAM n-grams, full pinned expert mirrors, INT8 KV, 32,768 context and
 16 workers. Disable adaptive swaps, PCIe balancing and prefix reuse.
@@ -124,6 +133,52 @@ Decode is unchanged. All runs generated 969 tokens on Qwen4 and
 |---|---:|---:|---:|
 | Qwen4 | 5.761 → 5.763 | 173.59 → 173.53 | 452.18 → 452.01 |
 | Flash-Next | 19.741 → 19.694 | 50.66 → 50.78 | 98.37 → 98.60 |
+
+## Qwen4 tile width · development A/B, RTX 4090 at 450 W
+
+Compare the two fused paths using the same event timing method. The
+88-column tile reduced time at all 26 heights tested from 14,337 to
+32,768 rows. The median reduction was 4.2%. The 128-row tile was
+faster at some heights but lost up to 4.7% at others. All BF16 and
+FP32 outputs matched bitwise, including 37 Flash-Next control heights.
+
+| Rows | µs at 96 → 88 columns | Useful TFLOP/s |
+|---:|---:|---:|
+| 14,337 | 508.42 → 493.36 | 120.12 → 123.79 |
+| 16,384 | 518.14 → 510.90 | 134.70 → 136.61 |
+| 24,576 | 765.86 → 733.94 | 136.70 → 142.64 |
+| 31,975 | 976.61 → 932.35 | 139.47 → 146.09 |
+| 32,768 | 979.97 → 936.21 | 142.44 → 149.10 |
+
+Using the same Nsight Compute range at 32,767 rows, L2 reads held at
+3,842.4 → 3,842.3 MiB. The L2 hit rate fell from 93.32% to 86.75%.
+DRAM reads were 516.3 → 514.1 MiB and writes were 18.6 → 16.2 MiB.
+The tile reduces matrix arithmetic by 8.33% while staging the same
+number of columns. The K tile changes from 32 to 64 and the pipeline
+from four stages to three. Shared memory grows from 40 to 60 KiB per
+block, which can limit simultaneous blocks. Concurrent requests remain
+untested.
+
+Repeat the engine test above on Qwen4 with fusion enabled in both
+builds. The 8,250-token control includes startup. All four prompt
+lengths had overlapping timings. The isolated improvement did not
+produce a clear single-request throughput gain.
+
+| Tokens | Prompt ms | Tokens/s | Rate change |
+|---:|---:|---:|---:|
+| 8,250 | 552.00 → 558.30 | 14,945.7 → 14,777.0 | −1.13% |
+| 16,384 | 957.10 → 954.80 | 17,118.4 → 17,159.6 | +0.24% |
+| 24,576 | 1,452.60 → 1,451.55 | 16,918.6 → 16,930.9 | +0.07% |
+| 31,975 | 1,926.85 → 1,926.70 | 16,594.4 → 16,595.7 | +0.01% |
+
+Decode was 5.762 → 5.765 ms/window, 173.56 → 173.47 passes/s
+and 452.10 → 451.86 tokens/s, with 969 tokens per repetition.
+
+Greedy decoding matched all 768 tokens per model across 12 prompts
+of 64 generated tokens each. Use a 49,152-token context with the same
+fixed placement policy. Both Flash-Next builds reduced expert slots
+from 7,233 to 7,208 and then 7,131 as KV grew. Qwen4 kept 10,240 slots.
+Neither model read expert blobs from disk during inference.
 
 ## BF16 comparison · development A/B, RTX 4090 at 450 W
 

@@ -24,6 +24,11 @@ keeps twice as many accumulators per output, so the kernel keeps eight
 32 × 64 warps and three stages. Only the first 64 columns rotate in
 both layouts.
 
+Flash-Next splits its 24 heads into two groups of 12 in a single launch.
+The grid covers all token tiles for one group before the next in linear
+block order. Each group uses 30 MiB of FP16 weights. Qwen4 keeps all
+16 heads together. Each block still owns one complete query or gate.
+
 A separate kernel computes 32 cosine and sine pairs per token across all
 heads. It borrows 64 floats per token from the attention buffer. With the
 compact layout, selection finishes before query projection reuses the
@@ -66,7 +71,10 @@ multimodal position IDs. Maximum absolute and relative GPU differences
 were zero. All guard checks passed.
 
 A CPU double reference samples one head at the first, middle and last
-rows. The largest differences occur in rotary coordinates at long
+rows. Flash-Next also checks one head on each side of the
+group boundary at the final row. This adds samples to the relative
+error check. All 12 output hashes match the single-group kernel.
+The largest differences occur in rotary coordinates at long
 positions because the GPU computes phase in FP32. Relative error uses
 nonzero reference elements. Peak-normalized error divides the largest
 absolute error by the largest reference magnitude within each case.
@@ -74,7 +82,7 @@ absolute error by the largest reference magnitude within each case.
 | Model | Max absolute, rotated / normalized / gate | Max relative | Max / peak |
 |---|---:|---:|---:|
 | Qwen4 | 0.0076692 / 8.4835e-06 / 8.3676e-06 | 0.043071 | 0.0022452 |
-| Flash-Next | 0.007078 / 9.4763e-06 / 1.5854e-05 | 0.029874 | 0.0018917 |
+| Flash-Next | 0.007078 / 9.4763e-06 / 1.5854e-05 | 0.12614 | 0.0018917 |
 
 Alternate cuBLAS plus normalization and the current fused kernel, discard four warmups and take
 the median of 18 CUDA event samples per path. Include angle preparation,
@@ -82,17 +90,17 @@ exclude weight dequantization and count only projection FLOPs.
 
 | Model | Rows | µs | TFLOP/s |
 |---|---:|---:|---:|
-| Qwen4 | 4,101 | 1,021.50 → 948.18 | 134.71 → 145.13 |
-| Qwen4 | 4,479 | 1,096.75 → 991.22 | 137.03 → 151.62 |
-| Qwen4 | 8,191 | 1,952.26 → 1,715.49 | 140.78 → 160.21 |
-| Qwen4 | 32,767 | 7,606.10 → 6,738.43 | 144.55 → 163.17 |
-| Flash-Next | 4,101 | 2,414.08 → 2,227.20 | 106.88 → 115.85 |
-| Flash-Next | 4,479 | 1,963.47 → 1,848.69 | 143.52 → 152.43 |
-| Flash-Next | 8,191 | 3,520.51 → 3,188.62 | 146.38 → 161.62 |
-| Flash-Next | 32,767 | 13,855.66 → 12,676.45 | 148.79 → 162.63 |
+| Qwen4 | 4,101 | 1,036.22 → 948.72 | 132.80 → 145.04 |
+| Qwen4 | 4,479 | 1,105.94 → 988.67 | 135.89 → 152.01 |
+| Qwen4 | 8,191 | 1,952.64 → 1,710.59 | 140.76 → 160.67 |
+| Qwen4 | 32,767 | 7,595.49 → 6,727.17 | 144.75 → 163.44 |
+| Flash-Next | 4,101 | 1,808.85 → 1,643.52 | 142.64 → 156.99 |
+| Flash-Next | 4,479 | 1,924.43 → 1,799.57 | 146.43 → 156.59 |
+| Flash-Next | 8,191 | 3,475.46 → 3,071.49 | 148.28 → 167.78 |
+| Flash-Next | 32,767 | 13,738.50 → 12,540.86 | 150.05 → 164.38 |
 
 Single-file `nvcc --time` totals for sm_89 and sm_86 respectively were
-21.0 and 17.9 s for `qsa_cutlass.cu`, 19.2 and 19.6 s for
+20.3 and 16.9 s for `qsa_cutlass.cu`, 19.2 and 19.6 s for
 `gdn_cutlass.cu`. The wider warp uses 255 registers per thread on
 both builds. Neither projection spilled registers. Only sm_89 ran
 on hardware.
@@ -106,7 +114,7 @@ cuBLAS on Qwen4 (`d4d1bce56c918489`) and Flash-Next (`d6d60717898f2a6a`).
 
 ## Tile comparison · development A/B, RTX 4090 at 450 W
 
-Compare the original three-stage fusion to the current kernel on the
+Compare the original three-stage fusion to wider warps with one head group on the
 same layer 3 weights and synthetic inputs, including FP16 unpacking.
 The medians below use 24 alternating CUDA event measurements after
 eight warmups. All queries and gates matched bitwise at 11 heights per
@@ -134,15 +142,40 @@ and clock control disabled.
 | Qwen4 | 152.9 → 153.0 | 1,044.4 → 1,049.2 | 20,632.4 → 20,642.4 | 99.59 → 99.59 |
 | Flash-Next | 814.5 → 1,587.6 | 1,602.3 → 1,601.6 | 38,630.5 → 38,650.0 | 98.95 → 97.99 |
 
-Qwen4's read traffic barely changed. Flash-Next reads about 773 MiB
-more per projection. The projection requests nearly the same number
-of L2 sectors, but more of them miss. Its FP16 query weights alone
-occupy 60 MiB, compared with 32 MiB on Qwen4. Grouping more token tiles
-by weight block increased Flash-Next DRAM reads further in the grid
-sweep, so the grid still visits all heads of one token tile first.
-The change requires no additional VRAM allocation. For concurrent
-Flash-Next requests, track DRAM bandwidth alongside tokens/s. The extra
-reads could compete with other slots for memory bandwidth.
+Qwen4's read traffic barely changed. With all heads in one group,
+Flash-Next read about 773 MiB more per projection after the tile change.
+The L2 sector count changed little, but more accesses missed. The FP16
+weights alone occupy 60 MiB on Flash-Next and 32 MiB on Qwen4.
+Neither the tile change nor grouping requires additional VRAM.
+
+## Flash-Next head groups · development A/B, RTX 4090 at 450 W
+
+Compare one group with two groups in the same run. Each group reads
+the prompt inputs, but the smaller weight set improves L2 reuse.
+Grouping just a few consecutive token tiles revisits the other half
+of the weights too often. The grid covers the full prompt for each
+group, without a cache reservation.
+
+Use layer 3 weights and synthetic inputs with unpacking, normalization
+and rotation included. Nsight Compute uses the same six-call method as
+above. Times are separate CUDA event medians over 24 alternating runs
+after eight warmups. Rows 4,479 and 9,984 use the two-sum path.
+
+| Rows | DRAM reads (MiB) | DRAM writes (MiB) | L2 hit rate (%) | Time (µs) |
+|---:|---:|---:|---:|---:|
+| 4,096 | 247.4 → 112.9 | 250.2 → 248.0 | 97.34 → 98.63 | 1,680.90 → 1,682.80 |
+| 4,479 | 235.3 → 113.9 | 268.8 → 266.1 | 97.66 → 98.74 | 1,924.08 → 1,931.22 |
+| 8,191 | 468.4 → 156.5 | 443.4 → 440.9 | 97.56 → 99.08 | 3,375.98 → 3,369.94 |
+| 9,984 | 429.9 → 172.0 | 528.6 → 525.5 | 98.15 → 99.18 | 4,121.50 → 4,135.41 |
+| 16,384 | 912.1 → 243.1 | 829.5 → 827.0 | 97.67 → 99.32 | 6,526.46 → 6,509.87 |
+| 32,767 | 1,642.1 → 413.8 | 1,601.6 → 1,599.0 | 97.92 → 99.44 | 12,959.10 → 12,985.30 |
+
+At 32,767 rows the two groups cut read traffic by 74.8% and total
+DRAM traffic by 37.9%. In a separate grid sweep at the same height,
+one, two and four groups read 1,312, 414 and 756 MiB. Two groups on
+Qwen4 raised reads from 153 to 305 MiB, so it stays on one group.
+Across 14 heights per model, all query and gate values matched the
+single-group kernel bitwise.
 
 ## Engine · development A/B, RTX 4090 at 450 W
 
@@ -175,7 +208,7 @@ process includes setup. Decode generated 969 tokens on Qwen4 and
 | Qwen4 | 5.766 → 5.772 | 173.43 → 173.26 | 451.14 → 451.31 |
 | Flash-Next | 19.793 → 19.720 | 50.52 → 50.71 | 98.11 → 98.48 |
 
-### Original fusion → current fusion
+### Original fusion → wider warps with one head group
 
 | Model | Tokens | Prompt ms | Tokens/s | Change |
 |---|---:|---:|---:|---:|
@@ -193,14 +226,33 @@ process includes setup. Decode generated 969 tokens on Qwen4 and
 | Qwen4 | 5.763 → 5.760 | 173.51 → 173.60 | 451.82 → 451.60 |
 | Flash-Next | 19.581 → 19.504 | 51.07 → 51.27 | 99.17 → 99.56 |
 
-Compare builds only within each table. In the second comparison every
-prompt size had overlapping timing ranges. Qwen4 at 8,250 uses the
-unchanged two-sum path. The data do not establish a single-request
-throughput gain from the wider warps. Decode code is unchanged and
-concurrent requests remain untested.
+### Wider warps → two head groups on Flash-Next
+
+| Model | Tokens | Prompt ms | Tokens/s | Change |
+|---|---:|---:|---:|---:|
+| Qwen4 | 8,250 | 547.35 → 548.85 | 15,072.6 → 15,031.4 | -0.27% |
+| Qwen4 | 16,384 | 948.45 → 948.35 | 17,274.5 → 17,276.3 | +0.01% |
+| Qwen4 | 24,576 | 1,444.05 → 1,443.45 | 17,018.8 → 17,025.9 | +0.04% |
+| Qwen4 | 31,975 | 1,912.00 → 1,912.55 | 16,723.3 → 16,718.5 | -0.03% |
+| Flash-Next | 8,250 | 1,887.00 → 1,835.60 | 4,372.0 → 4,494.4 | +2.80% |
+| Flash-Next | 16,384 | 2,068.85 → 2,070.35 | 7,919.4 → 7,913.6 | -0.07% |
+| Flash-Next | 24,576 | 2,787.20 → 2,781.60 | 8,817.5 → 8,835.2 | +0.20% |
+| Flash-Next | 32,000 | 3,638.65 → 3,636.90 | 8,794.5 → 8,798.7 | +0.05% |
+
+| Model | ms/window | Passes/s | Tokens/s |
+|---|---:|---:|---:|
+| Qwen4 | 5.754 → 5.776 | 173.80 → 173.12 | 452.72 → 450.35 |
+| Flash-Next | 19.582 → 19.490 | 51.07 → 51.31 | 99.16 → 99.63 |
+
+Compare builds only within each table. In the second and third comparisons
+the timing ranges overlapped at every prompt length. Qwen4 at 8,250 uses
+the unchanged two-sum path. Neither wider warps nor grouping showed a
+clear single-request throughput gain. Grouping reduced DRAM traffic.
+Decode code is unchanged. Concurrent requests remain untested. Track
+memory bandwidth alongside tokens/s when testing concurrent slots.
 
 Across 12 prompts per model with a 49,152-token context limit, all
-1,536 greedy tokens matched the saved output of the original fusion.
+1,536 greedy tokens matched the saved output of the single-group build.
 Each prompt generated 64 tokens. Qwen4 retained 10,240 GPU expert
 slots. Flash-Next moved from 7,233 to 7,208 and then to 7,131 as KV
 grew in both builds. Neither model read expert blobs from disk during

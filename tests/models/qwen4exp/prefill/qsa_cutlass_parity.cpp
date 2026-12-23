@@ -200,10 +200,15 @@ bool run(int shape, bool bench) {
             }
         }
         Errors cpu;
-        for (int r : {0, t / 2, t - 1}) {
-            const int head = r % heads;
+        const auto check_head = [&](int r, int head) {
             ok &= cpu.sample(x.data() + r * width, w.data() + head * 512 * width, scale.data(),
                              snapshot.data() + r * n + head * 512, width, pos0 + r, image ? table.data() : nullptr, sc);
+        };
+        for (int r : {0, t / 2, t - 1}) check_head(r, r % heads);
+        if (Q::shape_is_flash()) {
+            // Check both sides of the grid's head-group boundary on the final tile.
+            check_head(t - 1, heads / 2 - 1);
+            check_head(t - 1, heads / 2);
         }
         ok &= guards && !bad[0] && !bad[1] && !bad[2];
         std::printf("K=%d T=%d %s%s pos=%d guards=%d differing Q/gate/shift=%zu/%zu/%zu "

@@ -154,7 +154,8 @@ __global__ void __launch_bounds__(Tile<TwoSums>::threads, TwoSums ? 1 : 2)
 project_q(const Half* x, const Half* weights, const float* norm, float* qf, float* q,
           const float* angles, int rows, int width, int heads, float eps) {
     extern __shared__ __align__(16) char buf[];
-    query_tile<TwoSums>(blockIdx.y, blockIdx.x, buf, x, weights, norm, qf, q, angles, rows, width, heads, eps);
+    const unsigned band = blockIdx.x + blockIdx.z * gridDim.x;
+    query_tile<TwoSums>(blockIdx.y, band, buf, x, weights, norm, qf, q, angles, rows, width, heads, eps);
 }
 }  // namespace
 
@@ -173,7 +174,9 @@ bool qsa_q_cutlass(const uint16_t* input, const uint16_t* weights, const float* 
     rotary<<<(rows + 7) / 8, 256, 0, cs>>>(angles, rows, (int) pos0, powf((float) scaling.freq_base, -2.f / 64.f),
                                            scaling.kernel_args(64), kernels::mrope_table(), kernels::rope_table_for(scaling));
     if (cudaGetLastError() != cudaSuccess) return false;
-    const dim3 grid(shape.heads * 2, (rows + M - 1) / M);
+    // Keep the wider projection's active weights small by traversing all rows of each head group.
+    const int groups = models::qwen4exp::shape_is_flash() ? 2 : 1;
+    const dim3 grid(shape.heads * 2 / groups, (rows + M - 1) / M, groups);
     kernel<<<grid, threads, bytes, cs>>>(reinterpret_cast<const Half*>(input), reinterpret_cast<const Half*>(weights),
                                          norm, qf, q, angles, rows, shape.embd, shape.heads, eps);
     return cudaGetLastError() == cudaSuccess;

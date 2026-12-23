@@ -311,8 +311,15 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
     }
     for (int token = 0; token < ncols; ++token) {
         const auto* q = static_cast<const uint8_t*>(dxq) + std::size_t(token) * qcol_bytes;
-        k::native_mmvq(type, dwa, q, d_single_a + 1 + std::size_t(token) * n_out, n_in, n_out, 1, stream);
-        k::native_mmvq(type, dwb, q, d_single_b + 1 + std::size_t(token) * n_out, n_in, n_out, 1, stream);
+        const std::size_t at = 1 + std::size_t(token) * n_out;
+        if (down) {
+            // The streamed call keeps the independent four-warp reduction.
+            k::native_q8_0_mmvq_stream(dwa, q, d_single_a + at, n_in, n_out, stream);
+            k::native_q8_0_mmvq_stream(dwb, q, d_single_b + at, n_in, n_out, stream);
+        } else {
+            k::native_mmvq(type, dwa, q, d_single_a + at, n_in, n_out, 1, stream);
+            k::native_mmvq(type, dwb, q, d_single_b + at, n_in, n_out, 1, stream);
+        }
     }
     ok = ck(cudaStreamSynchronize(stream), "pair sync");
     std::vector<uint8_t> host_q(qbytes);
@@ -416,15 +423,17 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
             }
         }
     }
-    if (down && ncols == 8) {
+    if (down && (ncols == 1 || ncols == 8)) {
         uint64_t hash = 14695981039346656037ull;
         for (const auto* values : {&base_a, &base_b}) {
             const auto* bytes = reinterpret_cast<const uint8_t*>(values->data() + 1);
             for (std::size_t i = 0; i < output_count * sizeof(float); ++i)
                 hash = (hash ^ bytes[i]) * 1099511628211ull;
         }
-        std::printf("Q8_0 down N=%d hash=%016llx\n", n_in, (unsigned long long) hash);
-        parity = parity && hash == (n_in == 512 ? 0x090a63e6000cbaa1ull : 0x852daf24def0c393ull);
+        std::printf("Q8_0 down N=%d T=%d hash=%016llx\n", n_in, ncols, (unsigned long long) hash);
+        const uint64_t expected = ncols == 1 ? (n_in == 512 ? 0x67ec428239cf5923ull : 0xb7e830f4b19703e1ull)
+                                             : (n_in == 512 ? 0x090a63e6000cbaa1ull : 0x852daf24def0c393ull);
+        parity = parity && hash == expected;
     }
     std::printf("native_mmvq_pair: type=%s N=%d M=%d T=%d %s same_row_position=%s "
                 "previous_max_abs=0 previous_max_rel=0 "
@@ -439,9 +448,21 @@ bool pair_case(int type, int n_in, int n_out, int ncols, cudaStream_t stream) {
 
 int pair_section(cudaStream_t stream) {
     int failures = 0;
-    for (int width : {512, 640})
-        for (int ncols = 1; ncols <= 8; ++ncols)
+    for (int width : {512, 640}) {
+        const Case down{"Q8_0 down", 8, width, 4 * width, 32, 34, {0, -1}};
+        for (int ncols = 1; ncols <= 8; ++ncols) {
             failures += !pair_case(8, width, 4 * width, ncols, stream);
+            // Distinct columns catch permutations hidden by the repeated token.
+            if (ncols > 1) {
+                long long nf = 0, df = 0;
+                bool ran = false;
+                if (compare(down, ncols, stream, nf, df, ran) != 0 || !ran || nf) {
+                    std::printf("Q8_0 down N=%d T=%d: distinct columns failed\n", width, ncols);
+                    ++failures;
+                }
+            }
+        }
+    }
     for (int type : {8, 14}) {
         for (int ncols = 1; ncols <= 8; ++ncols)
             failures += !pair_case(type, 2560, 640, ncols, stream);
@@ -807,7 +828,7 @@ bool bench_q80_down(cudaStream_t s, int width) {
         !ck(cudaMemset(weights, 0x11, bytes * calls), "fill down weights") ||
         !ck(cudaMemset(input, 0x22, k::native_q8_1_bytes(width, 8)), "fill down input") ||
         !ck(cudaEventCreate(&begin), "down begin") || !ck(cudaEventCreate(&end), "down end")) return false;
-    for (int cols = 2; cols <= 8; ++cols) {
+    for (int cols = 1; cols <= 8; ++cols) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         if (!ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture down")) return false;

@@ -1248,17 +1248,41 @@ __device__ __forceinline__ void q80_down_row(const Q80Block* __restrict__ w, con
             }
         }
     }
+    // Each XOR step leaves two copies of a partial sum. Keep a different
+    // token in each half so the remaining steps reduce all tokens together.
+    constexpr int groups = NCOLS > 4 ? 8 : NCOLS > 2 ? 4 : NCOLS > 1 ? 2 : 1;
+    constexpr int lanes = WARP / groups;
 #pragma unroll
-    for (int j = 0; j < NCOLS; ++j) {
-        const float value = warp_sum(sum[j]);
-        if (lane == 0) y[j * rows + row] = value;
+    for (int step = groups / 2; step > 0; step /= 2) {
+        const int mask = step * lanes;
+#pragma unroll
+        for (int j = 0; j < step; ++j) {
+            const float a = sum[j], b = j + step < NCOLS ? sum[j + step] : a;
+            const float peer = __shfl_xor_sync(0xffffffff, lane & mask ? a : b, mask);
+            sum[j] = (lane & mask ? b : a) + peer;
+        }
     }
+    float value = sum[0];
+#pragma unroll
+    for (int mask = lanes / 2; mask > 0; mask /= 2)
+        value += __shfl_xor_sync(0xffffffff, value, mask);
+    const int token = lane / lanes;
+    if (lane % lanes == 0 && token < NCOLS) y[token * rows + row] = value;
 }
 
 template<int Width, int NCOLS>
 __global__ void q80_down_kernel(const Q80Block* w, const Q81Block* x, float* y) {
     pdl_wait();
-    q80_down_row<Width, NCOLS>(w, x, y, blockIdx.x * WARPS + threadIdx.y, threadIdx.x);
+    q80_down_row<Width, NCOLS>(w, x, y, blockIdx.x * blockDim.y + threadIdx.y, threadIdx.x);
+}
+
+template<int NCOLS>
+bool launch_q80_down(const Q80Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    if ((n_in != 512 && n_in != 640) || n_out != 4 * n_in) return false;
+    constexpr int warps = NCOLS <= 2 ? 8 : 4;
+    const auto kernel = n_in == 512 ? q80_down_kernel<512, NCOLS> : q80_down_kernel<640, NCOLS>;
+    launch_pdl(kernel, dim3(unsigned(n_out / warps)), dim3(WARP, warps), 0, s, w, x, y);
+    return true;
 }
 
 // Share each activation across output rows and let one warp finish each row.
@@ -1428,11 +1452,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, T* y, int n_in, int
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
-        if ((n_in == 512 || n_in == 640) && n_out == 4 * n_in) {
-            const auto kernel = n_in == 512 ? q80_down_kernel<512, NCOLS> : q80_down_kernel<640, NCOLS>;
-            launch_pdl(kernel, dim3(unsigned(n_out / WARPS)), dim3(WARP, WARPS), 0, s, w, x, y);
-            return;
-        }
+        if (launch_q80_down<NCOLS>(w, x, y, n_in, n_out, s)) return;
     }
     if constexpr (std::is_same_v<F, Q4KTraits> && std::is_same_v<T, uint16_t> && NCOLS == 8) {
         constexpr int tile = F::DIV * F::BPI;
@@ -1827,6 +1847,12 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    if constexpr (std::is_same_v<Weight, Q80Block>) {
+        if (launch_q80_down<1>(w, x, y, n_in, n_out, s)) {
+            launch_check();
+            return;
+        }
+    }
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
@@ -2219,7 +2245,7 @@ void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, 
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 32 < 2 * WARPS * WARP / 8)   // small_mmvq<Q80Block, 8>'s choice, so the same layout
+    if (n_in / 32 < 2 * WARPS * WARP / 8)   // The streamed path keeps the four-warp reduction.
         launch_pdl(native_small_q80_kernel<true, true>, dim3(unsigned((std::size_t(n_out) + WARPS - 1) / WARPS)), threads,
                    0, s, w, x, y, n_in, n_out);
     else

@@ -25,7 +25,7 @@ Ampere 仍是构建目标。此分支在 Ampere 硬件上的运行验证仍有�
 
 | 操作 | QwAda 实现 | 需要验证的数值后果 |
 |---|---|---|
-| [共享专家预填实验](../benchmarks/shared-cutlass.md) | 一次 CUTLASS 矩阵乘计算门控和上投影分块，然后执行 SwiGLU 并饱和转换为 FP16。Qwen4 顺序累加。Flash-Next 按每组 32 个元素交替累加，再将两个 FP32 部分和相加。 | 在功率上限 450 W 的 RTX 4090 上使用 CUDA 13.3，两个模型各自选定的十种行数下，激活输出均与 cuBLAS 加 SwiGLU 逐位一致。cuBLAS 可能改变归约顺序，需针对每个库版本和设备复测。 |
+| [共享专家预填实验](../benchmarks/shared-cutlass.md) | 一次 CUTLASS 矩阵乘计算门控和上投影分块，然后执行 SwiGLU 并饱和转换为 FP16。Qwen4 顺序累加。Flash-Next 的每个线程束在寄存器中按每组 32 个元素交替累加两个 FP32 部分和，在激活前将它们相加。 | 在功率上限 450 W 的 RTX 4090 上使用 CUDA 13.3，两个模型各自选定的十种行数下，激活输出均与 cuBLAS 加 SwiGLU 逐位一致。cuBLAS 可能改变归约顺序，需针对每个库版本和设备复测。 |
 | 原生 INT8 提示词专家输入 | 融合的超连接读取内核在共享内存中按每 32 个 FP32 值一组进行量化打包，每组使用独立的缩放因子。路由器和共享专家仍使用原来的 BF16 和 FP16 输入。 | 在功率上限为 450 W 的 RTX 4090 上，`prefill_hc_up_mix_test` 在两种模型形状下均与独立量化内核逐字节一致。以双精度混合结果为参考，反量化后的最大绝对误差除以参考值的绝对峰值，Flash-Next 为 0.003932，Qwen4-35B-A3B 为 0.003911。 |
 | MMQ prompt 专家 | 现有整数 MMA tile，不使用 programmatic dependent launch；保留全部已配置格式 | 不打算改动算术或 tile 选择。不假定跨设备相等。 |
 | NVFP4 prompt 专家 | 所有 prompt 尺寸都走整数 MMQ，而非原生 FP4 tensor 指令 | 长 prompt 下激活改用 MMQ 的 q8_1 舍入，而不是 E2M1/UE4M3 舍入。这使数值相对上游的原生 FP4 路径发生变化。权重字节保持同一格式。 |

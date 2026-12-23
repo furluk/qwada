@@ -41,7 +41,7 @@ controlled, all 448 greedy tokens per model matched across 8,192, 12,288,
 tokens and the conversation fixture with a WikiText-2 prefix.
 Recheck parity when changing the GPU or cuBLAS version.
 
-The isolated translation unit took 15.3 s for sm_89 and 15.6 s for sm_86
+The initial fusion's isolated translation unit took 15.3 s for sm_89 and 15.6 s for sm_86
 by summed `nvcc --time` phases. Neither build spilled registers. Only sm_89
 was run. Median CUDA event time per call over eight alternating groups of
 ten after two warm-up groups, with operands already in FP16. TFLOP/s counts
@@ -107,3 +107,53 @@ A separate Flash-Next control with a 7,330-slot budget started at 7,689
 variable-size slots and just 121 MiB free. Decode on the first five greedy
 prompts fell to 25–27 tok/s versus 88–103 with 1,017 MiB free. Restarted
 before comparisons and excluded the tight run. Paging was not directly measured.
+
+## Flash-Next register reduction · RTX 4090 at 450 W
+
+The initial fusion assigns alternating 32-element panels to different warps.
+One warp group writes its accumulators to shared memory and the other reads
+them after a barrier. The revised kernel gives each warp 32 × 64 outputs and
+keeps both FP32 partial sums in registers. Two successive K=16 MMA instructions
+update the same sum before switching. All warps participate in activation.
+Qwen4 retains 64 × 64 outputs per warp and one sum.
+
+In the same parity benchmark, run the initial and revised kernels in ABBA
+order. Each entry is the mean of the two process medians at **450 W**.
+
+| Flash-Next rows | Initial µs | Revised µs | TFLOP/s |
+|---|---:|---:|---:|
+| 8,191 | 336.38 | 329.54 | 159.58 → 162.89 |
+| 16,383 | 686.02 | 666.60 | 156.51 → 161.07 |
+| 24,575 | 1,035.36 | 1,011.53 | 155.55 → 159.22 |
+| 32,000 | 1,392.12 | 1,349.01 | 150.64 → 155.46 |
+| 32,767 | 1,397.18 | 1,368.86 | 153.70 → 156.88 |
+| 32,768 | 1,406.68 | 1,365.24 | 152.66 → 157.30 |
+
+At 32,767 rows, Nsight Compute measured 94.94% L2 hits in both kernels
+and 45.84% → 47.05% tensor pipe activity at **450 W**.
+Registers per thread fell from 234 to 220 on sm_89. The revised translation
+unit took 16.5 s for sm_89 and 15.8 s for sm_86 by summed `nvcc --time`
+phases. Neither build spilled. Only sm_89 was run.
+All 448 Flash-Next greedy tokens matched the initial fusion on the same
+seven prompts described above.
+
+The parity test also places +4,096 and −4,096 in even panels with 1/8,192
+in an intervening odd panel. The correct FP16 activation is 0.25. A single
+FP32 accumulation chain loses the small term and returns zero. All 20
+cases matched cuBLAS plus SwiGLU bitwise, with the same CPU error maxima.
+
+Flash-Next MTP development ABBA at **450 W** used the serving procedure
+above with fusion enabled in both builds. Only the reduction changed.
+
+| Prompt tokens | Initial tok/s | Revised tok/s |
+|---|---:|---:|
+| 8,192 | 4,654.9 | 4,651.5 |
+| 16,384 | 7,821.8 | 7,822.6 |
+| 24,576 | 8,146.5 | 8,157.7 |
+| 32,000 | 8,154.7 | 8,156.5 |
+| 32,768 | 8,161.1 | 8,159.9 |
+
+At **450 W**, decode medians were 19.379 → 19.493 ms/window,
+51.60 → 51.30 passes/s and 100.20 → 99.62 tok/s. All eight measured
+continuations had 868 tokens. The kernel speedup did not produce a
+consistent single-request throughput change.

@@ -62,6 +62,18 @@ bool run(int shape, bool bench) {
         w[k] = w[K + k] = w[F * K + k] = x[k];
         w[(F + 1) * K + k] = x[k] ^ 0x8000;
     }
+    // Even panels cancel. A single FP32 chain would lose the small odd-panel term.
+    if (shape == Q::kFlashShape) {
+        std::fill_n(x.data() + K, K, 0);
+        x[K] = x[2 * K - 64] = __half_as_ushort(__float2half_rn(4096.f));
+        x[K + 32] = __half_as_ushort(__float2half_rn(1.f));
+        auto* gate = w.data() + 2 * K;
+        auto* up = gate + F * K;
+        gate[0] = up[0] = x[K + 32];
+        gate[32] = __half_as_ushort(__float2half_rn(1.f / 8192.f));
+        gate[K - 64] = __half_as_ushort(__float2half_rn(-1.f));
+        up[32] = up[K - 64] = 0;
+    }
     auto* input = allocate<uint16_t>(x.size());
     auto* weights = allocate<uint16_t>(w.size());
     auto* out = allocate<uint16_t>((max_rows + 1) * F);
@@ -98,6 +110,7 @@ bool run(int shape, bool bench) {
         check(cudaMemset(out, 0xff, (n + F) * 2));
         product(true);
         check(cudaMemcpy(now.data(), out, (n + F) * 2, cudaMemcpyDeviceToHost));
+        if (shape == Q::kFlashShape) ok &= value(now[F + 2]) == 0.25;
         if (fixed.empty()) fixed.assign(now.begin(), now.begin() + F);
         ok &= std::equal(fixed.begin(), fixed.end(), now.begin()) &&
               std::equal(fixed.begin(), fixed.end(), now.begin() + n - F) &&

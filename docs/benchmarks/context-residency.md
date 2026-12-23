@@ -142,3 +142,81 @@ verification remains unexplained. These samples cannot establish a decode speedu
 With plain Qwen4 decode at 524,288 tokens, two cuBLAS controls and one CUTLASS run
 matched all 64 logit hashes and greedy tokens. The warmed requests both staged 74,341
 experts with 8,633 slots. Prefill rose from 14,764 to 15,036 tok/s (+1.84%, one pair).
+
+### QKV pipeline depth · RTX 4090 at 450 W
+
+The fused QKV projection uses four pipeline stages and four warps per
+128 × 64 tile. Shared memory per block rises from 36 to 48 KiB. The
+[gate projection](gdn-gate.md) keeps its own 36 KiB allocation. Neither
+the VRAM workspace nor the arithmetic changes.
+
+In separate Nsight Compute samples at 1,024 rows, increasing the QKV warp
+count to eight doubled occupancy but raised barrier stalls from 3% to 16%
+of active warp cycles. Keeping four warps and adding a pipeline stage
+cut long scoreboard stalls from 3.30% to 1.36% on Qwen4 and from 2.53%
+to 1.21% on Flash-Next. L2 hit rates stayed near 98%.
+
+Development comparison against `d6003730` with exclusive CUDA, both kernels
+in the same process and identical random inputs. Each sample includes the
+projection, convolution, SiLU and tile edge correction. Alternate execution
+order, warm up for two rounds and take the median of 40 samples of 20 calls.
+All FP32 outputs and convolution histories matched bitwise.
+
+| Model | Rows | Three stages, µs | Four stages, µs | Time saved |
+|---|---:|---:|---:|---:|
+| Qwen4 | 1,024 | 222.822 | 221.794 | 0.46% |
+| Qwen4 | 1,279 | 281.216 | 280.214 | 0.36% |
+| Qwen4 | 1,536 | 347.085 | 345.032 | 0.59% |
+| Qwen4 | 2,047 | 451.377 | 448.665 | 0.60% |
+| Flash-Next | 1,024 | 349.005 | 347.238 | 0.51% |
+| Flash-Next | 1,279 | 458.982 | 458.445 | 0.12% |
+| Flash-Next | 1,536 | 528.000 | 526.005 | 0.38% |
+| Flash-Next | 2,047 | 699.110 | 693.960 | 0.74% |
+
+At 1,024 rows this gives 154.20 → 154.92 and 153.83 → 154.61 TFLOP/s
+respectively, counting only projection FLOPs. Both parity commands above
+print QKV timings at 8,191, 1,024 and 2,047 rows. Isolated `nvcc --time`
+totals were 16.07 s for `gdn_cutlass.cu` and 7.08 s for `gdn_chunk_parity.cu`
+on sm_89. The kernel compiled for sm_86 in 16.73 s. Only sm_89 ran.
+
+The engine ABBA used the [eight-warp gate setup](gdn-gate.md) with
+`--max-context 32768` to keep KV capacity fixed. Qwen4 DFlash2 kept
+10,240 expert slots and Flash-Next MTP kept 7,233. Include both repetitions
+from each fresh process and divide prompt tokens by median engine time.
+
+| Model | Prompt tokens | Three stages, tok/s | Four stages, tok/s |
+|---|---:|---:|---:|
+| Qwen4 | 24,576 | 15,653.0 | 15,652.0 |
+| Qwen4 | 32,000 | 16,061.0 | 16,082.8 |
+| Flash-Next | 16,384 | 7,585.4 | 7,589.2 |
+| Flash-Next | 32,000 | 8,179.9 | 8,185.6 |
+
+| Decode | ms/window | Passes/s | tok/s |
+|---|---:|---:|---:|
+| Qwen4 | 5.765 → 5.786 | 173.46 → 172.83 | 451.8 → 450.2 |
+| Flash-Next | 19.665 → 19.730 | 50.85 → 50.69 | 98.7 → 98.4 |
+
+Engine differences were within run-to-run variation. Decode skips this kernel.
+The seven [greedy prompts](gdn-gate.md) at 49,152 context matched all 448
+IDs per model. The production parity suites matched GPU outputs, recurrent
+state and history exactly. Against the sampled double-precision CPU convolution,
+maximum absolute / relative errors were 1.03e−6 / 1.68e−5 for Qwen4 and
+1.33e−6 / 4.70e−4 for Flash-Next.
+
+### Off-grid QKV probes · RTX 4090 at 450 W
+
+A separate development probe forced QKV fusion at the two fallback heights
+in the [structured prompt trace](cutlass-traces.md) and compared one layer
+with the full cuBLAS product and scan. Both used the same gate inputs.
+The table gives median milliseconds after three warm-ups and ten alternating
+samples. Output, state and history matched bitwise at both heights and their
+immediate neighbors on both models.
+
+| Rows | Qwen4 cuBLAS → fused | Flash-Next cuBLAS → fused |
+|---|---:|---:|
+| 8,363 | 3.153 → 2.715 | 4.602 → 4.105 |
+| 16,949 | 6.314 → 5.469 | 9.360 → 8.371 |
+
+At 8,193 rows Qwen4 differed in 5,825,133 of 33,558,528 FP16 elements,
+state and history. Flash-Next matched. Both matched at 16,385 rows.
+These probes leave the production eligibility rules unchanged.

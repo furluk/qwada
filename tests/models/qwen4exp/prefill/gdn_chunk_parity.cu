@@ -435,20 +435,53 @@ float median(std::vector<float> v) {
 }
 
 #ifdef QWADA_GDN_CUTLASS
+constexpr int projection_rows = 8191;
+
+// Alternate the full products and the scan's regular batch and largest tail.
+template<class Run>
+bool time_projection(const char* name, int width, Run run) {
+    constexpr int heights[] = {projection_rows, projection_rows, 1024, 2047};
+    constexpr int cases = std::size(heights);
+    std::vector<float> times[cases];
+    cudaEvent_t start, end;
+    ck(cudaEventCreate(&start), "projection start");
+    ck(cudaEventCreate(&end), "projection end");
+    bool ok = true;
+    for (int i = 0; i < 13; ++i) for (int j = 0; j < cases; ++j) {
+        const int index = (i & 1) ? cases - 1 - j : j;
+        ck(cudaEventRecord(start), "projection start");
+        ok &= run(index != 0, heights[index]);
+        ck(cudaEventRecord(end), "projection end");
+        ck(cudaEventSynchronize(end), "projection sync");
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, start, end), "projection time");
+        if (i >= 3) times[index].push_back(ms);
+    }
+    for (int i = 0; i < cases; ++i) {
+        const double work = 2.0 * heights[i] * width * projection_width / 1e9;
+        const float ms = median(times[i]);
+        std::printf("GDN %s %s T=%d %.2f us %.2f TFLOP/s\n", name, i ? "fused" : "cuBLAS",
+                    heights[i], 1000 * ms, work / ms);
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    return ok;
+}
+
 // Compare the full convolution and its history, including partial final tiles. Keep the reference
 // product width fixed so that the short tails cannot select a different cuBLAS reduction.
 bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* history, const float* w,
-                        float* qkv, float* h) {
+                        float* qkv, float* h, bool timing) {
     namespace P = qwada::prefill;
     constexpr int N = projection_width;
-    constexpr int rows = flash ? 8191 : 1536;
+    constexpr int rows = flash ? projection_rows : 1536;
     const auto x = down(input, rows * N);
     const auto weights = down(gm.scratch(), C * N);
     const auto conv = down(w, C * 4);
     auto fp = [](uint16_t bits) { return double(__half2float(__ushort_as_half(bits))); };
     double worst_abs = 0, worst_rel = 0;
     bool ok = true;
-    for (int t : {1025, 1026, 1279, rows}) {
+    for (int t : {1024, 1025, 1026, 1279, rows}) {
         fill_gauss<<<256, 128>>>(history, 3 * C, 0.5f, 22);
         const auto initial = down(history, 3 * C);
         gm.f16(input, gm.scratch(), qkv, rows, C, N);
@@ -482,12 +515,18 @@ bool check_cutlass_conv(qwada::prefill::Gemm& gm, const uint16_t* input, float* 
     }
     std::printf("CUTLASS convolution and history %s, vs CPU max abs %.3g rel %.3g\n",
                 ok ? "match" : "FAIL", worst_abs, worst_rel);
+    if (timing) ok &= time_projection("QKV", C, [&](bool fused, int n) {
+        if (fused) return P::detail::gdn_cutlass_conv(input, gm.scratch(), history, w, qkv, h, n, nullptr);
+        gm.f16(input, gm.scratch(), qkv, n, C, N);
+        P::gdn_conv(history, qkv, w, h, n, nullptr);
+        return true;
+    });
     return ok;
 }
 
 bool check_gate(qwada::prefill::Gemm& gm, const uint16_t* input, float* y, float* z, const float* gamma,
                 uint16_t* out, bool timing) {
-    constexpr int K = projection_width, width = HV * S, rows = 8191;
+    constexpr int K = projection_width, width = HV * S, rows = projection_rows;
     fill_gauss<<<256, 128>>>(y, rows * width, 0.5f, 372);
     auto run = [&](bool fused, int n, int offset = 0) {
         if (fused) return qwada::prefill::detail::gdn_cutlass_gate(input + offset * K, gm.scratch(), y + offset * width,
@@ -535,33 +574,7 @@ bool check_gate(qwada::prefill::Gemm& gm, const uint16_t* input, float* y, float
         }
     }
     std::printf("CUTLASS gate %s, vs CPU max abs %.4g rel %.4g\n", ok ? "match" : "FAIL", worst_abs, worst_rel);
-    if (timing) {
-        cudaEvent_t start, end;
-        ck(cudaEventCreate(&start), "gate start");
-        ck(cudaEventCreate(&end), "gate end");
-        // Time the full product and the scan's regular batch and largest tail separately.
-        constexpr int heights[] = {rows, rows, 1024, 2047};
-        constexpr int cases = std::size(heights);
-        std::vector<float> times[cases];
-        for (int i = 0; i < 13; ++i) for (int j = 0; j < cases; ++j) {
-            const int index = (i & 1) ? cases - 1 - j : j;
-            ck(cudaEventRecord(start), "gate start");
-            ok &= run(index != 0, heights[index]);
-            ck(cudaEventRecord(end), "gate end");
-            ck(cudaEventSynchronize(end), "gate sync");
-            float ms = 0;
-            ck(cudaEventElapsedTime(&ms, start, end), "gate time");
-            if (i >= 3) times[index].push_back(ms);
-        }
-        for (int i = 0; i < cases; ++i) {
-            const double work = 2.0 * heights[i] * width * K / 1e9;
-            const float ms = median(times[i]);
-            std::printf("GDN gate %s T=%d %.2f us %.2f TFLOP/s\n", i ? "fused" : "cuBLAS",
-                        heights[i], 1000 * ms, work / ms);
-        }
-        cudaEventDestroy(start);
-        cudaEventDestroy(end);
-    }
+    if (timing) ok &= time_projection("gate", width, run);
     return ok;
 }
 #endif
@@ -604,8 +617,10 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
     bool ok = true;
     bool project_gate = false;
 #ifdef QWADA_GDN_CUTLASS
-    if (fused && T == 8191) ok = check_cutlass_conv(gm, input, history, w, qkv, in.hn);
-    if (fused && T == 8191) ok &= check_gate(gm, input, b.y, in.z, in.gamma, b.y16, timing);
+    if (fused && T == projection_rows) {
+        ok &= check_cutlass_conv(gm, input, history, w, qkv, in.hn, timing);
+        ok &= check_gate(gm, input, b.y, in.z, in.gamma, b.y16, timing);
+    }
     project_gate = fused && P::detail::gdn_gate_rows(T);
 #endif
     for (int rep = 0; rep < (timing ? 13 : 1); ++rep) {

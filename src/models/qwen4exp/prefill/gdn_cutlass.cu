@@ -18,7 +18,7 @@ using Col = cutlass::layout::ColumnMajor;
 using Product = device::Gemm<Half, Row, Half, Col, float, Row, float, cutlass::arch::OpClassTensorOp,
                              cutlass::arch::Sm80, GemmShape<M, N, 32>, GemmShape<WM, WN, 32>, GemmShape<16, 8, 16>,
                              cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
-                             threadblock::GemmIdentityThreadblockSwizzle<1>, 3>;
+                             threadblock::GemmIdentityThreadblockSwizzle<1>, 4>;
 using Mma = Product::GemmKernel::Mma;
 constexpr size_t tile_bytes = M * N * sizeof(float);
 constexpr size_t shared_bytes = sizeof(Mma::SharedStorage) > tile_bytes ? sizeof(Mma::SharedStorage) : tile_bytes;
@@ -143,7 +143,8 @@ using GateMma = device::Gemm<Half, Row, Half, Col, float, Row, float, cutlass::a
     cutlass::arch::Sm80, GemmShape<gate_rows, head, 32>, GemmShape<gate_warp_rows, WN, 32>, GemmShape<16, 8, 16>,
     cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
     threadblock::GemmIdentityThreadblockSwizzle<1>, 3>::GemmKernel::Mma;
-static_assert(sizeof(GateMma::SharedStorage) <= shared_bytes && gate_rows * head * sizeof(float) <= shared_bytes);
+constexpr size_t gate_shared_bytes = sizeof(GateMma::SharedStorage);
+static_assert(gate_rows * head * sizeof(float) <= gate_shared_bytes && gate_shared_bytes <= 48 * 1024);
 static_assert(GateMma::FragmentC::kElements == gate_warp_rows * WN / 32);
 
 // One warp owns a head. Reproduce the four independent XOR trees before adding their sums in order.
@@ -213,7 +214,7 @@ bool gdn_cutlass_gate(const uint16_t* input, const uint16_t* weights, const floa
                       float eps, uint16_t* output, int rows, void* stream) {
     const auto& shape = models::qwen4exp::active_shape();
     const dim3 grid(shape.gdn_v, (rows + gate_rows - 1) / gate_rows);
-    project_gate<<<grid, gate_warps * 32, shared_bytes, static_cast<cudaStream_t>(stream)>>>(
+    project_gate<<<grid, gate_warps * 32, gate_shared_bytes, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const Half*>(input), reinterpret_cast<const Half*>(weights),
         reinterpret_cast<const float4*>(y), reinterpret_cast<const float4*>(gamma), eps,
         reinterpret_cast<ushort4*>(output), rows, shape.embd, shape.value());

@@ -981,6 +981,72 @@ void projection(Check& c) {
     benchmark("skinny projection, context geometry", H, taps * H);
 }
 
+void fill_draft_projection(Buffer<uint8_t>& packed, BF& input) {
+    std::mt19937 rng(155);
+    for (auto& v : packed.cpu) v = (uint8_t) rng();
+    const uint16_t dm[] = {0x1400, 0x2400};
+    for (size_t i = 0; i < packed.cpu.size(); i += ggml_row_size(GGML_TYPE_Q4_K, 256))
+        std::memcpy(packed.cpu.data() + i, dm, sizeof(dm));
+    for (auto& v : input.cpu) v = bf16_from_f32((int(rng() % 65537) - 32768) / 32768.f);
+    packed.upload();
+    input.upload();
+}
+
+void dmtp_prompt_projection(Check& c, int out, int in, uint64_t expected) {
+    constexpr int rows = 256;
+    const size_t stride = ggml_row_size(GGML_TYPE_Q4_K, in);
+    Buffer<uint8_t> packed(stride * out);
+    BF input(rows * in), original(rows * out), batched(rows * out);
+    Buffer<uint8_t> q8(rows * qwada::kernels::native_q8_1_bytes(in));
+    fill_draft_projection(packed, input);
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const size_t bytes = packed.cpu.size() + 2ull * rows * (in + out);
+    measure("DMTP prompt, eight at a time", bytes, [&] {
+        for (int r = 0; r < rows; r += B)
+            project_q4_k(packed.gpu, input.gpu + r * in, original.gpu + r * out, B, out, in, q8.gpu, stream);
+    }, stream);
+    original.download();
+    uint64_t hash = 14695981039346656037ull;
+    for (auto v : original.cpu) hash = (hash ^ v) * 1099511628211ull;
+    std::printf("DMTP prompt %d x %d reference hash %016llx\n", in, out, (unsigned long long) hash);
+    c.ok &= hash == expected;
+    auto run = [&](int n, int offset) {
+        qwada::kernels::native_quantize_q8_1_bf16(input.gpu + offset * in, q8.gpu, n * in, 1, stream);
+        qwada::kernels::native_q4_k_prompt_bf16(packed.gpu, q8.gpu, batched.gpu, in, out, n, stream);
+    };
+    for (int n : {16, 120, 128, 248, rows}) {
+        check(cudaMemsetAsync(batched.gpu, 0, rows * out * sizeof(uint16_t), stream));
+        const int offset = n == rows ? 0 : 7;
+        if (n == rows) measure("DMTP prompt, batched", bytes, [&] { run(n, offset); }, stream);
+        else run(n, offset);
+        check(cudaStreamSynchronize(stream));
+        batched.download();
+        c.ok &= std::equal(batched.cpu.begin(), batched.cpu.begin() + n * out, original.cpu.begin() + offset * out);
+        c.ok &= std::all_of(batched.cpu.begin() + n * out, batched.cpu.end(), [](uint16_t x) { return x == 0; });
+    }
+    check(cudaStreamDestroy(stream));
+    std::vector<float> weight(in);
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_Q4_K);
+    double square = 0, signal = 0, max_abs = 0, max_rel = 0;
+    for (int j = 0; j < out; j += 29) {
+        traits->to_float(packed.cpu.data() + j * stride, weight.data(), in);
+        for (int r = 0; r < rows; r += 5) {
+            double ref = 0;
+            for (int k = 0; k < in; ++k) ref += double(weight[k]) * value(input, r * in + k);
+            const double error = std::abs(value(batched, r * out + j) - ref);
+            square += error * error;
+            signal += ref * ref;
+            max_abs = std::max(max_abs, error);
+            max_rel = std::max(max_rel, error / std::max(1e-4, std::abs(ref)));
+        }
+    }
+    const double nrms = std::sqrt(square / signal);
+    c.ok &= nrms <= 0.02;
+    std::printf("DMTP prompt %d x %d vs CPU: max abs %.7g, max rel %.7g, NRMS %.7g, exact GPU %d\n",
+                in, out, max_abs, max_rel, nrms, int(original.cpu == batched.cpu));
+}
+
 void quantized_projection(Check& c, const char* name, int out, int in) {
     const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_K, in);
     const auto* traits = ggml_get_type_traits(GGML_TYPE_Q4_K);
@@ -1068,14 +1134,7 @@ void draft_q4_rows(Check& c, int in, std::initializer_list<int> sizes, uint64_t 
     Buffer<uint8_t> w(rows * stride), q8(native_q8_1_bytes(in, B));
     BF x(B * in), out(B * rows);
     Buffer<float> ref(B * rows);
-    std::mt19937 rng(155);
-    for (auto& v : w.cpu) v = (uint8_t) rng();
-    const uint16_t dm[] = {0x1400, 0x2400};
-    for (size_t i = 0; i < w.cpu.size(); i += ggml_row_size(GGML_TYPE_Q4_K, 256))
-        std::memcpy(w.cpu.data() + i, dm, sizeof(dm));
-    for (auto& v : x.cpu) v = bf16_from_f32((int(rng() % 65537) - 32768) / 32768.f);
-    w.upload();
-    x.upload();
+    fill_draft_projection(w, x);
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     native_quantize_q8_1_bf16(x.gpu, q8.gpu, in, B, stream);
@@ -1414,6 +1473,8 @@ int main(int argc, char** argv) {
     quantized_projection(c, "DMTP Q4_K context projection", H, taps * H);
     quantized_projection(c, "DMTP Q4_K attention QKV", dmtp_q + 2 * dmtp_kv, H);
     quantized_projection(c, "DMTP Q4_K FFN gate/up", 2 * dmtp_ff, H);
+    dmtp_prompt_projection(c, H, taps * H, 0xb8516e92d5fd2c81ull);
+    dmtp_prompt_projection(c, 2 * dmtp_kv, H, 0x75880a3587e7912full);
     quantized_projection(c, "DMTP Q4_K FFN down", H, dmtp_ff);
     rotary_attention(c, false);
     selector(c, false);

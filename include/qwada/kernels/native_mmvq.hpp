@@ -53,6 +53,9 @@ void native_quantize_q8_1_bf16(const uint16_t* x, void* x_q8_1, int n_in, int nc
 void native_swiglu_quantize_q8_1_bf16(const uint16_t* gate_up, void* x_q8_1, int width, int ncols, void* stream);
 void native_q4_k_mmvq_bf16(const void* weights, const void* x_q8_1, uint16_t* y, int n_in, int n_out,
                           int ncols, void* stream);
+// Exact draft projections in groups of eight columns, up to 256. Input width 2048 or 10240, output a multiple of four.
+void native_q4_k_prompt_bf16(const void* weights, const void* x_q8_1, uint16_t* y, int n_in, int n_out,
+                            int ncols, void* stream);
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);

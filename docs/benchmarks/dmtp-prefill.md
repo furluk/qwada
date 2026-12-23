@@ -9,6 +9,75 @@ Short chunks use the drafter's existing scratch. The attention windows, KV forma
 and context limits stay the same. Use `--exp dmtp_prefill=0` to cap chunks at
 2,048 rows and omit the extra scratch.
 
+## Batched draft projections · RTX 4090 at 450 W
+
+Within one append, the first four layers skip groups of eight that will be overwritten
+in their 2,048-row rings. The final layer still projects every row. In exact mode,
+the feature and KV projections process up to 256 rows together. Q8_1 blocks fit in
+the unused tail of the KV staging buffer. Short tails use the decode kernels.
+
+Development ABBA against the eight-row implementation in `74c196bd`, with planned
+chunks on both sides. Use the setup below with `--max-context 98304 --expert-cache 10240`,
+no prompt reuse, `--seed 47 -r 1`, and one fresh engine per run. Rates use total
+tokens divided by total engine time. The 8,364-token control varied from 651 to 766 ms.
+
+| Prompt tokens | Eight rows, tok/s | Batched, tok/s | Change |
+|---:|---:|---:|---:|
+| 8,364 | 11,807 | 14,975 | +26.8% |
+| 33,334 | 11,856 | 15,421 | +30.1% |
+| 66,628 | 12,132 | 15,289 | +26.0% |
+
+All four structured runs passed the 7,230-token checksum. Decode averaged 8.027 → 8.002 ms/window,
+124.58 → 124.96 passes/s and 951.6 → 954.6 tok/s.
+
+A separate greedy pair used 8,960 fixed expert slots, a 262,144-token limit and the
+WikiText fixture below. Run 8,192, 2,049, 2,050, 2,057, 2,176, 4,096, 32,768, 66,628,
+131,072 and 253,952 tokens in order, with 64 outputs each. All 640 token IDs and the
+accepted counts matched. Adaptive proposal counts varied. At the longest prompt
+prefill took 20.07 → 16.91 seconds with zero expert file reads.
+
+With a 4,096 MiB RAM conversation cache, Nsight Systems recorded 57,344 → 846 launches
+for the main draft append of a 32,768-token prompt. Summed GPU time fell from 265.5
+to 82.3 ms. After an intervening conversation, both builds restored 32,799 tokens,
+read 2,372 more and returned identical 64-token continuations.
+
+`dflash2_parity --exclusive-cuda` times 256 rows including input quantization.
+Effective bandwidth counts the weights once plus BF16 input and output. Both
+projections matched the eight-row GPU reference bitwise. CPU errors compare sampled
+outputs with dequantized weights and double accumulation (relative floor 1e-4).
+
+| Projection | µs | Effective GB/s | CPU max abs / rel | Normalized RMS |
+|---|---:|---:|---:|---:|
+| Feature | 1,088.28 → 547.40 | 16.62 → 33.04 | 0.36958 / 6.3164 | 0.00377 |
+| KV | 560.54 → 58.37 | 4.91 → 47.16 | 0.17550 / 17.5787 | 0.00410 |
+
+## Feature projection loop · RTX 4090 at 450 W
+
+Keep the five feature tiles in a loop and allow more registers per thread.
+The one- and two-tile projections remain unrolled. The native four-byte dot
+product and the CUTLASS integer operator gave similar times with the same
+arithmetic. A wider integer dot would combine separately scaled partial sums.
+
+In the same 256-row test, feature time fell from 547.40 to 414.28 µs
+(33.04 → 43.66 GB/s). KV took 58.37 → 57.96 µs. Both frozen GPU hashes
+and CPU errors were unchanged.
+
+Development ABBA against the fully unrolled batched projection above, same
+settings except `-r 2`. Both repetitions count. All eight structured checksums
+passed. Decode averaged 8.006 → 8.002 ms/window, 124.91 → 124.98 passes/s
+and 957.0 → 954.4 tok/s. The decode timings overlap.
+
+| Prompt tokens | Unrolled, tok/s | Loop, tok/s | Mean time saved |
+|---:|---:|---:|---:|
+| 8,364 | 14,995 | 15,070 | 2.8 ms |
+| 33,334 | 15,408 | 15,530 | 17.0 ms |
+| 66,628 | 15,309 | 15,414 | 29.6 ms |
+
+The same ten greedy prompts matched all 640 output IDs from the unrolled
+build. With CUDA 13.3 and sm_89 the feature kernel used 151 registers per
+thread, up from 128, with zero spills. Isolated `nvcc --time` for
+`native_mmvq.cu` totaled 43.23 s.
+
 ## Development comparison · RTX 4090 at 450 W
 
 Windows, Ryzen 9 3950X, Qwen4-35B-A3B UD-IQ4_XS, INT8 KV, RAM n-grams, full pinned

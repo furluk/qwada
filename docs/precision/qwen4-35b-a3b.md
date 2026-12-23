@@ -258,10 +258,11 @@ The draft attends over all eight query rows. The first four layers use a 2,048-t
 committed prefix. The text path uses the first 64 dimensions of each 256-dimensional Q/K head for NeoX rotary encoding.
 The target feature taps use the attention mixes at layers 1, 11, 21 and 31 (zero-based) and the final head mix.
 [Full prefill chunks](../benchmarks/dmtp-prefill.md) retain all five BF16 taps. Chunk boundaries can change rounding.
+Within each chunk, exact Q4_K projections batch up to 256 tokens in groups of eight, preserving the Q8_1 blocks and
+FP32 reduction order. Local layers skip whole groups that the same append would overwrite. The last layer keeps every row.
 
-Growing the full-attention KV and scratch buffers preserves the prefix and recaptures draft graphs with the new tile count.
-When the full query block exceeds the [draft position limit](../models/qwen4-35b-a3b.md#drafting), only native MTP proposes
-tokens. The target still verifies each proposal.
+Growing KV and scratch preserves the prefix and recaptures draft graphs. If the query block exceeds the
+[draft position limit](../models/qwen4-35b-a3b.md#drafting), the target verifies proposals from native MTP alone.
 
 The target feature, attention, convolution-coefficient and FFN projections use Q4_K weights, Q8_1 inputs, FP32 accumulation
 and BF16 output. The residual conditioner, selector and hyper-connection projections retain BF16 weights. The hyper-connections
@@ -271,9 +272,8 @@ before KV, scratch buffers and native MTP state.
 Both conditioner projections use the BF16 kernel directly. The teacher-forced gate bypasses drafting, so also check
 `qwada-bench -t struct --logs run --spec 8 --suffix-draft 0` with the DMTP checkpoint and a fresh prompt. In `run/draft.log`,
 skip the first window, which can include prompt rows. Look for a later `W` line with at least 2 in the third field
-(accepted drafts). This checks that the target accepts proposals beyond
-the native MTP token. On the RTX 4090 at 450 W with UD-IQ4_XS, INT8 KV and all experts resident on the GPU,
-the structured fixture averaged 7.6 committed tokens per window.
+(accepted drafts), confirming acceptance beyond native MTP. On the RTX 4090 at 450 W with UD-IQ4_XS, INT8 KV
+and all experts on the GPU, the structured fixture averaged 7.6 committed tokens per window.
 
 On the RTX 4090 at 450 W, with UD-IQ4_XS weights and INT8 target KV, DMTP matched DFlash2 byte for byte across the 100-chunk
 teacher-forced gate. PPL was 7.59926 (BF16 reference 7.52568), mean KLD was 0.064408 and top-1 agreement was 89.92%.

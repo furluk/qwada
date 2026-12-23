@@ -1235,7 +1235,8 @@ __device__ __forceinline__ void q4_k_draft_rows(const Q4KBlock* __restrict__ w, 
     const int tid = warp * WARP + lane, kqs = Q4KTraits::kqs(tid);
     float sum[cols][rows] = {};
     pdl_wait();
-#pragma unroll
+    // Keep the long feature reduction compact while unrolling the short draft projections.
+#pragma unroll (Tiles > 2 ? 1 : Tiles)
     for (int tile = 0; tile < Tiles; ++tile) {
         const int kbx = tile * Q4KTraits::BPI + tid / Q4KTraits::T;
         Q4KTraits::W weights[rows];
@@ -1270,6 +1271,15 @@ template<int Tiles>
 __global__ void __launch_bounds__(WARPS * WARP) q4_k_draft_kernel(
     const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
     q4_k_draft_rows<Tiles>(w, x, y, n_out, blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
+}
+
+template<int Tiles>
+__global__ void __launch_bounds__(WARPS * WARP, Tiles == 5 ? 3 : 4) q4_k_prompt_kernel(
+    const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x, uint16_t* __restrict__ y, int n_out) {
+    constexpr int stride = Tiles * Q4KTraits::BPI * Q4KTraits::KBY;
+    const std::size_t col = blockIdx.y * 8;
+    q4_k_draft_rows<Tiles>(w, x + col * stride, y + col * n_out, n_out,
+                           blockIdx.x * WARPS, threadIdx.y, threadIdx.x);
 }
 
 // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
@@ -2035,6 +2045,22 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
 void native_q4_k_mmvq_bf16(const void* weights, const void* x_q8_1, uint16_t* y, int n_in, int n_out,
                           int ncols, void* stream) {
     q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+void native_q4_k_prompt_bf16(const void* weights, const void* x_q8_1, uint16_t* y, int n_in, int n_out,
+                            int ncols, void* stream) {
+    constexpr int tile = Q4KTraits::DIV * Q4KTraits::BPI;
+    if ((n_in != tile && n_in != 5 * tile) || n_out <= 0 || n_out % WARPS ||
+        ncols <= 0 || ncols > 256 || ncols % 8)
+        throw std::invalid_argument("invalid Q4_K prompt shape");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto kernel = n_in == tile ? q4_k_prompt_kernel<1> : q4_k_prompt_kernel<5>;
+    launch_pdl(kernel, dim3(n_out / WARPS, ncols / 8), dim3(WARP, WARPS), 0, static_cast<cudaStream_t>(stream),
+               static_cast<const Q4KBlock*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_out);
+    launch_check();
 }
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,

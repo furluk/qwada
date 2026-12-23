@@ -155,17 +155,29 @@ void DFlash2::State::append(const uint16_t* features, int64_t pos, int rows, cud
             resize_dmtp(pos + rows);
             if (!dmtp->prefix.active) return;
         }
-        for (int r = 0; r < rows; r += B) {
-            const int n = std::min(B, rows - r);
-            project_q4_k(dmtp->fc, features + (size_t) r * taps * H, context, n, H, taps * H, x_q8, s);
+        // Each local ring only needs the suffix that survives this append. Keep whole verification groups.
+        const int local_start = std::max(0, rows - W) / B * B;
+        constexpr int batch = 256;
+        static_assert(batch * taps * H / 32 * 36 <= (W - batch) * 2 * dmtp_kv * sizeof(uint16_t));
+        const int limit = kernels::native_mmvq_multi_exact() ? batch : B;
+        for (int r = 0; r < rows;) {
+            const bool prefix_only = r < local_start;
+            const int left = (prefix_only ? local_start : rows) - r;
+            const int n = left < B ? left : std::min(limit, left / B * B);
+            // The unused tail of the KV output buffer holds the packed prompt columns.
+            auto* packed = n > B ? reinterpret_cast<uint8_t*>(context_kv + batch * 2 * dmtp_kv) : x_q8;
+            const auto project_rows = n > B ? kernels::native_q4_k_prompt_bf16 : kernels::native_q4_k_mmvq_bf16;
+            kernels::native_quantize_q8_1_bf16(features + (size_t) r * taps * H, packed, n * taps * H, 1, s);
+            project_rows(dmtp->fc, packed, context, taps * H, H, n, s);
             norm(context, hidden_norm, context, n, s, true);
-            kernels::native_quantize_q8_1_bf16(context, x_q8, H, n, s);
-            for (int i = 0; i < taps; ++i) {
+            kernels::native_quantize_q8_1_bf16(context, packed, n * H, 1, s);
+            for (int i = prefix_only ? taps - 1 : 0; i < taps; ++i) {
                 const auto& layer = layers[i];
-                kernels::native_q4_k_mmvq_bf16(dmtp->layers[i].kv, x_q8, context_kv, H, 2 * dmtp_kv, n, s);
+                project_rows(dmtp->layers[i].kv, packed, context_kv, H, 2 * dmtp_kv, n, s);
                 dmtp_context_kv(context_kv, layer.k_norm, layer.context_k, layer.context_v, n,
                                  pos + r, i == taps - 1 ? dmtp->prefix.cap : W, s);
             }
+            r += n;
         }
     } else {
         const int h = shape.width, keys = shape.kv_width();

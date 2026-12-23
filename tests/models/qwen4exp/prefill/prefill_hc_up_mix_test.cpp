@@ -8,7 +8,8 @@
 //   4. output hashes of both paths (FNV-1a over the three images);
 //   5. unless --no-bench: us per call, TFLOP/s of the product and GB/s of the bytes moved, against the two steps.
 //
-//     build/prefill_hc_up_mix_test [--no-bench]
+//     build/prefill_hc_up_mix_test [--exclusive-cuda] [--no-bench]
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
 #include "qwada/models/qwen4exp/prefill/gemm.hpp"
 #include "qwada/models/qwen4exp/prefill/moe_fused.hpp"
@@ -152,15 +153,45 @@ int run_shape(bool bench) {
         expect(ok, "gr_up_mix launched");
     };
 
+    // Vector loads and stores require full alignment except for the packed code pairs.
+    {
+        const auto* w = gm.bf16_rows((const uint16_t*) wq, D, LR);
+        auto aligned = [&](int offset, bool pack) {
+            return P::gr_up_mix(dlo, w, dR + (offset == 0 ? 2 : 0), drs, dwn + (offset == 1 ? 2 : 0),
+                                b.mixed + (offset == 2 ? 2 : 0), b.m16 + (offset == 3 ? 4 : 0), 33, st,
+                                b.mh + (offset == 4 ? 4 : 0), b.m16lo + (offset == 5 ? 4 : 0), pack);
+        };
+        for (int i = 0; i < 6; ++i) expect(!aligned(i, false), "reject misaligned vector");
+        const size_t row = P::fused::act_bytes(1, N);
+        std::vector<uint8_t> bytes(8 + 34 * row);
+        expect(cudaMemsetAsync(b.mixed, 0x55, bytes.size(), st) == cudaSuccess, "fill packed guards");
+        expect(cudaMemsetAsync(dR, 0, D * sizeof(float), st) == cudaSuccess, "zero first residual");
+        expect(aligned(2, true), "packed codes accept eight-byte alignment");
+        expect(cudaMemcpyAsync(bytes.data(), b.mixed, bytes.size(), cudaMemcpyDeviceToHost, st) == cudaSuccess,
+               "read packed guards");
+        expect(cudaMemcpyAsync(dR, R.data(), D * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess,
+               "restore first residual");
+        expect(cudaStreamSynchronize(st) == cudaSuccess, "alignment check sync");
+        auto guard = [](uint8_t v) { return v == 0x55; };
+        expect(std::all_of(bytes.begin(), bytes.begin() + 8, guard) &&
+               std::all_of(bytes.end() - row, bytes.end(), guard), "packed guard bytes");
+        expect(std::all_of(bytes.begin() + 8, bytes.begin() + 8 + row, [](uint8_t v) { return v == 0; }),
+               "zero packed codes and scales");
+    }
+    enum class Mix { attention, ordinary, packed };
+    auto production = [&](int64_t T, Mix mode, const Out& o, int64_t t0 = 0) {
+        const uint16_t* w = gm.bf16_rows((const uint16_t*) wq, D, LR);
+        float* mixed = mode == Mix::attention ? nullptr : o.mixed;
+        expect(w && P::gr_up_mix(dlo + t0 * LR, w, dR + t0 * D, drs + t0 * HC, dwn, mixed, o.m16, T, st,
+                                  o.mh, nullptr, mode == Mix::packed), "production mix");
+    };
     std::vector<uint8_t> packed;
     auto native = [&](int64_t T, bool pack, int64_t t0 = 0) {
-        const uint16_t* w = gm.bf16_rows((const uint16_t*) wq, D, LR);
         Out& o = pack ? b : a;
-        expect(P::gr_up_mix(dlo + t0 * LR, w, dR + t0 * D, drs + t0 * HC, dwn, o.mixed, o.m16, T, st,
-                             o.mh, nullptr, pack), "native mix");
+        production(T, pack ? Mix::packed : Mix::ordinary, o, t0);
         if (!pack) P::fused::quantize_act_native(o.mixed, T, N, gated, st);
     };
-    for (int64_t T : {int64_t{1}, int64_t{127}, int64_t{128}, int64_t{129}, TM}) {
+    for (int64_t T : {int64_t{1}, int64_t{7}, int64_t{8}, int64_t{9}, int64_t{127}, int64_t{128}, int64_t{129}, TM}) {
         native(T, false);
         native(T, true);
         expect(cudaStreamSynchronize(st) == cudaSuccess, "native sync");
@@ -191,6 +222,24 @@ int run_shape(bool bench) {
         cudaMemcpy(shifted.data(), b.mixed, shifted.size(), cudaMemcpyDeviceToHost);
         expect(std::equal(shifted.begin(), shifted.end(), packed.begin() + P::fused::act_bytes(77, N)),
                "native width and position independence");
+    }
+    // Both layer halves consume the same BF16 and FP16 images, including the partial tile.
+    {
+        constexpr int64_t T = 129;
+        two_steps((const uint16_t*) wq, 0, T, a);
+        std::vector<uint16_t> ref(T * N), got(T * N);
+        for (Mix mode : {Mix::attention, Mix::ordinary, Mix::packed}) {
+            b.clear(T);
+            production(T, mode, b);
+            expect(cudaStreamSynchronize(st) == cudaSuccess, "production mix sync");
+            for (bool bf : {true, false}) {
+                expect(cudaMemcpy(ref.data(), bf ? a.m16 : a.mh, ref.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess,
+                       "reference image");
+                expect(cudaMemcpy(got.data(), bf ? b.m16 : b.mh, got.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess,
+                       "production image");
+                expect(got == ref, bf ? "production BF16" : "production FP16");
+            }
+        }
     }
     // ---------------------------------------------------------------- 1. bitwise vs the two steps
     const int64_t widths[] = {P::kUpMixMinT, 64, 100, 127, 128, 129, 1000, 4099, 16384, TM};
@@ -305,6 +354,14 @@ int run_shape(bool bench) {
         std::printf("native T=%lld: separate %.1f us, packed %.1f us (%.0f GB/s)\n",
                     (long long) T, tq, tp, ((double) T * (D * 4 + N * 4) + P::fused::act_bytes(T, N)) / tp / 1e3);
         const double fl = 2.0 * T * D * LR;
+        const double ta = time_us([&] { production(T, Mix::attention, b); });
+        const double to = time_us([&] { production(T, Mix::ordinary, b); });
+        auto report = [&](const char* mode, double us) {
+            std::printf("HC8 %s T=%lld: %.1f us (%.1f TFLOP/s)\n", mode, (long long) T, us, fl / us / 1e6);
+        };
+        report("attention", ta);
+        report("ordinary FFN", to);
+        report("packed FFN", tp);
         const double by2 = (double) T * D * 4 * 3 + (double) T * N * (4 + 2 + 2 + 2);   // gate write + read, R, outputs
         const double byf = (double) T * D * 4 + (double) T * N * (4 + 2 + 2 + 2);
         std::printf("bench T=%lld: two steps %.1f us (%.1f TFLOP/s, %.0f GB/s); gr_up_mix %.1f us (%.1f TFLOP/s, %.0f GB/s), "
@@ -316,7 +373,13 @@ int run_shape(bool bench) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
+    bool bench = true;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--exclusive-cuda")) {
+            if (!qwada::test::claim_cuda()) return 2;
+        } else if (!std::strcmp(argv[i], "--no-bench")) bench = false;
+        else return 2;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     namespace Q = qwada::models::qwen4exp;

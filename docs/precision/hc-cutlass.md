@@ -26,7 +26,7 @@ Each block shares the same input tile across its columns. Three blocks
 cover a group of 64 rows. The last block computes both projections.
 No weight concatenation, extra per-request allocation or cross-stream
 coordination is needed. Compressed down weights expand once via the
-existing HC8 path. The up projection and residual updates are unchanged.
+existing HC8 path. The [up projection and mix](hc-up-mix.md) and residual updates are independent of this selection.
 
 Each warp handles 16 rows. Qwen4 stages 96 columns in shared memory
 and multiplies 88. Five paired loads supply 80 columns and one smaller

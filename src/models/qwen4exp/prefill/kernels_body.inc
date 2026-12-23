@@ -145,11 +145,11 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                                 uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo, int64_t T, int bd,
                                 int64_t bm, uint16_t* smem) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int wm = warp & 3, wn = warp >> 2;          // a warp: 32 tokens x 16 columns d, all HC streams
+    static_assert(UM_BM == 128 && UM_BD == 32 && HC == 4 && N % 64 == 0);
     const int64_t t0 = bm * UM_BM;
     const int d0 = bd * UM_BD;
     uint16_t* As = smem;                              // [UM_ST][UM_BM][UM_BK]: lo16 rows
-    uint16_t* Bs = smem + UM_ST * UM_BM * UM_BK;      // [UM_ST][UM_BN][UM_BK]: row c * UM_BD + j = w_up row c * N + d0 + j
+    uint16_t* Bs = smem + UM_ST * UM_BM * UM_BK;
     auto load = [&](int st, int kt) {
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -160,7 +160,9 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int id = tid + i * 256, row = id >> 2, ch = id & 3;
-            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
+            // Swap the lane-pair and fragment indices so each lane owns eight adjacent columns.
+            const int j = ((row & 6) << 2) | ((row >> 2) & 6) | (row & 1);
+            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + j;
             um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
         }
         um_commit();
@@ -172,18 +174,10 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
         const int64_t t = t0 + (id >> 2);
         if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
     }
-    float acc[2][HC][2][4];
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-        for (int c = 0; c < HC; ++c)
-#pragma unroll
-            for (int db = 0; db < 2; ++db)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) acc[mt][c][db][e] = 0.0f;
+    float acc[HC][4][4] = {};
 #pragma unroll
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
-#pragma unroll 1
+#pragma unroll 2
     for (int kt = 0; kt < UM_KT; ++kt) {
         asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
         __syncthreads();
@@ -193,88 +187,102 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
         const uint16_t* b_s = Bs + (kt % UM_ST) * UM_BN * UM_BK;
 #pragma unroll
         for (int kk = 0; kk < UM_BK / 16; ++kk) {
-            uint32_t a[2][4], b[HC][4];
+            uint32_t a[4];
+            um_ldsm4(a, a_s + um_at(warp * 16 + (lane & 15), kk * 2 + (lane >> 4)));
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) um_ldsm4(a[mt], a_s + um_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+            for (int c = 0; c < HC; ++c) {
 #pragma unroll
-            for (int c = 0; c < HC; ++c)
-                um_ldsm4(b[c], b_s + um_at(c * UM_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-                for (int c = 0; c < HC; ++c)
-#pragma unroll
-                    for (int db = 0; db < 2; ++db) um_mma(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
-        }
-    }
-    // The two warps owning a row share its values in the finished product's staging area.
-    constexpr int pitch = UM_BD + 8;
-    static_assert(UM_BM * pitch * sizeof(float) <= UM_SMEM);
-    float* tile = reinterpret_cast<float*>(smem);
-    if constexpr (Pack) __syncthreads();
-    // the mix: a thread holds tokens g and g + 8 of each 16-token tile and columns 2q, 2q + 1 of each 8-column tile,
-    // for every stream
-    const int g = lane >> 2, q = lane & 3;
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-        for (int rh = 0; rh < 2; ++rh) {
-            const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
-            if (t >= T) continue;
-            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
-            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
-#pragma unroll
-            for (int db = 0; db < 2; ++db) {
-                const int d = d0 + wn * 16 + db * 8 + 2 * q;
-                float s0 = 0.0f, s1 = 0.0f;
-#pragma unroll
-                for (int c = 0; c < HC; ++c) {
-                    const float2 r = *reinterpret_cast<const float2*>(R + t * D + c * N + d);
-                    const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
-                    const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;   // gr_norm_kernel's value
-                    s0 = fmaf(x0, sigm(acc[mt][c][db][rh * 2]), s0);
-                    s1 = fmaf(x1, sigm(acc[mt][c][db][rh * 2 + 1]), s1);
+                for (int k = 0; k < 2; ++k) {
+                    uint32_t b[4];
+                    const int row = c * UM_BD + k * 16 + (lane & 7) + ((lane >> 4) << 3);
+                    um_ldsm4(b, b_s + um_at(row, kk * 2 + ((lane >> 3) & 1)));
+                    um_mma(acc[c][k * 2], a, b[0], b[1]);
+                    um_mma(acc[c][k * 2 + 1], a, b[2], b[3]);
                 }
-                s0 /= (float) HC;
-                s1 /= (float) HC;
-                const int64_t i = t * N + d;
-                if constexpr (Pack)
-                    *reinterpret_cast<float2*>(tile + (t - t0) * pitch + d - d0) = make_float2(s0, s1);
-                else if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
-                if (mixed16) {
-                    const uint16_t h0 = bf(s0), h1 = bf(s1);
-                    *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) h0 | ((uint32_t) h1 << 16);
-                    if (mixed16_lo)
-                        *reinterpret_cast<uint32_t*>(mixed16_lo + i) =
-                            (uint32_t) bf_lo(s0, h0) | ((uint32_t) bf_lo(s1, h1) << 16);
-                }
-                if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
             }
         }
-    if constexpr (Pack) {
-        __syncthreads();
-        // Each tile supplies one independent scale and half of the native activation block.
-        static_assert(UM_BD == 32 && N % 64 == 0);
-        struct Activation {
-            int8_t codes[64];
-            float scales[2], padding[2];
-        };
-        static_assert(sizeof(Activation) == 80);
-        const int half = bd & 1;
-#pragma unroll 4
-        for (int r = warp; r < UM_BM; r += 8) {
-            if (t0 + r >= T) break;
-            const float v = tile[r * pitch + lane];
-            float a = fabsf(v);
+    }
+    // A warp owns all streams of a 16-row tile. Four lanes mix one full row of 32 columns.
+    const int g = lane >> 2, q = lane & 3, d = d0 + 8 * q;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-            Activation& block = reinterpret_cast<Activation*>(mixed)[(t0 + r) * (N / 64) + bd / 2];
-            // Match the fast division and constant reciprocal of quant_act_nat_kernel.
-            block.codes[half * 32 + lane] = a > 0.f ? __float2int_rn(v * __fdividef(127.f, a)) : 0;
-            if (lane == 0) {
+    for (int rh = 0; rh < 2; ++rh) {
+        const int64_t t = t0 + warp * 16 + rh * 8 + g;
+        unsigned valid = 0;
+        if constexpr (Pack) valid = __ballot_sync(0xffffffffu, t < T);
+        if (t >= T) continue;
+        const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+        const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+        float s[8] = {};
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int j = d + c * N + k * 4;
+                const float4 rv = *reinterpret_cast<const float4*>(R + t * D + j);
+                const float4 wv = *reinterpret_cast<const float4*>(w + j);
+                const float r[4] = {rv.x, rv.y, rv.z, rv.w};
+                const float norm[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int e = k * 4 + l;
+                    const float x = r[l] * rsc[c] * norm[l];
+                    s[e] = fmaf(x, sigm(acc[c][e / 2][rh * 2 + (e & 1)]), s[e]);
+                }
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s[e] /= (float) HC;
+        const int64_t i = t * N + d;
+        if constexpr (Pack) {
+            struct Activation {
+                uint2 codes[8];
+                float scales[2], padding[2];
+            };
+            static_assert(sizeof(Activation) == 80);
+            // Each group of four lanes owns a complete activation scale.
+            float a = fabsf(s[0]);
+#pragma unroll
+            for (int e = 1; e < 8; ++e) a = fmaxf(a, fabsf(s[e]));
+            a = fmaxf(a, __shfl_xor_sync(valid, a, 2, 4));
+            a = fmaxf(a, __shfl_xor_sync(valid, a, 1, 4));
+            const float mul = a > 0.f ? __fdividef(127.f, a) : 0.f;
+            uint32_t codes[2] = {};
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                codes[e / 4] |= (uint32_t) (__float2int_rn(s[e] * mul) & 255) << (8 * (e & 3));
+            const int half = bd & 1;
+            Activation& block = reinterpret_cast<Activation*>(mixed)[t * (N / 64) + bd / 2];
+            block.codes[half * 4 + q] = make_uint2(codes[0], codes[1]);
+            if (q == 0) {
                 block.scales[half] = a * (1.f / 127.f);
                 block.padding[half] = 0.f;
             }
+        } else if (mixed) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int j = k * 4;
+                *reinterpret_cast<float4*>(mixed + i + j) = make_float4(s[j], s[j + 1], s[j + 2], s[j + 3]);
+            }
+        }
+        if (mixed16) {
+            uint32_t hi[4], lo[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float x = s[k * 2], y = s[k * 2 + 1];
+                const uint16_t h0 = bf(x), h1 = bf(y);
+                hi[k] = (uint32_t) h0 | ((uint32_t) h1 << 16);
+                if (mixed16_lo) lo[k] = (uint32_t) bf_lo(x, h0) | ((uint32_t) bf_lo(y, h1) << 16);
+            }
+            *reinterpret_cast<uint4*>(mixed16 + i) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            if (mixed16_lo)
+                *reinterpret_cast<uint4*>(mixed16_lo + i) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        }
+        if (mixed_h) {
+            uint32_t fp[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                fp[k] = (uint32_t) hf(s[k * 2]) | ((uint32_t) hf(s[k * 2 + 1]) << 16);
+            *reinterpret_cast<uint4*>(mixed_h + i) = make_uint4(fp[0], fp[1], fp[2], fp[3]);
         }
     }
 }
@@ -289,6 +297,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
     gr_up_mix_block<Pack>(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
                           (int64_t) blockIdx.y, um_smem);
 }
+
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
@@ -809,8 +818,8 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo,
                bool pack) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
-    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
-        !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
+    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 16) || !al(rs, 16) || !al(w_norm, 16) ||
+        !al(mixed, pack ? 8 : 16) || !al(mixed16, 16) || !al(mixed_h, 16) || !al(mixed16_lo, 16))
         return false;
     if (T <= 0) return true;
     if (pack && !mixed) return false;

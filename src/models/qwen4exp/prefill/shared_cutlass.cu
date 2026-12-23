@@ -144,6 +144,35 @@ bool launch(const uint16_t* input, const uint16_t* weights, uint16_t* output, in
 }
 }  // namespace
 
+bool shared_router(Gemm& gm, const uint16_t* input, const uint16_t* router, const uint16_t* gate,
+                   float* logits, float* scalar, int rows) {
+    using namespace models::qwen4exp;
+    using B = cutlass::bfloat16_t;
+    using Router = device::Gemm<B, Row, B, Col, float, Row, float, cutlass::arch::OpClassTensorOp,
+        cutlass::arch::Sm80, GemmShape<128, 128, 64>, GemmShape<64, 64, 32>, GemmShape<16, 8, 16>,
+        cutlass::epilogue::thread::LinearCombination<float, 4, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
+        threadblock::GemmIdentityThreadblockSwizzle<1>, 3>;
+    const int k = active_shape().embd, e = active_shape().n_expert;
+    const bool single = !shape_is_flash() && rows >= 32767;
+    constexpr int tile = 8192;
+    for (int i = 0; i < rows; i += tile) {
+        const int count = rows - i < tile ? rows - i : tile;
+        const auto* x = input + i * k;
+        auto* y = logits + i * e;
+        if (single) {
+            gm.bf16(x, router, y, count, e, k);
+        } else {
+            // Two warp groups accumulate alternating panels and add their FP32 sums.
+            Router::Arguments args({count, e, k}, {reinterpret_cast<const B*>(x), k},
+                                   {reinterpret_cast<const B*>(router), k}, {y, e}, {y, e}, {});
+            Router op;
+            if (op(args, nullptr, static_cast<cudaStream_t>(gm.stream())) != cutlass::Status::kSuccess) return false;
+        }
+        gm.bf16(x, gate, scalar + i, count, 1, k);
+    }
+    return true;
+}
+
 bool shared_cutlass(const uint16_t* input, const uint16_t* weights, uint16_t* output, int rows, void* stream) {
     using namespace models::qwen4exp;
     const auto run = shape_is_flash() ? launch<kFlash.embd, kFlash.ff, 64> : launch<kA3b.embd, kA3b.ff, 32>;

@@ -12,11 +12,8 @@
 namespace qwada::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
+bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wsg,
                                               const core::WeightRef* wsu, const core::WeightRef* wsd) {
-    // Reuse the router input before the shared FP16 products displace it.
-    if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-    m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
 #ifdef QWADA_SHARED_CUTLASS
     if (shared_cutlass_rows(T) && core::exp_flag("shared_cutlass") == 1 &&
         wsg->native_data && wsu->native_data && wsg->ne0 == N && wsu->ne0 == N && wsg->ne1 == FF && wsu->ne1 == FF &&

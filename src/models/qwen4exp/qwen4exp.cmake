@@ -161,7 +161,7 @@ if(QWADA_CUTLASS AND _cutlass_include)
   target_sources(model_qwen4exp_prefill PRIVATE ${_prefill_cutlass})
   set_source_files_properties(${_prefill_cutlass} PROPERTIES
     INCLUDE_DIRECTORIES "${_cutlass_include}" COMPILE_OPTIONS "--expt-relaxed-constexpr")
-  set_property(SOURCE src/models/qwen4exp/prefill/shared_expert.cpp APPEND PROPERTY
+  set_property(SOURCE src/models/qwen4exp/prefill/shared_expert.cpp src/models/qwen4exp/prefill/routing.cpp APPEND PROPERTY
     COMPILE_DEFINITIONS QWADA_SHARED_CUTLASS=1)
   add_executable(shared_cutlass_parity tests/models/qwen4exp/prefill/shared_cutlass_parity.cpp)
   target_link_libraries(shared_cutlass_parity PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})

@@ -1,4 +1,8 @@
 #include "experts.hpp"
+#ifdef QWADA_SHARED_CUTLASS
+#include "shared_cutlass.hpp"
+#include "qwada/core/diag.hpp"
+#endif
 #include "qwada/models/qwen4exp/prefill/prefill.hpp"
 #include "qwada/models/qwen4exp/decode/mtp.hpp"
 #include "qwada/core/progress.hpp"
@@ -23,7 +27,19 @@ bool Prefill::Run::Chunk::moe(Experts& experts, const core::LayerView& v) {
                           *wsu = need(v, "ffn_up_shexp.weight", err),
                           *wsd = need(v, "ffn_down_shexp.weight", err);
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
-    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
+    if (wgi->kind != core::WeightKind::Bf16InF32 || !wgi->data) { err = "prefill: shared gate is not BF16"; return false; }
+    const auto* gate = static_cast<const uint16_t*>(wgi->data);
+    bool gate_ready = false;
+#ifdef QWADA_SHARED_CUTLASS
+    if (shared_router_rows(T) && core::exp_flag("shared_cutlass") == 1 &&
+        wr->kind == core::WeightKind::Bf16InF32 && wr->data && wr->ne0 == N && wr->ne1 == m.g->n_expert &&
+        m.g->n_expert == models::qwen4exp::active_shape().n_expert && N == models::qwen4exp::active_shape().embd) {
+        // Consume the same input tile for both products while its rows are still in cache.
+        const auto* router = m.gemm.bf16_rows(static_cast<const uint16_t*>(wr->data), wr->ne1, N);
+        if (router) gate_ready = shared_router(m.gemm, m.mixed_bf, router, gate, m.logits, m.sg, (int) T);
+    }
+#endif
+    if (!gate_ready && !bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs);
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
         const core::LayerView vn(*m.wt, l + 1);
@@ -48,7 +64,8 @@ bool Prefill::Run::Chunk::moe(Experts& experts, const core::LayerView& v) {
             return false;
         }
     }
-    if (!shared_expert(v, wgi, wsg, wsu, wsd)) return false;
+    if (!gate_ready) m.gemm.bf16(m.mixed_bf, gate, m.sg, T, 1, N);
+    if (!shared_expert(v, wsg, wsu, wsd)) return false;
     if (resident) {
         experts.resident_mmq(table);
         return experts.finish();

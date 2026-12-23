@@ -4,6 +4,7 @@
 #include "qwada/models/qwen4exp/prefill/kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -43,13 +44,37 @@ struct Error {
     }
 };
 
+template<class Product>
+void measure(Product product, cudaEvent_t start, cudaEvent_t end, double flops) {
+    std::vector<float> us[2];
+    for (int rep = 0; rep < 10; ++rep) {
+        for (int j = 0; j < 2; ++j) {
+            const int which = (rep + j) % 2;
+            check(cudaEventRecord(start));
+            for (int i = 0; i < 10; ++i) product(which != 0);
+            check(cudaEventRecord(end));
+            check(cudaEventSynchronize(end));
+            float ms;
+            check(cudaEventElapsedTime(&ms, start, end));
+            if (rep >= 2) us[which].push_back(ms * 100);
+        }
+    }
+    for (auto& v : us) {
+        std::sort(v.begin(), v.end());
+        const double mid = (v[3] + v[4]) * 0.5;
+        std::printf("   %.2f us %.2f TFLOP/s", mid, flops / (mid * 1e6));
+    }
+}
+
 bool run(int shape, bool bench) {
     Q::active_shape_index_ref() = shape;
     const int K = Q::active_shape().embd, F = Q::active_shape().ff, max_rows = 32768;
     const int short_chunk = shape == Q::kFlashShape ? 8192 : 12288;
     const int sizes[] = {short_chunk - 1, short_chunk, 16383, 16384, 24575, 24576, 31999, 32000, 32767, 32768};
     for (int t = 0; t <= max_rows + 1; ++t) {
-        if (P::detail::shared_cutlass_rows(t) != std::binary_search(std::begin(sizes), std::end(sizes), t))
+        const bool fused = std::binary_search(std::begin(sizes), std::end(sizes), t);
+        const bool tiled = fused && (shape == Q::kFlashShape ? t >= 16383 && t % 2 == 1 : t >= 24575);
+        if (P::detail::shared_cutlass_rows(t) != fused || P::detail::shared_router_rows(t) != tiled)
             return false;
     }
     std::mt19937 rng(55);
@@ -142,26 +167,48 @@ bool run(int shape, bool bench) {
         ok &= changed == 0;
         std::printf("K=%d T=%d changed=%d GPU abs %.6g rel %.6g CPU abs %.6g rel %.6g", K, t, changed,
                     gpu.abs, gpu.rel, cpu.abs, cpu.rel);
-        if (bench) {
-            std::vector<float> us[2];
-            for (int rep = 0; rep < 10; ++rep) {
-                for (int j = 0; j < 2; ++j) {
-                    const int which = (rep + j) % 2;
-                    check(cudaEventRecord(start));
-                    for (int i = 0; i < 10; ++i) product(which != 0);
-                    check(cudaEventRecord(end));
-                    check(cudaEventSynchronize(end));
-                    float ms;
-                    check(cudaEventElapsedTime(&ms, start, end));
-                    if (rep >= 2) us[which].push_back(ms * 100);
-                }
+        if (bench) measure(product, start, end, 4.0 * t * K * F);
+        std::printf("\n");
+    }
+    const int E = Q::active_shape().n_expert;
+    auto bits = [](float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); };
+    auto bf = [](uint16_t v) { return (double) __bfloat162float(__ushort_as_bfloat16(v)); };
+    for (auto& v : x) v = bits(dist(rng));
+    for (auto& v : w) v = bits(dist(rng) * 0.04f);
+    check(cudaMemcpy(input, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(weights, w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+    for (int t : sizes) {
+        if (!P::detail::shared_router_rows(t)) continue;
+        // Store the scalar gate after the logits. One extra row detects a tail overrun.
+        const int n = t * (E + 1);
+        auto product = [&](bool tiled) {
+            if (tiled) {
+                if (!P::detail::shared_router(gm, input, weights, weights + E * K, u, u + t * E, t)) std::exit(2);
+            } else {
+                gm.bf16(input, weights, g, t, E, K);
+                gm.bf16(input, weights + E * K, g + t * E, t, 1, K);
             }
-            for (auto& v : us) {
-                std::sort(v.begin(), v.end());
-                const double mid = (v[3] + v[4]) * 0.5;
-                std::printf("   %.2f us %.2f TFLOP/s", mid, 4.0 * t * K * F / (mid * 1e6));
+        };
+        std::vector<float> old(n), now(n + E);
+        check(cudaMemset(u, 0, now.size() * sizeof(float)));
+        product(false);
+        product(true);
+        check(cudaMemcpy(old.data(), g, n * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(now.data(), u, now.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const bool same = std::memcmp(now.data(), old.data(), n * sizeof(float)) == 0;
+        ok &= same && std::all_of(now.begin() + n, now.end(), [](float v) { return v == 0.f; });
+        Error cpu;
+        for (int i : {0, 8191, 8192, t - 1}) {
+            for (int j = 0; j <= E; ++j) {
+                double ref = 0;
+                for (int k = 0; k < K; ++k) ref += bf(x[i * K + k]) * bf(w[j * K + k]);
+                const double y = now[j == E ? t * E + i : i * E + j];
+                cpu.add(y, ref);
+                ok &= std::abs(y - ref) <= 0.001 * (1 + std::abs(ref));
             }
         }
+        std::printf("router K=%d T=%d identical=%d CPU abs %.6g rel %.6g", K, t, (int) same, cpu.abs, cpu.rel);
+        if (bench) measure(product, start, end, 2.0 * t * K * (E + 1));
         std::printf("\n");
     }
     check(cudaEventDestroy(start));

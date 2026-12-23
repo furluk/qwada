@@ -157,3 +157,80 @@ At **450 W**, decode medians were 19.379 → 19.493 ms/window,
 51.60 → 51.30 passes/s and 100.20 → 99.62 tok/s. All eight measured
 continuations had 868 tokens. The kernel speedup did not produce a
 consistent single-request throughput change.
+
+## Reusing router inputs for the shared gate · RTX 4090 at 450 W
+
+The same experiment also tiles the BF16 router and scalar gate. Both read
+the same rows. Compute their products back to back in tiles of 8,192 rows,
+then run expert selection. The input and router logits for one tile occupy
+40 MiB on Qwen4 and 56 MiB on Flash-Next. The weights and scalar output
+fit alongside them in the 72 MiB L2. No cache reservation or extra
+allocation is required.
+
+The full-height library reduction determines which rows can be tiled.
+CUTLASS uses two warp groups to sum alternating 32-element panels before
+adding the two FP32 partial sums. The single-chain case uses cuBLAS on
+each tile. The scalar product always uses cuBLAS.
+
+| Model | Input rows | Router |
+|---|---|---|
+| Qwen4 | 24,575 / 24,576 / 31,999 / 32,000 | CUTLASS |
+| Qwen4 | 32,767 / 32,768 | cuBLAS |
+| Flash-Next | 16,383 / 24,575 / 31,999 / 32,767 | CUTLASS |
+
+Other heights keep the full-height router and scalar gate. Tiling both
+cuBLAS products changed router scores at several heights. Tiling the
+scalar gate on Flash-Next also changed results at the even heights above
+8,192. Tiling SwiGLU with the down projection was slower on both models.
+
+At **450 W**, `shared_cutlass_parity --exclusive-cuda --bench` compared
+every router logit and scalar output with the full-height cuBLAS calls.
+All ten cases matched bitwise. Against double products on the first and
+last rows and both sides of the first tile boundary, maximum absolute /
+relative errors were 5.081e−6 / 0.00323 for Qwen4 and 3.786e−6 / 0.00550
+for Flash-Next. The same seven prompts matched all 448 greedy tokens per
+model. The revised translation unit compiled in 18.0 s for sm_89 and
+17.7 s for sm_86 without spills. Only sm_89 was run.
+
+Median time for both products in the alternating benchmark above at **450 W**.
+
+| Model | Rows | Full µs | Tiled µs | TFLOP/s |
+|---|---:|---:|---:|---:|
+| Qwen4 | 24,575 | 239.10 | 216.48 | 108.19 → 119.50 |
+| Qwen4 | 31,999 | 319.64 | 289.42 | 105.38 → 116.39 |
+| Qwen4 | 32,767 | 310.86 | 298.79 | 110.96 → 115.44 |
+| Flash-Next | 16,383 | 326.01 | 312.58 | 131.99 → 137.66 |
+| Flash-Next | 24,575 | 500.48 | 477.86 | 128.97 → 135.08 |
+| Flash-Next | 31,999 | 661.85 | 635.48 | 126.99 → 132.26 |
+| Flash-Next | 32,767 | 671.27 | 638.00 | 128.21 → 134.90 |
+
+Development ABBA at **450 W** used the serving procedure above with the
+shared fusion on in both builds. Compare the register reduction alone with
+the same reduction plus input tiling. Use depths `24148,31455,32211` for
+Qwen4 DFlash2 and `16097,31466,32222` for Flash-Next MTP.
+
+| Model | Prompt tokens | Prefill ms | Prefill tok/s |
+|---|---:|---:|---:|
+| Qwen4 | 24,576 | 1,524.60 → 1,523.90 | 16,119.6 → 16,127.0 |
+| Qwen4 | 32,000 | 2,029.65 → 2,027.85 | 15,766.3 → 15,780.3 |
+| Qwen4 | 32,768 | 2,072.60 → 2,072.30 | 15,810.1 → 15,812.4 |
+| Flash-Next | 16,384 | 2,093.85 → 2,093.30 | 7,824.8 → 7,826.9 |
+| Flash-Next | 32,000 | 3,926.30 → 3,921.30 | 8,150.2 → 8,160.6 |
+| Flash-Next | 32,768 | 4,017.10 → 4,009.70 | 8,157.1 → 8,172.2 |
+
+| Decode at 450 W | ms/window | Passes/s | tok/s |
+|---|---:|---:|---:|
+| Qwen4 | 5.754 → 5.757 | 173.79 → 173.71 | 452.70 → 452.18 |
+| Flash-Next | 19.499 → 19.382 | 51.29 → 51.60 | 99.59 → 100.19 |
+
+The median prefill changes stayed below 0.2%. Decode does not use this
+path and the observed ranges overlap.
+
+At **450 W**, Nsight Compute application range replay covered 40 router
+and gate pairs at 32,767 rows, four pairs per CUDA graph and ten replays
+after warm-up, without cache flushing. Per pair, Qwen4 DRAM reads fell
+from 220.2 to 134.2 MB and the L2 hit rate rose from 78.23% to 90.53%.
+Flash-Next reads fell from 293.4 to 193.3 MB and hits rose from 86.93% to
+87.78%. Profiling perturbed launch timing. In a separate unprofiled ABBA
+at **450 W**, Flash-Next graphs took 668–672 µs per pair before tiling and
+631–634 µs after tiling.

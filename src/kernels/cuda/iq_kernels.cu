@@ -2416,10 +2416,13 @@ __global__ void __launch_bounds__(256) native_down_one_kernel(const unsigned lon
 // One call per lane in the warp-a-row kernel. Only grouped calls use subwarps for these rows.
 constexpr int kDownSub8CallsShort = 32;
 constexpr int kDownQ4Entries = 4;
+constexpr int kDownQ4WideEntries = 8;
+static_assert(kDownQ4WideEntries * kDownSub8CallsShort == 256);
+template<int Entries>
 struct DownQ4Tile {
-    int4 q[kDownQ4Entries * kDownSub8CallsShort];
-    float2 d[kDownQ4Entries * kDownSub8CallsShort];
-    int2 sums[kDownQ4Entries * kDownSub8CallsShort];
+    int4 q[Entries * kDownSub8CallsShort];
+    float2 d[Entries * kDownSub8CallsShort];
+    int2 sums[Entries * kDownSub8CallsShort];
 
     __device__ __forceinline__ void load(const block_q8_1* x, int n) {
         const int i = threadIdx.x;
@@ -2443,13 +2446,50 @@ struct DownQ4Tile {
     }
 };
 
+// Keep the same lane grouping and XOR order as the warp-per-row reduction.
+__device__ __forceinline__ float down_sub8_sum(float a0, float a1, float a2, float a3) {
+    float v = __fadd_rn(__fadd_rn(a0, a2), __fadd_rn(a1, a3));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// One lane per destination. Decode the weights while the block stages the
+// activations, then reuse the four fragments across all entries of this tile.
+__device__ __forceinline__ void down_q4_group(const uint8_t* wr, const block_q8_1* hq, const int32_t* dst,
+                                               float* out, int64_t width, int r, int t, int begin, int end, bool first) {
+    using F = Fmt<12>;
+    constexpr int hb = kDownSub8CallsShort / F::ipb * (F::qk / 32);
+    __shared__ DownQ4Tile<kDownQ4WideEntries> tile;
+    for (int e = begin; e < end; e += kDownQ4WideEntries) {
+        const int n = min(kDownQ4WideEntries, end - e);
+        if (!first || e != begin) __syncthreads();   // finish reading before reusing the tile
+        tile.load(hq + e * hb, n);
+        Split<12>::W w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int k = t + 8 * i;
+            w[i] = Split<12>::load(wr, k / F::ipb, F::step * (k % F::ipb));
+        }
+        const int d = t < n ? dst[e + t] : 0;
+        __syncthreads();
+        for (int c = 0; c < n; ++c) {
+            float a[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = 0.0f + tile.dot(w[i], c * kDownSub8CallsShort + t + 8 * i);
+            const float v = down_sub8_sum(a[0], a[1], a[2], a[3]);
+            if (t == c) out[d * width + r] = v;
+        }
+    }
+}
+
 // 8-lane sub-warp row dot for any K = nb * ipb calls: lane t of the eight stands for the warp lanes t, t + 8, t + 16
 // and t + 24 of row_dot_multi, each one's calls lane-strided by 32 and summed in the same order, then warp_sum's tree:
 // the xor-16 and xor-8 steps inside the lane, the last three across the eight.  The same bits as row_dot_multi with
 // every lane busy (a K of 72, n_ff 2304, leaves 24 of 32 lanes idle in row_dot_multi's third pass).
 template<int TY, int NC, bool EXACT_N = false>
 __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
-                                             int K, int t, float (&s)[NC], const DownQ4Tile* tile) {
+                                             int K, int t, float (&s)[NC], const DownQ4Tile<kDownQ4Entries>* tile) {
     using F = Fmt<TY>;
     using S = Split<TY>;
     float a[4][NC];
@@ -2469,21 +2509,16 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         }
     }
 #pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (EXACT_N || c < n) {
-            s[c] = __fadd_rn(__fadd_rn(a[0][c], a[2][c]), __fadd_rn(a[1][c], a[3][c]));
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
-        }
-    }
+    for (int c = 0; c < NC; ++c)
+        if (EXACT_N || c < n) s[c] = down_sub8_sum(a[0][c], a[1][c], a[2][c], a[3][c]);
 }
 
-// native_down_multi_kernel's generic path with four rows a warp (32 a block) through row_dot_sub8, for a down row of
+// native_down_multi_kernel's generic path with four rows a warp (32 a block) in eight-lane groups, for a down row of
 // kDownSub8Calls or kDownSub8CallsShort calls (n_ff 2304 or 512 of 256-value blocks): the same bits.  DEP: launched as
-// a programmatic dependent, the block's first group's rows are prefetched into L2 before the wait.
+// a programmatic dependent. Wide Q4_K groups overlap weight loads with activation staging.
 constexpr int kDownSub8Calls = 72;
 constexpr int kDownSub8Rows = 32;
-template<int TD, bool DEP = false>
+template<int TD, bool DEP = false, bool Wide = false>
 __global__ void __launch_bounds__(256, TD == 12 ? 4 : 0) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -2493,16 +2528,17 @@ __global__ void __launch_bounds__(256, TD == 12 ? 4 : 0) native_down_sub8_kernel
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     if constexpr (DEP) {
-        const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
-        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
-        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+        if constexpr (!Wide) {
+            const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
+            const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+            for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+        }
         pdl_wait();
         pdl_launch_dependents();
     }
     const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
-    if (TD != 12 && r >= L.n_embd) return;   // Q4_K needs the whole block for tile loads
-    // down_sub8 admits two row lengths. Q4_K blocks cannot tile the long row.
+    if (r >= L.n_embd) return;   // Q4_K dispatches only full blocks
     using F = Fmt<TD>;
     constexpr bool short_only = TD == 12;
     static_assert(!short_only || kDownSub8Calls % F::ipb != 0);
@@ -2514,17 +2550,21 @@ __global__ void __launch_bounds__(256, TD == 12 ? 4 : 0) native_down_sub8_kernel
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if constexpr (Wide) {
+            static_assert(TD == 12);
+            down_q4_group(wr, hq, ent_dst, out, L.n_embd, r, t, e0, e1, g == blockIdx.y);
+            continue;
+        }
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
         for (int e = e0; e < e1; e += NC) {
             const int n = min(NC, e1 - e);
-            const DownQ4Tile* tile = nullptr;
+            const DownQ4Tile<kDownQ4Entries>* tile = nullptr;
             if constexpr (short_only) {
-                __shared__ DownQ4Tile shared;
+                __shared__ DownQ4Tile<kDownQ4Entries> shared;
                 // Finish all reads of the previous tile before reusing its storage.
                 if (g != blockIdx.y || e != e0) __syncthreads();
                 shared.load(hq + e * hb, n);
                 __syncthreads();
-                if (r >= L.n_embd) continue;
                 tile = &shared;
             }
             if (n == 1) {
@@ -3337,7 +3377,8 @@ bool launch_gu_swiglu(unsigned gy, cudaStream_t s, const unsigned long long* grp
 // through its generic path (not the n_ff 640 paths), and kDownSub8CallsShort where a group can hold several entries.
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L, bool several) {
-    if constexpr (kDown40<TD> || TD == 42) return false;
+    if constexpr (TD == 12) return several && L.n_ff == 512 && L.n_embd % kDownSub8Rows == 0;
+    else if constexpr (kDown40<TD> || TD == 42) return false;
     else {
         if (L.n_ff % Fmt<TD>::qk != 0) return false;
         const long long k = (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb;
@@ -3364,11 +3405,18 @@ dim3 one_wave(K kernel, dim3 grid) {
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out, bool prefetch_weights = false, bool several = false, bool wave = false) {
+                 float* out, bool prefetch_weights = false, int64_t group_bound = 1, bool wave = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (!g_grouped_v1 && down_sub8<TD>(L, several)) {
+    else if (!g_grouped_v1 && down_sub8<TD>(L, group_bound > 1)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+        if constexpr (TD == 12) {
+            if (group_bound > kDownQ4Entries) {
+                if (prefetch_weights) native_down_sub8_kernel<TD, true, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_sub8_kernel<TD, false, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
         if (prefetch_weights) native_down_sub8_kernel<TD, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
@@ -3648,10 +3696,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    const bool several = (group_entries > 0 ? group_entries : cap_entries) > 1;
+    const int64_t bound = group_entries > 0 ? group_entries : cap_entries;
     switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down, several, \
-                                              !several && grid_groups <= 0); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down, bound, \
+                                              bound <= 1 && grid_groups <= 0); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: qwada::log::error("qwada", "native_expert_grouped: down type %d", L.d_type); std::exit(1);

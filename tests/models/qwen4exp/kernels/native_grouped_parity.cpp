@@ -340,6 +340,90 @@ double unpack_q8_1(const uint8_t* q, int i) {
     return double(qwada::fp16_to_fp32(qwada::read_u16(b))) * int8_t(b[4 + (i % 32)]);
 }
 
+void check_q4_down(cudaStream_t s, uint64_t expected) {
+    constexpr int H = 2048, FF = 512, T = 9, stride = FF / 32 * 36;
+    std::mt19937 rng(316);
+    Setup S(23, 12, H, FF, T, 1, 1, rng, s);
+    S.plan_sizes({T}, 0, rng);
+    // Draw fixed bits for both Q4_K scales and the inputs independently of host distributions.
+    rng.seed(913);
+    std::vector<uint8_t> w(H * S.L.d_row);
+    for (auto& b : w) b = uint8_t(rng());
+    for (size_t off = 0; off < w.size(); off += 144)
+        for (int j : {1, 3}) w[off + j] = uint8_t((w[off + j] & 0x83u) | ((1 + rng() % 4) << 2));
+    ck(cudaMemcpy(S.blobs + S.L.down_off, w.data(), w.size(), cudaMemcpyHostToDevice), "down weights");
+    std::vector<float> x(T * FF);
+    for (auto& v : x) v = (int(rng() & 0xffffu) - 32768) / 32768.f;
+    ck(cudaMemcpy(S.out, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "down input");
+    auto* hq = S.scr + 3 * T * FF * sizeof(float);
+    k::quantize_q8_1_rows(S.out, T, FF, hq, s);
+    ck(cudaStreamSynchronize(s), "pack down input");
+    std::vector<uint8_t> packed(T * stride);
+    ck(cudaMemcpy(packed.data(), hq, packed.size(), cudaMemcpyDeviceToHost), "down blocks");
+    auto run = [&](bool v1) {
+        ck(cudaMemset(S.out, 0xff, S.out_floats * 4), "stale down");
+        k::native_grouped_set_v1(v1);
+        S.call(0, s);
+        ck(cudaStreamSynchronize(s), "down");
+        std::vector<float> rows(S.out_floats);
+        ck(cudaMemcpy(rows.data(), S.out, rows.size() * 4, cudaMemcpyDeviceToHost), "down rows");
+        return rows;
+    };
+    k::native_expert_set_mode(-1, 2);
+    std::vector<float> first;
+    bool exact = true;
+    for (int width = T; width > 0; --width) {
+        S.T = width;
+        ck(cudaMemcpy(S.start + 1, &width, sizeof(width), cudaMemcpyHostToDevice), "group width");
+        std::vector<int32_t> dst(width);
+        std::iota(dst.begin(), dst.end(), 0);
+        for (int shift = 0; shift < width; ++shift) {
+            ck(cudaMemcpy(S.dst, dst.data(), width * 4, cudaMemcpyHostToDevice), "rotated destinations");
+            ck(cudaMemcpy(hq, packed.data(), width * stride, cudaMemcpyHostToDevice), "rotated inputs");
+            const auto ref = run(true), got = run(false);
+            if (first.empty()) first = got;
+            exact &= !std::memcmp(got.data(), ref.data(), S.out_floats * 4);
+            exact &= !std::memcmp(got.data(), first.data(), width * H * 4);
+            std::rotate(dst.begin(), dst.begin() + 1, dst.end());
+            std::rotate(packed.begin(), packed.begin() + stride, packed.begin() + width * stride);
+        }
+    }
+    // Force the generic fallback with an incomplete output tile.
+    S.T = T;
+    S.L.n_embd = H - 1;
+    int32_t dst[T];
+    std::iota(dst, dst + T, 0);
+    ck(cudaMemcpy(S.start + 1, &T, sizeof(T), cudaMemcpyHostToDevice), "partial group width");
+    ck(cudaMemcpy(S.dst, dst, sizeof(dst), cudaMemcpyHostToDevice), "partial destinations");
+    ck(cudaMemcpy(hq, packed.data(), packed.size(), cudaMemcpyHostToDevice), "partial down input");
+    const auto got = run(false);
+    for (int t = 0; t < T; ++t) {
+        exact &= !std::memcmp(got.data() + t * (H - 1), first.data() + t * H, (H - 1) * sizeof(float));
+        uint32_t tail;
+        std::memcpy(&tail, got.data() + T * (H - 1) + t, sizeof(tail));
+        exact &= tail == 0xffffffffu;
+    }
+    k::native_expert_set_mode(-1, 0);
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < first.size() * 4; ++i) hash = (hash ^ ((const uint8_t*) first.data())[i]) * 1099511628211ull;
+    double maxabs = 0, maxref = 0;
+    for (int r = 0; r < H; ++r) {
+        float row[FF];
+        for (int j = 0; j < FF; j += 256) qwada::dequantize_q4_K(w.data() + r * S.L.d_row + j / 256 * 144, row + j);
+        for (int t = 0; t < T; ++t) {
+            double dot = 0;
+            for (int j = 0; j < FF; ++j) dot += row[j] * unpack_q8_1(packed.data(), t * FF + j);
+            exact &= std::isfinite(first[t * H + r]);
+            maxabs = std::max(maxabs, std::fabs(first[t * H + r] - dot));
+            maxref = std::max(maxref, std::fabs(dot));
+        }
+    }
+    const bool ok = exact && hash == expected && maxref > 0 && maxabs < 1e-5 * maxref;
+    std::printf("Q4_K down: v1, widths and positions %s, hash %016llx, CPU max abs %.6e, max abs / max ref %.6e  %s\n",
+                exact ? "bitwise" : "DIFF", (unsigned long long) hash, maxabs, maxabs / maxref, ok ? "PASS" : "FAIL");
+    g_fail += !ok;
+}
+
 std::vector<double> iq4_dots(const k::NativeExpertLayout& L, const std::vector<uint8_t>& w,
                              const std::vector<uint8_t>& xq, int T) {
     const int H = (int) L.n_embd, FF = (int) L.n_ff;
@@ -1225,6 +1309,7 @@ int main(int argc, char** argv) {
     }
     check_iq4_gs(s, 2048, 512, 12, 0x49c37855648a4a70ull);
     check_iq4_gs(s, 2560, 640, 6, 0x30a6a4226f3a87d9ull);
+    check_q4_down(s, 0x980b64e279eb08fcull);
     if (iq4_gs) {
         if (do_bench) {
             bench_iq4_gs(s, 2048, 512, 12, 8);
@@ -1267,8 +1352,8 @@ int main(int argc, char** argv) {
     }
     {   // Reuse a Q4_K tile across group strides, full tiles and short tails.
         std::mt19937 tile_rng(316);
-        Setup S(23, 12, 2048, 512, 8, 8, 8, tile_rng, s);
-        S.plan_sizes({8, 1, 5, 2, 6, 3, 7, 4}, 7, tile_rng);
+        Setup S(23, 12, 2048, 512, 12, 8, 10, tile_rng, s);
+        S.plan_sizes({8, 1, 5, 2, 6, 3, 7, 4, 9, 11}, 7, tile_rng);
         const auto ref = S.result(true, 0, 0, s);
         for (int gy : {1, 2, 3, 8}) {
             if (S.result(false, gy, 0x7F, s) != ref) {

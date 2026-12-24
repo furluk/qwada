@@ -1,10 +1,10 @@
 // tests/models/qwen4exp/kernels/dense_tc_parity.cpp - dense_tc (DEC_DTC) against native_mmvq and against a plain CPU
 // reference, and its column contract.
 //
-//     build/dense_tc_parity [--bench]
+//     build/dense_tc_parity [--exclusive-cuda] [--qwen4-out] [--bench]
 //
 // Runs only on the one compute capability the kernels are built for (qwada/cuda_target.hpp), random GGUF blocks (fp16
-// scales rewritten as normal values) and normal activations, one q8_1 quantization shared by both paths, at the
+// scales rewritten as normal values) and random activations, one q8_1 quantization shared by both paths, at the
 // model's projection shapes.  Checks, per case:
 //   - every column of a T-column dense_tc call is bitwise equal to the same column of the 8-column call (T = 1..8);
 //   - against native_mmvq's single-column outputs (the current numerics): max |diff|, max |diff| / max |ref| and the
@@ -17,6 +17,7 @@
 //   - once per format, the two reference dequantizers agree on a random row (ref cross-check lines).
 // --bench: native_mmvq and dense_tc timed per T as CUDA graphs over enough weight copies that the L2 holds none
 // (launched as programmatic dependents under PDL=1).
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/kernels/dense_tc.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/pdl.hpp"
@@ -47,6 +48,12 @@ struct Case {
     int block_bytes;
     int scale_at[2];
 };
+
+constexpr Case kQwen4Out = {"a3b-out Q8_0", 8, 4096, 2048, 34, {0, -1}};
+
+bool is_qwen4_out(const Case& c) {
+    return c.type == kQwen4Out.type && c.n_in == kQwen4Out.n_in && c.n_out == kQwen4Out.n_out;
+}
 
 const Case CASES[] = {
     {"qkv Q6_K", 14, 2560, 10240, 210, {208, -1}},
@@ -84,6 +91,7 @@ const Case CASES[] = {
     {"kv IQ3_S", 21, 6144, 512, 110, {0, -1}},
     {"qkv Q5_K", 13, 2048, 8192, 176, {0, 2}},
     {"z Q5_K", 13, 2048, 4096, 176, {0, 2}},
+    kQwen4Out,
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -243,13 +251,69 @@ std::vector<double> cpu_ref(const Case& c, const std::vector<uint8_t>& w, const 
     return y;
 }
 
+// Both overlapping slices keep the tile count and alignment, so the generic kernel covers the entire projection.
+bool qwen4_out_parity(const uint8_t* w, const uint8_t* xq, uint8_t* reversed, float* y, const float* got,
+                      cudaStream_t s) {
+    constexpr int cols = 8, rows = kQwen4Out.n_out, width = kQwen4Out.n_in, type = kQwen4Out.type;
+    const std::size_t stride = qwada::kernels::native_mmvq_weight_bytes(type, width, 1);
+    const std::size_t qcol = qwada::kernels::native_q8_1_bytes(width, 1);
+    int dev = 0, sms = 0;
+    if (!ck(cudaGetDevice(&dev), "device") ||
+        !ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "SM count"))
+        return false;
+    std::vector<float> ref(cols * rows);
+    for (int j = 0; j < cols; ++j)
+        if (!ck(cudaMemcpyAsync(reversed + j * qcol, xq + (cols - 1 - j) * qcol, qcol,
+                                cudaMemcpyDeviceToDevice, s), "reverse columns"))
+            return false;
+    qwada::kernels::dense_tc(type, w, reversed, y, width, rows, cols, s);
+    if (!ck(cudaStreamSynchronize(s), "reverse run") ||
+        !ck(cudaMemcpy(ref.data(), y, ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "reverse output"))
+        return false;
+    bool position = true;
+    for (int j = 0; j < cols; ++j)
+        position &= !std::memcmp(ref.data() + j * rows, got + (cols - 1 - j) * rows, rows * sizeof(float));
+    if (sms < rows / 16) {
+        std::printf("a3b-out Q8_0 position %s, one-tile path unavailable\n", position ? "PASS" : "FAIL");
+        return position;
+    }
+    Err gpu;
+    bool exact = true;
+    for (int start : {0, 1}) {
+        qwada::kernels::dense_tc(type, w + start * stride, xq, y, width, rows - 1, cols, s);
+        if (!ck(cudaStreamSynchronize(s), "generic run") ||
+            !ck(cudaMemcpy(ref.data(), y, cols * (rows - 1) * sizeof(float), cudaMemcpyDeviceToHost), "generic output"))
+            return false;
+        for (int j = 0; j < cols; ++j) {
+            const float* a = got + j * rows + start;
+            const float* b = ref.data() + j * (rows - 1);
+            exact &= !std::memcmp(a, b, (rows - 1) * sizeof(float));
+            for (int r = 0; r < rows - 1; ++r) gpu.add(a[r], b[r]);
+        }
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(got);
+    uint64_t hash = 14695981039346656037ull;
+    for (std::size_t i = 0; i < cols * rows * sizeof(float); ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    const bool ok = position && exact && gpu.nonfinite == 0 && hash == 0x451c8546d17c855aull;
+    std::printf("a3b-out Q8_0 position %s, generic bitwise %s, max|d| %.3e max|d|/max|ref| %.3e hash %016llx %s\n",
+                position ? "PASS" : "FAIL", exact ? "yes" : "NO", gpu.maxabs, gpu.relative(),
+                (unsigned long long) hash, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool parity(const Case& c, cudaStream_t s) {
     constexpr int TM = 8;
     std::mt19937 rng(777u + (unsigned) c.type * 31u + (unsigned) c.n_out);
     const std::vector<uint8_t> w = make_weights(c, rng);
     std::vector<float> x((std::size_t) TM * c.n_in);
-    std::normal_distribution<float> nd(0.f, 1.f);
-    for (auto& v : x) v = nd(rng);
+    const bool qwen4_out = is_qwen4_out(c);
+    if (qwen4_out) {
+        // Fixed random bits keep the frozen output independent of the host's normal distribution.
+        for (auto& v : x) v = (int(rng() & 0xffffu) - 32768) * (1.f / 16384.f);
+    } else {
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto& v : x) v = nd(rng);
+    }
     const std::size_t qcol = qwada::kernels::native_q8_1_bytes(c.n_in, 1);
     void *dw = nullptr, *xq = nullptr;
     float *dx = nullptr, *yref = nullptr, *yt = nullptr;
@@ -299,6 +363,8 @@ bool parity(const Case& c, cudaStream_t s) {
         }
     const bool wrote = unwritten == 0 && zeros < (long long) TM * c.n_out;
     bool ok = bits == 0 && nonfinite_t == 0 && unwritten == 0 && wrote && e_nat.nonfinite == 0 && e_nat.rms() < 1e-3;
+    if (qwen4_out)
+        ok = qwen4_out_parity((const uint8_t*) dw, (const uint8_t*) xq, (uint8_t*) dx, yref, g8, s) && ok;
     // against the plain CPU reference (the validated scalar dequantizers, then accumulation in double), every format
     Err e_cpu, e_cpu_t;
     {
@@ -306,6 +372,13 @@ bool parity(const Case& c, cudaStream_t s) {
         cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);
         const std::vector<double> ex = cpu_ref(c, w, xh, TM);
         for (std::size_t i = 0; i < ex.size(); ++i) e_cpu.add((double) g8[i], ex[i]);
+        if (qwen4_out) {
+            double max_rel = 0;
+            for (std::size_t i = 0; i < ex.size(); ++i)
+                max_rel = std::max(max_rel, std::fabs(g8[i] - ex[i]) / std::max(std::fabs(ex[i]), 1e-30));
+            std::printf("   %s vs cpu double: max abs %.6e, max relative %.6e (floor 1e-30)\n",
+                        c.name, e_cpu.maxabs, max_rel);
+        }
         for (int T = 1; T <= TM; ++T)
             for (int j = 0; j < T; ++j)
                 for (int r = 0; r < c.n_out; ++r)
@@ -413,7 +486,7 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
     return ok;
 }
 
-// µs per call: NL calls on NL distinct weight copies (> L2), captured once as a graph, best of `reps` replays
+// µs per call: NL calls on NL distinct weight copies (> L2), captured once as a graph, median of `reps` replays
 template<typename F>
 double time_graph(F&& call, int NL, cudaStream_t s, int reps = 7) {
     cudaGraph_t g;
@@ -452,7 +525,7 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
     std::vector<const Case*> sel;
     for (const Case& c : CASES) {
         bool on = pick == nullptr ? (&c == &CASES[0] || &c == &CASES[1] || &c == &CASES[3] || &c == &CASES[4] ||
-                                     &c == &CASES[7] || &c == &CASES[12])
+                                     &c == &CASES[7] || &c == &CASES[12] || is_qwen4_out(c))
                                   : false;
         if (pick != nullptr) {
             std::string all(pick), name(c.name);
@@ -485,8 +558,7 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
         qwada::kernels::native_quantize_q8_1(dx, xq, c->n_in, 8, s);
-        std::printf("%-12s %5d x %5d  %.1f MB  floor %.2f us at 1.79 TB/s\n", c->name, c->n_in, c->n_out, wb / 1e6,
-                    wb / 1.79e6);
+        std::printf("%-12s %5d x %5d  %.1f MB\n", c->name, c->n_in, c->n_out, wb / 1e6);
         std::printf("   T   native us   GB/s   dtc us   GB/s   speedup\n");
         for (int T = 1; T <= 8; ++T) {
             const double tn = time_graph([&](int l) {
@@ -561,13 +633,14 @@ int main(int argc, char** argv) {
         std::printf("dense_tc needs compute capability 8.9 or 8.6, this device is %d.%d; skipped\n", major, minor);
         return 77;
     }
-    cudaStream_t s;
-    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    bool exclusive = false, qwen4_out = false;
     bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false;
     const char* pick = nullptr;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench-only") only_bench = run_bench = true;
+        else if (a == "--exclusive-cuda") exclusive = true;
+        else if (a == "--qwen4-out") qwen4_out = true;
         else if (a == "--bench") run_bench = true;
         else if (a == "--pair-only") pair_only = true;          // only the dense_tc_pair checks
         else if (a == "--bench-pair") bench_pair_on = true;
@@ -575,12 +648,18 @@ int main(int argc, char** argv) {
         else if (a == "--bench-cases" && i + 1 < argc) pick = argv[++i];
         else {
             std::printf("usage: dense_tc_parity [--bench | --bench-only] [--bench-cases NAMES] [--bench-warm] "
-                        "[--bench-pair] [--pair-only]\n");
+                        "[--bench-pair] [--pair-only] [--exclusive-cuda] [--qwen4-out]\n");
             return 2;
         }
     }
+    if (exclusive && !qwada::test::claim_cuda()) return 2;
+    cudaStream_t s;
+    if (!ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "create stream")) return 1;
     bool ok = true;
-    if (!only_bench) {
+    if (qwen4_out) {
+        pick = kQwen4Out.name;
+        if (!only_bench) ok = parity(kQwen4Out, s);
+    } else if (!only_bench) {
         {   // the reference itself: the project's scalar dequantizers against ggml's, once per format
             std::mt19937 rng(20260101u);
             bool seen[64] = {};

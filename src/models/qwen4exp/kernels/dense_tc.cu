@@ -602,24 +602,27 @@ __global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __res
 // per row, issued before the grid dependency wait, and NW warps share its chunks: warp w takes half super-block
 // w % 4 of the chunks w / 4, w / 4 + NW / 4, ...  A row's sums: per half super-block the warp groups in order, then
 // (hb0 + hb1) + (hb2 + hb3).
+constexpr int kQ8OutIn = 4096, kQ8OutRows = 2048;
+
 #if defined(__CUDA_ARCH__)
-// tile blk; smem: one_smem_bytes<TYPE, NW>(n_in) bytes, 128-byte aligned
-template<int TYPE, int NW>
+// tile blk; smem: one_smem_bytes<TYPE, NW, Q8_OUT>(n_in) bytes, 128-byte aligned
+template<int TYPE, int NW, bool Q8_OUT>
 __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const uint8_t* __restrict__ w,
                                                    const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
                                                    int n_out, int ncols) {
     constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB, NG = NW / 4;
     uint8_t* slot = smem + 128;
-    float* red = reinterpret_cast<float*>(slot);   // [warp][row][column], over the rows once they are read
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int hb = wp & 3, sbi = hb >> 1, n = hb & 1;
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int row_bytes = (n_in / 256) * SB, rs = one_row_stride(row_bytes);
-    const int row0 = blk * 16, rows = min(16, n_out - row0);
+    const int row0 = blk * 16, rows = Q8_OUT ? 16 : min(16, n_out - row0);
+    // With disjoint storage each warp can write its sums while others still read weights.
+    float* red = reinterpret_cast<float*>(slot + (Q8_OUT ? 16 * rs : 0));
     uint32_t* grid = reinterpret_cast<uint32_t*>(slot + max(NW * 16 * kMaxCols * 4, 16 * rs));   // IQ3_S: the codebook
     if constexpr (TYPE == 21)
         for (int i = tid; i < 512; i += NW * 32) grid[i] = iq3s_grid[i];
-    __syncthreads();   // the codebook is in
+    if constexpr (!Q8_OUT) __syncthreads();   // the codebook is in
     {   // the tile's 16-byte units, spread over the block, at a stride that spreads the rows over the banks (row_bytes
         // is a multiple of 16 here); rows past n_out are not copied and never stored
         const int nu = row_bytes / 16;
@@ -673,12 +676,19 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
         half_sb_terms<TYPE>(acc, p, n, t, xf, t0, t1, t2, t3, grid);
         xf = xn;
     }
-    __syncthreads();   // the rows are read
     float* rw = red + wp * 16 * kMaxCols;
-    rw[g * kMaxCols + 2 * t] = acc[0];
-    rw[g * kMaxCols + 2 * t + 1] = acc[1];
-    rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
-    rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
+    if constexpr (Q8_OUT) {
+        static_assert(kMaxCols == 8);
+        auto* pairs = reinterpret_cast<float2*>(rw);
+        pairs[lane] = make_float2(acc[0], acc[1]);
+        pairs[lane + 32] = make_float2(acc[2], acc[3]);
+    } else {
+        __syncthreads();   // the shared rows can now hold the sums
+        rw[g * kMaxCols + 2 * t] = acc[0];
+        rw[g * kMaxCols + 2 * t + 1] = acc[1];
+        rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
+        rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
+    }
     __syncthreads();
     if (tid < 16 * kMaxCols) {
         const int row = tid / kMaxCols, col = tid % kMaxCols;
@@ -699,21 +709,24 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
 }
 #endif
 
-template<int TYPE, int NW>
+template<int TYPE, int NW, bool Q8_OUT>
 __global__ void __launch_bounds__(NW * 32) dense_tc_one_kernel(const uint8_t* __restrict__ w,
                                                               const uint8_t* __restrict__ x, float* __restrict__ y,
                                                               int n_in, int n_out, int ncols) {
 #if defined(__CUDA_ARCH__)
     extern __shared__ __align__(128) uint8_t smem[];
-    dense_tc_one_block<TYPE, NW>((int) blockIdx.x, smem, w, x, y, n_in, n_out, ncols);
+    dense_tc_one_block<TYPE, NW, Q8_OUT>((int) blockIdx.x, smem, w, x, y, Q8_OUT ? kQ8OutIn : n_in,
+                                         Q8_OUT ? kQ8OutRows : n_out, ncols);
 #endif
 }
 
-template<int TYPE, int NW>
+template<int TYPE, int NW, bool Q8_OUT = false>
 constexpr int one_smem_bytes(int n_in) {
-    return 128 + std::max(NW * 16 * kMaxCols * 4, 16 * one_row_stride((n_in / 256) * Fmt<TYPE>::SB)) +
-           (TYPE == 21 ? 2048 : 0);
+    const int tile = 16 * one_row_stride((n_in / 256) * Fmt<TYPE>::SB);
+    constexpr int sums = NW * 16 * kMaxCols * 4;
+    return 128 + (Q8_OUT ? tile + sums : std::max(tile, sums)) + (TYPE == 21 ? 2048 : 0);
 }
+static_assert(one_smem_bytes<8, 24, true>(kQ8OutIn) <= 99 * 1024);
 
 // Two matrices of one input in one launch (dense_tc_pair): whole 16-row tiles as in dense_tc_tile_block, the first
 // matrix's tiles then the second's, each tile with its own format; a tile's arithmetic is dense_tc_tile_block's.
@@ -1049,16 +1062,16 @@ bool one_ok(const void* w, int n_in, int n_out) {
            (n_out + 15) / 16 <= sm_count() && one_smem_bytes<TYPE, 24>(n_in) <= 99 * 1024;
 }
 
-template<int TYPE, int NW>
+template<int TYPE, int NW, bool Q8_OUT = false>
 void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_one");
     if (!attr[dev].load(std::memory_order_acquire)) {
-        opt_in_check(cudaFuncSetAttribute(dense_tc_one_kernel<TYPE, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024), "dense_tc_one");
+        opt_in_check(cudaFuncSetAttribute(dense_tc_one_kernel<TYPE, NW, Q8_OUT>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024), "dense_tc_one");
         attr[dev].store(true, std::memory_order_release);
     }
-    launch_pdl(dense_tc_one_kernel<TYPE, NW>, dim3((unsigned) ((n_out + 15) / 16)), dim3(NW * 32),
-               (size_t) one_smem_bytes<TYPE, NW>(n_in), s, (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out,
+    launch_pdl(dense_tc_one_kernel<TYPE, NW, Q8_OUT>, dim3((unsigned) ((n_out + 15) / 16)), dim3(NW * 32),
+               (size_t) one_smem_bytes<TYPE, NW, Q8_OUT>(n_in), s, (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out,
                ncols);
 }
 
@@ -1070,6 +1083,10 @@ template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const bool aligned = ((uintptr_t) w & 15) == 0;
     if (one_ok<TYPE>(w, n_in, n_out)) {
+        if constexpr (TYPE == 8) {
+            if (n_in == kQ8OutIn && n_out == kQ8OutRows)
+                return launch_one<8, 24, true>(w, x, y, n_in, n_out, ncols, s);
+        }
         launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
         return;
     }

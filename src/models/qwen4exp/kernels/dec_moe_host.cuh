@@ -66,10 +66,16 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
     const int ir = (L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
-    const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;
+    const bool single = a.n_tok == 1 && a.k <= 32;
+    const bool packed = single && L.gu_type == 23 && L.up_type == 23;
+    const int items = (int) (packed ? L.n_ff / kGsUnits : (2 * L.n_ff + ir - 1) / ir) * cap;
     auto go = [&](auto kernel, int resident) {
         const int nb = std::max(1, std::min(items, resident)) + (a.ring_on ? 1 : 0);
         launch_pdl(kernel, dim3((unsigned) nb), dim3(256), 0, s, a, L, gate, up, hq);
+    };
+    auto paired = [&]<int T>() {
+        if (single) go(dm_glue_gu_kernel<T, T, true>, dm_glue_blocks<T, T, true>());
+        else go(dm_glue_gu_kernel<T>, dm_glue_blocks<T>());
     };
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
@@ -85,21 +91,20 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
         case 14: go(dm_glue_gu1_kernel<14>, dm_glue1_blocks<14>()); break;
         case 16: go(dm_glue_gu_kernel<16>, dm_glue_blocks<16>()); break;
         case 17: go(dm_glue_gu_kernel<17>, dm_glue_blocks<17>()); break;
-        case 18:
-            if (a.n_tok == 1 && a.k <= 32) go(dm_glue_gu_kernel<18, 18, true>, dm_glue_blocks<18, 18, true>());
-            else go(dm_glue_gu_kernel<18>, dm_glue_blocks<18>());
-            break;
+        case 18: paired.operator()<18>(); break;
         case 21: go(dm_glue_gu_kernel<21>, dm_glue_blocks<21>()); break;
         case 22: go(dm_glue_gu_kernel<22>, dm_glue_blocks<22>()); break;
-        case 23: go(dm_glue_gu_kernel<23>, dm_glue_blocks<23>()); break;
+        case 23: paired.operator()<23>(); break;
         case 42: go(dm_glue_gu_kernel<42>, dm_glue_blocks<42>()); break;
         default: qwada::log::error("qwada", "dec_moe_glue: gate/up %d", L.gu_type); std::exit(1);
     }
     check("dec_moe_glue/gu");
     const DmPlan* P = a.plan;
-    const long long nh = (long long) cap * L.n_ff;
-    swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, P->start, P->counts, (int) L.n_ff, hq);
-    check("dec_moe_glue/swiglu");
+    if (!packed) {
+        const long long nh = (long long) cap * L.n_ff;
+        swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, P->start, P->counts, (int) L.n_ff, hq);
+        check("dec_moe_glue/swiglu");
+    }
     const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     switch (L.d_type) {

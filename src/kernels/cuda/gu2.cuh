@@ -314,14 +314,13 @@ __device__ __forceinline__ const uint32_t* table_grid() {
     else return nullptr;
 }
 
-// rows r0, r0 + 1 (gate or up rows r of `dst`; row A at rowA, row B row_bytes after it) for the n <= NC entries
+// Two rows with independent weight addresses. Store results at r and r + Second for the n <= NC entries
 // from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 80 or 160)
-template<int TY, int NC, int KC, bool LOOP>
-__device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r, int e, int n,
+template<int TY, int NC, int KC, bool LOOP, int Second = 1>
+__device__ __forceinline__ void rows2(const uint8_t* rowA, const uint8_t* rowB, int r, int e, int n,
                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
                                       float* __restrict__ dst, int n_ff, const uint32_t* grid, int lane) {
     using F = Fmt2<TY>;
-    const uint8_t* rowB = rowA + row_bytes;
     const block_q8_1* xc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) xc[c] = xq + (size_t) ent_tok[e + min(c, n - 1)] * KC;
@@ -368,7 +367,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
             sA[c] = warp_sum(sA[c]);
             sB[c] = warp_sum(sB[c]);
             if (lane == 2 * c) dst[(size_t) (e + c) * n_ff + r] = sA[c];
-            if (lane == 2 * c + 1) dst[(size_t) (e + c) * n_ff + r + 1] = sB[c];
+            if (lane == 2 * c + 1) dst[(size_t) (e + c) * n_ff + r + Second] = sB[c];
         }
     }
 }
@@ -386,19 +385,19 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
     for (int e = e0; e < e1;) {
         const int n = e1 - e;
         if (n == 1) {
-            rows2<TY, 1, KC, LOOP>(wr, rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 1, KC, LOOP>(wr, wr + rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
             e += 1;
         } else if (n == 2) {
-            rows2<TY, 2, KC, LOOP>(wr, rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 2, KC, LOOP>(wr, wr + rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
             e += 2;
         } else if (n == 3) {
-            rows2<TY, 3, KC, LOOP>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 3, KC, LOOP>(wr, wr + rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
             e += 3;
         } else {
-            // 5120-value rows three entries at a time: the decode then fits kGu2MinBlocks' registers
-            constexpr int kNC = KC == 160 ? 3 : 6;
+            // The looped IQ4_XS pair can reuse one decode across the entire verification window.
+            constexpr int kNC = KC == 160 ? 3 : (TY == 23 && LOOP ? 8 : 6);
             const int m = min(n, kNC);
-            rows2<TY, kNC, KC, LOOP>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, kNC, KC, LOOP>(wr, wr + rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
             e += m;
         }
     }

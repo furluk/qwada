@@ -1,6 +1,6 @@
 # Routed expert gate and up projections
 
-[简体中文](../zh/precision/routed-gate-up.md) · [Shared expert](shared-gate-up.md) · [Flash-Next IQ3_XXS](flash-iq3.md) · [Ada validation](ada.md)
+[简体中文](../zh/precision/routed-gate-up.md) · [Shared expert](shared-gate-up.md) · [Flash-Next IQ3_XXS](flash-iq3.md) · [Flash-Next IQ4_XS](flash-iq4.md) · [Ada validation](ada.md)
 
 The fused IQ4_XS kernel handles Qwen4's 2,048 inputs and 512 units per
 expert. Each lane computes two partial dots per projected row. The kernel chooses

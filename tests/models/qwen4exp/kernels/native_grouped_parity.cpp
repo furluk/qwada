@@ -6,6 +6,7 @@
 //     build/native_grouped_parity --bench   the checks, then v1/new timings of 48 calls in a graph (a window's layers)
 //     build/native_grouped_parity --iq4-gs [--bench]   IQ4_XS gate/up through packed SwiGLU for both model widths
 //     build/native_grouped_parity --glue-iq3 [--bench] Flash-Next IQ3_XXS routing and gate/up, T 1..8
+//     build/native_grouped_parity --glue-iq4 [--bench] Flash-Next IQ4_XS routing through packed SwiGLU, T 1..8
 //     build/native_grouped_parity --glue    dec_moe_glue vs native_expert_grouped, every covered format pair, T 1..8
 //                                           (--glue-t/--bench-gu/-down/-ff pick one configuration and time it)
 //     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-ff/-h/-t/-gy/-phase/-sizes/-ab shape the timings
@@ -333,6 +334,49 @@ std::vector<uint8_t> packed_gs(Setup& S, cudaStream_t s, bool unfused, int gy, i
     return packed;
 }
 
+double unpack_q8_1(const uint8_t* q, int i) {
+    const uint8_t* b = q + (i / 32) * 36;
+    return double(qwada::fp16_to_fp32(qwada::read_u16(b))) * int8_t(b[4 + (i % 32)]);
+}
+
+std::vector<double> iq4_dots(const k::NativeExpertLayout& L, const std::vector<uint8_t>& w,
+                             const std::vector<uint8_t>& xq, int T) {
+    const int H = (int) L.n_embd, FF = (int) L.n_ff;
+    std::vector<float> weights(H);
+    std::vector<double> dots(T * 2 * FF);
+    for (int r = 0; r < 2 * FF; ++r) {
+        for (int j = 0; j < H; j += 256)
+            qwada::dequantize_iq4_xs(w.data() + r * L.gu_row + j / 256 * 136, weights.data() + j);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < H; ++j)
+                dots[(t * 2 * FF) + r] += weights[j] * unpack_q8_1(xq.data(), t * H + j);
+    }
+    return dots;
+}
+
+bool check_packed_swiglu(const std::vector<double>& dots, const std::vector<uint8_t>& got, int T, int FF,
+                         double& maxerr, double& maxref) {
+    bool valid = true;
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < FF; j += 32) {
+            double h[32], peak = 0;
+            for (int i = 0; i < 32; ++i) {
+                const int r = t * 2 * FF + j + i;
+                h[i] = dots[r] / (1 + std::exp(-dots[r])) * dots[r + FF];
+                peak = std::max(peak, std::fabs(h[i]));
+            }
+            const double d = peak / 127.0, scale = __half2float(__float2half(float(d)));
+            for (int i = 0; i < 32; ++i) {
+                const double value = d ? scale * std::round(h[i] / d) : 0;
+                const double diff = std::fabs(unpack_q8_1(got.data(), t * FF + j + i) - value);
+                valid &= diff <= 1.1 * scale + 1e-5;   // rounding near a code boundary
+                maxerr = std::max(maxerr, diff);
+                maxref = std::max(maxref, std::fabs(value));
+            }
+        }
+    return valid;
+}
+
 void check_iq4_gs(cudaStream_t s, int H, int FF, int down, uint64_t expected) {
     constexpr int T = k::kVerifyMaxT;
     std::mt19937 rng(316);
@@ -390,38 +434,9 @@ void check_iq4_gs(cudaStream_t s, int H, int FF, int down, uint64_t expected) {
     uint64_t hash = 14695981039346656037ull;
     for (auto b : got) hash = (hash ^ b) * 1099511628211ull;
 
-    auto unpack = [](const uint8_t* q, int i) {
-        const uint8_t* b = q + (i / 32) * 36;
-        return double(qwada::fp16_to_fp32(qwada::read_u16(b))) * int8_t(b[4 + (i % 32)]);
-    };
-    std::vector<float> weights(H);
-    std::vector<double> dots(T * 2 * FF);
-    for (int r = 0; r < 2 * FF; ++r) {
-        for (int j = 0; j < H; j += 256)
-            qwada::dequantize_iq4_xs(w.data() + r * S.L.gu_row + j / 256 * 136, weights.data() + j);
-        for (int t = 0; t < T; ++t)
-            for (int j = 0; j < H; ++j)
-                dots[(t * 2 * FF) + r] += weights[j] * unpack(xq.data(), t * H + j);
-    }
+    const auto dots = iq4_dots(S.L, w, xq, T);
     double maxerr = 0, maxref = 0;
-    bool valid = true;
-    for (int t = 0; t < T; ++t)
-        for (int j = 0; j < FF; j += 32) {
-            double h[32], peak = 0;
-            for (int i = 0; i < 32; ++i) {
-                const int r = t * 2 * FF + j + i;
-                h[i] = dots[r] / (1 + std::exp(-dots[r])) * dots[r + FF];
-                peak = std::max(peak, std::fabs(h[i]));
-            }
-            const double d = peak / 127.0, scale = __half2float(__float2half(float(d)));
-            for (int i = 0; i < 32; ++i) {
-                const double value = d ? scale * std::round(h[i] / d) : 0;
-                const double diff = std::fabs(unpack(got.data(), t * FF + j + i) - value);
-                valid &= diff <= 1.1 * scale + 1e-5;   // rounding near a code boundary
-                maxerr = std::max(maxerr, diff);
-                maxref = std::max(maxref, std::fabs(value));
-            }
-        }
+    const bool valid = check_packed_swiglu(dots, got, T, FF, maxerr, maxref);
     bool ok = exact && valid && maxref > 0 && hash == expected;
     std::printf("IQ4_XS %d x %d packed SwiGLU: v1, offset, groups and positions %s, hash %016llx, CPU max abs %.6e, "
                 "max abs / max ref %.6e  %s\n", H, FF, exact ? "bitwise" : "DIFF", (unsigned long long) hash,
@@ -603,8 +618,8 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
 }
 
 // ------------------------------------------------------------------------------------------------ --glue
-// Capture the production chain, then replay just the routing and gate/up nodes with distinct weights per layer.
-void bench_glue_iq3(cudaStream_t s, Setup& S, k::DmGlueArgs a, int groups) {
+// Replay routing and gate/up with distinct weights per layer. IQ4_XS includes packed SwiGLU whether fused or separate.
+void bench_glue_projections(cudaStream_t s, Setup& S, k::DmGlueArgs a, int groups) {
     Layers layers(S, groups, a.n_expert);
     cudaGraph_t graph;
     cudaGraphExec_t exec;
@@ -613,24 +628,38 @@ void bench_glue_iq3(cudaStream_t s, Setup& S, k::DmGlueArgs a, int groups) {
         a.ptab = p;
         k::dec_moe_glue(S.L, a, S.scr, S.out, a.n_tok * a.k, s);
     }
+    // A single-stream capture ends with the down projection.
+    const bool packed = S.L.gu_type == 23;
+    cudaGraphNode_t target = nullptr;
+    size_t count = 1, matches = 0;
+    if (packed) {
+        cudaStreamCaptureStatus status;
+        const cudaGraphNode_t* tail = nullptr;
+#if CUDART_VERSION >= 13000
+        ck(cudaStreamGetCaptureInfo(s, &status, nullptr, nullptr, &tail, nullptr, &count), "down node");
+#else
+        ck(cudaStreamGetCaptureInfo_v2(s, &status, nullptr, nullptr, &tail, &count), "down node");
+#endif
+        if (count != 1 || !tail) { std::printf("unexpected capture tail\n"); std::exit(2); }
+        target = tail[0];
+    }
     ck(cudaStreamEndCapture(s, &graph), "capture");
     qwada::core::prefer_shared_carveout(graph);
     ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
-    cudaGraphNode_t root;
-    size_t count = 1, kept = 0;
-    ck(cudaGraphGetRootNodes(graph, &root, &count), "root");
-    cudaKernelNodeParams first;
-    ck(cudaGraphKernelNodeGetParams(root, &first), "gate/up");
+    if (!packed) ck(cudaGraphGetRootNodes(graph, &target, &count), "root");
+    cudaKernelNodeParams selected;
+    ck(cudaGraphKernelNodeGetParams(target, &selected), "selected kernel");
     ck(cudaGraphGetNodes(graph, nullptr, &count), "nodes");
     std::vector<cudaGraphNode_t> nodes(count);
     ck(cudaGraphGetNodes(graph, nodes.data(), &count), "nodes");
     for (auto node : nodes) {
         cudaKernelNodeParams params;
         ck(cudaGraphKernelNodeGetParams(node, &params), "kernel");
-        if (params.func == first.func) ++kept;
-        else ck(cudaGraphNodeSetEnabled(exec, node, 0), "disable");
+        const bool match = params.func == selected.func;
+        if (match) ++matches;
+        if (packed == match) ck(cudaGraphNodeSetEnabled(exec, node, 0), "disable");
     }
-    if (kept != layers.ptr.size()) { std::printf("unexpected gate/up node count %zu\n", kept); std::exit(2); }
+    if (matches != layers.ptr.size()) { std::printf("unexpected node count %zu\n", matches); std::exit(2); }
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
     ck(cudaEventCreate(&e1), "event");
@@ -640,8 +669,8 @@ void bench_glue_iq3(cudaStream_t s, Setup& S, k::DmGlueArgs a, int groups) {
         if (i >= kWarmPairs) times.push_back(us);
     }
     const float us = median(times);
-    std::printf("glue IQ3_XXS gate/up T %d, %d experts: %.3f us, %.1f GB/s of weights\n", a.n_tok, groups, us,
-                groups * double(S.L.down_off) / us / 1e3);
+    std::printf("glue %s gate/up%s T %d, %d experts: %.3f us, %.1f GB/s of weights\n", name_of(S.L.gu_type),
+                packed ? "+SwiGLU" : "", a.n_tok, groups, us, groups * double(S.L.down_off) / us / 1e3);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     cudaGraphExecDestroy(exec);
@@ -671,16 +700,17 @@ double iq3_dot(const uint8_t* w, const uint8_t* x, int h, double& rounded) {
     return sum;
 }
 
-void check_glue_iq3(cudaStream_t s, bool bench) {
+void check_glue_projections(cudaStream_t s, int gu, bool bench) {
     constexpr int H = 2560, FF = 640, T = k::kVerifyMaxT, K = 10, N = 512, stride = H / 32 * 36;
     std::mt19937 rng(316);
-    Setup S(18, 6, H, FF, T, K, 2, rng, s);
-    if (!k::dec_moe_glue_ok(S.L)) { std::printf("IQ3_XXS glue unavailable  FAIL\n"); ++g_fail; return; }
+    Setup S(gu, 6, H, FF, T, K, 2, rng, s);
+    if (!k::dec_moe_glue_ok(S.L)) { std::printf("%s glue unavailable  FAIL\n", name_of(gu)); ++g_fail; return; }
+    const size_t block = k::iq_row_bytes(gu, 256);
     rng.seed(519);
     std::vector<uint8_t> weights(S.L.down_off);
     for (int b = S.n_blobs - 1; b >= 0; --b) {
         for (auto& v : weights) v = uint8_t(rng());
-        for (size_t i = 1; i < weights.size(); i += 98) weights[i] = uint8_t((weights[i] & 0x83u) | ((1 + rng() % 3) << 2));
+        for (size_t i = 1; i < weights.size(); i += block) weights[i] = uint8_t((weights[i] & 0x83u) | ((1 + rng() % 3) << 2));
         ck(cudaMemcpy(S.blobs + b * S.slot, weights.data(), weights.size(), cudaMemcpyHostToDevice), "weights");
     }
     std::vector<float> input(T * H);
@@ -706,30 +736,43 @@ void check_glue_iq3(cudaStream_t s, bool bench) {
     bool exact = true;
     uint64_t hash = 14695981039346656037ull;
     std::vector<float> first(2 * T * FF);
+    constexpr int hstride = FF / 32 * 36;
+    std::vector<uint8_t> first_hq(T * hstride), edge_ref(S.n_blobs * hstride);
+    auto read_hq = [&](int cap, int entries) {
+        std::vector<uint8_t> hq(entries * hstride);
+        if (!entries) return hq;
+        ck(cudaMemcpy(hq.data(), S.scr + 3 * cap * FF * sizeof(float), hq.size(), cudaMemcpyDeviceToHost), "packed SwiGLU");
+        return hq;
+    };
     for (int width = T; width > 0; --width) {
         a.n_tok = width;
         const int cap = width * K, plane = cap * FF, active = width * 7 * FF;
+        const bool raw = gu == 18 || width > 1;
         std::vector<float> got(2 * plane), ref(2 * plane);
         for (int shift = 0; shift < width; ++shift) {
             ck(cudaMemset(S.scr, 0xff, S.scr_bytes), "stale scratch");
             k::dec_moe_glue(S.L, a, S.scr, S.out, cap, s);
             ck(cudaStreamSynchronize(s), "glue");
-            ck(cudaMemcpy(got.data(), S.scr, got.size() * 4, cudaMemcpyDeviceToHost), "gate/up");
+            if (raw) ck(cudaMemcpy(got.data(), S.scr, got.size() * 4, cudaMemcpyDeviceToHost), "gate/up");
+            const auto hq = gu == 23 ? read_hq(cap, 7 * width) : std::vector<uint8_t>{};
             if (!shift) {
                 int counts[2];
                 ck(cudaMemcpy(counts, plan, sizeof counts, cudaMemcpyDeviceToHost), "counts");
                 exact &= counts[0] == 3 + 4 * width && counts[1] == 7 * width;
-                if (width == T) {
-                    // A word-aligned offset exercises direct loads on the same wide window.
+                if (width == T || (gu == 23 && width == 1)) {
+                    // Check the same inputs with only word alignment.
                     auto* copy = dalloc<uint8_t>(xq.size() + 4);
                     ck(cudaMemcpy(copy + 4, S.xq, xq.size(), cudaMemcpyDeviceToDevice), "offset activations");
                     a.xq = copy + 4;
                     ck(cudaMemset(S.scr, 0, S.scr_bytes), "clear gate/up");
                     k::dec_moe_glue(S.L, a, S.scr, S.out, cap, s);
                     ck(cudaStreamSynchronize(s), "direct loads");
-                    ck(cudaMemcpy(ref.data(), S.scr, ref.size() * 4, cudaMemcpyDeviceToHost), "direct gate/up");
-                    for (int side = 0; side < 2; ++side)
-                        exact &= !std::memcmp(got.data() + side * plane, ref.data() + side * plane, active * 4);
+                    if (gu == 23) exact &= hq == read_hq(cap, 7 * width);
+                    if (raw) {
+                        ck(cudaMemcpy(ref.data(), S.scr, ref.size() * 4, cudaMemcpyDeviceToHost), "direct gate/up");
+                        for (int side = 0; side < 2; ++side)
+                            exact &= !std::memcmp(got.data() + side * plane, ref.data() + side * plane, active * 4);
+                    }
                     a.xq = S.xq;
                     cudaFree(copy);
                 }
@@ -739,13 +782,23 @@ void check_glue_iq3(cudaStream_t s, bool bench) {
                                          S.xq, S.scr, S.out, s);
                 k::native_grouped_set_v1(false);
                 ck(cudaStreamSynchronize(s), "reference");
-                ck(cudaMemcpy(ref.data(), S.scr, ref.size() * 4, cudaMemcpyDeviceToHost), "reference gate/up");
+                if (raw) ck(cudaMemcpy(ref.data(), S.scr, ref.size() * 4, cudaMemcpyDeviceToHost), "reference gate/up");
+                if (gu == 23) {
+                    exact &= hq == read_hq(cap, 7 * width);
+                    for (auto b : hq) hash = (hash ^ b) * 1099511628211ull;
+                    if (width == T) std::copy_n(hq.data(), first_hq.size(), first_hq.data());
+                    if (width == 1) edge_ref = read_hq(cap, S.n_blobs);
+                }
             }
-            for (int side = 0; side < 2; ++side) {
+            if (gu == 23)
+                for (int i = 0; i < width; ++i)
+                    exact &= !std::memcmp(hq.data() + i * hstride, first_hq.data() + (i + shift) % width * hstride, hstride);
+            for (int side = 0; raw && side < 2; ++side) {
                 const float* data = got.data() + side * plane;
                 if (!shift) {
                     exact &= !std::memcmp(data, ref.data() + side * plane, active * 4);
-                    for (int i = 0; i < active * 4; ++i) hash = (hash ^ ((const uint8_t*) data)[i]) * 1099511628211ull;
+                    if (gu == 18)
+                        for (int i = 0; i < active * 4; ++i) hash = (hash ^ ((const uint8_t*) data)[i]) * 1099511628211ull;
                     if (width == T) std::copy_n(data, T * FF, first.data() + side * T * FF);
                 }
                 for (int i = 0; i < width; ++i)
@@ -754,7 +807,14 @@ void check_glue_iq3(cudaStream_t s, bool bench) {
             std::rotate(xq.begin(), xq.begin() + stride, xq.begin() + width * stride);
             ck(cudaMemcpy(S.xq, xq.data(), xq.size(), cudaMemcpyHostToDevice), "rotate");
         }
-        if (bench) bench_glue_iq3(s, S, a, 3 + 4 * width);
+        if (bench && gu == 23 && width == 1) {
+            // A packed tile needs a full activation block. Check the cost when few experts are resident.
+            std::iota(ids.begin(), ids.begin() + K, 0);
+            ck(cudaMemcpy(S.dst, ids.data(), K * sizeof(int32_t), cudaMemcpyHostToDevice), "single-token routes");
+            for (int groups = 1; groups <= K; ++groups) bench_glue_projections(s, S, a, groups);
+        } else if (bench) {
+            bench_glue_projections(s, S, a, 3 + 4 * width);
+        }
     }
     // The one-token v1 call left a reference row for each blob at the start of out.
     std::vector<uint32_t> rows(S.n_blobs * H);
@@ -767,12 +827,14 @@ void check_glue_iq3(cudaStream_t s, bool bench) {
         ck(cudaMemcpy(S.dst, routes.data(), a.k * 4, cudaMemcpyHostToDevice), "edge ids");
         ck(cudaMemsetAsync(plan, 0xff, sizeof(*plan), s), "stale plan");
         ck(cudaMemsetAsync(S.out, 0xff, a.k * H * 4, s), "stale rows");
+        ck(cudaMemsetAsync(S.scr, 0xff, S.scr_bytes, s), "stale scratch");
         k::dec_moe_glue(S.L, a, S.scr, S.out, a.k, s);
         ck(cudaStreamSynchronize(s), "one-token glue");
         k::DmPlan P;
         ck(cudaMemcpy(&P, plan, sizeof P, cudaMemcpyDeviceToHost), "plan");
         std::vector<uint32_t> got(a.k * H);
         ck(cudaMemcpy(got.data(), S.out, got.size() * 4, cudaMemcpyDeviceToHost), "rows");
+        const auto hq = gu == 23 ? read_hq(a.k, groups) : std::vector<uint8_t>{};
         bool ok = P.counts[0] == groups && P.counts[1] == groups && P.start[groups] == groups;
         int g = 0;
         for (int i = 0; i < a.k; ++i) {
@@ -781,30 +843,40 @@ void check_glue_iq3(cudaStream_t s, bool bench) {
             const bool live = id >= 0 && id < N && table[id] && std::find(routes.begin(), here, id) == here;
             if (live) {
                 ok &= P.start[g] == g && P.ptr[g] == table[id] && P.dst[g] == i && P.tok[g] == 0;
+                if (gu == 23)
+                    ok &= !std::memcmp(hq.data() + g * hstride, edge_ref.data() + id % S.n_blobs * hstride, hstride);
                 ++g;
             }
             for (int j = 0; j < H; ++j)
                 ok &= got[i * H + j] == (live ? rows[(id % S.n_blobs) * H + j] : 0xffffffffu);
         }
-        if (!ok || g != groups) { std::printf("IQ3_XXS one-token plan or rows, %d groups  FAIL\n", groups); ++g_fail; }
+        if (!ok || g != groups) { std::printf("%s one-token plan or rows, %d groups  FAIL\n", name_of(gu), groups); ++g_fail; }
     }
     cudaFree(plan);
     cudaFree(ptab);
+    const auto dots = gu == 23 ? iq4_dots(S.L, weights, xq, T) : std::vector<double>{};
     double maxabs = 0, maxref = 0, maxrounded = 0;
     for (int r = 0; r < 2 * FF; ++r)
         for (int t = 0; t < T; ++t) {
-            double rounded;
-            const double ref = iq3_dot(weights.data() + r * S.L.gu_row, xq.data() + t * stride, H, rounded);
+            double rounded = 0;
+            const double ref = gu == 23 ? dots[t * 2 * FF + r]
+                                        : iq3_dot(weights.data() + r * S.L.gu_row, xq.data() + t * stride, H, rounded);
             const double got = first[(r / FF * T + t) * FF + r % FF];
             exact &= std::isfinite(got);
             maxabs = std::max(maxabs, std::fabs(got - ref));
             maxref = std::max(maxref, std::fabs(ref));
-            maxrounded = std::max(maxrounded, std::fabs(got - rounded));
+            if (gu == 18) maxrounded = std::max(maxrounded, std::fabs(got - rounded));
         }
-    const bool ok = exact && hash == 0x4cc94b6f42bdd515ull && maxref > 0 && maxrounded < 1e-5 * maxref;
-    std::printf("IQ3_XXS glue gate/up: v1, widths and positions %s, hash %016llx, CPU max abs %.6e, "
-                "max abs / max ref %.6e, with integer truncation %.6e  %s\n", exact ? "bitwise" : "DIFF",
-                (unsigned long long) hash, maxabs, maxabs / maxref, maxrounded, ok ? "PASS" : "FAIL");
+    const uint64_t expected = gu == 23 ? 0x8432f073b45ead75ull : 0x4cc94b6f42bdd515ull;
+    double packerr = 0, packref = 0;
+    const bool valid = gu == 18 || (check_packed_swiglu(dots, first_hq, T, FF, packerr, packref) && packref > 0);
+    const bool ok = exact && valid && hash == expected && maxref > 0 && (gu == 23 ? maxabs : maxrounded) < 1e-5 * maxref;
+    std::printf("%s glue gate/up%s: v1, widths and positions %s, hash %016llx, CPU max abs %.6e, "
+                "max abs / max ref %.6e", name_of(gu), gu == 23 ? "+SwiGLU" : "", exact ? "bitwise" : "DIFF",
+                (unsigned long long) hash, maxabs, maxabs / maxref);
+    if (gu == 18) std::printf(", with integer truncation %.6e", maxrounded);
+    else std::printf(", packed CPU max abs %.6e, max abs / max ref %.6e", packerr, packerr / packref);
+    std::printf("  %s\n", ok ? "PASS" : "FAIL");
     g_fail += !ok;
 }
 
@@ -940,7 +1012,8 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool exclusive = false, do_bench = false, gu2 = false, do_glue = false, glue_one = false, iq4_gs = false, glue_iq3 = false;
+    bool exclusive = false, do_bench = false, gu2 = false, do_glue = false, glue_one = false, iq4_gs = false;
+    bool glue_iq3 = false, glue_iq4 = false;
     int glue_t = 3, glue_pool = 22;
     BenchOptions bo;
     for (int i = 1; i < argc; ++i)
@@ -950,6 +1023,7 @@ int main(int argc, char** argv) {
         auto num = [&](int& dst) { if (i + 1 < argc) dst = std::atoi(argv[++i]); };
         if (a == "--exclusive-cuda") exclusive = true;
         else if (a == "--glue-iq3") glue_iq3 = true;
+        else if (a == "--glue-iq4") glue_iq4 = true;
         else if (a == "--iq4-gs") iq4_gs = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--glue") do_glue = true;
@@ -971,7 +1045,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-sizes" && i + 1 < argc) bo.sizes = argv[++i];
         else if (a == "--bench-ab" && i + 1 < argc) bo.ab = argv[++i];
         else {
-            std::printf("usage: native_grouped_parity [--exclusive-cuda] [--iq4-gs] [--glue-iq3] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
+            std::printf("usage: native_grouped_parity [--exclusive-cuda] [--iq4-gs] [--glue-iq3] [--glue-iq4] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
                         "[--bench-down N] [--bench-ff N] [--bench-h N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2|gs]]\n");
             return 2;
         }
@@ -980,8 +1054,9 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
-    if (glue_iq3) {
-        check_glue_iq3(s, do_bench);
+    if (glue_iq3 || glue_iq4) {
+        if (glue_iq3) check_glue_projections(s, 18, do_bench);
+        if (glue_iq4) check_glue_projections(s, 23, do_bench);
         cudaStreamDestroy(s);
         return g_fail ? 1 : 0;
     }
@@ -989,13 +1064,14 @@ int main(int argc, char** argv) {
         if (glue_one) {   // one configuration, as the options give it
             glue_bench(s, rng, bo.gu, bo.down, bo.ff, glue_t, glue_pool, 60);
         } else {   // every format pair the launches cover, every window width
-            check_glue_iq3(s, false);
-            for (int gu : {16, 17, 18, 21, 22, 42})
+            for (int gu : {18, 23}) check_glue_projections(s, gu, false);
+            for (int gu : {16, 17, 18, 21, 22, 23, 42})
                 for (int dt : {20, 42, 6})
                     for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
             // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
+            glue_bench(s, rng, 23, 6, 640, 9, 10, 20);   // every resident expert has an eight-entry group and a tail
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);
         return g_fail ? 1 : 0;

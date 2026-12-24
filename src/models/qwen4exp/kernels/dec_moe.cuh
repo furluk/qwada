@@ -403,6 +403,34 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
     }
 }
 
+// Pair one gate row with its up row. A tile supplies one complete packed activation block.
+__device__ __forceinline__ void dm_iq4_single_swiglu(const unsigned long long* ptr, int groups, int nwork,
+                                                     const NativeExpertLayout& L, const block_q8_1* xq,
+                                                     block_q8_1* hq, int tid) {
+    __shared__ float rows[2 * kGsUnits];
+    const int warp = tid >> 5, lane = tid & 31;
+    constexpr int tiles = 640 / kGsUnits;
+    const int items = tiles * groups;
+    for (int it = blockIdx.x; it < items; it += nwork) {
+        const auto* blob = (const uint8_t*) ptr[it / tiles];
+        const int base = it % tiles * kGsUnits;
+        const int32_t tok = 0;
+#pragma unroll 1
+        for (int u = warp; u < kGsUnits; u += 8) {
+            const auto* gate = blob + (base + u) * L.gu_row;
+            const auto* up = blob + L.up_off + (base + u) * L.up_row;
+            gu2::rows2<23, 1, 80, true, kGsUnits>(gate, up, u, 0, 1, &tok, xq, rows, 2 * kGsUnits, nullptr, lane);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const float g = rows[lane];
+            const float h = __fmul_rn(g / (1.0f + __expf(-g)), rows[kGsUnits + lane]);
+            q8_1_store(h, hq, (long long) it * kGsUnits + lane);
+        }
+        if (it + nwork < items) __syncthreads();   // finish packing before reusing the rows
+    }
+}
+
 // native_gu2_kernel's rows with the VRAM plan built in the block (dm_route_kernel's kinds and dm_group for the VRAM
 // tier: an entry is CUDA0's when its id is valid, not repeated within its token and ptab holds its blob).  The blocks
 // are co-resident and loop over the (row block, group) items, so each plans once.  Two blocks an SM: the row loop
@@ -447,20 +475,21 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
         if (tid == 0) s_dup = 0;
     }
     constexpr bool iq3 = TG == 18 && TU == 18;
+    constexpr bool paired = iq3 || (TG == 23 && TU == 23);
     const uint32_t* s_grid;
     if constexpr (iq3) {
-        // The mask barrier also publishes the grid. The glue dispatch fixes the expert width.
+        // The plan barrier also publishes the grid.
         static_assert(gu2::Fmt2<TG>::kGridWords == 256);
         s_grid_buf[tid] = iq3xxs_grid[tid];
         s_grid = s_grid_buf;
-        L.n_ff = 640;
     } else {
         s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
     }
+    if constexpr (paired) L.n_ff = 640;   // fixed by the glue dispatch
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
     if constexpr (Single) {
-        static_assert(iq3);
+        static_assert(paired);
         // With one token each resident expert has one entry. Compact first occurrences in routing order.
         __shared__ int groups;
         pdl_wait();
@@ -475,7 +504,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             const int g = __popc(heads & lower), ng = __popc(heads);
             if (first) {
                 s_ptr[g] = ptr;
-                s_tok[g] = 0;
+                if constexpr (TG != 23) s_tok[g] = 0;
             }
             if (tid == 0) groups = ng;
             if (lead) {
@@ -494,6 +523,10 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             }
         }
         __syncthreads();   // grid, pointers and plan
+        if constexpr (TG == 23) {
+            dm_iq4_single_swiglu(s_ptr, groups, nwork, L, (const block_q8_1*) a.xq, hq, tid);
+            return;
+        }
         constexpr int nx = 2 * 640 / GU2_ROWS;
         const int items = nx * groups;
         for (int it = blockIdx.x; it < items; it += nwork) {
@@ -501,7 +534,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             const bool high = row >= 640;
             const int r = high ? row - 640 : row, rb = (int) (high ? L.up_row : L.gu_row);
             const auto* w = (const uint8_t*) s_ptr[g] + (high ? L.up_off : 0) + (size_t) r * rb;
-            gu2::rows2<18, 1, 80, true>(w, rb, r, g, 1, s_tok, (const block_q8_1*) a.xq,
+            gu2::rows2<TG, 1, 80, true>(w, w + rb, r, g, 1, s_tok, (const block_q8_1*) a.xq,
                                         high ? up : gate, 640, s_grid, tid & 31);
         }
         return;
@@ -512,7 +545,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     // Reuse each input across the row pairs while the block builds its routing plan.
     constexpr int chunks = 80 * sizeof(block_q8_1) / 16;
     auto* xq = (const block_q8_1*) a.xq;
-    const bool stage = iq3 && a.n_tok >= 4 && a.n_tok <= kVerifyMaxT && ((uintptr_t) a.xq & 15) == 0;
+    const bool stage = paired && a.n_tok >= 4 && a.n_tok <= kVerifyMaxT && ((uintptr_t) a.xq & 15) == 0;
     if (stage) {
         __shared__ alignas(16) uint8_t sx[kVerifyMaxT * chunks * 16];
         xq = (const block_q8_1*) sx;
@@ -593,7 +626,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
         const int bx = it % nx, g = it / nx;
         const int row = bx * GU2_ROWS + 2 * warp;   // rows row, row + 1: both gate or both up
         if (row < 2 * L.n_ff)
-            gu2::pair_gu<TG, TU, 80, iq3>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L,
+            gu2::pair_gu<TG, TU, 80, paired>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L,
                                           gate, up, s_grid, lane);
     }
 }

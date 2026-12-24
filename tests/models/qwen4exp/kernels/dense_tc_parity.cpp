@@ -413,8 +413,8 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
     std::vector<float> x((std::size_t) TM * a.n_in);
     std::normal_distribution<float> nd(0.f, 1.f);
     for (auto& v : x) v = nd(rng);
-    const bool q5_pair = a.type == 13 && b.type == 13;
-    if (q5_pair) std::copy_n(x.begin(), a.n_in, x.end() - a.n_in);
+    const bool fixed_pair = a.type == b.type && (a.type == 13 || a.type == 14 || a.type == 8);
+    if (fixed_pair) std::copy_n(x.begin(), a.n_in, x.end() - a.n_in);
     const std::size_t qcol = qwada::kernels::native_q8_1_bytes(a.n_in, 1);
     void *dwa = nullptr, *dwb = nullptr, *xq = nullptr;
     float *dx = nullptr, *ra = nullptr, *rb = nullptr, *ya = nullptr, *yb = nullptr;
@@ -447,16 +447,23 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
         cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
         long long bits = 0;
         const float* g8 = got.data() + (std::size_t) TM * TM * c.n_out;
-        if (q5_pair) {
+        if (fixed_pair) {
+            // Shorten the other projection to force the generic pair, using the unused T=0 output space.
+            qwada::kernels::dense_tc_pair(a.type, dwa, ya, a.n_out - m, b.type, dwb, yb, b.n_out - (1 - m),
+                                           xq, a.n_in, TM, s);
+            if (!ck(cudaStreamSynchronize(s), "generic pair")) return false;
+            if (!ck(cudaMemcpy(got.data(), dy, ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "generic rows"))
+                return false;
+            const bool exact = !std::memcmp(g8, got.data(), ref.size() * sizeof(float));
             std::vector<uint8_t> xh(qcol * TM);
             cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);
             const auto expected = cpu_ref(c, m == 0 ? wa : wb, xh, TM);
             Err cpu;
             for (std::size_t i = 0; i < expected.size(); ++i) cpu.add(g8[i], expected[i]);
             const bool position = !std::memcmp(g8, g8 + (TM - 1) * c.n_out, c.n_out * sizeof(float));
-            ok = ok && position && cpu.nonfinite == 0 && cpu.rms() < 1e-5 && cpu.relative() <= 1e-4;
-            std::printf("pair %s vs cpu double: max|d| %.3e  max|d|/max|ref| %.3e  position %s\n",
-                        c.name, cpu.maxabs, cpu.relative(), position ? "PASS" : "FAIL");
+            ok = ok && exact && position && cpu.nonfinite == 0 && cpu.rms() < 1e-5 && cpu.relative() <= 1e-4;
+            std::printf("pair %s vs cpu double: max|d| %.3e  max|d|/max|ref| %.3e  position %s  generic %s\n",
+                        c.name, cpu.maxabs, cpu.relative(), position ? "PASS" : "FAIL", exact ? "PASS" : "FAIL");
         }
         for (int T = 1; T <= TM; ++T)
             for (int j = 0; j < T; ++j)
@@ -674,7 +681,7 @@ int main(int argc, char** argv) {
         if (!pair_only)
             for (const Case& c : CASES) ok = parity(c, s) && ok;   // parity() skips a shape the path rejects
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {33, 34}};
+                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {33, 34}, {0, 4}};
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
     }
     if (run_bench) {

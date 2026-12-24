@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "qwada/log.hpp"
 
 namespace qwada::kernels {
@@ -129,13 +130,30 @@ struct XFrag {
     float d8[4][2];
 };
 
+// All output tiles reuse the sums of the same packed activation columns.
+struct PairQ5Frag : XFrag {
+    int sums[4][2];
+
+    __device__ __forceinline__ void sum_codes() {
+        constexpr uint32_t ones = 0x01010101u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int d[4];
+            mma_k32(d, ones, ones, ones, ones, b0[i], b1[i]);
+            sums[i][0] = d[0];
+            sums[i][1] = d[1];
+        }
+    }
+};
+
 // Half super-block n (blocks 4n..4n + 3) of the super-blocks at p[0] (row g) and p[1] (row g + 8): the four
 // (row, column) terms added to acc.
-template<int TYPE>
+template<int TYPE, class X>
 __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* const (&p)[2], int n, int t,
-                                              const XFrag& x, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
+                                              const X& x, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
                                               const uint32_t* grid = nullptr) {
     if constexpr (TYPE == 12 || TYPE == 13) {
+        constexpr bool packed = std::is_same_v<X, PairQ5Frag>;
         uint32_t qw[2][4], hw[2][2], sw[2][3];
         float2 dm[2];
 #pragma unroll
@@ -149,11 +167,19 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
             }
 #pragma unroll
             for (int i = 0; i < 3; ++i) sw[h][i] = ld32(p[h] + 4 + 4 * i);
+            if constexpr (packed) {
+                // Select the half-block once, with one scale and minimum per byte.
+                const uint32_t a = sw[h][0], b = sw[h][1], c = sw[h][2];
+                sw[h][0] = n ? ((a >> 2) & 0x30303030u) | (c & 0x0f0f0f0fu) : a & 0x3f3f3f3fu;
+                sw[h][1] = n ? ((b >> 2) & 0x30303030u) | ((c >> 4) & 0x0f0f0f0fu) : b & 0x3f3f3f3fu;
+                hw[h][0] >>= 4 * n;
+                hw[h][1] >>= 4 * n;
+            }
             dm[h] = __half22float2(*reinterpret_cast<const half2*>(p[h]));
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int j = 4 * n + i, pp = i >> 1, sh = 4 * (i & 1);
+            const int j = packed ? i : 4 * n + i, pp = i >> 1, sh = 4 * (i & 1);
             uint32_t lo[2], hi[2];
             float f1[2], f2[2];
 #pragma unroll
@@ -165,7 +191,10 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
                     hi[h] |= ((hw[h][1] >> j) & 0x01010101u) << 4;
                 }
                 int sc, m;   // get_scale_min_k4
-                if (n == 0) {
+                if constexpr (packed) {
+                    sc = byte_of(sw[h][0], i);
+                    m = byte_of(sw[h][1], i);
+                } else if (n == 0) {
                     sc = byte_of(sw[h][0], i) & 63;
                     m = byte_of(sw[h][1], i) & 63;
                 } else {
@@ -177,11 +206,18 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
             }
             int d[4];
             mma_k32(d, lo[0], lo[1], hi[0], hi[1], x.b0[i], x.b1[i]);
-            // the code sums of columns 2t and 2t + 1 (column g's from lanes 4g..4g + 3)
-            int is = __dp4a(0x01010101, (int) x.b0[i], __dp4a(0x01010101, (int) x.b1[i], 0));
-            is += __shfl_xor_sync(0xffffffffu, is, 1);
-            is += __shfl_xor_sync(0xffffffffu, is, 2);
-            const int isum[2] = {__shfl_sync(0xffffffffu, is, 8 * t), __shfl_sync(0xffffffffu, is, 8 * t + 4)};
+            int isum[2];
+            if constexpr (packed) {
+                isum[0] = x.sums[i][0];
+                isum[1] = x.sums[i][1];
+            } else {
+                // the code sums of columns 2t and 2t + 1 (column g's from lanes 4g..4g + 3)
+                int is = __dp4a(0x01010101, (int) x.b0[i], __dp4a(0x01010101, (int) x.b1[i], 0));
+                is += __shfl_xor_sync(0xffffffffu, is, 1);
+                is += __shfl_xor_sync(0xffffffffu, is, 2);
+                isum[0] = __shfl_sync(0xffffffffu, is, 8 * t);
+                isum[1] = __shfl_sync(0xffffffffu, is, 8 * t + 4);
+            }
 #pragma unroll
             for (int q = 0; q < 4; ++q)
                 acc[q] += x.d8[i][q & 1] * (f1[q >> 1] * (float) d[q] - f2[q >> 1] * (float) isum[q & 1]);
@@ -761,7 +797,13 @@ static_assert(one_smem_bytes<8, 24, true>(kQ8OutIn) <= 99 * 1024);
 // Two matrices of one input in one launch (dense_tc_pair): whole 16-row tiles as in dense_tc_tile_block, the first
 // matrix's tiles then the second's, each tile with its own format; a tile's arithmetic is dense_tc_tile_block's.
 constexpr int kPairQ5Width = 2048;
+constexpr int kPairFlashWidth = 2560;
 constexpr int kPairQ5Slots = 3;
+constexpr int kPairQ5Row = (kPairQ5Width / 256) * Fmt<13>::SB;
+constexpr int kPairQ5Stride = kPairQ5Row + 32;
+static_assert(kPairQ5Row % 16 == 0);
+static_assert(128 + 8192 + 2048 + kPairQ5Slots * 16 * kPairQ5Stride <= 99 * 1024);
+
 struct PairMat {
     const uint8_t* w;
     float* y;
@@ -839,9 +881,9 @@ __device__ __forceinline__ void pair_xfrag(XFrag& xf, int c, int hb, int g, int 
 }
 
 // pair_terms with the warp's (at most 3) chunks' x fragments held in registers across tiles
-template<int TYPE>
+template<int TYPE, class X>
 __device__ __forceinline__ void pair_terms_xr(float (&acc)[4], const uint8_t* rowA, const uint8_t* rowB, int wp,
-                                              int hb, int n, int t, int nchunk, const XFrag (&xs)[3],
+                                              int hb, int n, int t, int nchunk, const X (&xs)[3],
                                               const uint32_t* grid) {
     constexpr int CB = 2 * Fmt<TYPE>::SB;
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
@@ -860,18 +902,29 @@ __device__ __forceinline__ void pair_terms_xr(float (&acc)[4], const uint8_t* ro
     }
 }
 
+// Spread consecutive rows across banks while keeping each copy group sector-aligned.
+__device__ __forceinline__ void stage_pair_q5(uint8_t* dst, const uint8_t* src, int tid) {
+    const int r = (tid >> 3) & 15, k = (tid & 7) + 8 * (tid >> 7);
+#pragma unroll
+    for (int u = k; u < kPairQ5Row / 16; u += 16)
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                     ::"r"((unsigned) __cvta_generic_to_shared(dst + r * kPairQ5Stride + 16 * u)),
+                       "l"(src + r * kPairQ5Row + 16 * u)
+                     : "memory");
+}
+
 // block blk of nblk (256 threads); smem: 128 + 4096 (DB: 8192) + 2048 (IQ3_S grid) + slots of the larger tile.  XR:
 // the x fragments in registers (n_in <= 3072); DB: two warp-sum buffers, one barrier per tile less; LQ: Q3_K and Q2_0
 // tiles too (a build of their own, so the other formats' kernels stay as they were).  m0 and m1 are the kernel's
 // __grid_constant__ parameters: a tile's matrix is a reference to one of them, which by value would copy both to local
 // memory.
-template<bool XR, bool DB, bool LQ, bool Q5>
+template<bool XR, bool DB, bool LQ, int Fixed>
 __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* smem, const PairMat& m0, const PairMat& m1,
                                                     const uint8_t* __restrict__ x, int width, int ncols) {
-    // Equal Q5_K formats on full tiles give each warp two chunks and a fixed copy size.
-    const int n_in = Q5 ? kPairQ5Width : width;
+    constexpr bool Q5 = Fixed == 13;
+    const int n_in = Q5 ? kPairQ5Width : Fixed ? kPairFlashWidth : width;
     constexpr int slots_count = Q5 ? kPairQ5Slots : 2;
-    auto stride = [&](int type) { return (n_in / 256) * (Q5 ? Fmt<13>::SB : pair_sb<LQ>(type)); };
+    auto stride = [&](int type) { return (n_in / 256) * pair_sb<LQ>(Fixed ? Fixed : type); };
     constexpr int RB = (DB ? 2 : 1) * 8 * 16 * kMaxCols * 4;
     float* red0 = reinterpret_cast<float*>(smem + 128);   // [buffer][warp][row][column]
     uint32_t* grid = reinterpret_cast<uint32_t*>(smem + 128 + RB);
@@ -881,9 +934,9 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
     const int tb0 = 16 * stride(m0.type), tb1 = 16 * stride(m1.type);
-    const int slot_bytes = tb0 > tb1 ? tb0 : tb1;
+    const int slot_bytes = Q5 ? 16 * kPairQ5Stride : (tb0 > tb1 ? tb0 : tb1);
     const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
-    if (!Q5 && (m0.type == 21 || m1.type == 21))
+    if (!Fixed && (m0.type == 21 || m1.type == 21))
         for (int i = tid; i < 512; i += 256) grid[i] = iq3s_grid[i];
     auto issue = [&](int i) {
         const int tile = blk + i * nblk;
@@ -891,37 +944,41 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const PairMat& m = second ? m1 : m0;
         const int lt = second ? tile - nt0 : tile;
         const int row_bytes = stride(m.type);
-        const int rows = Q5 ? 16 : min(16, m.n_out - lt * 16);
-        stage_bytes(slots + (size_t) (i % slots_count) * slot_bytes, m.w + (size_t) lt * 16 * row_bytes,
-                    rows * row_bytes, tid, 256);
+        uint8_t* dst = slots + (size_t) (i % slots_count) * slot_bytes;
+        const uint8_t* src = m.w + (size_t) lt * 16 * row_bytes;
+        if constexpr (Q5) stage_pair_q5(dst, src, tid);
+        else stage_bytes(dst, src, (Fixed ? 16 : min(16, m.n_out - lt * 16)) * row_bytes, tid, 256);
     };
 #pragma unroll
     for (int i = 0; i < slots_count; ++i) {
         if (i < mine) issue(i);
         stage_commit();
     }
-    __syncthreads();   // the codebook is filled and every thread's copies are issued
+    if constexpr (!Fixed) __syncthreads();   // publish the codebook
     pdl_wait();
-    XFrag xs[3];
+    std::conditional_t<Q5, PairQ5Frag, XFrag> xs[3];
     if constexpr (XR) {
 #pragma unroll
         for (int j = 0; j < 3; ++j)
-            if ((wp >> 2) + 2 * j < nchunk) pair_xfrag(xs[j], (wp >> 2) + 2 * j, hb, g, t, x, nb32, ncols);
+            if ((wp >> 2) + 2 * j < nchunk) {
+                pair_xfrag(xs[j], (wp >> 2) + 2 * j, hb, g, t, x, nb32, ncols);
+                if constexpr (Q5) xs[j].sum_codes();
+            }
     }
     for (int i = 0; i < mine; ++i) {
         const int tile = blk + i * nblk;
         const bool second = tile >= nt0;
         const PairMat& m = second ? m1 : m0;
         const int row0 = (second ? tile - nt0 : tile) * 16;
-        const int row_bytes = stride(m.type);
+        const int row_bytes = Q5 ? kPairQ5Stride : stride(m.type);
         stage_wait_ahead<slots_count - 1>();
         __syncthreads();
         const uint8_t* slot = slots + (size_t) (i % slots_count) * slot_bytes;
         const uint8_t* rowA = slot + g * row_bytes;
         const uint8_t* rowB = slot + (g + 8) * row_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (Q5) {
-            pair_terms_xr<13>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid);
+        if constexpr (Fixed) {
+            pair_terms_xr<Fixed>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid);
         } else if constexpr (XR && LQ) {
             switch (m.type) {
                 case 12: pair_terms_xr<12>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
@@ -987,13 +1044,13 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
 }
 #endif
 
-template<bool XR, bool DB, bool LQ, bool Q5 = false>
+template<bool XR, bool DB, bool LQ, int Fixed = 0>
 __global__ void __launch_bounds__(256) dense_tc_pair_kernel(const __grid_constant__ PairMat m0,
                                                             const __grid_constant__ PairMat m1,
                                                             const uint8_t* __restrict__ x, int n_in, int ncols) {
 #if defined(__CUDA_ARCH__)
     extern __shared__ __align__(128) uint8_t smem[];
-    dense_tc_pair_block<XR, DB, LQ, Q5>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
+    dense_tc_pair_block<XR, DB, LQ, Fixed>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
 #endif
 }
 
@@ -1199,7 +1256,8 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
             dense_tc_pair_kernel<false, false, false>, dense_tc_pair_kernel<true, false, false>,
             dense_tc_pair_kernel<true, true, false>, dense_tc_pair_kernel<false, false, true>,
             dense_tc_pair_kernel<true, false, true>, dense_tc_pair_kernel<true, true, true>,
-            dense_tc_pair_kernel<true, true, false, true>};
+            dense_tc_pair_kernel<true, true, false, 13>, dense_tc_pair_kernel<true, true, false, 14>,
+            dense_tc_pair_kernel<true, true, true, 8>};
         for (auto k : pair_kernels)
             opt_in_check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
                          "dense_tc_pair");
@@ -1215,9 +1273,13 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kern, 256, smem);
     if (xr && (g_pair & 4) && occ == 1 && smem + 4096 <= 99 * 1024) {
         kern = lq ? dense_tc_pair_kernel<true, true, true> : dense_tc_pair_kernel<true, true, false>;
-        if (t0 == 13 && t1 == 13 && n_in == kPairQ5Width && n_out0 % 16 == 0 && n_out1 % 16 == 0) {
-            kern = dense_tc_pair_kernel<true, true, false, true>;
-            smem += (kPairQ5Slots - 2) * 16 * (n_in / 256) * sb_bytes(t0);
+        const bool full = t0 == t1 && n_out0 % 16 == 0 && n_out1 % 16 == 0;
+        if (full && t0 == 13 && n_in == kPairQ5Width) {
+            kern = dense_tc_pair_kernel<true, true, false, 13>;
+            smem += 16 * (kPairQ5Slots * kPairQ5Stride - 2 * kPairQ5Row);
+        } else if (full && n_in == kPairFlashWidth) {
+            if (t0 == 14) kern = dense_tc_pair_kernel<true, true, false, 14>;
+            if (t0 == 8) kern = dense_tc_pair_kernel<true, true, true, 8>;
         }
         smem += 4096;
     }

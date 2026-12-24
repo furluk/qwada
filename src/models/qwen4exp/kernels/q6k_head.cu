@@ -3,6 +3,7 @@
 // Built with --use_fast_math like native_mmvq.cu, whose Q6_K x q8_1 dot this repeats.
 #include "qwada/models/qwen4exp/kernels/q6k_head.hpp"
 #include "qwada/kernels/dp4a.hpp"
+#include "qwada/kernels/mmvq_reduce.cuh"
 #include "qwada/kernels/pdl.hpp"
 #include "head_proxy.cuh"
 #include "smem_opt_in.cuh"
@@ -131,6 +132,7 @@ template <int NC, bool TOP = false, int B = BPR, bool GATHER = false>
 __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const int2* const* xc, float* __restrict__ y,
                                          int n_out, int row0, int stride, int lane, Top* top = nullptr,
                                          const int32_t* __restrict__ map = nullptr) {
+    static_assert(!TOP || NC == 1);
     W6 cur[B];
     // Look up each draft id one iteration before loading that row's weights.
     int id = GATHER && row0 < n_out ? map[row0] : row0;
@@ -164,15 +166,19 @@ __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const i
             float t = p[0][j];
 #pragma unroll
             for (int v = 1; v < VT; ++v) t += p[v][j];
-            t = warp_sum(t);
-            if (GATHER && id < 0) t = __int_as_float(0xff800000);
-            if constexpr (TOP) {
-                // a row whose id is negative holds no token: it never wins and adds nothing to the sum
-                if (map != nullptr && map[row] < 0) t = __int_as_float(0xff800000);
-                else top->take(t, row);
+            if constexpr (NC >= 7) {
+                p[0][j] = GATHER && id < 0 ? __int_as_float(0xff800000) : t;
+            } else {
+                t = warp_sum(t);
+                if (GATHER && id < 0) t = __int_as_float(0xff800000);
+                if constexpr (TOP) {
+                    if (map != nullptr && map[row] < 0) t = __int_as_float(0xff800000);
+                    else top->take(t, row);
+                }
+                if (lane == 0) y[(size_t) j * n_out + row] = t;
             }
-            if (lane == 0) y[(size_t) j * n_out + row] = t;
         }
+        if constexpr (NC >= 7) store_warp_sums(p[0], y, row, n_out, lane);
 #pragma unroll
         for (int c = 0; c < B; ++c) cur[c] = nxt[c];
         id = next_id;
@@ -624,8 +630,9 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
     const int n4 = n_out / 4;
     const int total = ncols * n4;
     constexpr int step = VRESCORE;
-    for (int i0 = cf * n4 + blockIdx.x * step; i0 < total; i0 += gridDim.x * step) {
-        const int i = i0 + tid;
+    // Interleave warps across blocks so nearby high-scoring rows share the work.
+    for (int i0 = cf * n4 + blockIdx.x * WARP; i0 < total; i0 += gridDim.x * step) {
+        const int i = i0 + warp * gridDim.x * WARP + lane;
         unsigned m = 0u;
         int col = 0, r4 = 0;
         if (i < total) {
@@ -700,7 +707,7 @@ void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScrat
 }  // namespace
 
 bool q6k_head_supported(int n_in, int ncols) {
-    return ncols <= 8 && (n_in == 10 * QK ? ncols >= 1 : n_in == 8 * QK && ncols >= 6);
+    return ncols <= 8 && (n_in == 10 * QK ? ncols >= 1 : n_in == 8 * QK && ncols >= 5);
 }
 
 size_t q6k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
@@ -748,11 +755,14 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
     }
 }
 
-void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_out, int ncols, void* stream) {
-    if (ncols == 6) launch_nc<6, 8, true>(weights, x, y, n_out, (cudaStream_t) stream, rows);
-    else if (ncols == 7) launch_nc<7, 8, true>(weights, x, y, n_out, (cudaStream_t) stream, rows);
+void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_in, int n_out,
+                    int ncols, void* stream) {
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 8 * QK && ncols == 6) launch_nc<6, 8, true>(weights, x, y, n_out, s, rows);
+    else if (n_in == 8 * QK && ncols == 7) launch_nc<7, 8, true>(weights, x, y, n_out, s, rows);
+    else if (n_in == 10 * QK && ncols == 7) launch_nc<7, 10, true>(weights, x, y, n_out, s, rows);
     else {
-        qwada::log::error("qwada", "q6k_draft_head: unsupported column count %d", ncols);
+        qwada::log::error("qwada", "q6k_draft_head: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
 }

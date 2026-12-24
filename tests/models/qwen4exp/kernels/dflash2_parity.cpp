@@ -483,18 +483,19 @@ void mapped_selector(Check& c) {
 }
 
 // The draft-vocabulary head: each mapped row the same bits as the whole head's row, an unmapped row -inf.
-void draft_vocabulary_head(Check& c) {
+void draft_vocabulary_head(Check& c, int width) {
     using namespace qwada::kernels;
+    const int first_cols = width == a3b.width ? 6 : 7;
     constexpr int rows = 12288, mapped = 10003, count = B - 1;
-    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q6_K, H);
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q6_K, width);
     const auto* traits = ggml_get_type_traits(GGML_TYPE_Q6_K);
-    Buffer<uint8_t> packed(row_bytes * rows), q8(native_q8_1_bytes(H, count));
-    BF input(count * H);
+    Buffer<uint8_t> packed(row_bytes * rows), q8(native_q8_1_bytes(width, count));
+    BF input(count * width);
     Buffer<float> full(count * rows), out(count * mapped);
     I32 map(mapped);
     // Fixed packed values keep the reference independent of host quantization and random distributions.
     std::mt19937 rng(502);
-    std::vector<float> row(H);
+    std::vector<float> row(width);
     for (auto& b : packed.cpu) b = (uint8_t) rng();
     for (size_t end = traits->type_size; end <= packed.cpu.size(); end += traits->type_size) {
         const ggml_fp16_t d = ggml_fp32_to_fp16((1 + rng() % 128) / 524288.f);
@@ -507,11 +508,11 @@ void draft_vocabulary_head(Check& c) {
     map.upload();
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    native_quantize_q8_1_bf16(input.gpu, q8.gpu, H, count, stream);
+    native_quantize_q8_1_bf16(input.gpu, q8.gpu, width, count, stream);
     bool same = true;
     for (int cols = 1; cols <= count; ++cols) {
-        native_q6_k_mmvq(packed.gpu, q8.gpu, full.gpu, H, rows, cols, stream);
-        native_q6_k_mmvq_rows_multi(packed.gpu, map.gpu, q8.gpu, out.gpu, H, mapped, cols, stream);
+        native_q6_k_mmvq(packed.gpu, q8.gpu, full.gpu, width, rows, cols, stream);
+        native_q6_k_mmvq_rows_multi(packed.gpu, map.gpu, q8.gpu, out.gpu, width, mapped, cols, stream);
         check(cudaStreamSynchronize(stream));
         full.download();
         out.download();
@@ -524,9 +525,9 @@ void draft_vocabulary_head(Check& c) {
             }
     }
     const auto reference = out.cpu;
-    for (int cols : {6, 7}) {
+    for (int cols = first_cols; cols <= count; ++cols) {
         check(cudaMemsetAsync(out.gpu, 0, out.cpu.size() * sizeof(float), stream));
-        q6k_draft_head(packed.gpu, map.gpu, q8.gpu, out.gpu, mapped, cols, stream);
+        q6k_draft_head(packed.gpu, map.gpu, q8.gpu, out.gpu, width, mapped, cols, stream);
         check(cudaStreamSynchronize(stream));
         out.download();
         same &= std::memcmp(reference.data(), out.cpu.data(), (size_t) cols * mapped * sizeof(float)) == 0;
@@ -538,18 +539,18 @@ void draft_vocabulary_head(Check& c) {
         std::memcpy(&bits, &v, sizeof(bits));
         hash = (hash ^ bits) * 1099511628211ull;
     }
-    c.ok &= hash == 0xa2aeb4686e3d7dadull;
+    c.ok &= hash == (width == a3b.width ? 0xa2aeb4686e3d7dadull : 0xce0523ce0b1705ceull);
     struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };
     static_assert(sizeof(Q81) == 36);
     double abs = 0, rel = 0;
-    std::vector<double> column(H);
+    std::vector<double> column(width);
     for (int j = 0; j < count; ++j) {
-        const size_t offset = j * native_q8_1_bytes(H, 1);
-        native_q6_k_mmvq_rows_multi(packed.gpu, map.gpu, q8.gpu + offset, full.gpu, H, mapped, 1, stream);
+        const size_t offset = j * native_q8_1_bytes(width, 1);
+        native_q6_k_mmvq_rows_multi(packed.gpu, map.gpu, q8.gpu + offset, full.gpu, width, mapped, 1, stream);
         check(cudaStreamSynchronize(stream));
         full.download();
         same &= std::memcmp(full.cpu.data(), &out.cpu[j * mapped], mapped * sizeof(float)) == 0;
-        for (int k = 0; k < H; k += 32) {
+        for (int k = 0; k < width; k += 32) {
             Q81 block;
             std::memcpy(&block, &q8.cpu[offset + (k / 32) * sizeof(block)], sizeof(block));
             const double scale = ggml_fp16_to_fp32(block.d);
@@ -557,7 +558,7 @@ void draft_vocabulary_head(Check& c) {
         }
         for (int i = 0; i < mapped; ++i) {
             if (map.cpu[i] < 0) continue;
-            traits->to_float(&packed.cpu[map.cpu[i] * row_bytes], row.data(), H);
+            traits->to_float(&packed.cpu[map.cpu[i] * row_bytes], row.data(), width);
             const double dot = std::inner_product(row.begin(), row.end(), column.begin(), 0.0);
             const double error = std::fabs(out.cpu[j * mapped + i] - dot);
             abs = std::max(abs, error);
@@ -566,8 +567,8 @@ void draft_vocabulary_head(Check& c) {
         }
     }
     c.ok &= same;
-    std::printf("draft-vocabulary head: %s, hash %016llx, CPU max abs %.7g rel %.7g (floor 1e-4)\n",
-                same ? "bitwise" : "parity failure", (unsigned long long) hash, abs, rel);
+    std::printf("draft-vocabulary head width %d: %s, hash %016llx, CPU max abs %.7g rel %.7g (floor 1e-4)\n",
+                width, same ? "bitwise" : "parity failure", (unsigned long long) hash, abs, rel);
 
     // the target head's geometry: the whole head against the base and context rows and against every draft row
     const size_t head_bytes = row_bytes * vocab;
@@ -576,29 +577,31 @@ void draft_vocabulary_head(Check& c) {
         std::memcpy(&head.cpu[r * row_bytes], packed.cpu.data(), std::min<size_t>(rows, vocab - r) * row_bytes);
     head.upload();
     Buffer<float> logits((size_t) count * vocab);
-    I32 base(40282 + context_rows), all(106056 + context_rows);
-    for (size_t i = 0; i < base.cpu.size(); ++i) base.cpu[i] = i < 40282 ? (int) (i * 6) : -1;
+    const size_t n_base = width == a3b.width ? 40282 : 40525;
+    const size_t n_all = width == a3b.width ? 106056 : 106299;
+    I32 base(n_base + context_rows), all(n_all + context_rows);
+    for (size_t i = 0; i < base.cpu.size(); ++i) base.cpu[i] = i < n_base ? (int) (i * 6) : -1;
     for (size_t i = 0; i < all.cpu.size(); ++i) all.cpu[i] = (int) (i * 2);
     base.upload();
     all.upload();
     for (int i = 0; i < 150; ++i)
-        native_q6_k_mmvq(head.gpu, q8.gpu, logits.gpu, H, vocab, count, stream);
+        native_q6_k_mmvq(head.gpu, q8.gpu, logits.gpu, width, vocab, count, stream);
     measure("head, 7 rows, whole vocabulary", head_bytes, [&] {
-        native_q6_k_mmvq(head.gpu, q8.gpu, logits.gpu, H, vocab, count, stream);
+        native_q6_k_mmvq(head.gpu, q8.gpu, logits.gpu, width, vocab, count, stream);
     }, stream);
     for (const I32* ids : {&base, &all}) {
         const int n = (int) ids->cpu.size();
-        for (int cols : {6, 7}) {
-            std::printf("draft head columns %d\n", cols);
+        for (int cols = first_cols; cols <= count; ++cols) {
+            std::printf("draft head width %d, columns %d, rows %d\n", width, cols, n);
             measure(ids == &base ? "head, base + context" : "head, all draft rows", row_bytes * n, [&] {
-                native_q6_k_mmvq_rows_multi(head.gpu, ids->gpu, q8.gpu, logits.gpu, H, n, cols, stream);
+                native_q6_k_mmvq_rows_multi(head.gpu, ids->gpu, q8.gpu, logits.gpu, width, n, cols, stream);
             }, stream);
             check(cudaStreamSynchronize(stream));
             logits.download();
             const std::vector<float> expected(logits.cpu.begin(), logits.cpu.begin() + cols * n);
             check(cudaMemsetAsync(logits.gpu, 0, cols * n * sizeof(float), stream));
             measure(ids == &base ? "warp, base + context" : "warp, all draft rows", row_bytes * n, [&] {
-                q6k_draft_head(head.gpu, ids->gpu, q8.gpu, logits.gpu, n, cols, stream);
+                q6k_draft_head(head.gpu, ids->gpu, q8.gpu, logits.gpu, width, n, cols, stream);
             }, stream);
             logits.download();
             c.ok &= std::memcmp(expected.data(), logits.cpu.data(), expected.size() * sizeof(float)) == 0;
@@ -1509,7 +1512,8 @@ int main(int argc, char** argv) {
     selector(c, false);
     mapped_selector(c);
     candidates(c);
-    draft_vocabulary_head(c);
+    draft_vocabulary_head(c, a3b.width);
+    draft_vocabulary_head(c, flash.width);
     draft_q4_rows(c, H, {conv_coeffs, 2 * dmtp_kv, dmtp_q, dmtp_q + 2 * dmtp_kv, 2 * ff - 1, 2 * ff},
                   0x58c21b3d84090e52ull);
     draft_q4_rows(c, dmtp_ff, {H}, 0x084ac3093843cd94ull);

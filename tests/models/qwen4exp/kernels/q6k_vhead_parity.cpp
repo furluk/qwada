@@ -9,7 +9,8 @@
 //     their approximate scores; with every column discarded nothing is written, and the next call is exact again;
 // for two sets of columns: all at a head's spread, and with flat columns (a small spread puts most rows within the
 // margin, as a prompt row folded into a window can); then a cold microbench of both kernels per set.
-//   q6k_vhead_parity [rows] [iters] [spread|flat]     (iters 0: no microbench, e.g. under compute-sanitizer)
+//   q6k_vhead_parity [--exclusive-cuda] [rows] [iters] [spread|flat]     (iters 0: no microbench)
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/qwen4exp/kernels/q6k_head.hpp"
 
@@ -106,6 +107,11 @@ struct Copy {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--exclusive-cuda") == 0) {
+        if (!qwada::test::claim_cuda()) return 1;
+        --argc;
+        ++argv;
+    }
     const int rows = argc > 1 ? std::atoi(argv[1]) / 16 * 16 : 248320;
     const int iters = argc > 2 ? std::atoi(argv[2]) : 40;
     const std::string only = argc > 3 ? argv[3] : "";

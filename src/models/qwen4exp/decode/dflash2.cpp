@@ -276,8 +276,8 @@ void DFlash2::State::record_selector(const uint16_t* states, const int32_t* firs
     const int h = shape.width;
     kernels::native_quantize_q8_1_bf16(states, x_q8, h, count, stream);
     const int n = draft_rows ? (tier ? n_rows : n_base + context_rows) : vocab;
-    if (draft_rows && h == 2048 && (count == 6 || count == 7))
-        kernels::q6k_draft_head(head->weights(), draft_rows, x_q8, logits, n, count, stream);
+    if (draft_rows && ((h == 2048 && (count == 6 || count == 7)) || (h == 2560 && count == 7)))
+        kernels::q6k_draft_head(head->weights(), draft_rows, x_q8, logits, h, n, count, stream);
     else if (draft_rows) kernels::native_q6_k_mmvq_rows_multi(head->weights(), draft_rows, x_q8, logits, h, n, count, stream);
     else if (head->planes()) kernels::q80p_mmvq(head->weights(), x_q8, logits, h, vocab, count, stream);
     else kernels::native_mmvq(head->type(), head->weights(), x_q8, logits, h, vocab, count, stream);

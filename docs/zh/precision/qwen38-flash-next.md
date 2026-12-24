@@ -31,7 +31,7 @@ Basalt 的历史测量使用功耗限制为 400 W 的 RTX 5090、用作对等专
 | Router、GDN alpha/beta、indexer、PLE key/value | 按存储的 BF16 | fp32 激活与求和 |
 | 超连接 | int8 副本，每 32 个输入一个 fp16 缩放因子（`hc8`）；hc 读取使用 fp32 激活 | fp32 求和；up 积使用 fp16 高低位 mma |
 | Token embedding | GGUF 类型；每个 token 有一行反量化到 fp32 | fp32 |
-| 输出头 | Q8_0（NVFP4 pack）或 Q6_K（IQ3_S pack） | verify 中分两阶段，见[输出头](#两阶段验证头) |
+| 输出头 | Q8_0（NVFP4 pack）或 [Q6_K](q6k-head.md)（IQ3_S、UD-IQ4_XS pack） | verify 中分两阶段，见[输出头](#两阶段验证头) |
 | 草稿器 | Q8_0 与 BF16 稠密；专家 Q2_0 常驻 VRAM | 只提出候选；由 verify 决定 |
 | KV cache | fp16（默认）、int8（每 64 个值一个 fp16 缩放因子）、q4_0、k8v4 | K/V 反量化到 fp32；分数与 softmax 为 fp32 |
 | GDN 状态与卷积历史 | fp32 | fp32 |

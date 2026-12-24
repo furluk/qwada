@@ -15,10 +15,17 @@ namespace qwada::kernels {
 /// the halves reproduce; n_out a multiple of 512; and the device has the SMs to run the gate half beside the attention.
 bool qsa_qproj_half_supported(int ggml_type, const void* weights, int n_in, int n_out);
 
-/// Four 16-row tiles per block for a single A3B gate. Zero keeps the gate behind query post on its default grid.
-inline int qsa_early_gate_blocks(int n_in, int ncols) {
+struct QsaGateLaunch {
+    int blocks;   ///< zero selects the default share
+    bool early;   ///< launch beside query post
+};
+
+inline QsaGateLaunch qsa_gate_launch(int type, int n_in, int ncols) {
     constexpr auto shape = qwada::models::qwen4exp::kA3b;
-    return ncols == 1 && n_in == shape.embd ? shape.heads * 256 / (4 * 16) : 0;
+    if (n_in != shape.embd) return {0, false};
+    // Leave room for the indexer and attention. Each Q8_0 gate block handles eight tiles.
+    constexpr int tiles = shape.heads * 256 / 16;
+    return {type == 8 ? tiles / 8 : ncols == 1 ? tiles / 4 : 0, ncols == 1};
 }
 
 /// One half (0: query rows, 1: gate rows) of y = W x for ncols (1..8) q8_1 columns, written at the rows dense_tc

@@ -138,15 +138,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
         if (qhalf) {
             // The gate writes disjoint rows and only the merge reads them.
-            const int gate_blocks = qsa_early_gate_blocks((int) N, n);
-            if (!gate_blocks) {
+            const auto gate = qsa_gate_launch(wq->native_type, (int) N, n);
+            if (!gate.early) {
                 cudaEventRecord(v_.qev_[0], cs);
                 cudaStreamWaitEvent(v_.qs_[2], v_.qev_[0], 0);
             }
             {
                 PdlScope pg(false);
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 1,
-                               gate_blocks, v_.qs_[2]);
+                               gate.blocks, v_.qs_[2]);
             }
             cudaEventRecord(v_.qev_[1], v_.qs_[2]);
         }

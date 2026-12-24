@@ -1,6 +1,6 @@
 # Fused QSA query projection
 
-[简体中文](../zh/precision/qsa-projection.md) · [Qwen4](qwen4-35b-a3b.md) · [Flash-Next](qwen38-flash-next.md)
+[简体中文](../zh/precision/qsa-projection.md) · [Qwen4](qwen4-35b-a3b.md) · [Flash-Next](qwen38-flash-next.md) · [Decode projections](qsa-decode.md)
 
 ## Execution
 

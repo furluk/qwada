@@ -1,6 +1,6 @@
 # QSA 查询投影融合
 
-[English](../../precision/qsa-projection.md) · [Qwen4](qwen4-35b-a3b.md) · [Flash-Next](qwen38-flash-next.md)
+[English](../../precision/qsa-projection.md) · [Qwen4](qwen4-35b-a3b.md) · [Flash-Next](qwen38-flash-next.md) · [解码投影](qsa-decode.md)
 
 ## 执行方式
 

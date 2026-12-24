@@ -6,7 +6,21 @@ Each of a value head’s four column groups can run in its own block.
 `rec_quad_kernel<T>` specializes the exact window length, 1–8 tokens.
 Only the reduction trees round up to a power of two. The recurrence
 skips the unused dot product for the token beyond the window. The
-gate rows start copying before the state and convolution loads.
+gate weights start copying before the state and convolution loads.
+
+Each state cell stays in a register for the window. The column-group
+kernel uses `__ldcs` for multi-token specializations. Only the warp
+computing V loads its convolution weights and history in this case.
+The one-token specialization and the one-block-per-head path keep
+ordinary state reads and uniform convolution loads. The separate
+split path dispatches by maximum width, so even a one-token window
+can use the two-token specialization.
+
+For Flash-Next windows up to four tokens, the split kernel loads
+four of each lane's ten activation pairs before staging the state and
+the rest afterward. Each pair feeds both gates. Wider windows and
+Qwen4 load all pairs together after the state. The first timing
+interval includes any early loads.
 
 Each warp reads its own initial key rows after a warp barrier. A
 block barrier still precedes the cross-warp reduction. After writing
@@ -16,15 +30,12 @@ arrival acquires all four groups’ writes. A block vote passes the
 result to all threads before normalization. Counters return to zero.
 Overlapping invocations need separate counters and output storage.
 
-The one-block-per-head and segmented kernels share the gate load
-order. The separate recurrence and peer mixer also skip the unused
-final dot product. Projection formats, state precision, FP32
-accumulation order, gated RMS normalization and Q8_1 packing stay
-the same.
+Projection formats, state precision, FP32 accumulation order, gated
+RMS normalization and Q8_1 packing stay the same.
 
 ## Parity
 
-Development A/B against `1ee06ee8` on an RTX 4090 at 450 W.
+Development A/B against `b5ad5813` on an RTX 4090 at 450 W.
 `dec_gdn_parity --exclusive-cuda` matched the stage kernels bit for
 bit across modes, including the in-place state and segmented tests.
 With `--rec-only`, all 18 output hashes matched the previous kernels
@@ -41,7 +52,7 @@ Compute Sanitizer reported no errors in memcheck or synccheck on
 `--rec-only` and no racecheck hazards on the two eight-token launches.
 The specializations compiled without register spills for sm_89 and
 sm_86. Only sm_89 ran. The `nvcc --time` totals for `dec_gdn_rec.cu`
-were 24.78 s and 23.54 s respectively.
+were 33.37 s and 32.95 s respectively.
 
 An additional single-GPU `gdn_head_split_parity` run with an
 exclusive CUDA claim failed the existing maximum-error ratio check
@@ -59,60 +70,87 @@ Development RTX 4090 at 450 W. `dec_gdn_parity --exclusive-cuda --bench-rec`
 times CUDA graphs with distinct state and gate weights for 30 Qwen4
 or 36 Flash-Next layers. Each graph runs three warm-ups and 100
 timed repetitions. Values are medians across two A/B/B/A sequences,
-in µs per layer. An asterisk marks in-place state updates. Flash-Next
-uses the one-block-per-head kernel at one token on this GPU.
+in µs per layer. The regular test repeats the graph. A second
+development run writes 128 MiB to a separate buffer before each
+timed graph to displace cached state. Only the graph is timed.
+An asterisk marks in-place state updates. Flash-Next uses the
+one-block-per-head kernel at one token on this GPU.
 
-| Tokens | Qwen4 µs | Time change | Flash-Next µs | Time change |
+| Tokens | Qwen4 repeated | Qwen4 displaced | Flash-Next repeated | Flash-Next displaced |
 |---:|---:|---:|---:|---:|
-| 1 | 4.880 → 4.644 | -4.84% | 7.782 → 7.553 | -2.95% |
-| 2 | 5.453 → 5.070 | -7.02% | 8.195 → 7.475 | -8.78% |
-| 3 | 6.651 → 5.915 | -11.07% | 9.898 → 8.788 | -11.22% |
-| 4 | 7.173 → 6.675 | -6.95% | 10.758 → 9.706 | -9.77% |
-| 5 | 9.125 → 7.665 | -16.00% | 12.855 → 11.112 | -13.56% |
-| 6 | 10.024 → 8.232 | -17.88% | 13.840 → 11.878 | -14.18% |
-| 7 | 10.970 → 8.666 | -21.00% | 14.886 → 12.686 | -14.78% |
-| 8 | 11.413 → 9.353 | -18.05% | 15.926 → 13.476 | -15.38% |
-| 1\* | 6.717 → 6.356 | -5.37% | 10.910 → 10.325 | -5.36% |
+| 1 | 4.636 → 4.636 (+0.00%) | 6.739 → 6.739 (+0.00%) | 7.543 → 7.543 (-0.01%) | 8.817 → 8.820 (+0.04%) |
+| 2 | 5.063 → 4.915 (-2.93%) | 7.078 → 6.461 (-8.72%) | 7.564 → 6.692 (-11.53%) | 8.771 → 7.790 (-11.18%) |
+| 3 | 5.902 → 5.736 (-2.80%) | 7.590 → 7.085 (-6.65%) | 8.915 → 7.439 (-16.56%) | 9.756 → 8.463 (-13.25%) |
+| 4 | 6.660 → 6.475 (-2.78%) | 8.333 → 7.814 (-6.23%) | 9.837 → 8.396 (-14.65%) | 10.717 → 9.396 (-12.32%) |
+| 5 | 7.655 → 7.521 (-1.76%) | 9.297 → 8.825 (-5.08%) | 11.268 → 10.493 (-6.88%) | 12.108 → 11.429 (-5.61%) |
+| 6 | 8.220 → 8.009 (-2.56%) | 9.793 → 9.317 (-4.87%) | 12.027 → 11.143 (-7.35%) | 12.718 → 12.091 (-4.93%) |
+| 7 | 8.658 → 8.422 (-2.73%) | 10.294 → 9.763 (-5.16%) | 12.665 → 11.989 (-5.33%) | 13.551 → 12.965 (-4.32%) |
+| 8 | 9.343 → 9.113 (-2.45%) | 10.968 → 10.414 (-5.06%) | 13.447 → 12.803 (-4.79%) | 14.354 → 13.781 (-3.99%) |
+| 1\* | 6.353 → 6.351 (-0.03%) | 7.670 → 7.675 (+0.07%) | 10.316 → 10.323 (+0.07%) | 10.445 → 10.447 (+0.01%) |
 
 ## Memory traffic
 
-Development RTX 4090 at 450 W. Nsight Compute replayed a single
-`rec_quad_kernel` from `--rec-only` with cold caches, using the
-median of five profiles for Flash-Next at two tokens. L2 counts
-32-byte read sectors. Instructions count warp instructions.
+Development RTX 4090 at 450 W. Nsight Compute replayed the
+`rec_quad_kernel` launches in `--rec-only` with cold caches.
+Values are medians of five profiles per build and width.
+L1 counts global load sectors and L2 counts read sectors, both
+32 bytes each. Instructions count warp instructions.
 
-| Model | Tokens | Registers/thread | Instructions | L2 reads | DRAM bytes read |
-|---|---:|---:|---:|---:|---:|
-| Qwen4 | 1 | 158 → 150 | 507,648 → 399,072 | 182,815 → 179,645 | 2,684,288 → 2,675,072 |
-| Qwen4 | 2 | 158 → 154 | 680,192 → 619,392 | 221,218 → 221,192 | 2,741,632 → 2,741,376 |
-| Qwen4 | 3 | 158 → 152 | 958,208 → 839,424 | 263,235 → 261,209 | 2,809,344 → 2,803,584 |
-| Qwen4 | 4 | 158 → 152 | 1,130,816 → 1,047,456 | 301,675 → 300,584 | 2,868,096 → 2,863,616 |
-| Qwen4 | 5 | 160 → 155 | 1,526,368 → 1,276,416 | 346,223 → 341,644 | 2,942,080 → 2,928,768 |
-| Qwen4 | 6 | 160 → 155 | 1,696,160 → 1,481,024 | 384,628 → 381,436 | 2,999,424 → 2,990,080 |
-| Qwen4 | 7 | 160 → 160 | 1,866,080 → 1,686,560 | 423,041 → 421,337 | 3,056,768 → 3,051,776 |
-| Qwen4 | 8 | 160 → 162 | 2,034,592 → 1,888,672 | 461,434 → 461,153 | 3,114,112 → 3,113,344 |
-| Qwen4 | 1\* | 158 → 150 | 545,536 → 439,008 | 182,817 → 179,651 | 2,684,160 → 2,675,072 |
-| Flash-Next | 2 | 168 → 162 | 1,129,392 → 993,792 | 305,867 → 323,401 | 4,115,200 → 4,116,224 |
-| Flash-Next | 3 | 168 → 162 | 1,554,544 → 1,337,728 | 381,138 → 396,500 | 4,201,472 → 4,197,120 |
-| Flash-Next | 4 | 168 → 162 | 1,821,744 → 1,662,992 | 465,932 → 448,157 | 4,277,248 → 4,275,200 |
-| Flash-Next | 5 | 168 → 168 | 2,430,768 → 1,999,216 | 519,793 → 496,984 | 4,369,664 → 4,359,040 |
-| Flash-Next | 6 | 168 → 167 | 2,699,568 → 2,319,920 | 568,286 → 555,791 | 4,445,440 → 4,438,784 |
-| Flash-Next | 7 | 168 → 167 | 2,968,560 → 2,644,592 | 657,093 → 627,275 | 4,521,344 → 4,518,912 |
-| Flash-Next | 8 | 168 → 168 | 3,235,440 → 2,962,288 | 732,919 → 693,157 | 4,596,992 → 4,597,120 |
+| Model | Tokens | Registers/thread | Instructions | L1 loads | L2 reads | DRAM bytes read |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 | 1 | 150 → 150 | 399,072 → 399,072 | 324,608 → 324,608 | 179,649 → 179,649 | 2,675,072 → 2,675,072 |
+| Qwen4 | 2 | 154 → 154 | 619,392 → 619,392 | 395,776 → 357,376 | 221,127 → 221,130 | 2,741,376 → 2,741,376 |
+| Qwen4 | 3 | 152 → 154 | 839,424 → 838,400 | 466,944 → 428,544 | 261,208 → 261,213 | 2,803,584 → 2,803,584 |
+| Qwen4 | 4 | 152 → 152 | 1,047,456 → 1,050,016 | 538,112 → 499,712 | 300,586 → 300,674 | 2,863,744 → 2,864,000 |
+| Qwen4 | 5 | 155 → 155 | 1,276,416 → 1,277,952 | 609,280 → 570,880 | 341,633 → 341,632 | 2,928,640 → 2,928,768 |
+| Qwen4 | 6 | 155 → 155 | 1,481,024 → 1,482,560 | 680,448 → 642,048 | 381,444 → 381,444 | 2,990,208 → 2,990,208 |
+| Qwen4 | 7 | 160 → 160 | 1,686,560 → 1,688,096 | 751,616 → 713,216 | 421,342 → 421,429 | 3,051,904 → 3,052,160 |
+| Qwen4 | 8 | 162 → 162 | 1,888,672 → 1,890,208 | 822,784 → 784,384 | 461,156 → 461,163 | 3,113,344 → 3,113,344 |
+| Qwen4 | 1\* | 150 → 150 | 439,008 → 439,008 | 324,608 → 324,608 | 179,651 → 179,653 | 2,675,072 → 2,675,072 |
+| Flash-Next | 2 | 162 → 164 | 993,792 → 1,008,576 | 655,104 → 597,504 | 322,049 → 308,595 | 4,116,352 → 4,116,608 |
+| Flash-Next | 3 | 162 → 166 | 1,337,728 → 1,348,480 | 786,432 → 728,832 | 396,239 → 370,156 | 4,197,120 → 4,197,120 |
+| Flash-Next | 4 | 162 → 162 | 1,662,992 → 1,654,736 | 917,760 → 860,160 | 445,657 → 411,777 | 4,275,200 → 4,275,200 |
+| Flash-Next | 5 | 168 → 168 | 1,999,216 → 2,002,288 | 1,049,088 → 991,488 | 498,401 → 493,471 | 4,358,912 → 4,358,912 |
+| Flash-Next | 6 | 167 → 167 | 2,319,920 → 2,322,992 | 1,180,416 → 1,122,816 | 554,081 → 547,484 | 4,438,784 → 4,439,040 |
+| Flash-Next | 7 | 167 → 167 | 2,644,592 → 2,647,664 | 1,311,744 → 1,254,144 | 623,977 → 611,590 | 4,519,040 → 4,519,168 |
+| Flash-Next | 8 | 168 → 168 | 2,962,288 → 2,965,360 | 1,443,072 → 1,385,472 | 692,008 → 683,075 | 4,597,120 → 4,597,120 |
 
-On the RTX 4090 at 450 W, Flash-Next used 5.73% more L2 read sectors
-at two tokens and 4.03% more at three. The two-token increase repeated
-on all five profiles. In a separate fixed-width prototype, moving the
-gate copies ahead of the other loads raised two-token L2 reads from
-304,973 to 326,063 sectors. It reduced time with distinct layers from
-7.936 to 7.704 µs, while repeating a single layer went from 6.201 to
-6.428 µs. The engine uses distinct layers. At four to eight tokens,
-Flash-Next L2 reads fell by 2.20–5.43%. Across both models DRAM reads
-changed by less than 0.5%, and global load sector counts were unchanged.
+On the RTX 4090 at 450 W the multi-token kernels issued 38,400
+fewer global load sectors for Qwen4 and 57,600 fewer for Flash-Next
+at every width. Flash-Next reduced L2 read sectors by 4.18%, 6.58%
+and 7.60% at two, three and four tokens. At two tokens the median
+of 308,595 was still 0.89% above the 305,867 measured before the
+exact-width kernel in a separate session. Qwen4 L2 reads stayed
+within 0.04% of the baseline. DRAM reads stayed within 0.02% on
+both models.
+
+## Recurrence inside the engine
+
+Development Nsight Systems traces on the RTX 4090 at 450 W, one
+per build and model, using CUDA graph node tracing. Each trace
+covered 16 requests including short greedy prompts and sampled
+output with six top-k settings. The same requests matched across
+builds, including all 368 Qwen4 and 339 Flash-Next output IDs.
+The baseline traces overlapped a CPU build. The table shows
+median GPU kernel durations at selected widths. These traces are
+diagnostic. The independent throughput comparison below ran without
+a concurrent build.
+
+| Model and drafter | Tokens | Launches | µs/layer | Time change |
+|---|---:|---:|---:|---:|
+| Qwen4 DFlash2 | 1 | 990 → 990 | 6.240 → 6.240 | +0.00% |
+| Qwen4 DFlash2 | 2 | 2,520 → 2,370 | 6.240 → 6.240 | +0.00% |
+| Qwen4 DFlash2 | 3 | 1,800 → 1,920 | 7.008 → 7.007 | -0.01% |
+| Qwen4 DFlash2 | 4 | 1,050 → 1,110 | 8.032 → 7.936 | -1.20% |
+| Qwen4 DFlash2 | 8 | 1,290 → 1,290 | 10.336 → 10.240 | -0.93% |
+| Flash-Next MTP | 1 | 7,740 → 7,740 | 8.032 → 8.032 | +0.00% |
+| Flash-Next MTP | 2 | 1,944 → 1,944 | 7.136 → 7.040 | -1.34% |
+| Flash-Next MTP | 3 | 468 → 468 | 8.128 → 7.680 | -5.51% |
+| Flash-Next MTP | 8 | 1,512 → 1,512 | 13.088 → 13.024 | -0.49% |
 
 ## Inference
 
-Development A/B against `1ee06ee8` on an RTX 4090 at 450 W. Both
+Development A/B against `b5ad5813` on an RTX 4090 at 450 W. Both
 engines used `--exclusive-cuda --ple-io ram --expert-mirror full`,
 16 workers, INT8 KV, and a maximum verification width of eight.
 Adaptive expert swaps, PCIe balancing, suffix drafting and prompt
@@ -122,7 +160,7 @@ from the model files during requests.
 At a 49,152-token cap all 12 greedy requests per model reproduced
 their 64 output IDs and accepted draft counts. Qwen4 DFlash2 used
 10,240 GPU slots with prompts of 14,337–32,767 tokens. Its
-timing-dependent policy offered different counts of drafts on five
+timing-dependent policy offered different counts of drafts on six
 requests. Flash-Next MTP used prompts of 4,095–32,767 tokens. Both
 builds moved from 7,233 to 7,208 and then 7,131 GPU slots as KV grew.
 Flash-Next hit and lookup counts agreed on every request.
@@ -136,33 +174,30 @@ windows, and tokens count output IDs. All structured checksums passed.
 
 | Model and drafter | Task | Verify ms | ms/window | Tokens/window | Passes/s | Tokens/s | Change |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Qwen4 DFlash2 | conv | 4.862 → 4.840 | 5.565 → 5.538 | 2.610 → 2.614 | 179.68 → 180.56 | 468.04 → 470.97 | +0.627% |
-| Qwen4 DFlash2 | struct | 6.635 → 6.555 | 7.370 → 7.285 | 7.506 → 7.502 | 135.69 → 137.27 | 1,018.21 → 1,029.49 | +1.108% |
-| Qwen4 DFlash2 | prose | 4.429 → 4.408 | 5.122 → 5.089 | 1.899 → 1.902 | 195.23 → 196.50 | 368.65 → 371.92 | +0.889% |
-| Flash-Next MTP | conv | 18.381 → 18.084 | 19.665 → 19.479 | 1.962 → 1.962 | 50.85 → 51.34 | 98.75 → 99.70 | +0.960% |
-| Flash-Next MTP | prose | 18.854 → 18.716 | 19.857 → 19.642 | 1.894 → 1.894 | 50.36 → 50.91 | 94.92 → 95.95 | +1.087% |
+| Qwen4 DFlash2 | conv | 4.851 → 4.842 | 5.558 → 5.542 | 2.614 → 2.614 | 179.94 → 180.45 | 469.36 → 471.30 | +0.415% |
+| Qwen4 DFlash2 | struct | 6.551 → 6.544 | 7.284 → 7.276 | 7.494 → 7.494 | 137.28 → 137.44 | 1,028.87 → 1,030.03 | +0.113% |
+| Qwen4 DFlash2 | prose | 4.408 → 4.405 | 5.091 → 5.091 | 1.902 → 1.904 | 196.41 → 196.43 | 371.75 → 371.83 | +0.022% |
+| Flash-Next MTP | conv | 18.022 → 18.101 | 19.353 → 19.388 | 1.962 → 1.962 | 51.67 → 51.58 | 100.34 → 100.16 | -0.181% |
+| Flash-Next MTP | prose | 18.751 → 18.684 | 19.784 → 19.635 | 1.894 → 1.894 | 50.55 → 50.93 | 95.26 → 95.99 | +0.761% |
 
-For Qwen4 structured output, eight-token windows accounted for
-88.19% → 88.54% of passes and their verification time fell from
-6.721 to 6.640 ms. This is the clearest throughput improvement. The
-four optimized samples ranged from 1,026.52 to 1,031.55 tokens/s,
-above 1,016.92–1,020.58 for the baseline. Conversation and prose
-ranges overlapped. Eight-token windows accounted for under 1% of
-Qwen4 prose passes.
+The Qwen4 throughput ranges overlapped on every task. At eight
+tokens, the traced saving of 0.096 µs per layer corresponds to
+about 2.9 µs per verification window across 30 layers. For
+comparison, structured output took about 7.3 ms per window.
 
-Flash-Next used one to three tokens in 88.59% of conversation and
-89.26% of prose windows in both builds. Applying the layer savings
-above to that mix across 36 layers, assuming in-place updates at
-one token, gives about 0.029 ms per window. The actual throughput
-ranges overlapped on both tasks. Variation across restarts limits
-how much of the median change can be attributed to the kernel.
-Expert hit rates remained 70.56% for conversation and 68.00% for
-prose.
+Flash-Next also had overlapping throughput ranges. Conversation
+varied from 99.91 to 100.97 tokens/s before and 98.65 to 100.58
+after. Prose varied from 93.84 to 95.82 and 94.06 to 96.40 tokens/s.
+Expert hit rates were unchanged at 70.56% and 68.00% respectively.
+Applying the traced two- and three-token savings to their shares of
+all windows across 36 layers gives about 3.8 µs per window on either
+task. This estimate covers only those widths. The measured end-to-end
+differences are within run-to-run variation.
 
 Fresh 16,384-token prompts served as a prefill control.
 The change targets verification during decode.
 
 | Model and drafter | Prompt ms | Tokens/s |
 |---|---:|---:|
-| Qwen4 DFlash2 | 949.30 → 948.50 | 17,259.0 → 17,273.6 |
-| Flash-Next MTP | 2,125.20 → 2,128.70 | 7,709.4 → 7,696.7 |
+| Qwen4 DFlash2 | 948.60 → 948.75 | 17,271.8 → 17,269.0 |
+| Flash-Next MTP | 2,126.40 → 2,125.10 | 7,705.0 → 7,709.8 |

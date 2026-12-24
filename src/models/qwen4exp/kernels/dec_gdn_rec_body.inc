@@ -131,11 +131,12 @@ __device__ __forceinline__ float ab_one(const DecRecArgs& a, const uint4* __rest
     return sp * sa;
 }
 
-// Token t's activations for ab_pair: the lane's 8 NJ values, loaded at once.
+// Load a range of the lane's activation pairs for both gates.
+template<int Begin = 0, int End = NJ>
 __device__ __forceinline__ void ab_load(const DecRecArgs& a, int t, int lane, float4 (&xa)[NJ], float4 (&xb)[NJ]) {
     const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
 #pragma unroll
-    for (int q = 0; q < NJ; ++q) {
+    for (int q = Begin; q < End; ++q) {
         const int j = lane + 32 * q;
         xa[q] = xt[2 * j];
         xb[q] = xt[2 * j + 1];
@@ -263,6 +264,7 @@ struct GroupIn {
     float dt, sa, gam;
     int cq, ck, cv, lcq, lck, lcv;
 };
+template<bool Stream = false>
 __device__ __forceinline__ void group_in(const DecRecArgs& a, const HeadMap& hm, int head, int rank, int tid,
                                          RecSmem& sm, GroupIn& g) {
     const int rg = tid / 32, col = rank * 32 + tid % 32, gh = hm.gh, qk = S * a.h_k;
@@ -276,17 +278,25 @@ __device__ __forceinline__ void group_in(const DecRecArgs& a, const HeadMap& hm,
     asm volatile("cp.async.commit_group;" ::: "memory");
     const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
+    // Stream read-only state. The one-token path can write back the same cells.
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) g.s[r] = base[r * row_stride];
+    for (int r = 0; r < RPG; ++r)
+        g.s[r] = Stream ? __ldcs(base + r * row_stride) : base[r * row_stride];
+    // Uniform loads on the write-back path. Only the V warp needs these channels when streaming.
+    const bool load_v = !Stream || rg == 1;
     const float* hist = a.state + (size_t) S * a.h_v * S;
     g.cq = hm.qh * S + tid; g.ck = qk + hm.qh * S + tid; g.cv = 2 * qk + gh * S + col;
     g.lcq = hm.lq * S + tid; g.lck = hm.nkl * S + hm.lq * S + tid; g.lcv = 2 * hm.nkl * S + head * S + col;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        g.wq[j] = a.conv_w[g.cq * 4 + j]; g.wk[j] = a.conv_w[g.ck * 4 + j]; g.wv[j] = a.conv_w[g.cv * 4 + j];
+        g.wq[j] = a.conv_w[g.cq * 4 + j]; g.wk[j] = a.conv_w[g.ck * 4 + j];
+        if (load_v) g.wv[j] = a.conv_w[g.cv * 4 + j];
     }
 #pragma unroll
-    for (int j = 0; j < 3; ++j) { g.hq[j] = hist[g.cq * 3 + j]; g.hk[j] = hist[g.ck * 3 + j]; g.hv[j] = hist[g.cv * 3 + j]; }
+    for (int j = 0; j < 3; ++j) {
+        g.hq[j] = hist[g.cq * 3 + j]; g.hk[j] = hist[g.ck * 3 + j];
+        if (load_v) g.hv[j] = hist[g.cv * 3 + j];
+    }
     g.dt = a.dt[gh]; g.sa = a.ssm_a[gh]; g.gam = a.gamma[col];
 }
 
@@ -452,12 +462,17 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
     const int gh = hm.gh;
     const int value_dim = S * hm.nvl;
     const int C = a.C, CL = hm.cl;
+    // In short windows, overlap part of the wider activation row with the state loads.
+    constexpr int early = NJ == 10 && MAXT <= RG ? 4 : 0;
     GroupIn g;
-    group_in(a, hm, head, rank, tid, sm, g);
-    stamp(a, 1, head * 4 + rank);
     {
         float4 xa[NJ], xb[NJ];
-        if (rg < T) ab_load(a, rg, lane, xa, xb);
+        if constexpr (early > 0) {
+            if (rg < T) ab_load<0, early>(a, rg, lane, xa, xb);
+        }
+        group_in<(MAXT > 1)>(a, hm, head, rank, tid, sm, g);
+        stamp(a, 1, head * 4 + rank);
+        if (rg < T) ab_load<early>(a, rg, lane, xa, xb);
         asm volatile("cp.async.wait_all;" ::: "memory");
         rec_sync<SUB>(rank);
         for (int t = rg; t < T; t += RG) {

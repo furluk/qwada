@@ -180,3 +180,70 @@ matches on 12 prompts of up to 32,767 tokens with 64 generated tokens each
 grows. Qwen4 retains 10,240 slots. Flash-Next MTP uses 7,233 → 7,208 →
 7,131 and DFlash2 uses 7,233 → 7,210 → 7,139. There is no change to
 the numerical path and no new BF16 quality measurement.
+
+## Reusing the router read · RTX 4090 at 450 W, development A/B
+
+When native experts run on the resident path with a separate shared
+expert stream, the fused hyper-connection read also packs the shared
+Q8_1 input and evaluates its scalar sigmoid gate. The final expert
+combine multiplies by that gate with a separately rounded FP32 product.
+The routed and shared Q8_1 buffers keep their respective quantization
+rules. The shared projections still use the paired launch in eligible
+multi-token windows, including the generic short Q8_0 pair.
+
+Compared with `ff017e66`, this removes three launches per eligible layer
+for windows of two to eight tokens. One-token windows and the
+device-planned expert path already support this fusion. The latter
+handles Flash-Next in this setup. There is no additional workspace.
+
+Run the following checks at both model geometries.
+
+```
+hc_fused_parity --exclusive-cuda --check-only --shape a3b
+hc_fused_parity --exclusive-cuda --check-only
+dec_moe_parity --combine --bench --exclusive-cuda
+```
+
+At widths one through eight, packed bytes and scaled outputs match the
+standalone kernels bit for bit. The paired and split projections give
+identical unscaled results at widths two through eight. Against the CPU
+reference, the combine has maximum absolute / relative error of
+5.03e-7 / 8.15e-3 for Qwen4 and 6.16e-7 / 2.21e-4 for Flash-Next.
+
+Nsight Systems, Qwen4 DFlash2. The shared interval starts when the
+router read finishes and ends at the last shared projection or scale.
+The full interval starts at the router read and ends after the expert
+combine. Both include concurrent routed work. Entries are medians in µs
+per layer across prompt reads and sampled decode windows.
+
+| Tokens | Shared interval | Full interval |
+|---:|---:|---:|
+| 1 | 14.34 → 14.34 | 34.75 → 34.82 |
+| 2 | 26.98 → 14.56 | 41.98 → 41.79 |
+| 3 | 28.13 → 15.14 | 50.37 → 49.92 |
+| 4 | 27.46 → 15.01 | 55.39 → 54.96 |
+| 5 | 28.91 → 15.10 | 64.98 → 64.46 |
+| 6 | 29.34 → 15.34 | 67.63 → 66.85 |
+| 7 | 34.64 → 16.02 | 83.98 → 84.19 |
+| 8 | 33.44 → 15.55 | 82.37 → 82.91 |
+
+The seven-token sample contained only one window per build.
+
+Qwen4 DFlash2 with all 10,240 expert slots on the GPU. Use the engine
+settings above and run `qwada-bench` twice per process without additional
+warmup in A/B/B/A order. Values are medians per build.
+
+| Fixture | Window ms | Passes/s | Tokens/s | Change |
+|---|---:|---:|---:|---:|
+| conv | 5.707 → 5.696 | 175.22 → 175.57 | 455.20 → 456.11 | +0.200% |
+| struct | 7.564 → 7.571 | 132.21 → 132.09 | 990.47 → 990.19 | −0.027% |
+| prose | 5.246 → 5.236 | 190.64 → 191.00 | 359.21 → 360.37 | +0.324% |
+
+Prefill of 16,384 fresh tokens took 943.95 → 944.90 ms
+(17,356.9 → 17,339.4 tokens/s). The shared branch consistently finishes
+earlier, but routed work usually determines when the combine can start.
+Single-request throughput changed little. Concurrent requests remain untested.
+
+The four greedy comparisons above were repeated against `ff017e66`.
+All 3,072 token IDs matched, including the Flash-Next tests with expert
+eviction. There is no change to the scoring arithmetic.

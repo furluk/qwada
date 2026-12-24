@@ -196,12 +196,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
-    // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
-    // its three projections (gate and up side by side), and post's combine applies the gate.  With the ring's glue,
-    // or in a one-token window of resident experts, whose q8_1 rows the read writes too (a wider window's shared
-    // expert keeps its gate/up pair in one launch).
+    // The router also computes the shared gate and packs its inputs. The combine applies the gate
+    // after the shared projections finish on the side stream.
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
-    const bool res_rows = sh_fork && n == 1 && dec_hc && read_router && !dm &&
+    const bool res_rows = sh_fork && dec_hc && read_router && !dm &&
                           qwada::kernels::cpu::expert_layout().native;
     sh_read = (glue_on || res_rows) && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
               ((uintptr_t) w_gi->data & 15u) == 0;
@@ -364,8 +362,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read) {
-                const bool pair = nsw.gate_type == nsw.up_type &&
-                                  native_mmvq_prefer_pair(nsw.gate_type, (int) N, (int) g.n_ff, n);
+                // Multi-token resident windows keep the paired launch, including the generic short pair.
+                const bool pair = (res_rows && n > 1) ||
+                                  (nsw.gate_type == nsw.up_type &&
+                                   native_mmvq_prefer_pair(nsw.gate_type, (int) N, (int) g.n_ff, n));
                 cudaStream_t up_stream = pair ? nullptr : v_.sh_hi2_;
                 if (up_stream) cudaStreamWaitEvent(up_stream, v_.ev_fork_, 0);
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, up_stream,

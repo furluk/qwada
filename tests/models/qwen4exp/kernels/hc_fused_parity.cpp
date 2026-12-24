@@ -602,7 +602,7 @@ int main(int argc, char** argv) {
 
     // a read that also gives the shared expert its gate and q8_1 rows: every other output is the plain read's, xq_sh is
     // native_quantize_q8_1's bytes, and the shared expert's projections from them (shared_expert_multi_rows, gate and
-    // up on two streams) times gate_sh, one IEEE product per value, are shared_expert_multi's output bit for bit
+    // up on two streams or paired) times gate_sh, one IEEE product per value, match shared_expert_multi bit for bit
     // (random gate/up in the model's format, Q6_K or Q8_0, and Q8_0 down at its shapes, a random bf16 gate-input row)
     {
         const int FF = a3b ? 512 : 640;
@@ -698,6 +698,21 @@ int main(int argc, char** argv) {
             std::vector<float> yo((size_t) T * N), yn((size_t) T * N), gt(T);
             cudaMemcpy(yo.data(), dold, yo.size() * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(yn.data(), dnew, yn.size() * 4, cudaMemcpyDeviceToHost);
+            if (T > 1) {
+                // The shared activation overwrites the input rows. Restore the fused read's bytes for the paired launch.
+                std::vector<float> paired(yn.size());
+                if (cudaMemcpyAsync(dxqs, qs.data(), qs.size(), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                    cudaMemsetAsync(dnew, 0xff, paired.size() * sizeof(float), s) != cudaSuccess)
+                    return 1;
+                K::shared_expert_multi_rows(T, nw, dga, dupb, dnew, N, FF, s, nullptr, nullptr);
+                if (cudaStreamSynchronize(s) != cudaSuccess ||
+                    cudaMemcpy(paired.data(), dnew, paired.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                    return 1;
+                if (std::memcmp(paired.data(), yn.data(), paired.size() * sizeof(float)) != 0) {
+                    std::printf("T %d: paired and split shared projections differ\n", T);
+                    bad = true;
+                }
+            }
             cudaMemcpy(gt.data(), dgs, (size_t) T * 4, cudaMemcpyDeviceToHost);
             int ybad = 0, nonfin = 0;
             for (int t = 0; t < T; ++t)

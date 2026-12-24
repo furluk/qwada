@@ -1,4 +1,4 @@
-# Flash-Next single-token expert down projections
+# Flash-Next expert down projections
 
 [简体中文](../zh/precision/flash-down.md) · [IQ4_XS projections](flash-iq4.md) · [IQ3_XXS projections](flash-iq3.md)
 
@@ -6,8 +6,9 @@ For one token, the routing plan keeps at most one entry per expert.
 The group number is therefore also the entry number. For 640 inputs,
 2,560 outputs and a grid that covers every route, the Q5_0 and IQ4_NL
 down projections use this property in `dm_single_down_kernel`.
-Wider windows and grids that must loop over groups retain the grouped
-path. Qwen4 uses different dimensions.
+Q5_0 also has a multi-token path described below. Other windows and
+short single-token grids use the grouped path. Qwen4 has different
+dimensions.
 
 Each block checks the active group count before reading the pointer,
 destination or packed activation. It stages one Q8_1 row in shared
@@ -40,7 +41,7 @@ quantization. Using that same sum in the CPU calculation reduces
 the maximum absolute error to 3.240927e−5 and the relative measure
 to 1.644769e−7. Both builds give the same errors.
 
-## Down projection timings
+## Single-token down projection timings
 
 Development A/B against `28e00103` on an RTX 4090 at 450 W.
 Run `native_grouped_parity --exclusive-cuda --glue-down --bench`.
@@ -70,7 +71,7 @@ run. Parallel `nvcc --time` totals for `dec_moe.cu` were 296.46 s
 (sm_89) and 308.88 s (sm_86). The sm_89 build of `iq_kernels.cu`
 took 154.84 s.
 
-## Live verification
+## Single-token verification
 
 Development Nsight Systems comparison on the RTX 4090 at 450 W,
 using `--exclusive-cuda`, `--ple-io ram`, INT8 KV, the full pinned
@@ -105,7 +106,7 @@ ten prompts. As KV grew, the slot counts matched between builds
 (MTP 7,233 → 7,208 → 7,131 and DFlash2 7,233 → 7,210 → 7,139).
 Neither build read expert blobs from disk.
 
-## Single-request throughput
+## Single-request throughput with the single-token kernel
 
 Development `qwada-bench` A/B against `28e00103` on the RTX 4090
 at 450 W. The runs used the placement above, a 32,768-token cap,
@@ -137,3 +138,118 @@ The larger sample did not reproduce the drop.
 | All | 16 | 2,058.10 → 2,059.05 | 7,960.7 → 7,957.1 | −0.05% |
 | First per process | 2 | 2,433.65 → 2,416.30 | 6,732.3 → 6,780.6 | +0.72% |
 | Subsequent | 14 | 2,057.95 → 2,058.10 | 7,961.3 → 7,960.7 | −0.01% |
+
+## Multi-token Q5_0
+
+For two to eight tokens and packed 640 × 2,560 Q5_0 weights,
+`dm_q5_down_kernel` assigns eight lanes to each output row. The
+planner keeps at most one entry per token for an expert. A block
+can therefore stage all the group's Q8_1 inputs for 32 rows at
+once. It starts aligned 16-byte copies, loads five weight fragments
+per lane and looks up output destinations before waiting for the
+inputs. A block that handles a second group waits
+for the previous readers before reusing shared memory.
+
+Each lane holds the same weights across the group's dot products.
+Groups of seven or eight entries no longer reload weights after the
+sixth. The XOR reduction leaves the sum in every lane, so lane
+`j` writes entry `j` to its own destination. The dot product still
+uses the FP16 sum in Q8_1 for the code offset. The path requires
+440-byte weight rows and a 16-byte aligned activation buffer. Other
+layouts and windows above eight use the grouped kernel.
+
+Run `native_grouped_parity --exclusive-cuda --glue-down`. The test
+compares every active output row with the reference GPU path,
+checks rotated inputs across all widths, and checks untouched CPU
+routes. It also scatters group sizes eight through one across the
+window, repeats a resident ID and tests an empty GPU plan. The
+frozen Q5_0 hash and both CPU errors in the parity table apply here too.
+
+### Multi-token timings
+
+Development A/B against `6681e10e` on the RTX 4090 at 450 W.
+Run `native_grouped_parity --exclusive-cuda --glue-down --bench`.
+The same 48-layer graph now uses three recurring experts, four
+private experts per token and three CPU routes per token. Each
+layer has distinct weights. Times are medians of four run medians
+per build (ABBA, BAAB), with 20 warm-ups and 40 timed graphs per
+run. Bandwidth counts each expert's weights once.
+
+| Tokens | Experts | µs/call | Time change | GB/s |
+|---:|---:|---:|---:|---:|
+| 2 | 11 | 15.296 → 14.827 | -3.07% | 810.0 → 835.7 |
+| 3 | 15 | 19.840 → 19.136 | -3.55% | 851.6 → 882.9 |
+| 4 | 19 | 24.063 → 23.253 | -3.37% | 889.4 → 920.4 |
+| 8 | 35 | 41.703 → 40.010 | -4.06% | 945.4 → 985.4 |
+
+Cold Nsight Compute captures on the RTX 4090 at 450 W count
+32-byte L2 read sectors. The first four rows use the graph above.
+The last three vary sharing with `--glue` and pools of 11, 35 and
+9 IDs. The 16-row prototype used 1,557,821 sectors with 35 experts.
+Computing 32 rows per block halves the number of blocks that stage
+each group's activations.
+
+| Tokens | Experts | Warp instructions | L2 read sectors | L2 change | DRAM read MB |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 11 | 3,354,720 → 2,912,320 | 419,827 → 407,706 | -2.89% | 12.448 → 12.412 |
+| 3 | 15 | 5,194,800 → 4,093,920 | 567,279 → 557,522 | -1.72% | 16.959 → 16.923 |
+| 4 | 19 | 6,510,640 → 5,249,040 | 717,775 → 706,901 | -1.51% | 21.476 → 21.434 |
+| 8 | 35 | 11,586,560 → 9,709,360 | 1,320,056 → 1,304,591 | -1.17% | 39.521 → 39.476 |
+| 2 | 9 | 3,053,280 → 2,718,880 | 351,238 → 340,058 | -3.18% | 10.197 → 10.161 |
+| 8 | 25 | 11,384,080 → 8,559,040 | 976,994 → 971,117 | -0.60% | 28.252 → 28.216 |
+| 8 | 8 | 8,702,080 → 5,927,040 | 368,368 → 356,563 | -3.20% | 9.105 → 9.069 |
+
+The 185 `--glue` cases, including the nine-token fallback, matched
+bit for bit. The grouped suite and `dec_moe_parity --kq --exclusive-cuda`
+passed. Compute Sanitizer found no memory or synchronization errors
+in `--glue-down` and no races on the first eight-token Q5_0 down
+launch. Both sm_89 and sm_86 used 60 registers per thread, 5,760
+bytes of shared memory per block and no spills. Parallel
+`nvcc --time` totals for `dec_moe.cu` were 237.70 s and 237.97 s
+respectively. Only sm_89 was run.
+
+### Multi-token verification
+
+Development Nsight Systems comparison against `6681e10e` on the RTX
+4090 at 450 W. The same MTP settings and mix of ten greedy and six
+seeded requests as above gave identical IDs for all 339 tokens.
+The calls below cover 20 IQ3_XXS layers and 13 IQ4_XS layers with
+Q5_0 down. The GPU and full intervals use the same boundaries as
+in the single-token comparison. Times are medians.
+
+| Tokens | Calls | Down µs | GPU interval µs | Full interval µs |
+|---:|---:|---:|---:|---:|
+| 2 | 1,782 | 10.112 → 9.407 | 35.823 → 34.976 | 554.216 → 525.721 |
+| 3 | 429 | 11.360 → 10.560 | 37.695 → 37.087 | 944.402 → 875.091 |
+| 8 | 1,386 | 18.688 → 17.824 | 53.648 → 52.895 | 1,853.381 → 1,792.935 |
+
+Across 3,597 matched calls the median paired saving was 0.673 µs
+for the projection and 0.863 µs for the GPU interval. The baseline
+trace overlapped a build. The 1,417 unchanged multi-token IQ4_NL
+calls had nearly identical projection medians (11.712 → 11.711 µs)
+but a 4.51% shorter full interval too. The CPU waits in these traces
+cannot establish an end-to-end speedup.
+
+For each drafter the same twelve long greedy prompts as above
+gave 768 matching output IDs. Draft counts matched on MTP and
+differed on nine DFlash2 prompts. Both builds followed the same
+slot counts (7,233 → 7,208 → 7,131 on MTP and 7,233 → 7,210 → 7,139
+on DFlash2), with no expert blob reads from disk.
+
+### Single-request throughput with multi-token Q5_0
+
+Development `qwada-bench` A/B against `6681e10e` on the RTX 4090
+at 450 W. MTP used the same placement, 32,768-token cap and seed 47.
+No compilation overlapped the timed runs. Medians use two repetitions
+per process and four samples per build in A/B/B/A order.
+
+| Workload | Verify ms | ms/window | Tokens/window | Passes/s | Tokens/s | Rate change |
+|---|---:|---:|---:|---:|---:|---:|
+| conv | 18.190 → 18.112 | 19.512 → 19.316 | 1.962 → 1.962 | 51.25 → 51.77 | 99.52 → 100.53 | +1.016% |
+| prose | 18.792 → 18.772 | 19.729 → 19.758 | 1.894 → 1.894 | 50.69 → 50.61 | 95.53 → 95.39 | -0.141% |
+
+Conversation used 447 windows at 87.09% acceptance and prose used
+633 at 84.81% in every run. The sample ranges overlapped on both
+workloads. The kernel savings did not give a consistent single-request
+throughput gain. Fresh 16,384-token prefill took 2,126.15 → 2,126.25 ms
+(7,705.9 → 7,705.6 tokens/s).

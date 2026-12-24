@@ -105,11 +105,18 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
         swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, P->start, P->counts, (int) L.n_ff, hq);
         check("dec_moe_glue/swiglu");
     }
-    if (a.n_tok == 1 && a.k <= gy && L.n_embd == kDmSingleWidth && L.n_ff == 640 &&
+    if (a.n_tok == 1 && a.k <= gy && L.n_embd == kDmDownWidth && L.n_ff == 640 &&
         (L.d_type == 6 || L.d_type == 20)) {
-        const dim3 grid(kDmSingleWidth / kDmSingleRows, (unsigned) a.k);
+        const dim3 grid(kDmDownWidth / kDmSingleRows, (unsigned) a.k);
         if (L.d_type == 6) dm_single_down_kernel<6><<<grid, kDmSingleThreads, 0, s>>>(P, hq, L, out);
         else dm_single_down_kernel<20><<<grid, kDmSingleThreads, 0, s>>>(P, hq, L, out);
+        check("dec_moe_glue/down");
+        return;
+    }
+    if (a.n_tok >= 2 && a.n_tok <= 8 && L.d_type == 6 && L.n_embd == kDmDownWidth && L.n_ff == 640 &&
+        L.d_row == kDmQ5RowBytes && ((uintptr_t) hq & 15) == 0) {
+        const dim3 grid(kDmDownWidth / kDmQ5Rows, (unsigned) gy);
+        dm_q5_down_kernel<<<grid, kDmQ5Threads, 0, s>>>(P, hq, L, out);
         check("dec_moe_glue/down");
         return;
     }

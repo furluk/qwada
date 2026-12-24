@@ -7,7 +7,7 @@
 //     build/native_grouped_parity --iq4-gs [--bench]   IQ4_XS gate/up through packed SwiGLU for both model widths
 //     build/native_grouped_parity --glue-iq3 [--bench] Flash-Next IQ3_XXS routing and gate/up, T 1..8
 //     build/native_grouped_parity --glue-iq4 [--bench] Flash-Next IQ4_XS routing through packed SwiGLU, T 1..8
-//     build/native_grouped_parity --glue-down [--bench] Flash-Next Q5_0 and IQ4_NL down, T 1..8, time T 1
+//     build/native_grouped_parity --glue-down [--bench] Flash-Next down, T 1..8, time Q5_0 T 1/2/3/4/8 and IQ4_NL T 1
 //     build/native_grouped_parity --glue    dec_moe_glue vs native_expert_grouped, every covered format pair, T 1..8
 //                                           (--glue-t/--bench-gu/-down/-ff pick one configuration and time it)
 //     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-ff/-h/-t/-gy/-phase/-sizes/-ab shape the timings
@@ -659,7 +659,13 @@ void bench_glue_projections(cudaStream_t s, Setup& S, k::DmGlueArgs a, int group
         std::vector<k::DmPlan> saved(layers.ptr.size());
         ck(cudaMemcpy(saved.data(), plans, saved.size() * sizeof(*plans), cudaMemcpyDeviceToHost), "plans");
         for (size_t l = 0; l < saved.size(); ++l) {
-            if (saved[l].counts[0] != groups || saved[l].ptr[0] != (unsigned long long) (layers.arena + l * groups * S.slot)) {
+            const auto& plan = saved[l];
+            bool ok = plan.counts[0] == groups && plan.counts[1] == 7 * a.n_tok;
+            for (int g = 0; g < groups; ++g) {
+                ok &= plan.ptr[g] == (unsigned long long) (layers.arena + (l * groups + g) * S.slot);
+                ok &= plan.start[g + 1] - plan.start[g] == (g < 3 ? a.n_tok : 1);
+            }
+            if (!ok) {
                 std::printf("unexpected down plan at layer %zu\n", l);
                 std::exit(2);
             }
@@ -780,7 +786,7 @@ void check_glue_projections(cudaStream_t s, int gu, bool bench, int down = 0) {
         ck(cudaMemcpy(S.blobs + b * S.slot, weights.data(), weights.size(), cudaMemcpyHostToDevice), "weights");
     }
     std::vector<uint8_t> down_weights;
-    std::vector<float> first_down;
+    std::vector<uint32_t> first_down;
     bool down_exact = true;
     if (down) {
         std::mt19937 down_rng(911);
@@ -790,7 +796,6 @@ void check_glue_projections(cudaStream_t s, int gu, bool bench, int down = 0) {
         for (size_t i = 1; i < down_weights.size(); i += bs)
             down_weights[i] = uint8_t((down_weights[i] & 0x83u) | ((1 + down_rng() % 7) << 2));
         ck(cudaMemcpy(S.blobs + S.L.down_off, down_weights.data(), down_weights.size(), cudaMemcpyHostToDevice), "down");
-        first_down.resize(T * H);
     }
     std::vector<float> input(T * H);
     for (auto& v : input) v = (int(rng() & 0xffffu) - 32768) / 32768.f;
@@ -836,10 +841,13 @@ void check_glue_projections(cudaStream_t s, int gu, bool bench, int down = 0) {
             ck(cudaStreamSynchronize(s), "glue");
             if (down) {
                 ck(cudaMemcpy(out.data(), S.out, out.size() * 4, cudaMemcpyDeviceToHost), "down rows");
+                if (width == T && !shift) first_down = out;
+                // Private expert ids advance by four, so each route uses the same blob across positions.
                 for (int i = 0; i < width; ++i) {
-                    auto* row = first_down.data() + (i + shift) % width * H;
-                    if (width == T && !shift) std::memcpy(row, out.data() + i * K * H, H * 4);
-                    down_exact &= !std::memcmp(row, out.data() + i * K * H, H * 4);
+                    const auto* rows = out.data() + i * K * H;
+                    const auto* expected = first_down.data() + (i + shift) % width * K * H;
+                    down_exact &= !std::memcmp(rows, expected, 7 * H * 4);
+                    for (int j = 7 * H; j < K * H; ++j) down_exact &= rows[j] == 0xffffffffu;
                 }
             }
             if (raw) ck(cudaMemcpy(got.data(), S.scr, got.size() * 4, cudaMemcpyDeviceToHost), "gate/up");
@@ -909,6 +917,8 @@ void check_glue_projections(cudaStream_t s, int gu, bool bench, int down = 0) {
             for (int groups = 1; groups <= K; ++groups) bench_glue_projections(s, S, a, groups);
         } else if (bench && !down) {
             bench_glue_projections(s, S, a, 3 + 4 * width);
+        } else if (bench && down == 6 && (width == 2 || width == 3 || width == 4 || width == T)) {
+            bench_glue_projections(s, S, a, 3 + 4 * width, true);
         }
     }
     // The one-token v1 call left a reference row for each blob at the start of out.
@@ -925,9 +935,34 @@ void check_glue_projections(cudaStream_t s, int gu, bool bench, int down = 0) {
         }
         ck(cudaStreamSynchronize(s), "single rows");
         a.xq = S.xq;
-        down_exact &= !std::memcmp(single.data(), first_down.data(), single.size() * sizeof(float));
-        check_down_rows(S.L, down_weights, first_hq, single, down_exact);
+        for (int t = 0; t < T; ++t)
+            down_exact &= !std::memcmp(single.data() + t * H, first_down.data() + t * K * H, H * 4);
         if (bench) bench_glue_projections(s, S, a, 7, true);
+        if (down == 6) {
+            // Scatter group sizes T..1 across the window, then leave every route on the CPU.
+            // Even expert ids use the same weights as the single-token rows checked against the CPU.
+            a.n_tok = T;
+            for (int groups : {T, 0}) {
+                std::vector<int32_t> routes(T * K, N - 1);
+                for (int g = 0; g < groups; ++g)
+                    for (int t = g; t < T; ++t) routes[t * K + (t + g) % K] = 2 * g;
+                if (groups) routes[1] = routes[0];   // duplicate resident ID within the first token
+                ck(cudaMemcpyAsync(S.dst, routes.data(), routes.size() * 4, cudaMemcpyHostToDevice, s), "sparse ids");
+                ck(cudaMemsetAsync(plan, 0xff, sizeof(*plan), s), "stale plan");
+                ck(cudaMemsetAsync(S.out, 0xff, S.out_floats * 4, s), "stale rows");
+                k::dec_moe_glue(S.L, a, S.scr, S.out, T * K, s);
+                std::vector<uint32_t> out(S.out_floats);
+                ck(cudaMemcpyAsync(out.data(), S.out, out.size() * 4, cudaMemcpyDeviceToHost, s), "sparse rows");
+                ck(cudaStreamSynchronize(s), "sparse down");
+                for (int i = 0; i < T * K; ++i) {
+                    const auto* row = out.data() + i * H;
+                    if (i != 1 && routes[i] != N - 1) down_exact &= !std::memcmp(row, single.data() + i / K * H, H * 4);
+                    else for (int j = 0; j < H; ++j) down_exact &= row[j] == 0xffffffffu;
+                }
+            }
+            a.n_tok = 1;
+        }
+        check_down_rows(S.L, down_weights, first_hq, single, down_exact);
     }
     for (int groups : {24, 25, 32, 33, 3, 0}) {
         a.k = std::max(K, groups);

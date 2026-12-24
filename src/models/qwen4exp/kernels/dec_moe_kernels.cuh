@@ -4,11 +4,11 @@
 namespace qwada::kernels {
 namespace {
 
-// A one-token plan has one entry per group, in group order.
-constexpr int kDmSingleWidth = 2560;
+constexpr int kDmDownWidth = 2560;
 constexpr int kDmSingleRows = 16;
 constexpr int kDmSingleThreads = kDmSingleRows * 8;
 
+// A one-token plan has one entry per group, in group order.
 template<int TD>
 __device__ __forceinline__ void dm_single_down(const DmPlan* __restrict__ plan, const block_q8_1* __restrict__ hq,
                                                const NativeExpertLayout& L, float* __restrict__ out, int g, int r, int tid) {
@@ -30,7 +30,7 @@ __device__ __forceinline__ void dm_single_down(const DmPlan* __restrict__ plan, 
     const int off[1] = {0};
     float s[1];
     row_dot_40_sub8<TD, 1, true, true>(row, (const block_q8_1*) sx, off, 1, t, s, w);
-    if (t == 0) out[dst * kDmSingleWidth + r] = s[0];
+    if (t == 0) out[dst * kDmDownWidth + r] = s[0];
 }
 
 template<int TD>
@@ -38,6 +38,52 @@ __global__ void __launch_bounds__(kDmSingleThreads) dm_single_down_kernel(const 
                                                                          NativeExpertLayout L, float* out) {
     const int r = blockIdx.x * kDmSingleRows + (threadIdx.x >> 3);
     dm_single_down<TD>(plan, hq, L, out, blockIdx.y, r, threadIdx.x);
+}
+
+constexpr int kDmQ5Rows = 32;
+constexpr int kDmQ5Threads = kDmQ5Rows * 8;
+constexpr int kDmQ5RowBytes = (640 / 32) * sizeof(block_q5_0);
+
+// A group has at most one entry per token. Each lane owns one destination and
+// reuses its five weight fragments for every entry of the group.
+__device__ __forceinline__ void dm_q5_down(const DmPlan* __restrict__ plan, const block_q8_1* __restrict__ hq,
+                                           const NativeExpertLayout& L, float* __restrict__ out,
+                                           int first, int stride, int r, int tid) {
+    constexpr int blocks = 640 / 32;
+    constexpr int vectors = blocks * sizeof(block_q8_1) / 16;
+    __shared__ alignas(16) block_q8_1 sx[8 * blocks];
+    const int t = tid & 7;
+    const int ng = plan->counts[0];
+    for (int g = first; g < ng; g += stride) {
+        const auto* row = (const uint8_t*) plan->ptr[g] + L.down_off + r * kDmQ5RowBytes;
+        const int e = plan->start[g], n = plan->start[g + 1] - e;
+        if (g != first) __syncthreads();   // finish reading the previous group before reusing sx
+        for (int j = tid; j < n * vectors; j += kDmQ5Threads) {
+            const auto* src = (const uint8_t*) (hq + e * blocks) + j * 16;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+                         ::"r"((unsigned) __cvta_generic_to_shared((uint8_t*) sx + j * 16)), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        Split<6>::W w[5];
+        load_40_sub8<6>(row, t, w);
+        const int dst = t < n ? plan->dst[e + t] : 0;
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        for (int j = 0; j < n; ++j) {
+            const int off[1] = {0};
+            float s[1];
+            row_dot_40_sub8<6, 1, true, true>(row, sx + j * blocks, off, 1, t, s, w);
+            if (t == j) out[dst * kDmDownWidth + r] = s[0];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kDmQ5Threads) dm_q5_down_kernel(const DmPlan* plan, const block_q8_1* hq,
+                                                                 NativeExpertLayout L, float* out) {
+    const int r = blockIdx.x * kDmQ5Rows + (threadIdx.x >> 3);
+    dm_q5_down(plan, hq, L, out, blockIdx.y, gridDim.y, r, threadIdx.x);
 }
 
 // Block 0 plans CUDA0's groups and publishes the ring's header; the other blocks quantize the FFN input (256 values

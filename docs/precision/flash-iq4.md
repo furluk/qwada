@@ -1,6 +1,6 @@
 # Flash-Next IQ4_XS routing and expert projections
 
-[简体中文](../zh/precision/flash-iq4.md) · [Flash-Next IQ3_XXS](flash-iq3.md) · [Qwen4 IQ4_XS](routed-gate-up.md) · [Single-token down](flash-down.md)
+[简体中文](../zh/precision/flash-iq4.md) · [Flash-Next IQ3_XXS](flash-iq3.md) · [Qwen4 IQ4_XS](routed-gate-up.md) · [Down projections](flash-down.md)
 
 The Flash-Next pack uses IQ4_XS for both gate and up in 17 of 48
 layers. The 2,560 × 640 projection uses the custom CUDA routing

@@ -1,6 +1,6 @@
 # Flash-Next IQ4_XS 路由及专家投影
 
-[English](../../precision/flash-iq4.md) · [Flash-Next IQ3_XXS](flash-iq3.md) · [Qwen4 IQ4_XS](routed-gate-up.md)
+[English](../../precision/flash-iq4.md) · [Flash-Next IQ3_XXS](flash-iq3.md) · [Qwen4 IQ4_XS](routed-gate-up.md) · [单 token 下投影](flash-down.md)
 
 Flash-Next 模型的 48 层中有 17 层的门控和上投影均使用 IQ4_XS。
 2,560 × 640 投影使用自定义 CUDA 路由内核 `dm_glue_gu_kernel`，

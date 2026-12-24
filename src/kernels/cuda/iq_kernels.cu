@@ -1379,6 +1379,18 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         if (EXACT_N || c < n) s[c] = warp_sum(s[c]);
 }
 
+// Decode each lane's weights in the order row_dot_40_sub8 consumes them.
+template<int TD>
+__device__ __forceinline__ void load_40_sub8(const uint8_t* row, int t, typename Split<TD>::W (&w)[5]) {
+    using F = Fmt<TD>;
+    constexpr int ks[5] = {0, 32, 16, 8, 24};
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const int k = t + ks[i];
+        w[i] = Split<TD>::load(row, k / F::ipb, F::step * (k % F::ipb));
+    }
+}
+
 // 8-lane sub-warp row dot for K = nb * ipb == 40 (IQ4_NL or NVFP4 down with n_ff == 640):
 // 4 rows per warp (32 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
 template<int TY, int NC, bool EXACT_N = false, bool PRE = false>
@@ -2170,13 +2182,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
             if (r < L.n_embd) {
                 const uint8_t* wr = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r * L.d_row;
-                using F = Fmt<TD>;
-                constexpr int ks[5] = { 0, 32, 16, 8, 24 };
-#pragma unroll
-                for (int i = 0; i < 5; ++i) {
-                    const int k = t + ks[i];
-                    pre[i] = Split<TD>::load(wr, k / F::ipb, F::step * (k % F::ipb));
-                }
+                load_40_sub8<TD>(wr, t, pre);
                 pre_ok = true;
             }
         }

@@ -4,6 +4,42 @@
 namespace qwada::kernels {
 namespace {
 
+// A one-token plan has one entry per group, in group order.
+constexpr int kDmSingleWidth = 2560;
+constexpr int kDmSingleRows = 16;
+constexpr int kDmSingleThreads = kDmSingleRows * 8;
+
+template<int TD>
+__device__ __forceinline__ void dm_single_down(const DmPlan* __restrict__ plan, const block_q8_1* __restrict__ hq,
+                                               const NativeExpertLayout& L, float* __restrict__ out, int g, int r, int tid) {
+    static_assert(TD == 6 || TD == 20);
+    constexpr int blocks = 640 / 32;
+    constexpr int words = blocks * sizeof(block_q8_1) / sizeof(uint32_t);
+    __shared__ uint32_t sx[words];
+    if (g >= plan->counts[0]) return;
+    const auto* row = (const uint8_t*) plan->ptr[g] + L.down_off + r * L.d_row;
+    const int dst = plan->dst[g];
+    const auto* x = (const uint32_t*) (hq + g * blocks);
+    for (int j = tid; j < words; j += kDmSingleThreads) sx[j] = x[j];
+
+    // Decode weights while the other warps stage the activation.
+    const int t = tid & 7;
+    typename Split<TD>::W w[5];
+    load_40_sub8<TD>(row, t, w);
+    __syncthreads();
+    const int off[1] = {0};
+    float s[1];
+    row_dot_40_sub8<TD, 1, true, true>(row, (const block_q8_1*) sx, off, 1, t, s, w);
+    if (t == 0) out[dst * kDmSingleWidth + r] = s[0];
+}
+
+template<int TD>
+__global__ void __launch_bounds__(kDmSingleThreads) dm_single_down_kernel(const DmPlan* plan, const block_q8_1* hq,
+                                                                         NativeExpertLayout L, float* out) {
+    const int r = blockIdx.x * kDmSingleRows + (threadIdx.x >> 3);
+    dm_single_down<TD>(plan, hq, L, out, blockIdx.y, r, threadIdx.x);
+}
+
 // Block 0 plans CUDA0's groups and publishes the ring's header; the other blocks quantize the FFN input (256 values
 // each) into the device q8_1 rows and, for the tiers that need them, into mapped memory.  The last block to finish
 // rings both doorbells.  Mode 1 keeps only the plan and the device rows, mode 2 only the ring (DmRouteArgs::mode).

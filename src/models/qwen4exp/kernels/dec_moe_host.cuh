@@ -105,6 +105,14 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
         swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, P->start, P->counts, (int) L.n_ff, hq);
         check("dec_moe_glue/swiglu");
     }
+    if (a.n_tok == 1 && a.k <= gy && L.n_embd == kDmSingleWidth && L.n_ff == 640 &&
+        (L.d_type == 6 || L.d_type == 20)) {
+        const dim3 grid(kDmSingleWidth / kDmSingleRows, (unsigned) a.k);
+        if (L.d_type == 6) dm_single_down_kernel<6><<<grid, kDmSingleThreads, 0, s>>>(P, hq, L, out);
+        else dm_single_down_kernel<20><<<grid, kDmSingleThreads, 0, s>>>(P, hq, L, out);
+        check("dec_moe_glue/down");
+        return;
+    }
     const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     switch (L.d_type) {

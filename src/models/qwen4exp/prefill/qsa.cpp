@@ -129,7 +129,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     namespace tp = qwada::kernels::two_pass;
     static const bool tp_off = qwada::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && qwada::core::exp_flag("qsa_two_pass_check", 0) != 0;
-    static const bool tp_sparse = qwada::core::exp_flag("qsa_sparse_scores", 0) != 0;
+    static const bool tp_sparse =
+        core::exp_flag("qsa_sparse_scores", models::qwen4exp::shape_is_flash() ? 0 : 1) != 0;
     const int64_t tp_cap = std::min(per, T);
     const uint64_t tp_bytes = (uint64_t) T * ZV * sizeof(float);
     const bool tp_ok = !tp_off && pitch >= tp::kMinBlocks &&

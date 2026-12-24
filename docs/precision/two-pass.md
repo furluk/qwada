@@ -65,11 +65,17 @@ The bounds grow by a few parts per million: `--exp qsa_two_pass_check=1` on 64K 
 
 ## Candidate-only score writes
 
-The experimental Qwen4 prefill path (`--exp qsa_sparse_scores=1`) writes a completed block's score only if its upper bound reaches F.
-It uses the same FP16 products, FP32 accumulation, candidate test and 3×TF32 re-scoring as the dense listing.
+By default, when Qwen4 prefill lists candidates in the first pass, it writes a completed block's score only if its upper bound reaches F.
+The FP16 products, FP32 accumulation, candidate test and 3×TF32 re-scoring are the same as in the dense listing.
 The tail keeps its exact score. Short contexts and calls without enough scratch still write the full row.
 If the short list overflows, the scorer recomputes the entire 16-query tile before any row scan.
 The allocation stays the same. The saving comes from writing fewer scores.
+
+Use `--exp qsa_sparse_scores=0` to write the full row while keeping two-pass scoring enabled.
+Flash-Next keeps full rows by default.
+
+In a Qwen4 development check on an RTX 4090 at **450 W**, the default and the opt-out matched all 64 greedy token IDs and logit hashes per prompt at 8,192 and 262,144 tokens with drafting off.
+Both runs matched the 3×TF32 selection for all 2,150,390 queries on the longer prompt.
 
 The reference check compares every selected cell ID, every re-scored block and the error bound of each stored first-pass score.
 The parity test fills the unused positions with values larger than real scores to expose accidental reads.

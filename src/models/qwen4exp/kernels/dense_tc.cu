@@ -622,25 +622,38 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
     uint32_t* grid = reinterpret_cast<uint32_t*>(slot + max(NW * 16 * kMaxCols * 4, 16 * rs));   // IQ3_S: the codebook
     if constexpr (TYPE == 21)
         for (int i = tid; i < 512; i += NW * 32) grid[i] = iq3s_grid[i];
-    if constexpr (!Q8_OUT) __syncthreads();   // the codebook is in
-    {   // the tile's 16-byte units, spread over the block, at a stride that spreads the rows over the banks (row_bytes
-        // is a multiple of 16 here); rows past n_out are not copied and never stored
+    const int group = wp >> 2;
+    auto copy = [&](int r, int k) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                     ::"r"((unsigned) __cvta_generic_to_shared(slot + (size_t) r * rs + 16 * k)),
+                       "l"(w + (size_t) (row0 + r) * row_bytes + 16 * k)
+                     : "memory");
+    };
+    if constexpr (Q8_OUT) {
+        // Each warp group stages only the chunks it consumes, across all tile rows.
+        static_assert(TYPE == 8 && NW == 24 && kQ8OutIn / 512 >= NG && kQ8OutIn / 512 <= 2 * NG);
+        constexpr int units = CB / 16;
+        for (int c = group; c < nchunk; c += NG)
+            for (int q = tid % 128; q < 16 * units; q += 128)
+                copy(q / units, c * units + q % units);
+    } else {
+        __syncthreads();   // the codebook is in
         const int nu = row_bytes / 16;
-        for (int q = tid; q < rows * nu; q += NW * 32) {
-            const int r = q / nu, k = q - r * nu;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                         ::"r"((unsigned) __cvta_generic_to_shared(slot + (size_t) r * rs + 16 * k)),
-                           "l"(w + (size_t) (row0 + r) * row_bytes + 16 * k)
-                         : "memory");
-        }
+        for (int q = tid; q < rows * nu; q += NW * 32) copy(q / nu, q % nu);
     }
     stage_commit();
     pdl_wait();
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
-    // the first chunk's column data while the tile lands
     auto load_x = [&](XFrag& xf, int c) {
+        // A lane reads one scale, then broadcasts it to the lanes accumulating that column.
+        float scale = 0.0f;
+        if constexpr (Q8_OUT) {
+            const int k = 16 * c + 4 * hb + t;
+            if (g < ncols)
+                scale = __low2float(__ldg(reinterpret_cast<const half2*>(x + (g * nb32 + k) * kQ81)));
+        }
 #pragma unroll
         for (int k4 = 0; k4 < 4; ++k4) {
             const int k = 16 * c + 4 * hb + k4;
@@ -653,28 +666,45 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int col = 2 * t + e;
-                xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                 x + ((size_t) col * nb32 + k) * kQ81)))
-                                           : 0.0f;
+                if constexpr (Q8_OUT)
+                    xf.d8[k4][e] = __shfl_sync(0xffffffffu, scale, 4 * col + k4);
+                else
+                    xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
+                                                     x + ((size_t) col * nb32 + k) * kQ81)))
+                                               : 0.0f;
             }
         }
     };
-    XFrag xf;
-    int c = wp >> 2;
-    if (c < nchunk) load_x(xf, c);
+    XFrag xf, extra;
+    if (Q8_OUT || group < nchunk) load_x(xf, group);
+    if constexpr (Q8_OUT)
+        if (group + NG < nchunk) load_x(extra, group + NG);
     stage_wait_all();
-    __syncthreads();   // the rows are in for every thread
+    if constexpr (Q8_OUT) {
+        // Only the warps sharing these chunks need to meet. Reserve barrier zero for the block reduction.
+        asm volatile("barrier.sync %0, 128;" :: "r"(1 + group) : "memory");
+    } else {
+        __syncthreads();
+    }
     pdl_launch_dependents();
-    // rows past n_out read the slot's stale bytes: finite or not, they are never stored
+    // Rows past n_out are never stored.
     const uint8_t* rowA = slot + g * rs + sbi * SB;
     const uint8_t* rowB = slot + (g + 8) * rs + sbi * SB;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (; c < nchunk; c += NG) {
-        XFrag xn;
-        if (c + NG < nchunk) load_x(xn, c + NG);
+    auto accumulate = [&](int c, const XFrag& frag) {
         const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
-        half_sb_terms<TYPE>(acc, p, n, t, xf, t0, t1, t2, t3, grid);
-        xf = xn;
+        half_sb_terms<TYPE>(acc, p, n, t, frag, t0, t1, t2, t3, grid);
+    };
+    if constexpr (Q8_OUT) {
+        accumulate(group, xf);
+        if (group + NG < nchunk) accumulate(group + NG, extra);
+    } else {
+        for (int c = group; c < nchunk; c += NG) {
+            XFrag xn;
+            if (c + NG < nchunk) load_x(xn, c + NG);
+            accumulate(c, xf);
+            xf = xn;
+        }
     }
     float* rw = red + wp * 16 * kMaxCols;
     if constexpr (Q8_OUT) {

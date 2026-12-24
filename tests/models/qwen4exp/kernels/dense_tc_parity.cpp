@@ -15,10 +15,11 @@
 //     every T's columns;
 //   - the output is neither the untouched buffer nor all zeros, so a kernel that wrote nothing cannot pass;
 //   - once per format, the two reference dequantizers agree on a random row (ref cross-check lines).
-// --bench: native_mmvq and dense_tc timed per T as CUDA graphs over enough weight copies that the L2 holds none
-// (launched as programmatic dependents under PDL=1).
+// --bench: native_mmvq and dense_tc timed per T as CUDA graphs over a working set larger than L2,
+// with the same shared-memory preference as the verification graph.
 #include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/kernels/dense_tc.hpp"
+#include "qwada/core/graph.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/pdl.hpp"
 
@@ -497,6 +498,7 @@ double time_graph(F&& call, int NL, cudaStream_t s, int reps = 7) {
         for (int l = 0; l < NL; ++l) call(l);
     }
     cudaStreamEndCapture(s, &g);
+    qwada::core::prefer_shared_carveout(g);
     cudaGraphInstantiate(&ge, g, 0);
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);

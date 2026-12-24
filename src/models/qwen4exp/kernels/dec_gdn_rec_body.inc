@@ -372,7 +372,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         if (rg == 1) {
             const float yv = conv_silu<MAXT>(g.hv, g.wv, xv, t);
             sm.v[t][lane] = yv;
-            a.h[(size_t) t * C + g.cv] = yv;
+            if (!a.save_delta) a.h[(size_t) t * C + g.cv] = yv;
         }
     }
     rec_sync<SUB>(rank);
@@ -387,13 +387,13 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         sm.qn[t][tid] = yq[t];
         sm.kn[t][tid] = yk[t];
         if (write_qk) {
-            a.h[(size_t) t * C + g.cq] = yq[t];
+            if (!a.save_delta) a.h[(size_t) t * C + g.cq] = yq[t];
             a.h[(size_t) t * C + g.ck] = yk[t];
         }
     }
     if (tid < T) {   // the gates, for the commit
         if (rank == 0) a.gate[(size_t) tid * a.h_v + gh] = sm.g[tid];
-        if (rank == 1) a.beta[(size_t) tid * a.h_v + gh] = sm.b[tid];
+        if (rank == 1 && !a.save_delta) a.beta[(size_t) tid * a.h_v + gh] = sm.b[tid];
     }
     stamp(a, 4, head * 4 + rank);
     rec_sync<SUB>(rank);
@@ -411,6 +411,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         const float kv_col =
             sm.red_kv[0][0][lane] + sm.red_kv[0][1][lane] + sm.red_kv[0][2][lane] + sm.red_kv[0][3][lane];
         const float delta = (sm.v[t][lane] - gt * kv_col) * sm.b[t];
+        if (a.save_delta && rg == 0) a.h[(size_t) t * C + g.cv] = delta;
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
@@ -524,7 +525,7 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
         for (int t = 0; t < MAXT; ++t) {
             if (t >= T) break;
             sm.v[t][lane] = yv[t];
-            a.h[(size_t) t * C + g.cv] = yv[t];
+            if (!a.save_delta) a.h[(size_t) t * C + g.cv] = yv[t];
         }
     }
     rec_sync<SUB>(rank);
@@ -539,13 +540,13 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
         sm.qn[t][tid] = yq[t];
         sm.kn[t][tid] = yk[t];
         if (write_qk) {
-            a.h[(size_t) t * C + g.cq] = yq[t];
+            if (!a.save_delta) a.h[(size_t) t * C + g.cq] = yq[t];
             a.h[(size_t) t * C + g.ck] = yk[t];
         }
     }
     if (tid < T) {
         if (rank == 0) a.gate[(size_t) tid * a.h_v + gh] = sm.g[tid];
-        if (rank == 1) a.beta[(size_t) tid * a.h_v + gh] = sm.b[tid];
+        if (rank == 1 && !a.save_delta) a.beta[(size_t) tid * a.h_v + gh] = sm.b[tid];
     }
     stamp(a, 4, head * 4 + rank);
     __syncwarp();   // each warp reads only the keys written by its own lanes
@@ -562,6 +563,7 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
         const float kv_col =
             sm.red_kv[p][0][lane] + sm.red_kv[p][1][lane] + sm.red_kv[p][2][lane] + sm.red_kv[p][3][lane];
         const float delta = (sm.v[t][lane] - gt * kv_col) * sm.b[t];
+        if (a.save_delta && rg == 0) a.h[(size_t) t * C + g.cv] = delta;
         float o = 0.0f, kv_next = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {

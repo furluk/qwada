@@ -1,6 +1,6 @@
 # GDN verification recurrence
 
-[简体中文](../zh/precision/gdn-recurrence.md) · [Ada validation](ada.md)
+[简体中文](../zh/precision/gdn-recurrence.md) · [Ada validation](ada.md) · [GDN commit](gdn-commit.md)
 
 Each of a value head’s four column groups can run in its own block.
 `rec_quad_kernel<T>` specializes the exact window length, 1–8 tokens.

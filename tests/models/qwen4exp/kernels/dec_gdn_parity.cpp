@@ -20,8 +20,10 @@
 // current kernels called once per segment (bitwise) and a CPU reference (tolerance).
 //
 // --bench times the reference and the four modes in CUDA graphs, per stage and whole.
-// --rec-only checks mode 4 against the stage kernels and CPU. --bench-rec streams one state per recurrent layer.
+// --rec-only checks mode 4 and replay of saved deltas against the stage kernels and CPU.
+// --bench-rec streams one state per recurrent layer.
 #include "../../../exclusive_cuda.hpp"
+#include "qwada/kernels/wait_abort.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
@@ -213,7 +215,7 @@ bool g_in_place = false;   // a.state_out = the layer's state (one token)
 unsigned* g_done = nullptr;   // dec_gdn_rec's per-head counters (mode 4)
 constexpr int kDoneMax = 64;
 void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int stages = 7,
-              float* y = nullptr) {
+              float* y = nullptr, bool save_delta = false) {
     const bool fork = (g_gdnf == 2 || g_gdnf == 3) && stages == 7;
     auto z_side = [&] {
         CK(cudaEventRecord(g_fork, s));
@@ -227,6 +229,7 @@ void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, in
     a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = b.z; a.gamma = L.gamma; a.h = b.h; a.gate = b.gate; a.beta = b.beta;
     a.y = y; a.yq = b.yq; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
     a.o = b.y;
+    a.save_delta = save_delta;
     if (g_gdnf == 4) a.done = g_done;
     if (g_in_place) a.state_out = L.state;
     if (stages & 1) {
@@ -372,7 +375,7 @@ bool parity_gdnf(cudaStream_t s) {
 // ---- segmented windows
 // CPU reference of one segment: conv + L2 (h) and the recurrence from `st0` over n tokens (y)
 struct CpuSeg {
-    std::vector<float> h, y;
+    std::vector<float> h, y, delta;
 };
 CpuSeg cpu_seg(const std::vector<float>& st0, const std::vector<float>& qkv, const std::vector<float>& z,
                const std::vector<float>& cw, const std::vector<float>& gamma, const std::vector<float>& gate,
@@ -380,6 +383,7 @@ CpuSeg cpu_seg(const std::vector<float>& st0, const std::vector<float>& qkv, con
     CpuSeg r;
     r.h.assign((size_t) n * C, 0.f);
     r.y.assign((size_t) n * ZV, 0.f);
+    r.delta.resize((size_t) n * ZV);
     const float* hist = st0.data() + (size_t) S * HV * S;
     for (int t = 0; t < n; ++t) {
         for (int c = 0; c < C; ++c) {
@@ -411,6 +415,7 @@ CpuSeg cpu_seg(const std::vector<float>& st0, const std::vector<float>& qkv, con
                 double kv = 0;
                 for (int i = 0; i < S; ++i) kv += sd[((size_t) i * HV + hd) * S + j] * ht[qk + qh * S + i];
                 const double delta = (ht[2 * qk + hd * S + j] - g * kv) * b;
+                r.delta[(size_t) t * ZV + hd * S + j] = (float) delta;
                 double o = 0;
                 for (int i = 0; i < S; ++i) {
                     double& v = sd[((size_t) i * HV + hd) * S + j];
@@ -463,11 +468,13 @@ std::vector<float> cpu_commit(const std::vector<float>& st0, const float* h, con
     return r;
 }
 
-double max_err(const float* a, const float* b, size_t n) {
+double max_err(const float* a, const float* b, size_t n, double* max_abs = nullptr) {
     double m = 0;
     for (size_t i = 0; i < n; ++i) {
         if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::infinity();
-        m = std::max(m, std::fabs((double) a[i] - b[i]) / (1.0 + std::fabs((double) b[i])));
+        const double err = std::fabs((double) a[i] - b[i]);
+        if (max_abs) *max_abs = std::max(*max_abs, err);
+        m = std::max(m, err / (1.0 + std::fabs((double) b[i])));
     }
     return m;
 }
@@ -480,6 +487,90 @@ void free_bufs(const Bufs& b) {
 void free_rec(const Layer& L) {
     for (auto* p : {L.state, L.conv_w, L.dt, L.ssm_a, L.gamma}) CK(cudaFree(p));
     CK(cudaFree(L.wa)); CK(cudaFree(L.wb));
+}
+
+// Each accepted prefix must leave the same state and conv history as replay from the full window's V rows.
+bool parity_delta(cudaStream_t s, const Layer& L, const float* x, const Bufs& r, Bufs& b, float* y,
+                  const std::vector<float>& st, const CpuSeg& cpu) {
+    const size_t bytes = st.size() * sizeof(float);
+    const auto qkv = down(r.qkv, (size_t) kDecMaxT * C);
+    const auto gate = down(r.gate, (size_t) kDecMaxT * HV), beta = down(r.beta, (size_t) kDecMaxT * HV);
+    std::vector<int32_t> counts;
+    for (int i = 0; i <= kDecMaxT; ++i) counts.push_back(i);
+    int32_t* keep = upload(counts);
+    CommitCtl* ctl = nullptr;
+    uint32_t* begun = nullptr;
+    float* states = nullptr;
+    CK(cudaMalloc(&ctl, sizeof(CommitCtl)));
+    CK(cudaMalloc(&begun, sizeof(uint32_t)));
+    CK(cudaMalloc(&states, 4 * bytes));
+    GdnCommitLayers a;
+    a.state_stride = st.size(); a.h_stride = (size_t) kDecMaxT * C; a.gb_stride = (size_t) kDecMaxT * HV;
+    a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = 1;
+    bool ok = true;
+    double state_abs = 0, state_rel = 0, delta_abs = 0, delta_rel = 0;
+    for (int mode : {4, 1, 3}) {
+        g_gdnf = mode;
+        for (int T = 1; T <= kDecMaxT; ++T) {
+            if (mode != 4 && T != 3) continue;
+            const size_t ny = (size_t) T * ZV;
+            clear(b, s);
+            CK(cudaMemsetAsync(y, 0xff, ny * sizeof(float), s));
+            CK(cudaMemcpyAsync(b.qkv, r.qkv, (size_t) T * C * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(b.z, r.z, ny * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            run_gdnf(L, x, b, T, s, 2, y, true);
+            CK(cudaStreamSynchronize(s));
+            double ma = 0;
+            long long d = cmp_f("gate", r.gate, b.gate, (size_t) T * HV, ma);
+            const auto h = down(b.h, (size_t) T * C);
+            for (int t = 0; t < T; ++t) {
+                const size_t k = (size_t) t * C + HK * S;
+                d += cmp_f("K", r.h + k, b.h + k, HK * S, ma);
+                const float* delta = h.data() + k + HK * S;
+                delta_rel = std::max(delta_rel, max_err(delta, cpu.delta.data() + (size_t) t * ZV, ZV, &delta_abs));
+            }
+            d += cmp_f("y", r.y, y, ny, ma);
+            d += cmp_b("yq", r.yq, b.yq, native_q8_1_bytes(ZV, T));
+            if (std::memcmp(st.data(), down(L.state, st.size()).data(), bytes)) ++d;
+            for (unsigned v : down(g_done, kDoneMax)) if (v) ++d;
+            for (int n = 0; n <= T; ++n) {
+                for (int j = 0; j < 4; ++j)
+                    CK(cudaMemcpyAsync(states + j * st.size(), L.state, bytes, cudaMemcpyDeviceToDevice, s));
+                a.state = states; a.n_keep = keep + n;
+                a.h = r.h; a.qkv = r.qkv; a.gate = r.gate; a.beta = r.beta; a.use_delta = false;
+                gdn_commit_layers(a, s);
+                a.h = b.h; a.qkv = b.qkv; a.gate = b.gate; a.beta = b.beta; a.use_delta = true;
+                a.state += st.size();
+                gdn_commit_layers(a, s);
+                CK(cudaMemsetAsync(ctl, 0, sizeof(CommitCtl), s));
+                gdn_commit_begin(ctl, keep + 1, begun, s);
+                a.state += st.size();
+                gdn_commit_layers_dyn(a, ctl, s);
+                gdn_commit_finish(a, ctl, s, 32);
+                a.state += st.size();
+                gdn_commit_lazy(a, ctl, 1, nullptr, 0, s, 32);
+                CK(cudaStreamSynchronize(s));
+                const auto got = down(states, 4 * st.size());
+                for (int j = 1; j < 4; ++j) {
+                    if (std::memcmp(got.data(), got.data() + j * st.size(), bytes)) {
+                        std::printf("  delta replay mismatch T=%d keep=%d path=%d\n", T, n, j);
+                        ++d;
+                    }
+                }
+                if (T == kDecMaxT) {
+                    const auto want = cpu_commit(st, cpu.h.data(), qkv.data(), gate.data(), beta.data(), n);
+                    const float* replay = got.data() + st.size();
+                    state_rel = std::max(state_rel, max_err(replay, want.data(), st.size(), &state_abs));
+                }
+            }
+            std::printf("delta N=%d mode=%d T=%d keep=0..%d static/dynamic/lazy %s\n", N, mode, T, T, d ? "DIFF" : "bitwise");
+            ok = ok && !d;
+        }
+    }
+    std::printf("delta N=%d CPU max abs/rel delta %.3g/%.3g state %.3g/%.3g\n",
+                N, delta_abs, delta_rel, state_abs, state_rel);
+    CK(cudaFree(states)); CK(cudaFree(ctl)); CK(cudaFree(begun)); CK(cudaFree(keep));
+    return ok && delta_rel < 1e-4 && state_rel < 1e-4;
 }
 
 // Mode 4 with direct projection inputs. Each shorter window must reproduce the reference prefix.
@@ -538,6 +629,8 @@ bool parity_rec(cudaStream_t s) {
         ok = ok && !d && eh < 1e-4 && ey < 1e-3 && es < 1e-3;
     }
     g_in_place = false;
+    CK(cudaMemcpyAsync(L.state, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    ok = parity_delta(s, L, x, r, b, y, st, cpu) && ok;
     free_rec(L);
     free_bufs(r); free_bufs(b);
     CK(cudaFree(y));
@@ -795,14 +888,20 @@ void bench_rec(cudaStream_t s) {
     g_gdnf = 4;
     run_gdnf(layers.front(), x, b, 1, s, 2);
     CK(cudaStreamSynchronize(s));
-    for (int i = 1; i <= kDecMaxT + 1; ++i) {
+    for (int i = 1; i <= 2 * kDecMaxT + 1; ++i) {
         // Run the mutating graph last so all read-only graphs start from the same states.
-        g_in_place = i > kDecMaxT;
-        const int T = g_in_place ? 1 : i;
+        g_in_place = i > 2 * kDecMaxT;
+        const int T = (i - 1) % kDecMaxT + 1;
+        const bool save_delta = i > kDecMaxT && !g_in_place;
         const double us = graph_us(s, nl, 100, [&] {
-            for (const auto& L : layers) run_gdnf(L, x, b, T, s, 2);
+            for (const auto& L : layers) run_gdnf(L, x, b, T, s, 2, nullptr, save_delta);
         });
-        std::printf("bench rec N=%d T=%d write=%d layers=%d %.3f us/layer\n", N, T, (int) g_in_place, nl, us);
+        // Count each input once and the recorded outputs, excluding intermediate norm scratch.
+        const int recorded = save_delta ? HK * S + ZV + HV : C + 2 * HV;
+        const size_t floats = 2 * HV + S + T * (N + C + ZV + recorded) + (g_in_place ? S * HV * S : 0);
+        const size_t bytes = layers.front().bytes + floats * sizeof(float) + native_q8_1_bytes(ZV, T);
+        std::printf("bench rec%s N=%d T=%d write=%d layers=%d %.3f us/layer %.1f GB/s\n", save_delta ? "-delta" : "",
+                    N, T, (int) g_in_place, nl, us, bytes / us / 1e3);
     }
     g_in_place = false;
     for (const auto& L : layers) free_rec(L);
@@ -945,6 +1044,7 @@ int main(int argc, char** argv) {
         }
     }
     if (exclusive && !qwada::test::claim_cuda()) return 1;
+    wait_abort_init();
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
@@ -965,7 +1065,7 @@ int main(int argc, char** argv) {
         const auto& sh = qwada::models::qwen4exp::active_shape();
         N = sh.embd; HV = sh.gdn_v; C = sh.conv(); ZV = sh.value();
         std::printf("-- hidden %d, %d value heads\n", N, HV);
-        ok = ok && parity_rec(s);
+        ok = parity_rec(s) && ok;
         if (mode != "--rec-only") ok = ok && parity_gdnf(s) && parity_seg(s) && parity_ple_hist(s);
     }
     if (check) std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");

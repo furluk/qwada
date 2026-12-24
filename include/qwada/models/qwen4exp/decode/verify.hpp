@@ -655,6 +655,7 @@ private:
     bool finisher_on() const;                        ///< solo windows start with the finisher
     bool lazy_on() const;                            ///< the GDN layers after the first are committed lazily
     bool writes_state(int T) const;                  ///< a T-token window writes its GDN state (set_state_in_place)
+    bool saves_gdn_delta() const;
     bool state_in_place_ = false;
     bool commit_begun() const;                       ///< the begin kernel of the last async commit has run
     /// a launch on cs_ outside the solo windows follows the async commit (and its lazy layers, unless `solo`)

@@ -89,6 +89,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
         ra.o = v_.y_; ra.done = v_.gdn_done_; ra.state_out = in_place ? state : nullptr;
+        ra.save_delta = !in_place && v_.saves_gdn_delta();
         {
             PdlScope pr(pdl);
             rec(ra);
@@ -115,6 +116,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
         ra.o = v_.y_; ra.done = v_.gdn_done_; ra.state_out = in_place ? state : nullptr;
+        ra.save_delta = !in_place && v_.saves_gdn_delta();
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         for (int i = 3; i <= 5; ++i) stamp(l, i);
         {
@@ -136,6 +138,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
         ra.state_out = in_place ? state : nullptr;
+        ra.save_delta = !in_place && v_.saves_gdn_delta();
         if (gdnf_fork) {
             if (gdnf == 2) gdnf_z_side();
             ra.o = v_.y_;

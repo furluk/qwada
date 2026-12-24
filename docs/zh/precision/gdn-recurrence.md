@@ -1,6 +1,6 @@
 # GDN 验证递推
 
-[English](../../precision/gdn-recurrence.md) · [Ada 验证](ada.md)
+[English](../../precision/gdn-recurrence.md) · [Ada 验证](ada.md) · [GDN 提交](gdn-commit.md)
 
 每个值头的四个列组可以各用一个 block。
 `rec_quad_kernel<T>` 按窗口的实际长度（1–8 个 token）特化。

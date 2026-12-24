@@ -271,12 +271,13 @@ struct CommitPre {
     float k[kVerifyMaxT], v[kVerifyMaxT], g[kVerifyMaxT], b[kVerifyMaxT];
 };
 
+template<bool Delta>
 __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& p) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
     const float* hbuf = a.h + (size_t) l * a.h_stride;
     const float* gate = a.gate + (size_t) l * a.gb_stride;
-    const float* beta = a.beta + (size_t) l * a.gb_stride;
+    const float* beta = Delta ? nullptr : a.beta + (size_t) l * a.gb_stride;
     const int col = cblk * 32 + threadIdx.x;
     const int tid = threadIdx.y * 32 + threadIdx.x;
     const int qk = S * a.h_k;
@@ -288,7 +289,7 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
         p.k[t] = ht[qk + qh * S + tid];
         p.v[t] = ht[2 * qk + head * S + col];
         p.g[t] = gate[(size_t) t * a.h_v + head];
-        p.b[t] = beta[(size_t) t * a.h_v + head];
+        if constexpr (!Delta) p.b[t] = beta[(size_t) t * a.h_v + head];
     }
     const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
@@ -297,6 +298,7 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
 }
 
 // The step-commit math (gdn_step_commit_block) on registers loaded earlier, every token's inputs up front.
+template<bool Delta>
 __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& p) {
     __shared__ float sk[kVerifyMaxT][S];
     __shared__ float red[2][RG][32];
@@ -305,25 +307,31 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     const int col_local = threadIdx.x, rg = threadIdx.y;
     const int col = cblk * 32 + col_local;
     const int tid = rg * 32 + col_local;
-    __syncthreads();                    // the previous item is done with sk/red
+    // Delta replay needs only the keys staged by its own warp. V replay also reduces across warps.
+    if constexpr (Delta) __syncwarp();
+    else __syncthreads();
 #pragma unroll
     for (int t = 0; t < kVerifyMaxT; ++t) {
         if (t >= n) break;
         sk[t][tid] = p.k[t];
     }
-    __syncthreads();
+    if constexpr (Delta) __syncwarp();
+    else __syncthreads();
 #pragma unroll
     for (int t = 0; t < kVerifyMaxT; ++t) {
         if (t >= n) break;
         const float gt = __expf(p.g[t]);
-        float kv = 0.0f;
+        float delta = p.v[t];
+        if constexpr (!Delta) {
+            float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(p.s[r], sk[t][rg * RPG + r], kv);
-        red[t & 1][rg][col_local] = kv;
-        __syncthreads();
-        const float kv_col = red[t & 1][0][col_local] + red[t & 1][1][col_local] + red[t & 1][2][col_local] +
-                             red[t & 1][3][col_local];
-        const float delta = (p.v[t] - gt * kv_col) * p.b[t];
+            for (int r = 0; r < RPG; ++r) kv = fmaf(p.s[r], sk[t][rg * RPG + r], kv);
+            red[t & 1][rg][col_local] = kv;
+            __syncthreads();
+            const float kv_col = red[t & 1][0][col_local] + red[t & 1][1][col_local] + red[t & 1][2][col_local] +
+                                 red[t & 1][3][col_local];
+            delta = (p.v[t] - gt * kv_col) * p.b[t];
+        }
 #pragma unroll
         for (int r = 0; r < RPG; ++r) p.s[r] = fmaf(gt, p.s[r], sk[t][rg * RPG + r] * delta);
     }
@@ -339,19 +347,20 @@ __device__ __forceinline__ bool state_owed(const GdnCommitLayers& a) {
 }
 
 // The grid-stride items with the next state item's loads issued before the current item runs.
+template<bool Delta>
 __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
     const int step = gridDim.x;
     const bool owed = state_owed(a);
     CommitPre cur, nxt;
     bool cur_state = (int) blockIdx.x < total && (int) blockIdx.x % per_layer < per_state;
-    if (cur_state && owed) commit_pre_load(a, per_layer, n, blockIdx.x, cur);
+    if (cur_state && owed) commit_pre_load<Delta>(a, per_layer, n, blockIdx.x, cur);
     for (int i = blockIdx.x; i < total; i += step) {
         const int in = i + step;
         const bool next_state = in < total && in % per_layer < per_state;
-        if (next_state && owed) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state && owed) commit_pre_load<Delta>(a, per_layer, n, in, nxt);
         if (cur_state) {
-            if (owed) commit_pre_run(a, per_layer, n, i, cur);
+            if (owed) commit_pre_run<Delta>(a, per_layer, n, i, cur);
         } else {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -403,6 +412,7 @@ __device__ __forceinline__ void spin_until_eq(const uint32_t* p, uint32_t want, 
 // Items claimed one counter step ahead of the loads, which are one item ahead of the run: the next item's loads and the
 // claim after it are in flight while this item computes.  Finished items are added to `done` four at a time (one fence
 // per batch) and at the end.
+template<bool Delta>
 __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, int conv_blocks, uint32_t* claim,
                                              uint32_t* done) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
@@ -418,15 +428,15 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     const bool owed = state_owed(a);
     CommitPre cur, nxt;
     bool cur_state = i < total && i % per_layer < per_state;
-    if (cur_state && owed) commit_pre_load(a, per_layer, n, i, cur);
+    if (cur_state && owed) commit_pre_load<Delta>(a, per_layer, n, i, cur);
     int unpub = 0;
     while (i < total) {
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
         const bool next_state = in < total && in % per_layer < per_state;
-        if (next_state && owed) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state && owed) commit_pre_load<Delta>(a, per_layer, n, in, nxt);
         if (cur_state) {
-            if (owed) commit_pre_run(a, per_layer, n, i, cur);
+            if (owed) commit_pre_run<Delta>(a, per_layer, n, i, cur);
         } else {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -434,18 +444,20 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }
         const bool flush = ++unpub == 4;
+        // Alternate slots so a new claim cannot overwrite the previous one while another warp reads it.
+        const int slot = unpub & 1;
         if (flush) __syncthreads();
         if (lead) {
             if (flush) {
                 __threadfence();
                 atomicAdd(done, 4u);
             }
-            s_c[0] = nn;
+            s_c[slot] = nn;
         }
         if (flush) unpub = 0;
         __syncthreads();
         i = in;
-        in = (int) s_c[0];
+        in = (int) s_c[slot];
         cur_state = next_state;
         if (next_state && owed) cur = nxt;
     }
@@ -472,17 +484,19 @@ __global__ void gdn_commit_begin_kernel(CommitCtl* ctl, const int32_t* __restric
     *begun = e;
 }
 
+template<bool Delta>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommitLayers a, int conv_blocks,
                                                                        CommitCtl* ctl) {
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
-    commit_drain(a, min(*a.n_keep, kVerifyMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    commit_drain<Delta>(a, min(*a.n_keep, kVerifyMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
 }
 
 // The first node of a window: when the newest epoch has not been finished by a finisher yet, claims what the commit
 // kernel has not and returns once every item of the epoch is done and its indexer and PLE commits have completed; the
 // epoch is then marked finished.  The host has seen the epoch's begin kernel run before it launches the window.
+template<bool Delta>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                      unsigned long long* abort) {
     __shared__ uint32_t s_e, s_f;
@@ -496,7 +510,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     const int set = (int) (e & 1u);
     spin_until_eq(ctl_word(ctl, set, 2), e, abort, 1);
     const int n = min(__ldcg(a.n_keep), kVerifyMaxT);
-    commit_drain(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    commit_drain<Delta>(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
     const int total = (a.h_v * (S / 32) + conv_blocks) * a.n_layers;
     spin_until_eq(ctl_word(ctl, set, 1), (uint32_t) total, abort, 2);
     spin_until_eq(ctl_word(ctl, set, 3), e, abort, 3);
@@ -506,10 +520,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     }
 }
 
+template<bool Delta>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(GdnCommitLayers a, int conv_blocks) {
     const int n = min(*a.n_keep, kVerifyMaxT);
     if (n <= 0) return;
-    commit_layers_body(a, n, conv_blocks);
+    commit_layers_body<Delta>(a, n, conv_blocks);
 }
 
 // The lazy layers' items (layer-major), claimed from the epoch's lazy counter (line 10, reset by the begin kernel): every
@@ -517,6 +532,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(GdnComm
 // commits every item it claims.
 constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
 constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
+template<bool Delta>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                   int must_layers, const uint32_t* stop,
                                                                   uint32_t stop_value, GdnLazyPf pf) {
@@ -541,8 +557,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (j < per_state) {
             if (owed) {
                 CommitPre p;
-                commit_pre_load(a, per_layer, n, i, p);
-                commit_pre_run(a, per_layer, n, i, p);
+                commit_pre_load<Delta>(a, per_layer, n, i, p);
+                commit_pre_run<Delta>(a, per_layer, n, i, p);
             }
         } else {
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -610,7 +626,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.gate = s.gate + (size_t) r.row0 * s.h_v; a.beta = s.beta + (size_t) r.row0 * s.h_v;
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
-    commit_layers_body(a, n, conv_blocks);
+    commit_layers_body<false>(a, n, conv_blocks);
 }
 
 // n tokens from `state` (written back when `write`)
@@ -1155,7 +1171,8 @@ void gdn_commit_begin(CommitCtl* ctl, const int32_t* epoch, uint32_t* begun, voi
 void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_dyn_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+    auto kernel = a.use_delta ? gdn_commit_layers_dyn_kernel<true> : gdn_commit_layers_dyn_kernel<false>;
+    kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
         a, conv_blocks, ctl);
     check("gdn_commit_layers_dyn");
 }
@@ -1163,7 +1180,8 @@ void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* strea
 void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_finish_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+    auto kernel = a.use_delta ? gdn_commit_finish_kernel<true> : gdn_commit_finish_kernel<false>;
+    kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
         a, conv_blocks, ctl, wait_abort_device_word());
     check("gdn_commit_finish");
 }
@@ -1171,7 +1189,8 @@ void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, i
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_pipe_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+    auto kernel = a.use_delta ? gdn_commit_layers_pipe_kernel<true> : gdn_commit_layers_pipe_kernel<false>;
+    kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
         a, conv_blocks);
     check("gdn_commit_layers");
 }
@@ -1180,7 +1199,8 @@ void gdn_commit_lazy(const GdnCommitLayers& a, CommitCtl* ctl, int must_layers, 
                      uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_lazy_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+    auto kernel = a.use_delta ? gdn_commit_lazy_kernel<true> : gdn_commit_lazy_kernel<false>;
+    kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
         a, conv_blocks, ctl, must_layers, stop, stop_value, pf != nullptr ? *pf : GdnLazyPf{});
     check("gdn_commit_lazy");
 }

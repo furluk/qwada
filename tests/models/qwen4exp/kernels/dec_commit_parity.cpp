@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/kernels/dec_commit_parity.cpp - DEC_COMMIT's two launches against the commit graph's per-layer calls.
 //
-//     build/dec_commit_parity [--bench | --finisher [--bench] | --lazy [--bench]]
+//     build/dec_commit_parity [--exclusive-cuda] [--bench | --finisher [--bench] | --lazy [--bench] | --bench-delta]
 //
 // GDN: gdn_commit_layers against gdn_conv_commit + gdn_step_norm_multi (state-only commit) per layer; QSA:
 // native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer.
@@ -18,6 +18,9 @@
 // epochs in a row, nothing owed before the first epoch or after an epoch is done, and the read-ahead (waiting for the
 // pool or the peers, never waiting, every entry on CUDA0).  With --bench: its throughput against the commit kernel, the
 // cost of a launch with nothing owed and the read-ahead's rate.
+// --bench-delta: isolated dynamic and lazy replay from V or saved deltas, with cold state and no prefetch.
+#include "../../../exclusive_cuda.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa.hpp"
 #include "qwada/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -428,14 +431,7 @@ void contention(cudaStream_t s) {
 // ---------------------------------------------------------------------------------------------------------------
 // the finisher
 
-// the engine launches the finisher with one block per SM
-static int fin_blocks() {
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    return sms;
-}
-static const int FIN_BLOCKS = fin_blocks();
+int FIN_BLOCKS = 0;   // the engine launches the finisher with one block per SM
 constexpr int64_t HS = (int64_t) qwada::kernels::NG_HIST * qwada::kernels::NG_HC_DIM;
 
 template<typename T> T* mapped(size_t n, T** dev) {
@@ -463,6 +459,7 @@ struct Rig {
     cudaStream_t sc, sf;
     cudaEvent_t ev;
     const int32_t* state_done = nullptr;
+    bool use_delta = false;
 };
 
 GdnCommitLayers rig_args(const Rig& r, const int32_t* keep) {
@@ -470,6 +467,7 @@ GdnCommitLayers rig_args(const Rig& r, const int32_t* keep) {
     a.state = r.g.state; a.h = r.g.h; a.qkv = r.g.qkv; a.gate = r.g.gate; a.beta = r.g.beta;
     a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
     a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = r.g.nl; a.n_keep = keep; a.state_done = r.state_done;
+    a.use_delta = r.use_delta;
     return a;
 }
 
@@ -608,10 +606,13 @@ bool finisher_tests(cudaStream_t) {
         refs[1].state = taken_ref(keep1.state, host(r.g.state0, r.g.nl * GDN_FLOATS * 4), r.g.nl);
         r.state_done = taken_word();
         bool okt = true;
-        for (int v = 0; v < 5; ++v) okt = run_one(1, v) && okt;
+        for (bool delta : {true, false}) {
+            r.use_delta = delta;
+            for (int v : {4, 0, 1, 2, 3}) okt = run_one(1, v) && okt;
+        }
         r.state_done = nullptr;
         refs[1] = keep1;
-        std::printf("finisher, the state taken by the window (n_keep 1 x before / during x3 / after): %s\n",
+        std::printf("finisher, the state taken by the window (both layouts, before / during x3 / after): %s\n",
                     okt ? "BITWISE" : "FAILED");
         ok = ok && okt;
     }
@@ -678,6 +679,21 @@ bool finisher_tests(cudaStream_t) {
         std::printf("finisher chain (200 epochs, no host sync, state carried): %s\n", same ? "BITWISE" : "FAILED");
         ok = ok && same;
     }
+    // Treat the random V columns as deltas. Compare two streams claiming items with a single static replay.
+    r.use_delta = true;
+    bool delta_ok = true;
+    for (int n = 1; n <= MT; ++n) {
+        set_commit(r.commit, n, 37 + n);
+        CK(cudaMemcpy(r.g.state, r.g.state0, r.g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaDeviceSynchronize());
+        gdn_commit_layers(rig_args(r, r.commit), r.sc);
+        CK(cudaStreamSynchronize(r.sc));
+        refs[n].state = host(r.g.state, r.g.nl * GDN_FLOATS * 4);
+        // Load both kernels before letting either wait on the other.
+        for (int v : {4, 0, 1, 2, 3}) delta_ok = run_one(n, v) && delta_ok;
+    }
+    std::printf("finisher delta replay (all prefixes, mixed timing): %s\n", delta_ok ? "BITWISE" : "FAILED");
+    ok = ok && delta_ok;
     return ok;
 }
 
@@ -952,11 +968,14 @@ bool lazy_tests(cudaStream_t s) {
         const auto want = taken_ref(host(z.g.state, bytes), host(z.g.state0, bytes), NL);
         z.state_done = taken_word();
         for (int blocks : {1, 32, 170})
-            for (int form = 0; form < 4; ++form) {
+            for (int form = 0; form < 5; ++form) {
                 reset();
                 lazy_begin(z, s);
-                if (form == 0) gdn_commit_lazy(lazy_args(z), z.ctl, NL, nullptr, 0, s, blocks);
-                else lazy_pass(z, s, form == 1 ? 0u : form == 2 ? (1u << NL) - 1 : bits(rng), blocks);
+                if (form == 0 || form == 4) {
+                    auto a = lazy_args(z);
+                    a.use_delta = form == 4;
+                    gdn_commit_lazy(a, z.ctl, NL, nullptr, 0, s, blocks);
+                } else lazy_pass(z, s, form == 1 ? 0u : form == 2 ? (1u << NL) - 1 : bits(rng), blocks);
                 CK(cudaStreamSynchronize(s));
                 ++cases;
                 if (host(z.g.state, bytes) != want) {
@@ -1097,22 +1116,88 @@ void lazy_bench(cudaStream_t s) {
     }
 }
 
+void bench_delta(cudaStream_t s) {
+    using namespace qwada::models::qwen4exp;
+    std::mt19937 rng(41);
+    Lazy z;
+    lazy_init(z, rng, 35);
+    cudaEvent_t start, stop;
+    CK(cudaEventCreate(&start)); CK(cudaEventCreate(&stop));
+    constexpr size_t cold_bytes = 128u << 20;
+    char* cold = nullptr;
+    CK(cudaMalloc(&cold, cold_bytes));
+    for (const auto& sh : {kA3b, kFlash}) {
+        const bool lazy = sh == kFlash;
+        const int blocks = lazy ? FIN_BLOCKS : 32;
+        GdnCommitLayers a = lazy_args(z);
+        a.n_layers = lazy ? 35 : 30;
+        a.h_v = sh.gdn_v; a.C = sh.conv();
+        a.state_stride = S * sh.value() + 3 * a.C;
+        a.h_stride = MT * a.C; a.gb_stride = MT * a.h_v;
+        const double mb = 2.0 * a.n_layers * S * sh.value() * sizeof(float) / 1e6;
+        for (int keep : {1, 2, 4, 8}) {
+            set_commit(z.commit, keep, 100);
+            CK(cudaDeviceSynchronize());
+            constexpr int reps = 10;
+            std::vector<double> us[2];
+            for (int rep = -2; rep < reps; ++rep) {
+                for (int reuse : {0, 1, 1, 0}) {
+                    // The same random V slots stand in for deltas. Neither input controls the work.
+                    a.use_delta = reuse != 0;
+                    CK(cudaMemcpyAsync(a.state, z.g.state0, a.n_layers * a.state_stride * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, s));
+                    CK(cudaMemsetAsync(cold, 0, cold_bytes, s));
+                    lazy_begin(z, s);
+                    CK(cudaEventRecord(start, s));
+                    if (lazy) gdn_commit_lazy(a, z.ctl, a.n_layers, nullptr, 0, s, blocks);
+                    else gdn_commit_layers_dyn(a, z.ctl, s, blocks);
+                    CK(cudaEventRecord(stop, s));
+                    CK(cudaEventSynchronize(stop));
+                    float ms = 0;
+                    CK(cudaEventElapsedTime(&ms, start, stop));
+                    if (rep >= 0) us[reuse].push_back(ms * 1000.0);
+                }
+            }
+            for (auto& v : us) std::sort(v.begin(), v.end());
+            const double base = (us[0][reps - 1] + us[0][reps]) / 2;
+            const double delta = (us[1][reps - 1] + us[1][reps]) / 2;
+            std::printf("bench %s layers=%d blocks=%d n_keep=%d median V %.2f us (%.0f GB/s) delta %.2f us (%.0f GB/s)\n",
+                        lazy ? "lazy" : "dynamic", a.n_layers, blocks, keep, base, mb * 1000 / base, delta, mb * 1000 / delta);
+        }
+    }
+    CK(cudaFree(cold));
+    CK(cudaEventDestroy(start)); CK(cudaEventDestroy(stop));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::string mode;
+    bool exclusive = false, timing = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--exclusive-cuda") exclusive = true;
+        else if (arg == "--bench") timing = true;
+        else if (mode.empty() && (arg == "--finisher" || arg == "--lazy" || arg == "--bench-delta")) mode = arg;
+        else return 2;
+    }
+    if (exclusive && !qwada::test::claim_cuda()) return 1;
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&FIN_BLOCKS, cudaDevAttrMultiProcessorCount, dev));
     wait_abort_init();   // the finisher's bounded waits report through it
-    const std::string mode = argc > 1 ? argv[1] : "";
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    if (mode == "--bench-delta") { bench_delta(s); return 0; }
     bool ok = parity(s);
-    if (mode == "--bench") { bench(s); bench_seg(s); contention(s); }
+    if (mode.empty() && timing) { bench(s); bench_seg(s); contention(s); }
     if (mode == "--finisher") {
         ok = finisher_tests(s) && ok;
-        if (argc > 2 && std::string(argv[2]) == "--bench") finisher_bench(s);
+        if (timing) finisher_bench(s);
     }
     if (mode == "--lazy") {
         ok = lazy_tests(s) && ok;
-        if (argc > 2 && std::string(argv[2]) == "--bench") lazy_bench(s);
+        if (timing) lazy_bench(s);
     }
     return ok ? 0 : 1;
 }

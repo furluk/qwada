@@ -44,6 +44,7 @@ struct DecRecArgs {
     float* qkv_out = nullptr;
     unsigned* done = nullptr;   // dec_gdn_rec with o: one zeroed counter per value head, left zero
     unsigned long long* stamps = nullptr;   // bench: 10 per-phase timestamps per block
+    bool save_delta = false;   // replay needs only K and gate, with the FP32 delta in h's V columns
 };
 
 /// The recurrence of tokens [0, n_tok) from the untouched state; one block per value head

@@ -40,6 +40,7 @@ struct GdnCommitLayers {
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
     const int32_t* state_done = nullptr;   // device word, or none
+    bool use_delta = false;   // h's V columns hold the recurrence delta, beta is unused
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32);

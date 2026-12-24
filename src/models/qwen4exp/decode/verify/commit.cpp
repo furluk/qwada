@@ -4,6 +4,8 @@
 #include "qwada/core/on_device.hpp"
 #include "qwada/platform/compiler.hpp"
 #include "qwada/kernels/elementwise.hpp"
+#include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
+#include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "qwada/kernels/pdl.hpp"
 #include "qwada/models/qwen4exp/kernels/ngram.hpp"
@@ -35,6 +37,7 @@ qwada::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) co
     ga.state_stride = gdn_floats; ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
     ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_keep = commit_;
     ga.state_done = commit_ + 3 + MT;
+    ga.use_delta = saves_gdn_delta();
     ga.n_layers = 1;
     return ga;
 }
@@ -58,6 +61,12 @@ bool Verifier::finisher_on() const {
 
 bool Verifier::writes_state(int T) const {
     return state_in_place_ && T == 1 && next_ == nullptr && lb_ == 0 && gs_mixl_ == nullptr && !batch_rec_;
+}
+
+// The finisher and lazy layers can replay a different width. Use one layout for the entire graph set.
+bool Verifier::saves_gdn_delta() const {
+    return !batch_rec_ && gs_nk0_ == 0 && g_->n_embd == models::qwen4exp::active_shape().embd &&
+           max_t_ <= kernels::kDecMaxT && kernels::dec_gdnf_mode() != 0;
 }
 
 bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }

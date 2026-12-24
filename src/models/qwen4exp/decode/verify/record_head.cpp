@@ -69,6 +69,7 @@ bool Verifier::WindowRecorder::head() {
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                const int32_t* col_from = v_.batch_rec_ ? nullptr : v_.tok_ + T;
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
@@ -117,11 +118,11 @@ bool Verifier::WindowRecorder::head() {
                     if (!ok) { err = "verify: the split head's hand-off failed"; return false; }
                 } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
-                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
+                else if (v_.uses_q6k_screen(T))
                     q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
-                              v_.vhead_scratch_, cs, v_.batch_rec_ ? nullptr : v_.head_from_d_);
+                              v_.vhead_scratch_, cs, col_from);
                 else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
-                    q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
+                    q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs, col_from);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
                 else if (v_.head_->planes() && v_.head_keep_d_ != nullptr)

@@ -147,7 +147,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         cudaStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
-    *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool wide = sampled && sampler_list_len(sampling_.top_k, (int) n_vocab_) > kSamplerNarrowMax;
+    // A wide sampler replaces the screened logits with a full exact pass before reading them.
+    const bool discard = !head_sampling_ || (wide && uses_q6k_screen(T));
+    h_tok_[T] = discard ? T : std::clamp(head_from_, 0, T);
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     set_head_keep(head_keep());
@@ -165,23 +169,21 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // a sampled or penalized request's head sampling queued behind the window now, not after a sync
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool biased = sampling_.logit_bias != nullptr;
     const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
     // the draft probe: row t asks for the probability of the window's token t + 1
     const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
     // the sampled rows' kept lists; the wide path keeps none
-    top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
-                 sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
+    top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers && !wide;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     std::function<void()> sample;
     if (early_sample)
-        sample = [this, T, pos0, sampled, probe] {
+        sample = [this, T, pos0, sampled, wide, probe] {
             SamplerParams sp = sampling_;
             sp.counter = (uint64_t) pos0;
             if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-            if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, drv_err_)) {
+            if (wide && !exact_head_rows(T, drv_err_)) {
                 drv_failed_.store(true, std::memory_order_relaxed);
                 return;
             }

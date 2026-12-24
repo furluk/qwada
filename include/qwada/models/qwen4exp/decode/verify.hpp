@@ -198,9 +198,8 @@ public:
         hist_len_ = history_len;
         if (next_) next_->set_history(history, history_len);
     }
-    /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose picks are
-    /// discarded - a prompt read through windows commits every token - so they cost no sampler launch or sync and
-    /// never read a history staged for another position.
+    /// Off for prompt windows that commit every token. They may skip head scoring and sampling.
+    /// Their picks and logits must be discarded.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
     /// Skip exact head scoring below this row for the next window.
     void set_head_from(int t) { head_from_ = t; if (next_) next_->set_head_from(t); }
@@ -441,6 +440,8 @@ private:
     /// a sampled request (64 at most), 1 for a greedy pick; 0 (every row exact) for a request whose sampling reads more
     /// than that list: a longer list, a logit bias, non-neutral penalties.
     int head_keep() const;
+    /// The captured head screens Q6_K rows and supports an exact replay for wide sampling.
+    bool uses_q6k_screen(int T) const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
     void set_head_keep(int keep);
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
@@ -542,7 +543,6 @@ private:
     const int32_t* hist_d_ = nullptr;   // penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
     int head_from_ = 0;
-    int32_t* h_head_from_ = nullptr; int32_t* m_head_from_ = nullptr;
     bool head_sampling_ = true;          ///< set_head_sampling
     bool draft_probe_ = false;           ///< set_draft_probe
     std::vector<float> logit_bias_host_;
@@ -613,7 +613,7 @@ private:
     std::map<SessionState*, SoloGraphs> solo_sets_;   // the solo graphs of the sessions not bound now
 
     // mapped staging (host pointer, device alias)
-    int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T token ids followed by the solo head cutoff
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, epoch,
@@ -753,7 +753,6 @@ private:
     SessionState* gs_ss_ = nullptr;
     float *gs_h_full_ = nullptr, *gs_h_slice_ = nullptr;   // pinned staging for gs_move: CUDA0's whole layers, the slice
     uint8_t* vhead_scratch_ = nullptr;   // the two-stage head's histogram and row list (q6k_vhead, q80p_vhead)
-    int32_t* head_from_d_ = nullptr;
     int32_t* head_keep_d_ = nullptr;     // q80p_vhead's list length, read by the captured head (null: no such head)
     int head_keep_set_ = 0;              // the value last written to head_keep_d_ (the arena starts it at 0)
     mutable bool head_screened_ = false;   // the last window's head was two-stage: only its top rows are exact

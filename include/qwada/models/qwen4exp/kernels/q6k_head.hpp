@@ -14,7 +14,9 @@ namespace qwada::kernels {
 /// n_in 2560 with 1..8 columns; n_in 2048 with 5..8 (with fewer, native_mmvq's exact layout is the faster of the two).
 bool q6k_head_supported(int n_in, int ncols);
 /// y[j * n_out + r] = row r of `weights` (Q6_K, n_in / 256 blocks per row) . column j of `x_q8_1`
-void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// A device cutoff >= ncols discards the entire window. Partial windows still score every column.
+void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream,
+                   const int* col_from = nullptr);
 /// Six or seven draft columns at width 2048, seven at width 2560. Output row r reads weights[rows[r]], or gets -inf for a negative id.
 void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_in, int n_out,
                     int ncols, void* stream);

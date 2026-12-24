@@ -4,7 +4,7 @@
 
 ## Execution
 
-Qwen4 verification scores all 248,320 rows. Up to four columns use
+Qwen4 verification scores all 248,320 rows for each required pick. Up to four columns use
 the generic Q6_K matrix-vector kernel. Five to eight columns share
 Q8_1 activations in a block and assign one warp to each output row.
 The warp combines the original four partial sums in order.
@@ -17,7 +17,20 @@ before rescoring candidates with Q6_K. Consecutive groups of 128 logits
 go to successive blocks. Each warp reads consecutive groups of four logits
 per thread. This spreads clusters of high scores across blocks.
 The screening grid, thresholds, exact row set and approximate tail are
-unchanged. Unused columns are still skipped.
+unchanged. Folded prompt columns can skip exact rescoring.
+
+In a single request, the verifier stages the first needed column with
+the token IDs. When a prompt window commits every input token and
+discards all picks, the shared-activation Q6_K kernel exits before
+reading weights. A partially used window still runs the full exact
+kernel. The generic kernel for one to four Qwen4 columns is unchanged.
+
+For sampled Flash-Next requests with a list longer than 64 entries
+(including unbounded top-k), the sampler needs exact logits for every
+row. The two-stage head skips screening and rescoring in this case.
+It still preloads one proxy tile per block. The full Q6_K pass runs
+before the sampler reads the logits. Batched and split heads keep their
+existing behavior.
 
 The mapped DFlash2 head uses one warp per selected row for seven columns
 at both widths. DMTP also uses this path at six columns on Qwen4.
@@ -38,6 +51,10 @@ mmvq_multi_parity --exclusive-cuda
 The full head checks each column against the independent single-column
 call and the generic kernel at widths one through eight. It compares every
 logit at eight columns with dequantization and a double-precision CPU dot.
+For each supported shape the same captured graph runs with all columns
+discarded, only the last column needed, then all columns needed.
+The first replay preserves a sentinel and both live replays match every
+bit of the unguarded result.
 The mapped test also checks holes and the ordering of the output rows.
 Maximum absolute and relative errors against the GPU references were zero. The hashes cover the
 first 257 rows of each full-head column or all 10,003 mapped rows.
@@ -183,3 +200,70 @@ matched the baseline on 12 prompts of up to 32,767 tokens with 64 new
 tokens each (3,072 IDs). The tests include Flash-Next KV growth with
 GPU expert eviction. No new BF16 quality run was needed for these
 bitwise-equivalent paths.
+
+## Discarded scores · RTX 4090 at 450 W, development A/B
+
+Baseline `0bf1c0d4`. Use the same pinned placement and engine options
+as above. Nsight Systems medians sum only the vocabulary projection
+kernels per window. The wide Flash-Next total includes the exact pass.
+
+| Path | Windows | µs before → after |
+|---|---:|---:|
+| Qwen4 DFlash2, eight prompt tokens | 42 | 422.7 → 1.0 |
+| Flash-Next MTP, wide sampling | 120 | 699.8 → 510.5 |
+| Flash-Next MTP, narrow sampling | 162 | 197.7 → 197.3 |
+
+With all eight columns live, the guarded Qwen4 projection took 429.1 µs
+(972 GB/s) over 248,320 rows in the 36-call parity benchmark. The
+standalone `nvcc --time` build of `q6k_head.cu` took 16.4 s for sm_89
+and 18.9 s for sm_86. Only sm_89 ran on hardware.
+
+Use fresh requests with zero prefix reuse. Run the two builds in
+A/B/B/A order for Qwen4 and B/A/A/B for Flash-Next. Drop the first
+round of each process. Short requests generate eight greedy tokens at
+most. After warmup, each length has 30 Qwen4 requests per build.
+Prefill times are medians. Rates divide total input tokens by total
+prefill time.
+
+| Qwen4 prompt tokens | Prefill ms | Tokens/s |
+|---:|---:|---:|
+| 9 | 8.10 → 7.70 | 1,112.94 → 1,171.37 |
+| 17 | 14.80 → 14.00 | 1,145.81 → 1,215.44 |
+| 33 | 28.10 → 26.30 | 1,176.19 → 1,254.12 |
+| 49 | 41.20 → 38.55 | 1,186.34 → 1,266.48 |
+| 65 | 54.50 → 51.00 | 1,191.20 → 1,276.09 |
+
+Flash-Next sampled decode uses 529 input tokens, temperature 0.6
+and up to 96 generated tokens. Each group contains 24 timed requests
+per build. Rates divide generated tokens by total decode time.
+
+| Flash-Next top-k | Tokens/s | Change |
+|---|---:|---:|
+| 20, 64, 32 | 60.82 → 60.35 | −0.78% |
+| 65, 0, 128 | 58.87 → 58.65 | −0.37% |
+
+Wide sampling saved 189 µs of GPU work per verification window.
+The two pairs moved in opposite directions for overall throughput,
+so these runs establish no repeatable Flash-Next decode gain.
+
+Across 114 Qwen4 and 50 Flash-Next requests, including warmups, all
+4,692 generated IDs matched. The Qwen4 checks cover every prompt length
+from one through sixteen. The checks include greedy and fixed-seed
+sampling. No scoring arithmetic changed.
+
+For ordinary decode, run `qwada-bench` in A/B/B/A order on both
+models, twice per process with its normal fixture order. Values are
+medians. Long prefill uses 16,384 new tokens.
+
+| Model | Fixture | Window ms | Passes/s | Tokens/s |
+|---|---|---:|---:|---:|
+| Qwen4 DFlash2 | conv | 5.702 → 5.717 | 175.37 → 174.92 | 456.80 → 455.63 |
+| Qwen4 DFlash2 | struct | 7.567 → 7.578 | 132.16 → 131.96 | 990.65 → 990.30 |
+| Qwen4 DFlash2 | prose | 5.224 → 5.229 | 191.44 → 191.23 | 360.63 → 360.25 |
+| Flash-Next MTP | conv | 19.608 → 19.684 | 51.00 → 50.80 | 99.03 → 98.65 |
+| Flash-Next MTP | prose | 20.030 → 19.954 | 49.93 → 50.12 | 94.09 → 94.45 |
+
+| Model | Prefill ms | Tokens/s |
+|---|---:|---:|
+| Qwen4 DFlash2 | 943.15 → 944.00 | 17,371.6 → 17,355.9 |
+| Flash-Next MTP | 2,127.95 → 2,133.35 | 7,699.4 → 7,679.9 |

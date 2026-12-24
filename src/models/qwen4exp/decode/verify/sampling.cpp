@@ -70,6 +70,11 @@ bool Verifier::head_exact_again() const {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+bool Verifier::uses_q6k_screen(int T) const {
+    return head_ && head_->loaded() && head_->type() == 14 && vhead_scratch_ && hs_rows_ == 0 && g_ &&
+           qwada::kernels::q6k_vhead_supported((int) g_->n_embd, (int) n_vocab_, T);
+}
+
 bool Verifier::exact_head_rows(int T, std::string& err) {
     using namespace qwada::kernels;
     if (head_screened_) {
@@ -77,9 +82,7 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
         err = "verify head: the exact pass failed";
         return false;
     }
-    if (head_ == nullptr || !head_->loaded() || head_->type() != 14 || vhead_scratch_ == nullptr || hs_rows_ > 0 ||
-        g_ == nullptr || !q6k_vhead_supported((int) g_->n_embd, (int) n_vocab_, T))
-        return true;                         // this window's head was exact
+    if (!uses_q6k_screen(T)) return true;   // this window's head was exact
     const OnDevice on_device(device_);
     const int N = (int) g_->n_embd;
     try {

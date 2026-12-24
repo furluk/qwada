@@ -191,7 +191,8 @@ constexpr int XBLK = BPR * QK / Q8K;   // q8_1 blocks per column
 template <int NC, int B, bool GATHER>
 __global__ void __launch_bounds__(WPB * WARP) q6k_head_kernel(const Q6KBlock* __restrict__ w,
                                                               const Q81Block* __restrict__ x, float* __restrict__ y,
-                                                              int n_out, const int32_t* rows) {
+                                                              int n_out, const int32_t* rows, const int* col_from) {
+    if (!GATHER && col_from && *col_from >= NC) return;
     constexpr int XB = B * QK / Q8K;
     extern __shared__ __align__(16) int2 xe[];
     for (int i = threadIdx.x; i < NC * XB * 8; i += blockDim.x) {
@@ -276,7 +277,8 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
 }
 
 template <int NC, int B, bool GATHER = false>
-void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s, const int32_t* rows = nullptr) {
+void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s, const int32_t* rows = nullptr,
+               const int* col_from = nullptr) {
     // one resident wave: every warp walks rows with the grid's stride
     static int grid_max[64] = {};
     static std::atomic<bool> ready[64];
@@ -297,20 +299,20 @@ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s
     }
     const long long want = ((long long) n_out + WPB - 1) / WPB;
     const unsigned grid = (unsigned) (want < grid_max[dev] ? want : grid_max[dev]);
-    q6k_head_kernel<NC, B, GATHER><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out, rows);
+    q6k_head_kernel<NC, B, GATHER><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out, rows, col_from);
 }
 
 template <int B>
-void launch_cols(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s) {
+void launch_cols(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s, const int* col_from) {
     switch (ncols) {
-        case 1: launch_nc<1, B>(w, x, y, n_out, s); break;
-        case 2: launch_nc<2, B>(w, x, y, n_out, s); break;
-        case 3: launch_nc<3, B>(w, x, y, n_out, s); break;
-        case 4: launch_nc<4, B>(w, x, y, n_out, s); break;
-        case 5: launch_nc<5, B>(w, x, y, n_out, s); break;
-        case 6: launch_nc<6, B>(w, x, y, n_out, s); break;
-        case 7: launch_nc<7, B>(w, x, y, n_out, s); break;
-        default: launch_nc<8, B>(w, x, y, n_out, s); break;
+        case 1: launch_nc<1, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        case 2: launch_nc<2, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        case 3: launch_nc<3, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        case 4: launch_nc<4, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        case 5: launch_nc<5, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        case 6: launch_nc<6, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        case 7: launch_nc<7, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        default: launch_nc<8, B>(w, x, y, n_out, s, nullptr, col_from); break;
     }
 }
 
@@ -740,14 +742,15 @@ bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
     return true;
 }
 
-void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream,
+                   const int* col_from) {
     if (!q6k_head_supported(n_in, ncols) || n_out <= 0 || !weights || !x_q8_1 || !y) {
         qwada::log::error("qwada", "q6k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
-    if (n_in == 8 * QK) launch_cols<8>(weights, x_q8_1, y, n_out, ncols, s);
-    else launch_cols<10>(weights, x_q8_1, y, n_out, ncols, s);
+    if (n_in == 8 * QK) launch_cols<8>(weights, x_q8_1, y, n_out, ncols, s, col_from);
+    else launch_cols<10>(weights, x_q8_1, y, n_out, ncols, s, col_from);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         qwada::log::error("qwada", "q6k_head_mmvq: %s", cudaGetErrorString(e));

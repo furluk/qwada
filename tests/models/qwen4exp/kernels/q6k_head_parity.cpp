@@ -131,6 +131,8 @@ int main(int argc, char** argv) {
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
+    int* cutoff;
+    ck(cudaMalloc(&cutoff, sizeof(int)), "cutoff");
     // the same blocks as rows of either width, and the columns quantized at it
     std::vector<float> single((size_t) MT * rows);
     for (const int width : {n_in, 2048})
@@ -163,6 +165,40 @@ int main(int argc, char** argv) {
             abs_max = std::max(abs_max, err);
             rel_max = std::max(rel_max, err / std::max(1e-30, std::abs(double(single[i]))));
         }
+        float skip_ms = 0;
+        if (head) {
+            // Replay the same graph with a discarded window, a folded prompt and a normal window.
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+            k::q6k_head_mmvq(w, xq, y1, width, rows, nc, s, cutoff);
+            ck(cudaStreamEndCapture(s, &graph), "end capture");
+            ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+            const size_t bytes = b.size() * sizeof(float);
+            std::vector<float> replay(b.size());
+            for (int from : {nc, nc - 1, 0}) {
+                ck(cudaMemcpy(cutoff, &from, sizeof(int), cudaMemcpyHostToDevice), "set cutoff");
+                ck(cudaMemsetAsync(y1, 0x55, bytes, s), "poison");
+                ck(cudaGraphLaunch(exec, s), "replay");
+                if (from == nc) {
+                    ck(cudaEventRecord(e0, s), "skip start");
+                    for (int it = 0; it < iters; ++it) ck(cudaGraphLaunch(exec, s), "skip");
+                    ck(cudaEventRecord(e1, s), "skip end");
+                }
+                ck(cudaStreamSynchronize(s), "replay sync");
+                ck(cudaMemcpy(replay.data(), y1, bytes, cudaMemcpyDeviceToHost), "replay logits");
+                if (from == nc) {
+                    ck(cudaEventElapsedTime(&skip_ms, e0, e1), "skip time");
+                    std::memset(a.data(), 0x55, bytes);
+                }
+                if (std::memcmp(replay.data(), from == nc ? a.data() : b.data(), bytes)) {
+                    std::printf("FAIL replay width %d columns %d cutoff %d\n", width, nc, from);
+                    fail = 1;
+                }
+            }
+            ck(cudaGraphExecDestroy(exec), "destroy exec");
+            ck(cudaGraphDestroy(graph), "destroy graph");
+        }
         float ms[2] = {0, 0};
         for (int rep = 0; rep < 2; ++rep) {
             cudaEventRecord(e0, s);
@@ -172,7 +208,7 @@ int main(int argc, char** argv) {
             cudaEventElapsedTime(&ms[0], e0, e1);
             if (!head) continue;
             cudaEventRecord(e0, s);
-            for (int it = 0; it < iters; ++it) k::q6k_head_mmvq(w, xq, y1, width, rows, nc, s);
+            for (int it = 0; it < iters; ++it) k::q6k_head_mmvq(w, xq, y1, width, rows, nc, s, cutoff);
             cudaEventRecord(e1, s);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&ms[1], e0, e1);
@@ -181,10 +217,12 @@ int main(int argc, char** argv) {
         std::printf("n_in %d, ncols %d: %s (%zu of %zu differ) | native_mmvq %7.1f us %6.0f GB/s",
                     width, nc, bad ? "FAIL" : "bitwise", bad, a.size(), u0, width_bytes / u0 / 1e3);
         if (head) std::printf(" | q6k_head %7.1f us %6.0f GB/s | %.2fx", u1, width_bytes / u1 / 1e3, u0 / u1);
+        if (head) std::printf(" | skip %.1f us", 1e3 * skip_ms / iters);
         std::printf(" | GPU max abs %.6e rel %.6e\n", abs_max, rel_max);
         if (nc == MT && !check_cpu(hw.data(), xq, result.data(), width, rows, MT)) fail = 1;
         if (bad) fail = 1;
     }
+    ck(cudaFree(cutoff), "free cutoff");
     // Top-1 and proxy tests use normally distributed scales and inputs.
     std::copy(prefix.begin(), prefix.end(), hw.begin());
     ck(cudaMemcpy(w, prefix.data(), prefix.size(), cudaMemcpyHostToDevice), "restore weights");

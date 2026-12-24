@@ -176,7 +176,7 @@ Without `--form-source` the converter refuses the GGUF's quantized hyper-connect
 
 ## Heads
 
-- **Verify head:** the [Q6_K head](q6k-head.md) scores every row exactly. The verify head's 2-bit copy, which screens Flash-Next's Q6_K head, is built for 2560-wide rows only,
+- **Verify head.** The [Q6_K head](q6k-head.md) scores every row exactly for each required pick. The 2-bit copy used to screen Flash-Next's Q6_K head is built for 2560-wide rows only,
   so the approximate tail ([Flash-Next](qwen38-flash-next.md#two-stage-verify-head)) does not apply.
 - **MTP head:** the draft vocabulary's rows of the main head. Its 40,282 base rows are screened by a 2-bit copy, as Flash-Next's
   draft head: every row is scored from the copy, the rows within 5 of the best approximate score (at most 64) are rescored

@@ -1552,7 +1552,7 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
 }
-template <int kIters, bool kStrided, bool kListing>
+template <int kIters, bool kStrided, bool kListing, bool kCandidatesOnly>
 __device__ __forceinline__ void tp_score1_stage(int64_t qg, int64_t br, int64_t stride_arg,
                                                 const float* __restrict__ pooled, const float* __restrict__ q_idx,
                                                 const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
@@ -1671,12 +1671,12 @@ __device__ __forceinline__ void tp_score1_stage(int64_t qg, int64_t br, int64_t 
             float* const o = y ? o1 : o0;
             const float4& f = y ? f1 : f0;
             if (b < lim) {
-                o[c] = tot[2 * y];
                 if (listing) test(m[2 * y], nob[y], bit, tot[2 * y], f, make_float2(kc.x, kc.y));
+                if (!kCandidatesOnly || (m[2 * y] & bit)) o[c] = tot[2 * y];
             }
             if (b + (int) stride < lim) {
-                o[c + 1] = tot[2 * y + 1];
                 if (listing) test(m[2 * y + 1], nob[y], bit, tot[2 * y + 1], f, make_float2(kc.z, kc.w));
+                if (!kCandidatesOnly || (m[2 * y + 1] & bit)) o[c + 1] = tot[2 * y + 1];
             }
         }
     }
@@ -1702,7 +1702,7 @@ __device__ __forceinline__ void tp_score1_stage(int64_t qg, int64_t br, int64_t 
         }
     }
 }
-template <int kIters, bool kStrided, bool kListing>
+template <int kIters, bool kStrided, bool kListing, bool kCandidatesOnly = false>
 __global__ void __launch_bounds__(TP1_T) tp_score1_kernel(int64_t stride, const float* __restrict__ pooled,
                                                           const float* __restrict__ q_idx,
                                                           const int32_t* __restrict__ steps, int64_t nq,
@@ -1710,8 +1710,8 @@ __global__ void __launch_bounds__(TP1_T) tp_score1_kernel(int64_t stride, const 
                                                           int64_t opitch, int* __restrict__ tiles,
                                                           const float2* __restrict__ kn, const float4* __restrict__ pqf,
                                                           int* __restrict__ cn, int32_t* __restrict__ cand) {
-    tp_score1_stage<kIters, kStrided, kListing>(blockIdx.x, blockIdx.y, stride, pooled, q_idx, steps, nq, max_blocks,
-                                                reach, out, opitch, tiles, kn, pqf, cn, cand);
+    tp_score1_stage<kIters, kStrided, kListing, kCandidatesOnly>(
+        blockIdx.x, blockIdx.y, stride, pooled, q_idx, steps, nq, max_blocks, reach, out, opitch, tiles, kn, pqf, cn, cand);
 }
 
 // block_topk_kernel's threshold over a list in shared memory: the largest key k such that the weighted entries with
@@ -1884,7 +1884,8 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
                                               float2* __restrict__ qc, int* __restrict__ mode, int* __restrict__ cnt,
                                               int* __restrict__ ids, int* __restrict__ tiles, int* __restrict__ lst_n,
                                               int32_t* __restrict__ lst, const float4* __restrict__ pqf,
-                                              const int* __restrict__ cn, const int32_t* __restrict__ cand) {
+                                              const int* __restrict__ cn, const int32_t* __restrict__ cand,
+                                              bool candidates_only) {
     extern __shared__ __align__(16) uint32_t tp_sm[];
     uint32_t* c_key = tp_sm;                                           // [kCandCap] S1 keys (first: the sample)
     int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] their blocks
@@ -2013,7 +2014,8 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
     if (t == 0) {
         int tot = 0, mx = 0;
         for (int r = 0; r < 8; ++r) { tot += s_cnt[r]; mx = max(mx, s_cnt[r]); }
-        if (mx > tp::kResCap) full = true;
+        // The row top-k fallback needs every score when the short list overflows.
+        if (mx > tp::kResCap || (candidates_only && s_lst > tp::kListCap)) full = true;
         if (lst_n != nullptr) {
             const bool on = !full && s_lst <= tp::kListCap;
             lst_n[qi] = on ? s_lst : -1;
@@ -2047,9 +2049,10 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
                                                         int* __restrict__ ids, int* __restrict__ tiles,
                                                         int* __restrict__ lst_n, int32_t* __restrict__ lst,
                                                         int64_t stride, const float4* __restrict__ pqf,
-                                                        const int* __restrict__ cn, const int32_t* __restrict__ cand) {
+                                                        const int* __restrict__ cn, const int32_t* __restrict__ cand,
+                                                        bool candidates_only) {
     tp_band_stage(blockIdx.x, scores, q_idx, steps, max_blocks, stride, kn, qc, mode, cnt, ids, tiles, lst_n, lst, pqf,
-                  cn, cand);
+                  cn, cand, candidates_only);
 }
 
 // The listed blocks of query `qi` scored again exactly as block_scores_tc_kernel scores them: the query in its row of
@@ -2237,7 +2240,8 @@ __device__ __forceinline__ void tp_check_stage(int64_t qi, const float* __restri
                                                int64_t max_blocks, int64_t cap, const float2* __restrict__ kn,
                                                const float2* __restrict__ qc, const int* __restrict__ mode,
                                                const int* __restrict__ cnt, const int* __restrict__ lists,
-                                               const int* __restrict__ tiles) {
+                                               const int* __restrict__ tiles, const int* __restrict__ cn,
+                                               const int32_t* __restrict__ cand) {
     extern __shared__ uint32_t tp_mark[];
     __shared__ unsigned long long s_acc[6];
     __shared__ unsigned int s_ratio;
@@ -2271,7 +2275,11 @@ __device__ __forceinline__ void tp_check_stage(int64_t qi, const float* __restri
         const float2 pq = md == 1 ? qc[qi] : make_float2(0.f, 0.f);
         unsigned long long again = 0, again_dif = 0, kept = 0, kept_out = 0;
         float ratio = 0.0f;
-        for (int64_t b = t; b < nb; b += 256) {
+        // A settled candidate-only row contains the listed blocks and the separately scored tail.
+        const bool listed = md == 1 && cand != nullptr;
+        const int64_t count = listed ? cn[2 * qi] + 1 : nb;
+        for (int64_t j = t; j < count; j += 256) {
+            const int64_t b = !listed ? j : j + 1 == count ? n_bid : cand[qi * tp::kCandCap + j];
             const bool exact = md == 2 || b == n_bid || ((tp_mark[b >> 5] >> (b & 31)) & 1u);
             if (exact) {
                 ++again;
@@ -2309,8 +2317,10 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
                                                        int64_t cap, const float2* __restrict__ kn,
                                                        const float2* __restrict__ qc, const int* __restrict__ mode,
                                                        const int* __restrict__ cnt, const int* __restrict__ lists,
-                                                       const int* __restrict__ tiles) {
-    tp_check_stage(blockIdx.x, scores, ids, ref, ref_ids, steps, max_blocks, cap, kn, qc, mode, cnt, lists, tiles);
+                                                       const int* __restrict__ tiles, const int* __restrict__ cn,
+                                                       const int32_t* __restrict__ cand) {
+    tp_check_stage(blockIdx.x, scores, ids, ref, ref_ids, steps, max_blocks, cap, kn, qc, mode, cnt, lists, tiles,
+                   cn, cand);
 }
 
 // The tensor-core scorer runs on this card (the reference of the two-pass scores), and the full kernel takes its
@@ -2418,7 +2428,7 @@ bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, in
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
-                               int64_t list_blocks) {
+                               int64_t list_blocks, bool candidates_only) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > nq_cap || nq_cap > 4096 ||
         !tp_device_ok())
@@ -2454,7 +2464,10 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
     }
     const int64_t per = (int64_t) TC_NB * TP1_ITER;
     const dim3 grid1(qgroups, (unsigned) ((reach + per - 1) / per));
-    if (fused) {
+    if (fused && candidates_only) {
+        tp_score1_kernel<TP1_ITER, false, true, true><<<grid1, TP1_T, TP1_SMEM, st>>>(
+            1, pooled, q_idx, steps, nq, max_blocks, reach, scores, max_blocks, tiles, kn, pqf, cn, cand);
+    } else if (fused) {
         tp_score1_kernel<TP1_ITER, false, true><<<grid1, TP1_T, TP1_SMEM, st>>>(
             1, pooled, q_idx, steps, nq, max_blocks, reach, scores, max_blocks, tiles, kn, pqf, cn, cand);
     } else {     // the tail after pass 1, which does not write it
@@ -2464,7 +2477,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
     }
     tp_band_kernel<<<(unsigned) nq, TPB_T, (size_t) tp::kCandCap * 8, st>>>(scores, q_idx, steps, max_blocks, kn, qc,
                                                                            mode, cnt, ids, tiles, lst_n, lst, stride,
-                                                                           pqf, cn, cand);
+                                                                           pqf, cn, cand, fused && candidates_only);
     tp_rescore_kernel<<<(unsigned) nq, 128, 0, st>>>(pooled, q_idx, max_blocks, mode, cnt, ids, tiles, scores);
     const int64_t ranges = (reach + (int64_t) TC_NB * TC_ITER - 1) / ((int64_t) TC_NB * TC_ITER);
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
@@ -2500,17 +2513,18 @@ void qsa_two_pass_topk(const float* scores, const int32_t* steps, int64_t nq, in
 
 bool qsa_two_pass_check(const float* scores, const int32_t* ids, const float* ref_scores, const int32_t* ref_ids,
                         const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap,
-                        void* scratch, void* stream) {
+                        void* scratch, void* stream, uint64_t candidate_bytes) {
     if (nq <= 0 || scratch == nullptr) return true;
     const size_t mark = (size_t) ((max_blocks + 31) / 32) * 4;
     if (mark > 48 * 1024) return false;
-    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
+    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, candidate_bytes);
     const uint8_t* base = static_cast<const uint8_t*>(scratch);
     tp_check_kernel<<<(unsigned) nq, 256, mark, (cudaStream_t) stream>>>(
         scores, ids, ref_scores, ref_ids, steps, max_blocks, cap, reinterpret_cast<const float2*>(base + L.kn),
         reinterpret_cast<const float2*>(base + L.qc), reinterpret_cast<const int*>(base + L.mode),
         reinterpret_cast<const int*>(base + L.cnt), reinterpret_cast<const int*>(base + L.ids),
-        reinterpret_cast<const int*>(base + L.tiles));
+        reinterpret_cast<const int*>(base + L.tiles), L.fused ? reinterpret_cast<const int*>(base + L.cn) : nullptr,
+        L.fused ? reinterpret_cast<const int32_t*>(base + L.cand) : nullptr);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { qwada::log::error("qwada", "qsa_two_pass_check: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;

@@ -129,6 +129,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     namespace tp = qwada::kernels::two_pass;
     static const bool tp_off = qwada::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && qwada::core::exp_flag("qsa_two_pass_check", 0) != 0;
+    static const bool tp_sparse = qwada::core::exp_flag("qsa_sparse_scores", 0) != 0;
     const int64_t tp_cap = std::min(per, T);
     const uint64_t tp_bytes = (uint64_t) T * ZV * sizeof(float);
     const bool tp_ok = !tp_off && pitch >= tp::kMinBlocks &&
@@ -143,7 +144,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         const bool tp_call = tp_ok && active >= tp::kMinBlocks &&
                              qwada::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                         steps0, nb, tp_cap, pitch, s, m.sel_scores,
-                                                                        m.attn, tp_bytes, m.cs, active);
+                                                                        m.attn, tp_bytes, m.cs, active, tp::kListBlocks,
+                                                                        tp_sparse);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
         if (!tp_call && !qwada::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                          steps0, nb, pitch, s, m.sel_scores, m.cs,
@@ -182,7 +184,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
             qwada::kernels::qsa_block_topk(m.tp_ref_sc, steps0, nb, pitch, m.cap, s, m.tp_ref_ids, m.cs, active);
             if (!qwada::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, m.tp_ref_sc, m.tp_ref_ids,
-                                                     steps0, nb, tp_cap, pitch, m.cap, m.attn, m.cs)) {
+                                                     steps0, nb, tp_cap, pitch, m.cap, m.attn, m.cs,
+                                                     tp_sparse && active >= tp::kListBlocks ? tp_bytes : 0)) {
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true))
                     qwada::log::warn("qwada prefill", "qsa_two_pass_check: %lld blocks are too many to check",

@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/qsa_two_pass_parity.cpp - the two-pass QSA block scores (qsa_two_pass.hpp) against
 // the 3xTF32 prompt scorer they replace and against a CPU reference in double (GPU, synthetic, no model).
 //
-// For prompt chunks of up to 256 queries at depths from 2K to 256K and several kinds of keys (normal, indexer-like,
+// For prompt chunks of up to 256 queries at depths from 2K to 1M and several kinds of keys (normal, indexer-like,
 // wide magnitudes past FP16's range, so scored again in full, and within it down to its flush, small integers with
 // exact ties, near-duplicate and duplicate keys, one key past every bound halfway through the chunk, so the queries
 // that reach it are flagged beside settled ones), qsa_block_topk over the
@@ -17,6 +17,7 @@
 //                                    does not run
 //   qsa_two_pass_parity --bench      per-call times and TFLOP/s of both scorers at 32K to 1M, and of the top-k over
 //                                    the two-pass row from the short lists and from the rows
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa_select.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa_two_pass.hpp"
@@ -43,9 +44,9 @@ void ck(cudaError_t e) {
     }
 }
 
-enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kUnbounded, kRange, kKinds };
+enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kUnbounded, kRange, kTies, kKinds };
 const char* kKindName[kKinds] = {"normal", "indexer-like", "wide magnitudes", "small integers", "near-duplicate keys",
-                                 "duplicate keys", "one unbounded key", "wide, FP16 range"};
+                                 "duplicate keys", "one unbounded key", "wide, FP16 range", "all scores tied"};
 
 struct Case { int64_t ctx, queries; Kind kind; };
 
@@ -124,6 +125,7 @@ Chunk make_chunk(const Case& c, int64_t stride) {
                 }
             }
         }
+    if (c.kind == kTies) std::fill(ch.q.begin(), ch.q.end(), 0.f);
     ch.steps.resize((size_t) (ch.nq * k::kStepCount));
     for (int64_t i = 0; i < ch.nq; ++i) {
         int32_t* st = ch.steps.data() + i * k::kStepCount;
@@ -172,14 +174,15 @@ int64_t nbid_of(const Chunk& ch, int64_t i) { return ch.steps[(size_t) (i * k::k
 // Queries [q0, q0 + nq) in one two-pass call and its qsa_two_pass_topk, ids into `ids` (rows q0 .. of the cap-wide
 // buffer).  sbytes: the scratch the calls are told of (less than the lists need: every top-k reads the row).
 bool two_pass_call(const Chunk& ch, const Dev& d, int64_t q0, int64_t nq, int64_t nq_cap, int64_t cap, float* scores,
-                   int32_t* ids, uint64_t sbytes = 0, int64_t list_blocks = tp::kListBlocks) {
+                   int32_t* ids, uint64_t sbytes = 0, int64_t list_blocks = tp::kListBlocks, bool candidates_only = false) {
     const auto s = k::qsa_real_shapes();
     const int64_t D = s.idx_dim, H = s.idx_n_head;
     const int64_t active = nbid_of(ch, q0 + nq - 1) + 1;
     const int32_t* steps = d.steps + q0 * k::kStepCount;
     if (sbytes == 0) sbytes = d.sbytes;
     if (!k::qsa_block_scores_two_pass(d.pooled, d.dead, d.q + q0 * H * D, steps, nq, nq_cap, ch.max_blocks, s,
-                                      scores + q0 * ch.max_blocks, d.scratch, sbytes, nullptr, active, list_blocks))
+                                      scores + q0 * ch.max_blocks, d.scratch, sbytes, nullptr, active, list_blocks,
+                                      candidates_only))
         return false;
     k::qsa_two_pass_topk(scores + q0 * ch.max_blocks, steps, nq, nq_cap, ch.max_blocks, cap, s, ids + q0 * cap,
                          d.scratch, sbytes, nullptr, active);
@@ -260,8 +263,9 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
     if (nq > 1) {
         const int64_t cut = nq > 37 ? 37 : nq / 2;
         ck(cudaMemset(d.two_ids, 0xee, d.n_id * 4));
-        if (!two_pass_call(ch, d, 0, cut, nq_cap, cap, d.two, d.two_ids) ||
-            !two_pass_call(ch, d, cut, nq - cut, nq_cap, cap, d.two, d.two_ids)) {
+        ck(cudaMemset(d.two, 0x7f, d.n_sc * 4));
+        if (!two_pass_call(ch, d, 0, cut, nq_cap, cap, d.two, d.two_ids, 0, tp::kListBlocks, true) ||
+            !two_pass_call(ch, d, cut, nq - cut, nq_cap, cap, d.two, d.two_ids, 0, tp::kListBlocks, true)) {
             std::printf("FAIL ctx %lld: a split call did not run\n", (long long) c.ctx);
             release(d);
             return false;
@@ -271,18 +275,45 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
     // pass 1 lists the candidates at any depth
     std::vector<int32_t> listed((size_t) d.n_id);
     ck(cudaMemset(d.two_ids, 0xee, d.n_id * 4));
-    if (!two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, 0, 0)) {
+    ck(cudaMemset(d.two, 0x7f, d.n_sc * 4));   // stale scores outrank every real score
+    unsigned long long sparse[tp::kStatCount];
+    k::qsa_two_pass_stats(sparse, true, nullptr);
+    if (!two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, 0, 0, true) ||
+        !k::qsa_two_pass_check(d.two, d.two_ids, d.ref, d.ref_ids, d.steps, nq, nq_cap, ch.max_blocks, cap,
+                               d.scratch, nullptr, d.sbytes) ||
+        !k::qsa_two_pass_stats(sparse, true, nullptr)) {
         std::printf("FAIL ctx %lld: the listing call did not run\n", (long long) c.ctx);
         release(d);
         return false;
     }
     ck(cudaMemcpy(listed.data(), d.two_ids, d.n_id * 4, cudaMemcpyDeviceToHost));
+    // Compare every stored score to the dense listing, including the full-tile fallback.
+    if (active >= tp::kListBlocks && c.kind == kIndexer) {
+        std::vector<float> saved(d.n_sc);
+        ck(cudaMemcpy(saved.data(), d.two, d.n_sc * 4, cudaMemcpyDeviceToHost));
+        float stale;
+        std::memset(&stale, 0x7f, sizeof(stale));
+        size_t skipped = 0;
+        for (int64_t i = 0; i < nq; ++i) {
+            for (int64_t j = 0; j <= nbid_of(ch, i); ++j) {
+                const size_t p = (size_t) (i * ch.max_blocks + j);
+                if (saved[p] == stale) ++skipped;
+                else if (std::memcmp(&saved[p], &r1[p], sizeof(float)) != 0) {
+                    std::printf("FAIL: candidate score differs at %zu\n", p);
+                    release(d);
+                    return false;
+                }
+            }
+        }
+        std::printf("candidate stores: %zu scores skipped, retained scores bitwise identical\n", skipped);
+        if (!skipped) { release(d); return false; }
+    }
     // room for the short lists but not the candidates: the band kernel reads the whole row
     std::vector<int32_t> scan((size_t) d.n_id);
     ck(cudaMemset(d.two_ids, 0xee, d.n_id * 4));
     {
         const tp::Layout full = tp::layout(nq_cap, ch.max_blocks), part = tp::layout(nq_cap, ch.max_blocks, full.pqf);
-        if (!part.listed || part.fused || !two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, full.pqf)) {
+        if (!part.listed || part.fused || !two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, full.pqf, 0, true)) {
             std::printf("FAIL ctx %lld: the call without candidates did not run\n", (long long) c.ctx);
             release(d);
             return false;
@@ -291,7 +322,7 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
     ck(cudaMemcpy(scan.data(), d.two_ids, d.n_id * 4, cudaMemcpyDeviceToHost));
     // no room for the short lists: every top-k reads the row
     ck(cudaMemset(d.two_ids, 0xee, d.n_id * 4));
-    if (!two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, tp::layout(nq_cap, ch.max_blocks, 0).total) ||
+    if (!two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids, tp::layout(nq_cap, ch.max_blocks, 0).total, 0, true) ||
         tp::layout(nq_cap, ch.max_blocks, 0).listed) {
         std::printf("FAIL ctx %lld: the call without lists did not run\n", (long long) c.ctx);
         release(d);
@@ -317,6 +348,9 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
     e3 = row_error(ch, r3);
     e1 = row_error(ch, r1);
     const bool ok = bad_q == 0 && same_split && bad_rows == 0 && bad_scan == 0 && bad_listed == 0 &&
+                    sparse[tp::kChkQueries] == (unsigned long long) nq && sparse[tp::kChkIdQueries] == 0 &&
+                    sparse[tp::kChkRescoredDiff] == 0 && sparse[tp::kChkKeptOut] == 0 &&
+                    (c.kind != kTies || sparse[tp::kStFull] == (unsigned long long) nq) &&
                     st[tp::kChkIdQueries] == 0 &&
                     st[tp::kChkRescoredDiff] == 0 &&
                     st[tp::kChkKeptOut] == 0 && st[tp::kChkQueries] == (unsigned long long) nq;
@@ -386,6 +420,19 @@ void bench_one(int64_t ctx) {
                 "the key norms once per 8 calls (%.1f TFLOP/s single-pass equivalent), %.2fx; top-k %7.1f us from the "
                 "short lists, %7.1f us from the rows (%.2fx)\n",
                 (long long) ctx, us3, flop3 / (us3 * 1e6), us2, flop1 / (us2 * 1e6), us3 / us2, usl, usr, usr / usl);
+    if (active >= tp::kListBlocks) {
+        ck(cudaEventRecord(e0));
+        for (int r = 0; r < N; ++r) {
+            if (r % 8 == 0) k::qsa_two_pass_keys(d.pooled, last_nbid, nq_cap, ch.max_blocks, d.scratch, d.sbytes, nullptr);
+            k::qsa_block_scores_two_pass(d.pooled, d.dead, d.q, d.steps, ch.nq, nq_cap, ch.max_blocks, s, d.two,
+                                         d.scratch, d.sbytes, nullptr, active, tp::kListBlocks, true);
+        }
+        ck(cudaEventRecord(e1));
+        ck(cudaEventSynchronize(e1));
+        ck(cudaEventElapsedTime(&t2, e0, e1));
+        const double us = 1000.0 * t2 / N;
+        std::printf("  candidate stores %8.1f us (%.1f TFLOP/s equivalent), %.3fx\n", us, flop1 / (us * 1e6), us2 / us);
+    }
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3); cudaEventDestroy(e4);
     unsigned long long zero[tp::kStatCount];
     k::qsa_two_pass_stats(zero, true, nullptr);
@@ -394,7 +441,11 @@ void bench_one(int64_t ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool do_bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    bool do_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        if (std::strcmp(argv[i], "--exclusive-cuda") == 0 && !qwada::test::claim_cuda()) return 2;
+    }
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("SKIP: no CUDA device\n");
@@ -423,7 +474,7 @@ int main(int argc, char** argv) {
         {20481, 256, kSmall},    {32768, 256, kIndexer}, {40000, 256, kWide},     {50000, 200, kNear},
         {70000, 256, kDup},      {131072, 256, kIndexer}, {131075, 129, kNormal}, {262144, 256, kIndexer},
         {262144, 256, kNormal},  {200003, 256, kSmall},  {65536, 256, kIndexer}, {60000, 256, kUnbounded},
-        {40000, 256, kRange},
+        {40000, 256, kRange},    {12288, 37, kTies},      {1040384, 39, kIndexer},
     };
     int fails = 0, n = 0;
     Err w3, w1;

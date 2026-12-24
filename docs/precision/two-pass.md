@@ -62,3 +62,41 @@ The key norms are taken in FP32 instead of double, every square, sum and root st
 `qsa_two_pass_parity --bench`: the norms over 256K tokens of context take 18 µs instead of 225 µs, over 1M 139 µs instead of 911 µs.
 They are taken once per layer and prompt chunk, so a long read's 32K-token chunks hide the difference (the reads above moved by under 0.5% in a development ABBA at **450 W**); a short prompt after a long context takes them over the whole context for a few calls.
 The bounds grow by a few parts per million: `--exp qsa_two_pass_check=1` on 64K and 250K prompts scored 30 more of 226 million blocks again, with no difference in any query's ids, and the greedy tokens after both were identical.
+
+## Candidate-only score writes
+
+The experimental Qwen4 prefill path (`--exp qsa_sparse_scores=1`) writes a completed block's score only if its upper bound reaches F.
+It uses the same FP16 products, FP32 accumulation, candidate test and 3×TF32 re-scoring as the dense listing.
+The tail keeps its exact score. Short contexts and calls without enough scratch still write the full row.
+If the short list overflows, the scorer recomputes the entire 16-query tile before any row scan.
+The allocation stays the same. The saving comes from writing fewer scores.
+
+The reference check compares every selected cell ID, every re-scored block and the error bound of each stored first-pass score.
+The parity test fills the unused positions with values larger than real scores to expose accidental reads.
+
+Windows Release development ABBA, RTX 4090 at **450 W**, Qwen4 IQ4_XS with DFlash2, INT8 KV, RAM n-grams, full pinned mirror and 4,200 fixed GPU expert slots.
+Each fresh `qwada-bench` process ran `conv` then one 1,040,384-token prefill (seed 47, no additional warm-up or prompt reuse).
+Means of two runs per build at **450 W** follow.
+
+| Score writes | Prefill, s | Prefill, tok/s | Decode, ms/window | Passes/s | Decode, tok/s |
+|---|---:|---:|---:|---:|---:|
+| Dense | 77.820 | 13,369 | 14.207 | 70.39 | 157.4 |
+| Candidates | 76.046 | 13,681 | 14.228 | 70.28 | 152.9 |
+
+The sampled `conv` outputs varied in length even within a build. Their 49-token prompts never enter the two-pass scorer.
+
+At **450 W**, `qsa_two_pass_parity --exclusive-cuda --bench` scored 256 queries at 1,048,576 tokens in 839.3 → 754.0 µs (81.9 → 91.1 equivalent TFLOP/s, medians of three runs).
+Nsight Compute measured 238.7 → 14.7 MB of DRAM writes and 136.9 MB of reads in each variant of the listing kernel at **450 W**.
+The L2 hit rate fell from 93.6% to 90.2% as the kernel stopped issuing stores.
+
+All 37 synthetic cases passed, including tied scores, partial batches and limited scratch.
+On a separate 1,040,384-token text prompt, the 3×TF32 check found zero selection differences across 9,919,990 queries.
+Every query used a short list (maximum 791 blocks). All 1,082,985,836 re-scored or tail blocks matched bitwise.
+The largest first-pass error was 18.92% of its bound.
+
+DFlash2 greedy continuations diverged at token 26 in the ordinary near-1M pair.
+Six repetitions of the same 8,192-token prompt on the unchanged build produced six distinct 64-token continuations, first differing at token 38.
+This also occurs below the two-pass threshold. See the [earlier DFlash2 control](../benchmarks/context-residency.md).
+
+With drafting off, the original and candidate builds matched all 64 logit hashes and greedy token IDs at each of 8,192 and 1,040,384 tokens.
+This separate pair at **450 W** took 77.785 → 76.141 s for the long prefill and 614.4 → 615.3 ms to decode 64 tokens.

@@ -74,23 +74,26 @@ uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
 /// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
 bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream);
+/// With candidates_only, consume the result only through qsa_two_pass_topk with identical scratch and sizes.
+/// A fused listing may leave scores outside the candidate set unwritten.
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
-                               int64_t list_blocks = two_pass::kListBlocks);
+                               int64_t list_blocks = two_pass::kListBlocks, bool candidates_only = false);
 /// qsa_block_topk's ids for the row of a qsa_block_scores_two_pass call that returned true (the same queries, scratch
 /// and sizes): a settled query's top-k reads its short list (qsa_two_pass.hpp), the others' the row.  With scratch too
 /// small for the lists, qsa_block_topk.
 void qsa_two_pass_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks,
                        int64_t cap, const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes,
                        void* stream, int64_t active_blocks);
-/// A check right after a two-pass call and its qsa_block_topk, against the 3xTF32 row and ids of the same queries
+/// A check after two-pass top-k. Pass the scratch size in candidate_bytes for a candidate-only listing call.
+/// Checks against the 3xTF32 row and ids of the same queries
 /// (ref_scores from qsa_block_scores_tc, ref_ids from qsa_block_topk on them): counts the queries whose ids differ,
 /// the scored-again blocks whose score is not the 3xTF32 one bit for bit, and the kept blocks whose single-pass score
 /// lies outside the bound (two_pass::Stat).  False (nothing launched): too many blocks for its shared-memory marks.
 bool qsa_two_pass_check(const float* scores, const int32_t* ids, const float* ref_scores, const int32_t* ref_ids,
                         const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap,
-                        void* scratch, void* stream);
+                        void* scratch, void* stream, uint64_t candidate_bytes = 0);
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 

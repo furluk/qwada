@@ -1,6 +1,6 @@
 # 路由专家的门控及上投影
 
-[English](../../precision/routed-gate-up.md) · [共享专家](shared-gate-up.md) · [Ada 验证](ada.md)
+[English](../../precision/routed-gate-up.md) · [共享专家](shared-gate-up.md) · [Flash-Next IQ3_XXS](flash-iq3.md) · [Ada 验证](ada.md)
 
 融合的 IQ4_XS 内核针对 Qwen4 每个专家的 2,048 个输入和 512 个单元，
 每个线程为每个投影行计算两次部分点积。内核按专家选择加载方式，

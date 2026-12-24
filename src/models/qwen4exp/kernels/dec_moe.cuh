@@ -444,12 +444,36 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     if (tid == 0) dm_landed_read(a, lw_need, lw_have);
     for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
     if (tid == 0) s_dup = 0;
-    const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
+    constexpr bool iq3 = TG == 18 && TU == 18;
+    const uint32_t* s_grid;
+    if constexpr (iq3) {
+        // The mask barrier also publishes the grid. The glue dispatch fixes the expert width.
+        static_assert(gu2::Fmt2<TG>::kGridWords == 256);
+        s_grid_buf[tid] = iq3xxs_grid[tid];
+        s_grid = s_grid_buf;
+        L.n_ff = 640;
+    } else {
+        s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
+    }
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     __syncthreads();   // the masks are zero before any entry marks one
     pdl_wait();
+    // Reuse each input across the row pairs while the block builds its routing plan.
+    constexpr int chunks = 80 * sizeof(block_q8_1) / 16;
+    auto* xq = (const block_q8_1*) a.xq;
+    const bool stage = iq3 && a.n_tok >= 4 && a.n_tok <= kVerifyMaxT && ((uintptr_t) a.xq & 15) == 0;
+    if (stage) {
+        __shared__ alignas(16) uint8_t sx[kVerifyMaxT * chunks * 16];
+        xq = (const block_q8_1*) sx;
+        for (int q = tid; q < a.n_tok * chunks; q += 256) {
+            const auto* src = (const uint8_t*) a.xq + q * 16;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"((unsigned) __cvta_generic_to_shared(sx + q * 16)), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
     if (tid == 0) dm_landed_wait(a, lw_need, lw_have);   // before the plan: no launch after this one reads a blob early
     // the table entry is read at once; the marking and the barrier hide its latency
     const int32_t e0 = tid < n ? __ldcg(a.ids + tid) : -1;
@@ -496,6 +520,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
         s_tab[e0] = bits | (uint32_t) gs << 16;   // the group's start, for the lead block's places
     }
     if (tid == 0) s_start[ng] = ne;
+    if (stage) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     __syncthreads();
     if (lead) {
         DmPlan* P = a.plan;
@@ -515,13 +540,12 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     }
     const int nx = (int) (2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS;
     const int items = nx * ng;   // one (row block, group) item each: every group's rows spread over all blocks
-    const auto* xq = (const block_q8_1*) a.xq;
     for (int it = blockIdx.x; it < items; it += nwork) {
         const int bx = it % nx, g = it / nx;
         const int row = bx * GU2_ROWS + 2 * warp;   // rows row, row + 1: both gate or both up
         if (row < 2 * L.n_ff)
-            gu2::pair_gu<TG, TU>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
-                                 s_grid, lane);
+            gu2::pair_gu<TG, TU, 80, iq3>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L,
+                                          gate, up, s_grid, lane);
     }
 }
 

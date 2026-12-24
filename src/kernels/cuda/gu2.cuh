@@ -316,7 +316,7 @@ __device__ __forceinline__ const uint32_t* table_grid() {
 
 // rows r0, r0 + 1 (gate or up rows r of `dst`; row A at rowA, row B row_bytes after it) for the n <= NC entries
 // from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 80 or 160)
-template<int TY, int NC, int KC>
+template<int TY, int NC, int KC, bool LOOP>
 __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r, int e, int n,
                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
                                       float* __restrict__ dst, int n_ff, const uint32_t* grid, int lane) {
@@ -329,7 +329,8 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
-#pragma unroll
+    // Keep one pair of decoded weights live when the caller also builds the routing plan.
+#pragma unroll (LOOP ? 1 : KC / 32)
     for (int it = 0; it < KC / 32; ++it) {
         const int k = lane + 32 * it;
         const typename F::W wa = F::load(rowA, k, grid);
@@ -373,7 +374,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 }
 
 // gate/up rows row, row + 1 (0 .. 2 n_ff: both gate or both up rows) of the expert at `blob`, entries [e0, e1)
-template<int TY, int KC = 80>
+template<int TY, int KC = 80, bool LOOP = false>
 __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                      const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                      float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
@@ -385,26 +386,26 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
     for (int e = e0; e < e1;) {
         const int n = e1 - e;
         if (n == 1) {
-            rows2<TY, 1, KC>(wr, rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 1, KC, LOOP>(wr, rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
             e += 1;
         } else if (n == 2) {
-            rows2<TY, 2, KC>(wr, rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 2, KC, LOOP>(wr, rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
             e += 2;
         } else if (n == 3) {
-            rows2<TY, 3, KC>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 3, KC, LOOP>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
             e += 3;
         } else {
             // 5120-value rows three entries at a time: the decode then fits kGu2MinBlocks' registers
             constexpr int kNC = KC == 160 ? 3 : 6;
             const int m = min(n, kNC);
-            rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, kNC, KC, LOOP>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
             e += m;
         }
     }
 }
 
 // pair() for a layer with gate rows of TG and up rows of TU: the up rows read TU's grid from the device table
-template<int TG, int TU, int KC = 80>
+template<int TG, int TU, int KC = 80, bool LOOP = false>
 __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                         const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                         float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
@@ -414,7 +415,7 @@ __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, in
             return;
         }
     }
-    pair<TG, KC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, grid, lane);
+    pair<TG, KC, LOOP>(blob, row, e0, e1, ent_tok, xq, L, gate, up, grid, lane);
 }
 
 }  // namespace gu2

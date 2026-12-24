@@ -113,10 +113,11 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
         check("dec_moe_glue/down");
         return;
     }
-    if (a.n_tok >= 2 && a.n_tok <= 8 && L.d_type == 6 && L.n_embd == kDmDownWidth && L.n_ff == 640 &&
-        L.d_row == kDmQ5RowBytes && ((uintptr_t) hq & 15) == 0) {
-        const dim3 grid(kDmDownWidth / kDmQ5Rows, (unsigned) gy);
-        dm_q5_down_kernel<<<grid, kDmQ5Threads, 0, s>>>(P, hq, L, out);
+    if (a.n_tok >= 2 && a.n_tok <= 8 && L.n_embd == kDmDownWidth && L.n_ff == 640 && ((uintptr_t) hq & 15) == 0 &&
+        ((L.d_type == 6 && L.d_row == kDmMultiRowBytes<6>) || (L.d_type == 20 && L.d_row == kDmMultiRowBytes<20>))) {
+        const dim3 grid(kDmDownWidth / kDmMultiRows, (unsigned) gy);
+        if (L.d_type == 6) dm_multi_down_kernel<6><<<grid, kDmMultiThreads, 0, s>>>(P, hq, L, out);
+        else dm_multi_down_kernel<20><<<grid, kDmMultiThreads, 0, s>>>(P, hq, L, out);
         check("dec_moe_glue/down");
         return;
     }

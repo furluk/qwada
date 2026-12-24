@@ -6,7 +6,7 @@ For one token, the routing plan keeps at most one entry per expert.
 The group number is therefore also the entry number. For 640 inputs,
 2,560 outputs and a grid that covers every route, the Q5_0 and IQ4_NL
 down projections use this property in `dm_single_down_kernel`.
-Q5_0 also has a multi-token path described below. Other windows and
+Both formats also support multi-token groups. Other windows and
 short single-token grids use the grouped path. Qwen4 has different
 dimensions.
 
@@ -139,33 +139,35 @@ The larger sample did not reproduce the drop.
 | First per process | 2 | 2,433.65 → 2,416.30 | 6,732.3 → 6,780.6 | +0.72% |
 | Subsequent | 14 | 2,057.95 → 2,058.10 | 7,961.3 → 7,960.7 | −0.01% |
 
-## Multi-token Q5_0
+## Multi-token Q5_0 and IQ4_NL
 
-For two to eight tokens and packed 640 × 2,560 Q5_0 weights,
-`dm_q5_down_kernel` assigns eight lanes to each output row. The
+For two to eight tokens and packed 640 × 2,560 weights,
+`dm_multi_down_kernel` assigns eight lanes to each output row. The
 planner keeps at most one entry per token for an expert. A block
 can therefore stage all the group's Q8_1 inputs for 32 rows at
 once. It starts aligned 16-byte copies, loads five weight fragments
 per lane and looks up output destinations before waiting for the
-inputs. A block that handles a second group waits
-for the previous readers before reusing shared memory.
+inputs. A block that handles a second group waits for the previous
+readers before reusing shared memory.
 
 Each lane holds the same weights across the group's dot products.
 Groups of seven or eight entries no longer reload weights after the
 sixth. The XOR reduction leaves the sum in every lane, so lane
-`j` writes entry `j` to its own destination. The dot product still
-uses the FP16 sum in Q8_1 for the code offset. The path requires
-440-byte weight rows and a 16-byte aligned activation buffer. Other
-layouts and windows above eight use the grouped kernel.
+`j` writes entry `j` to its own destination. Q5_0 uses the FP16 sum in
+Q8_1 for the code offset. IQ4_NL expands the packed codes with the
+same lookup table as the grouped dot. Both preserve the reduction
+order and require a 16-byte aligned activation buffer. Weight rows
+are 440 bytes for Q5_0 and 360 for IQ4_NL. Other layouts and windows
+above eight use the grouped kernel.
 
 Run `native_grouped_parity --exclusive-cuda --glue-down`. The test
 compares every active output row with the reference GPU path,
 checks rotated inputs across all widths, and checks untouched CPU
 routes. It also scatters group sizes eight through one across the
 window, repeats a resident ID and tests an empty GPU plan. The
-frozen Q5_0 hash and both CPU errors in the parity table apply here too.
+frozen hashes and CPU errors in the parity table apply here too.
 
-### Multi-token timings
+### Multi-token timings for Q5_0
 
 Development A/B against `6681e10e` on the RTX 4090 at 450 W.
 Run `native_grouped_parity --exclusive-cuda --glue-down --bench`.
@@ -208,7 +210,7 @@ bytes of shared memory per block and no spills. Parallel
 `nvcc --time` totals for `dec_moe.cu` were 237.70 s and 237.97 s
 respectively. Only sm_89 was run.
 
-### Multi-token verification
+### Multi-token verification for Q5_0
 
 Development Nsight Systems comparison against `6681e10e` on the RTX
 4090 at 450 W. The same MTP settings and mix of ten greedy and six
@@ -253,3 +255,45 @@ Conversation used 447 windows at 87.09% acceptance and prose used
 workloads. The kernel savings did not give a consistent single-request
 throughput gain. Fresh 16,384-token prefill took 2,126.15 → 2,126.25 ms
 (7,705.9 → 7,705.6 tokens/s).
+
+### Multi-token IQ4_NL
+
+Development A/B against `8467ad0d` on the RTX 4090 at 450 W. The
+same 48-layer `--glue-down --bench` runs and cold Nsight Compute
+captures as for Q5_0 give the following medians and read counts.
+
+| Tokens | Experts | µs/call | Time change | GB/s | L2 read sectors | DRAM read MB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 11 | 15.253 → 12.797 | -16.10% | 664.6 → 792.2 | 359,564 → 336,856 | 10.213 → 10.160 |
+| 3 | 15 | 19.635 → 16.339 | -16.79% | 704.0 → 846.1 | 484,142 → 460,657 | 13.905 → 13.851 |
+| 4 | 19 | 23.495 → 19.741 | -15.98% | 745.3 → 887.0 | 608,340 → 584,503 | 17.597 → 17.543 |
+| 8 | 35 | 40.317 → 33.429 | -17.08% | 800.1 → 964.9 | 1,102,474 → 1,075,526 | 32.363 → 32.309 |
+
+Warp instructions fell 16.52–22.64%. L2 reads also fell 7.89%,
+3.16% and 11.69% with pools of 11, 35 and 9 IDs. The Q5_0 control
+changed by at most 0.26% across these four widths.
+
+All 186 `--glue` cases including both nine-token fallbacks, the
+grouped suite and `dec_moe_parity --kq --exclusive-cuda` matched
+bitwise. Compute Sanitizer reported no memory or sync errors on
+`--glue-down` and no races on the first eight-token IQ4_NL launch.
+On sm_89 and sm_86 the kernel used 57 registers per thread, 5,760
+shared bytes per block and no spills. Parallel `nvcc --time` totals
+for `dec_moe.cu` were 265.86 s and 266.14 s. Only sm_89 was run.
+
+In the same Nsight Systems MTP workload, 1,417 IQ4_NL calls took
+11.680 → 9.824 µs at the median. The GPU interval fell from 39.807
+to 37.951 µs. Including the merge and CPU wait gave 733.013 → 734.198 µs.
+All 339 output IDs matched. The twelve long prompts also reproduced
+all 768 greedy IDs per drafter at the same slot counts. Draft counts
+matched for MTP and differed for seven DFlash2 prompts.
+
+MTP medians use the same `qwada-bench` A/B/B/A setup at 450 W.
+
+| Workload | Verify ms | ms/window | Tokens/window | Passes/s | Tokens/s | Rate change |
+|---|---:|---:|---:|---:|---:|---:|
+| conv | 18.230 → 18.127 | 19.499 → 19.386 | 1.962 → 1.962 | 51.29 → 51.58 | 99.59 → 100.17 | +0.579% |
+| prose | 18.823 → 18.815 | 19.660 → 19.758 | 1.894 → 1.894 | 50.87 → 50.61 | 95.87 → 95.39 | -0.497% |
+
+Both workloads had overlapping ranges. Fresh 16,384-token prefill
+took 2,127.15 → 2,127.80 ms (7,702.3 → 7,700.0 tokens/s).

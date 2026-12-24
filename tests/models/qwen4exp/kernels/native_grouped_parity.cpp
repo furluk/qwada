@@ -7,7 +7,7 @@
 //     build/native_grouped_parity --iq4-gs [--bench]   IQ4_XS gate/up through packed SwiGLU for both model widths
 //     build/native_grouped_parity --glue-iq3 [--bench] Flash-Next IQ3_XXS routing and gate/up, T 1..8
 //     build/native_grouped_parity --glue-iq4 [--bench] Flash-Next IQ4_XS routing through packed SwiGLU, T 1..8
-//     build/native_grouped_parity --glue-down [--bench] Flash-Next down, T 1..8, time Q5_0 T 1/2/3/4/8 and IQ4_NL T 1
+//     build/native_grouped_parity --glue-down [--bench] Flash-Next down, T 1..8, time Q5_0 and IQ4_NL T 1/2/3/4/8
 //     build/native_grouped_parity --glue    dec_moe_glue vs native_expert_grouped, every covered format pair, T 1..8
 //                                           (--glue-t/--bench-gu/-down/-ff pick one configuration and time it)
 //     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-ff/-h/-t/-gy/-phase/-sizes/-ab shape the timings
@@ -917,7 +917,7 @@ void check_glue_projections(cudaStream_t s, int gu, bool bench, int down = 0) {
             for (int groups = 1; groups <= K; ++groups) bench_glue_projections(s, S, a, groups);
         } else if (bench && !down) {
             bench_glue_projections(s, S, a, 3 + 4 * width);
-        } else if (bench && down == 6 && (width == 2 || width == 3 || width == 4 || width == T)) {
+        } else if (bench && down && (width == 2 || width == 3 || width == 4 || width == T)) {
             bench_glue_projections(s, S, a, 3 + 4 * width, true);
         }
     }
@@ -938,30 +938,28 @@ void check_glue_projections(cudaStream_t s, int gu, bool bench, int down = 0) {
         for (int t = 0; t < T; ++t)
             down_exact &= !std::memcmp(single.data() + t * H, first_down.data() + t * K * H, H * 4);
         if (bench) bench_glue_projections(s, S, a, 7, true);
-        if (down == 6) {
-            // Scatter group sizes T..1 across the window, then leave every route on the CPU.
-            // Even expert ids use the same weights as the single-token rows checked against the CPU.
-            a.n_tok = T;
-            for (int groups : {T, 0}) {
-                std::vector<int32_t> routes(T * K, N - 1);
-                for (int g = 0; g < groups; ++g)
-                    for (int t = g; t < T; ++t) routes[t * K + (t + g) % K] = 2 * g;
-                if (groups) routes[1] = routes[0];   // duplicate resident ID within the first token
-                ck(cudaMemcpyAsync(S.dst, routes.data(), routes.size() * 4, cudaMemcpyHostToDevice, s), "sparse ids");
-                ck(cudaMemsetAsync(plan, 0xff, sizeof(*plan), s), "stale plan");
-                ck(cudaMemsetAsync(S.out, 0xff, S.out_floats * 4, s), "stale rows");
-                k::dec_moe_glue(S.L, a, S.scr, S.out, T * K, s);
-                std::vector<uint32_t> out(S.out_floats);
-                ck(cudaMemcpyAsync(out.data(), S.out, out.size() * 4, cudaMemcpyDeviceToHost, s), "sparse rows");
-                ck(cudaStreamSynchronize(s), "sparse down");
-                for (int i = 0; i < T * K; ++i) {
-                    const auto* row = out.data() + i * H;
-                    if (i != 1 && routes[i] != N - 1) down_exact &= !std::memcmp(row, single.data() + i / K * H, H * 4);
-                    else for (int j = 0; j < H; ++j) down_exact &= row[j] == 0xffffffffu;
-                }
+        // Scatter group sizes T..1 across the window, then leave every route on the CPU.
+        // Even expert ids use the same weights as the single-token rows checked against the CPU.
+        a.n_tok = T;
+        for (int groups : {T, 0}) {
+            std::vector<int32_t> routes(T * K, N - 1);
+            for (int g = 0; g < groups; ++g)
+                for (int t = g; t < T; ++t) routes[t * K + (t + g) % K] = 2 * g;
+            if (groups) routes[1] = routes[0];   // duplicate resident ID within the first token
+            ck(cudaMemcpyAsync(S.dst, routes.data(), routes.size() * 4, cudaMemcpyHostToDevice, s), "sparse ids");
+            ck(cudaMemsetAsync(plan, 0xff, sizeof(*plan), s), "stale plan");
+            ck(cudaMemsetAsync(S.out, 0xff, S.out_floats * 4, s), "stale rows");
+            k::dec_moe_glue(S.L, a, S.scr, S.out, T * K, s);
+            std::vector<uint32_t> out(S.out_floats);
+            ck(cudaMemcpyAsync(out.data(), S.out, out.size() * 4, cudaMemcpyDeviceToHost, s), "sparse rows");
+            ck(cudaStreamSynchronize(s), "sparse down");
+            for (int i = 0; i < T * K; ++i) {
+                const auto* row = out.data() + i * H;
+                if (i != 1 && routes[i] != N - 1) down_exact &= !std::memcmp(row, single.data() + i / K * H, H * 4);
+                else for (int j = 0; j < H; ++j) down_exact &= row[j] == 0xffffffffu;
             }
-            a.n_tok = 1;
         }
+        a.n_tok = 1;
         check_down_rows(S.L, down_weights, first_hq, single, down_exact);
     }
     for (int groups : {24, 25, 32, 33, 3, 0}) {
@@ -1219,7 +1217,8 @@ int main(int argc, char** argv) {
             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
             // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
-            glue_bench(s, rng, 23, 6, 640, 9, 10, 20);   // every resident expert has an eight-entry group and a tail
+            // Every resident expert has an eight-entry group and a tail.
+            for (int dt : {6, 20}) glue_bench(s, rng, 23, dt, 640, 9, 10, 20);
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);
         return g_fail ? 1 : 0;

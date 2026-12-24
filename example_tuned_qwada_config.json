@@ -6,6 +6,7 @@
       "alias": "qwen3.8-flash-next",
       "gpu": "0",
       "vision": "dynamic",
+      "vision-max-tokens": 16384,
       "kv": "int8",
       "max-context": 262144,
       "fit-max-tokens": true
@@ -15,10 +16,13 @@
       "alias": "qwen4-35b-a3b",
       "gpu": "0",
       "vision": "dynamic",
+      "vision-max-tokens": 16384,
       "kv": "int8",
       "exp": "qwen4_early_fusion=1,prefill_reuse_mib=2048,dmtp_min_prob=0.99",
       "max-context": 1048576,
-      "fit-max-tokens": true
+      "fit-max-tokens": true,
+      "dflash2": "models/qwen4-dflash2",
+      "spec": "8"
     }
   ],
   "engine": {

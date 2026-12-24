@@ -416,9 +416,42 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
 }
 #endif
 
+constexpr int kFlashOutIn = 6144, kFlashOutRows = 2560;
+
 #if defined(__CUDA_ARCH__)
+template<bool Q8_OUT>
+__device__ __forceinline__ void load_frag(XFrag& xf, const uint8_t* x, int nb32, int ncols, int c, int hb, int g, int t) {
+    // A lane reads one scale, then broadcasts it to the lanes accumulating that column.
+    float scale = 0.0f;
+    if constexpr (Q8_OUT) {
+        const int k = 16 * c + 4 * hb + t;
+        if (g < ncols)
+            scale = __low2float(__ldg(reinterpret_cast<const half2*>(x + (g * nb32 + k) * kQ81)));
+    }
+#pragma unroll
+    for (int k4 = 0; k4 < 4; ++k4) {
+        const int k = 16 * c + 4 * hb + k4;
+        xf.b0[k4] = xf.b1[k4] = 0;
+        if (g < ncols) {
+            const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
+            xf.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+            xf.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+        }
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int col = 2 * t + e;
+            if constexpr (Q8_OUT)
+                xf.d8[k4][e] = __shfl_sync(0xffffffffu, scale, 4 * col + k4);
+            else
+                xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
+                                                 x + ((size_t) col * nb32 + k) * kQ81)))
+                                           : 0.0f;
+        }
+    }
+}
+
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned
-template<int TYPE, int S, int MT, int KS>
+template<int TYPE, int S, int MT, int KS, bool FlashOut = false>
 __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
                                                const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
                                                int n_out, int ncols) {
@@ -431,20 +464,34 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
     const int nchunk = n_in / (512 * KS), nb32 = n_in / 32;
     const size_t row_bytes = (size_t) (n_in / 256) * SB;
     const int ntiles = (n_out + R - 1) / R;
-    const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
+    const int mine = FlashOut ? 1 : (blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0);
     const int nunits = mine * nchunk;
     auto issue = [&](int u) {   // unit u = (tile, chunk) into slot u % S
         const int tile = blk + (u / nchunk) * nblk, c = u % nchunk;
         uint8_t* dst = ring + (u % S) * SLOT;
-        for (int q = tid; q < R * NU; q += NT) {
-            const int r = q / NU, k = q - r * NU;
-            const int row = min(tile * R + r, n_out - 1);
-            const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
-            const uintptr_t a0 = src & ~(uintptr_t) 15;
-            if (k * 16 < (int) (src - a0) + CB)
+        if constexpr (FlashOut) {
+            // Each warp stages four 512-byte strips. The first also gathers all sixteen 32-byte tails.
+            static_assert(TYPE == 8 && MT == 1 && KS == 1 && CB == 34 * 16);
+#pragma unroll
+            for (int i = 0; i < 5; ++i) {
+                if (i == 4 && wp != 0) break;
+                const int r = i < 4 ? 4 * i + wp : lane / 2;
+                const int k = i < 4 ? lane : 32 + lane % 2;
+                const uint8_t* src = w + (blk * R + r) * row_bytes + u * CB + 16 * k;
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k)), "l"(a0 + 16 * k)
-                             : "memory");
+                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k)), "l"(src) : "memory");
+            }
+        } else {
+            for (int q = tid; q < R * NU; q += NT) {
+                const int r = q / NU, k = q - r * NU;
+                const int row = min(tile * R + r, n_out - 1);
+                const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
+                const uintptr_t a0 = src & ~(uintptr_t) 15;
+                if (k * 16 < (int) (src - a0) + CB)
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                 ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k)), "l"(a0 + 16 * k)
+                                 : "memory");
+            }
         }
     };
     auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
@@ -459,43 +506,33 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int u = 0; u < nunits; ++u) {
-        const int tile = blk + (u / nchunk) * nblk, c = u % nchunk;
+        const int tile = FlashOut ? blk : blk + (u / nchunk) * nblk, c = FlashOut ? u : u % nchunk;
         XFrag xf;   // read before the wait: it does not depend on the slot
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int k = 16 * (KS * c + ks) + 4 * hb + i;   // the 32-value block of the columns
-            xf.b0[i] = xf.b1[i] = 0;
-            if (g < ncols) {
-                const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-                xf.b0[i] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                xf.b1[i] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
-            }
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int col = 2 * t + e;
-                xf.d8[i][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                x + ((size_t) col * nb32 + k) * kQ81)))
-                                          : 0.0f;
-            }
-        }
+        load_frag<FlashOut>(xf, x, nb32, ncols, KS * c + ks, hb, g, t);
         asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2) : "memory");
         __syncthreads();   // unit u is in for every thread; the slot of unit u - 1 is free
         if (u + S - 1 < nunits) issue(u + S - 1);
         commit();
         const int row0 = tile * R;
-        const int rA = min(row0 + 16 * mt + g, n_out - 1), rB = min(row0 + 16 * mt + g + 8, n_out - 1);
         const uint8_t* slot = ring + (u % S) * SLOT;
-        const uint8_t* const p[2] = {
-            slot + (16 * mt + g) * RS + ((uintptr_t) (w + (size_t) rA * row_bytes + (size_t) c * CB) & 15) + sbi * SB,
-            slot + (16 * mt + g + 8) * RS + ((uintptr_t) (w + (size_t) rB * row_bytes + (size_t) c * CB) & 15) +
-                sbi * SB};
+        auto weight = [&](int row) {
+            const int r = min(row0 + row, n_out - 1);
+            const uintptr_t offset = FlashOut ? 0 : ((uintptr_t) (w + (size_t) r * row_bytes + (size_t) c * CB) & 15);
+            return slot + row * RS + offset + sbi * SB;
+        };
+        const uint8_t* const p[2] = {weight(16 * mt + g), weight(16 * mt + g + 8)};
         half_sb_terms<TYPE>(acc, p, n, t, xf, t0, t1, t2, t3);
         if (c == nchunk - 1) {   // the tile: each m-tile's warp sums, added in warp order (hb, then ks)
             float* rw = red + wp * 16 * kMaxCols;
-            rw[g * kMaxCols + 2 * t] = acc[0];
-            rw[g * kMaxCols + 2 * t + 1] = acc[1];
-            rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
-            rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
+            if constexpr (FlashOut) {
+                *reinterpret_cast<float2*>(rw + g * kMaxCols + 2 * t) = make_float2(acc[0], acc[1]);
+                *reinterpret_cast<float2*>(rw + (g + 8) * kMaxCols + 2 * t) = make_float2(acc[2], acc[3]);
+            } else {
+                rw[g * kMaxCols + 2 * t] = acc[0];
+                rw[g * kMaxCols + 2 * t + 1] = acc[1];
+                rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
+                rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
+            }
             acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
             if (u == nunits - 1) pdl_launch_dependents();
             __syncthreads();
@@ -516,13 +553,14 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
 }
 #endif
 
-template<int TYPE, int S, int MT, int KS>
+template<int TYPE, int S, int MT, int KS, bool FlashOut = false>
 __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
                                                                  const uint8_t* __restrict__ x, float* __restrict__ y,
                                                                  int n_in, int n_out, int ncols) {
 #if defined(__CUDA_ARCH__)
     extern __shared__ __align__(128) uint8_t smem[];
-    dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
+    dense_tc_block<TYPE, S, MT, KS, FlashOut>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y,
+                                               FlashOut ? kFlashOutIn : n_in, FlashOut ? kFlashOutRows : n_out, ncols);
 #endif
 }
 
@@ -682,35 +720,7 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
-    auto load_x = [&](XFrag& xf, int c) {
-        // A lane reads one scale, then broadcasts it to the lanes accumulating that column.
-        float scale = 0.0f;
-        if constexpr (Q8_OUT) {
-            const int k = 16 * c + 4 * hb + t;
-            if (g < ncols)
-                scale = __low2float(__ldg(reinterpret_cast<const half2*>(x + (g * nb32 + k) * kQ81)));
-        }
-#pragma unroll
-        for (int k4 = 0; k4 < 4; ++k4) {
-            const int k = 16 * c + 4 * hb + k4;
-            xf.b0[k4] = xf.b1[k4] = 0;
-            if (g < ncols) {
-                const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-                xf.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                xf.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
-            }
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int col = 2 * t + e;
-                if constexpr (Q8_OUT)
-                    xf.d8[k4][e] = __shfl_sync(0xffffffffu, scale, 4 * col + k4);
-                else
-                    xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                     x + ((size_t) col * nb32 + k) * kQ81)))
-                                               : 0.0f;
-            }
-        }
-    };
+    auto load_x = [&](XFrag& xf, int c) { load_frag<Q8_OUT>(xf, x, nb32, ncols, c, hb, g, t); };
     XFrag xf, extra;
     if (Q8_OUT || group < nchunk) load_x(xf, group);
     if constexpr (Q8_OUT)
@@ -1169,6 +1179,14 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const bool aligned = ((uintptr_t) w & 15) == 0;
+    if constexpr (TYPE == 8) {
+        if (aligned && n_in == kFlashOutIn && n_out == kFlashOutRows) {
+            constexpr int stages = 3;
+            launch_pdl(dense_tc_kernel<8, stages, 1, 1, true>, dim3(kFlashOutRows / 16), dim3(128),
+                       smem_bytes<8, stages, 1, 1>(), s, (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols);
+            return;
+        }
+    }
     if (one_ok<TYPE>(w, n_in, n_out)) {
         if constexpr (TYPE == 8) {
             if (n_in == kQ8OutIn && n_out == kQ8OutRows)

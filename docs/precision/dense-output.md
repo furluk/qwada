@@ -16,9 +16,9 @@ first chunk. The two groups with a second chunk fetch both sets of
 activations before waiting for their weights.
 
 Integer dot products, scale application and FP32 reduction order are
-unchanged for windows of one to eight tokens. Devices with fewer SMs,
-the Flash-Next projection (6,144 → 2,560) and bulk prefill keep their
-original dispatch.
+unchanged for windows of one to eight tokens. Devices with fewer SMs
+and bulk prefill keep their original dispatch. The
+[Flash-Next projection](flash-output.md) uses a separate streaming tile.
 
 ## Kernel checks · development A/B, RTX 4090 at 450 W
 

@@ -1,6 +1,6 @@
 # Shared expert gate and up projections in verification
 
-[简体中文](../zh/precision/shared-gate-up.md) · [Down projection](shared-down.md) · [Ada validation](ada.md)
+[简体中文](../zh/precision/shared-gate-up.md) · [Down projection](shared-down.md) · [Routed expert](routed-gate-up.md) · [Ada validation](ada.md)
 
 For eligible windows in exact mode, the verifier projects the shared
 expert's gate and up matrices in one grid. The two-row kernel handles five to eight tokens for Qwen4

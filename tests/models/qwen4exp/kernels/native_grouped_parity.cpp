@@ -4,6 +4,7 @@
 //
 //     build/native_grouped_parity           the checks (a ctest; needs the GPU)
 //     build/native_grouped_parity --bench   the checks, then v1/new timings of 48 calls in a graph (a window's layers)
+//     build/native_grouped_parity --iq4-gs [--bench]   IQ4_XS gate/up through packed SwiGLU for both model widths
 //     build/native_grouped_parity --glue    dec_moe_glue vs native_expert_grouped, every covered format pair, T 1..8
 //                                           (--glue-t/--bench-gu/-down/-ff pick one configuration and time it)
 //     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-ff/-h/-t/-gy/-phase/-sizes/-ab shape the timings
@@ -18,12 +19,15 @@
 // Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
 #include "../../../exclusive_cuda.hpp"
+#include "qwada/artifact/dequant.hpp"
 #include "qwada/core/diag.hpp"
+#include "qwada/core/graph.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 #include "qwada/kernels/iq_kernels.hpp"
 #include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>
@@ -312,6 +316,116 @@ void check_positions(cudaStream_t s, std::mt19937& rng) {
     g_fail += bad;
 }
 
+// The packed result of the fused kernel is the down projection's input. Compare it before any down reduction.
+std::vector<uint8_t> packed_gs(Setup& S, cudaStream_t s, bool unfused, int gy, int base, int count) {
+    ck(cudaMemset(S.scr, unfused ? 0 : 0xff, S.scr_bytes), "stale scratch");
+    k::native_grouped_set_v1(unfused);
+    S.call(gy, s);
+    k::native_grouped_set_v1(false);
+    ck(cudaStreamSynchronize(s), "gate/up");
+    const size_t plane = (S.cap * S.L.n_ff * sizeof(float) + 255) & ~size_t(255);
+    const size_t stride = S.L.n_ff / 32 * 36;
+    std::vector<uint8_t> packed(count * stride);
+    ck(cudaMemcpy(packed.data(), S.scr + 3 * plane + base * stride, packed.size(), cudaMemcpyDeviceToHost), "SwiGLU");
+    return packed;
+}
+
+void check_iq4_gs(cudaStream_t s, int H, int FF, int down, uint64_t expected) {
+    constexpr int T = k::kVerifyMaxT;
+    std::mt19937 rng(316);
+    Setup S(23, down, H, FF, T, 1, 1, rng, s);
+    S.plan_sizes({T}, 0, rng);
+    // Draw fixed bits independently of host distribution implementations.
+    rng.seed(456);
+    std::vector<uint8_t> w(S.L.down_off);
+    for (auto& b : w) b = uint8_t(rng());
+    for (size_t off = 0; off < w.size(); off += 136)
+        w[off + 1] = uint8_t((w[off + 1] & 0x83u) | ((1 + rng() % 3) << 2));
+    ck(cudaMemcpy(S.blobs, w.data(), w.size(), cudaMemcpyHostToDevice), "gate/up");
+    std::vector<float> input(T * H);
+    for (auto& x : input) x = (int(rng() & 0xffffu) - 32768) / 32768.f;
+    ck(cudaMemcpy(S.out, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "input");
+    k::quantize_q8_1_rows(S.out, T, H, S.xq, s);
+    ck(cudaStreamSynchronize(s), "quantize");
+    std::vector<uint8_t> xq(T * H / 32 * 36);
+    ck(cudaMemcpy(xq.data(), S.xq, xq.size(), cudaMemcpyDeviceToHost), "input blocks");
+
+    const size_t stride = FF / 32 * 36;
+    auto run = [&](bool unfused, int width, int offset) {
+        std::vector<int32_t> order(width);
+        for (int i = 0; i < width; ++i) order[i] = (i + offset) % width;
+        ck(cudaMemcpy(S.start + 1, &width, sizeof(width), cudaMemcpyHostToDevice), "width");
+        ck(cudaMemcpy(S.tok, order.data(), width * sizeof(int32_t), cudaMemcpyHostToDevice), "tokens");
+        S.T = width;
+        return packed_gs(S, s, unfused, 0, 0, width);
+    };
+    k::native_expert_set_mode(-1, 1);
+    const auto ref = run(true, T, 0), got = run(false, T, 0);
+    bool exact = ref == got;
+    // A word-aligned input offset forces the generic fused path on the same quantized bytes.
+    uint8_t* aligned = S.xq;
+    uint8_t* copy = dalloc<uint8_t>(xq.size() + 4);
+    S.xq = copy + 4;
+    ck(cudaMemcpy(S.xq, aligned, xq.size(), cudaMemcpyDeviceToDevice), "offset input");
+    exact &= run(false, T, 0) == got;
+    S.xq = aligned;
+    cudaFree(copy);
+    for (int width = 1; width <= T; ++width)
+        for (int shift = 0; shift < width; ++shift) {
+            const auto row = run(false, width, shift);
+            for (int i = 0; i < width; ++i)
+                exact &= !std::memcmp(row.data() + i * stride, ref.data() + (i + shift) % width * stride, stride);
+        }
+    // Stride through several experts, including an entry tile with a short tail and a nonzero start.
+    Setup mixed(23, down, H, FF, 9, 3, 5, rng, s);
+    const std::vector<int> sizes = {9, 1, 3, 2, 5};
+    const int base = 3, count = std::accumulate(sizes.begin(), sizes.end(), 0);
+    mixed.plan_sizes(sizes, base, rng);
+    const auto multi = packed_gs(mixed, s, true, 0, base, count);
+    for (int gy : {0, 1, 2, 4}) exact &= packed_gs(mixed, s, false, gy, base, count) == multi;
+    k::native_expert_set_mode(-1, 0);
+    uint64_t hash = 14695981039346656037ull;
+    for (auto b : got) hash = (hash ^ b) * 1099511628211ull;
+
+    auto unpack = [](const uint8_t* q, int i) {
+        const uint8_t* b = q + (i / 32) * 36;
+        return double(qwada::fp16_to_fp32(qwada::read_u16(b))) * int8_t(b[4 + (i % 32)]);
+    };
+    std::vector<float> weights(H);
+    std::vector<double> dots(T * 2 * FF);
+    for (int r = 0; r < 2 * FF; ++r) {
+        for (int j = 0; j < H; j += 256)
+            qwada::dequantize_iq4_xs(w.data() + r * S.L.gu_row + j / 256 * 136, weights.data() + j);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < H; ++j)
+                dots[(t * 2 * FF) + r] += weights[j] * unpack(xq.data(), t * H + j);
+    }
+    double maxerr = 0, maxref = 0;
+    bool valid = true;
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < FF; j += 32) {
+            double h[32], peak = 0;
+            for (int i = 0; i < 32; ++i) {
+                const int r = t * 2 * FF + j + i;
+                h[i] = dots[r] / (1 + std::exp(-dots[r])) * dots[r + FF];
+                peak = std::max(peak, std::fabs(h[i]));
+            }
+            const double d = peak / 127.0, scale = __half2float(__float2half(float(d)));
+            for (int i = 0; i < 32; ++i) {
+                const double value = d ? scale * std::round(h[i] / d) : 0;
+                const double diff = std::fabs(unpack(got.data(), t * FF + j + i) - value);
+                valid &= diff <= 1.1 * scale + 1e-5;   // rounding near a code boundary
+                maxerr = std::max(maxerr, diff);
+                maxref = std::max(maxref, std::fabs(value));
+            }
+        }
+    bool ok = exact && valid && maxref > 0 && hash == expected;
+    std::printf("IQ4_XS %d x %d packed SwiGLU: v1, offset, groups and positions %s, hash %016llx, CPU max abs %.6e, "
+                "max abs / max ref %.6e  %s\n", H, FF, exact ? "bitwise" : "DIFF", (unsigned long long) hash,
+                maxerr, maxerr / maxref, ok ? "PASS" : "FAIL");
+    g_fail += !ok;
+}
+
 // ------------------------------------------------------------------------------------------------ --bench
 // A window's 48 calls, one per layer, each with ITS OWN experts as the layers have: copies of the Setup's blobs in one
 // arena, so the weights stream from DRAM as in the engine.  (48 calls re-reading the same few experts would read part of them
@@ -355,6 +469,7 @@ cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, 
     for (int l = 0; l < 48; ++l)
         k::native_expert_grouped(S.L, Ls.ptr[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, gy, group_entries);
     ck(cudaStreamEndCapture(s, &g), "capture");
+    qwada::core::prefer_shared_carveout(g);
     ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
     ck(cudaGraphDestroy(g), "graph");
     k::native_grouped_set_v1(false);
@@ -382,6 +497,38 @@ float median(std::vector<float> v) {
 // under sustained load steps its clock down after a fraction of a second (a gate/up call can slow by over 10%
 // within one run), and whichever variant ran before the step would look faster.
 constexpr int kWarmPairs = 20, kPairs = 40;
+
+void bench_iq4_gs(cudaStream_t s, int H, int FF, int down, int K) {
+    std::mt19937 rng(316);
+    k::native_expert_set_mode(-1, 1);
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event");
+    ck(cudaEventCreate(&e1), "event");
+    for (int t = 1; t <= k::kVerifyMaxT; ++t) {
+        // Half the experts recur across all tokens. Each remaining route has a distinct expert.
+        Setup S(23, down, H, FF, t, K, 2, rng, s);
+        std::vector<int> groups(K / 2, t);
+        groups.insert(groups.end(), t * K / 2, 1);
+        const int ng = S.plan_sizes(groups, 0, rng);
+        std::vector<int32_t> tok(t * K);
+        for (int i = 0; i < t * K; ++i) tok[i] = i % t;
+        ck(cudaMemcpy(S.tok, tok.data(), tok.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "tokens");
+        const Layers layers(S, ng);
+        const auto graph = make_graph(s, S, layers, false, 0, t);
+        std::vector<float> us;
+        for (int i = 0; i < kWarmPairs + kPairs; ++i) {
+            const float elapsed = launch_us(s, graph, e0, e1);
+            if (i >= kWarmPairs) us.push_back(elapsed);
+        }
+        const float md = median(us);
+        std::printf("IQ4_XS %d x %d T %d, %d experts: %.3f us, %.1f GB/s of weights\n",
+                    H, FF, t, ng, md, ng * double(S.L.down_off) / md / 1e3);
+        ck(cudaGraphExecDestroy(graph), "graph");
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    k::native_expert_set_mode(-1, 0);
+}
 
 // the shape and variants --bench measures; each has a command-line flag (--bench-gu N, ...)
 struct BenchOptions {
@@ -584,7 +731,7 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool exclusive = false, do_bench = false, gu2 = false, do_glue = false, glue_one = false;
+    bool exclusive = false, do_bench = false, gu2 = false, do_glue = false, glue_one = false, iq4_gs = false;
     int glue_t = 3, glue_pool = 22;
     BenchOptions bo;
     for (int i = 1; i < argc; ++i)
@@ -593,6 +740,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         auto num = [&](int& dst) { if (i + 1 < argc) dst = std::atoi(argv[++i]); };
         if (a == "--exclusive-cuda") exclusive = true;
+        else if (a == "--iq4-gs") iq4_gs = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--glue") do_glue = true;
         else if (a == "--glue-t") { num(glue_t); glue_one = true; }
@@ -613,7 +761,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-sizes" && i + 1 < argc) bo.sizes = argv[++i];
         else if (a == "--bench-ab" && i + 1 < argc) bo.ab = argv[++i];
         else {
-            std::printf("usage: native_grouped_parity [--exclusive-cuda] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
+            std::printf("usage: native_grouped_parity [--exclusive-cuda] [--iq4-gs] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
                         "[--bench-down N] [--bench-ff N] [--bench-h N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2|gs]]\n");
             return 2;
         }
@@ -634,6 +782,16 @@ int main(int argc, char** argv) {
             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    check_iq4_gs(s, 2048, 512, 12, 0x49c37855648a4a70ull);
+    check_iq4_gs(s, 2560, 640, 6, 0x30a6a4226f3a87d9ull);
+    if (iq4_gs) {
+        if (do_bench) {
+            bench_iq4_gs(s, 2048, 512, 12, 8);
+            bench_iq4_gs(s, 2560, 640, 6, 10);
+        }
+        cudaStreamDestroy(s);
         return g_fail ? 1 : 0;
     }
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 8})        // GU_FMTS

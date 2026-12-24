@@ -2616,13 +2616,22 @@ constexpr int kGsEntries = 8;    // entries a pass
 constexpr int kGsUw = 2;         // units a warp: a warp loads its units' rows one unit after another
 constexpr int kGsThreads = 32 * kGsUnits / kGsUw;
 
-template<int TG, int KI, bool STAGE_GRID = kStageIqGrid<TG>>
-__global__ void __launch_bounds__(kGsThreads) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                      const int32_t* __restrict__ grp_start,
-                                                                      const int32_t* __restrict__ n_groups,
-                                                                      const int32_t* __restrict__ ent_tok,
-                                                                      const block_q8_1* __restrict__ xq,
-                                                                      NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+constexpr int kGsInputBlocks = 2048 / 32;
+constexpr int kGsIQ4Row = kGsInputBlocks * 32 / Fmt<23>::qk * sizeof(block_iq4_xs);
+
+template<int TG, int KI, bool IQ4_2048 = false, bool STAGE_GRID = kStageIqGrid<TG>>
+__device__ __forceinline__ void gu_swiglu_body(const unsigned long long* __restrict__ grp_ptr,
+                                               const int32_t* __restrict__ grp_start,
+                                               const int32_t* __restrict__ n_groups,
+                                               const int32_t* __restrict__ ent_tok,
+                                               const block_q8_1* __restrict__ xq,
+                                               NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+    if constexpr (IQ4_2048) {
+        // Propagate the checked layout into the dot loop and row offsets.
+        L.n_embd = kGsInputBlocks * 32;
+        L.n_ff = 512;
+        L.gu_row = kGsIQ4Row;
+    }
     using F = Fmt<TG>;
     using S = Split<TG>;
     const int ng = *n_groups;
@@ -2636,13 +2645,59 @@ __global__ void __launch_bounds__(kGsThreads) native_gu_swiglu_kernel(const unsi
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_gu_kernel
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if constexpr (IQ4_2048) {
+            static_assert(TG == 23 && KI * 32 == kGsInputBlocks);
+            // A single entry consumes each weight once. Apply the gate and up dots as each pair arrives.
+            if (e1 == e0 + 1) {
+                const block_q8_1* x = xq + (size_t) ent_tok[e0] * xb;
+#pragma unroll
+                for (int i = 0; i < kGsUw; ++i) {
+                    const int unit = warp + i * (kGsThreads / 32);
+                    const uint8_t* row = blob + (size_t) (u0 + unit) * L.gu_row;
+                    float sg = 0.0f, su = 0.0f;
+#pragma unroll
+                    for (int m = 0; m < KI; ++m) {
+                        const int k = lane + 32 * m;
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const auto gate = S::load(row, kbx, iqs);
+                        const auto up = S::load(row + L.up_off, kbx, iqs);
+                        sg += S::apply(gate, x + kbx * (F::qk / 32), iqs);
+                        su += S::apply(up, x + kbx * (F::qk / 32), iqs);
+                    }
+                    sg = warp_sum(sg);
+                    su = warp_sum(su);
+                    if (lane == 0) s_h[0][unit] = __fmul_rn(sg / (1.0f + __expf(-sg)), su);
+                }
+                __syncthreads();
+                if (warp == 0) q8_1_store(s_h[0][lane], hq, (long long) e0 * L.n_ff + u0 + lane);
+                __syncthreads();
+                continue;
+            }
+        }
         [[maybe_unused]] const float scg = expert_out_scale<TG>(grp_ptr[g], L, 0);
         [[maybe_unused]] const float scu = expert_out_scale<TG>(grp_ptr[g], L, 1);
         for (int eb = e0; eb < e1; eb += kGsEntries) {
             const int ne = min(kGsEntries, e1 - eb);
-#pragma unroll
+            const block_q8_1* staged = nullptr;
+            if constexpr (IQ4_2048) {
+                // All warps reuse these activations. Overlap their copies with the first pair of weight loads.
+                static_assert(kGsInputBlocks * sizeof(block_q8_1) % 16 == 0);
+                constexpr int chunks = kGsInputBlocks * sizeof(block_q8_1) / 16;
+                __shared__ alignas(16) uint8_t sx[kGsEntries * chunks * 16];
+                for (int q = threadIdx.x; q < ne * chunks; q += kGsThreads) {
+                    const block_q8_1* row = xq + (size_t) ent_tok[eb + q / chunks] * kGsInputBlocks;
+                    const uint8_t* src = reinterpret_cast<const uint8_t*>(row) + (q % chunks) * 16;
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                 ::"r"((unsigned) __cvta_generic_to_shared(sx + q * 16)), "l"(src) : "memory");
+                }
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+                staged = reinterpret_cast<const block_q8_1*>(sx);
+            }
+            // Keep only one unit of weights live when sharing activations.
+#pragma unroll (IQ4_2048 ? 1 : kGsUw)
             for (int i = 0; i < kGsUw; ++i) {
-                const int r = u0 + kGsUw * warp + i;
+                const int unit = IQ4_2048 ? warp + i * (kGsThreads / 32) : kGsUw * warp + i;
+                const int r = u0 + unit;
                 const uint8_t* wr[2] = {blob + (size_t) r * L.gu_row, blob + L.up_off + (size_t) r * L.gu_row};
                 typename S::W w[2][KI];
 #pragma unroll
@@ -2654,8 +2709,14 @@ __global__ void __launch_bounds__(kGsThreads) native_gu_swiglu_kernel(const unsi
                         w[1][m] = S::template load<STAGE_GRID>(wr[1], kbx, iqs, s_grid);
                     }
                 }
+                if constexpr (IQ4_2048) {
+                    if (i == 0) {
+                        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                        __syncthreads();
+                    }
+                }
                 for (int c = 0; c < ne; ++c) {
-                    const block_q8_1* x = xq + (size_t) ent_tok[eb + c] * xb;
+                    const block_q8_1* x = IQ4_2048 ? staged + c * kGsInputBlocks : xq + (size_t) ent_tok[eb + c] * xb;
                     float sg[1] = {0.0f}, su[1] = {0.0f};
 #pragma unroll
                     for (int m = 0; m < KI; ++m) {
@@ -2670,7 +2731,7 @@ __global__ void __launch_bounds__(kGsThreads) native_gu_swiglu_kernel(const unsi
                     su[0] = warp_sum(su[0]);
                     tail_scale<TG>(sg, scg);
                     tail_scale<TG>(su, scu);
-                    if (lane == 0) s_h[c][kGsUw * warp + i] = __fmul_rn(sg[0] / (1.0f + __expf(-sg[0])), su[0]);
+                    if (lane == 0) s_h[c][unit] = __fmul_rn(sg[0] / (1.0f + __expf(-sg[0])), su[0]);
                 }
             }
             __syncthreads();
@@ -2678,6 +2739,26 @@ __global__ void __launch_bounds__(kGsThreads) native_gu_swiglu_kernel(const unsi
             __syncthreads();
         }
     }
+}
+
+template<int TG, int KI>
+__global__ void __launch_bounds__(kGsThreads) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                      const int32_t* __restrict__ grp_start,
+                                                                      const int32_t* __restrict__ n_groups,
+                                                                      const int32_t* __restrict__ ent_tok,
+                                                                      const block_q8_1* __restrict__ xq,
+                                                                      NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+    gu_swiglu_body<TG, KI>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq);
+}
+
+// Leave registers for the shared expert running on the other stream.
+__global__ void __maxnreg__(88) iq4_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                     const int32_t* __restrict__ grp_start,
+                                                     const int32_t* __restrict__ n_groups,
+                                                     const int32_t* __restrict__ ent_tok,
+                                                     const block_q8_1* __restrict__ xq,
+                                                     NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+    gu_swiglu_body<23, 2, true>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq);
 }
 
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
@@ -3230,6 +3311,13 @@ bool launch_gu_swiglu(unsigned gy, cudaStream_t s, const unsigned long long* grp
         if (!g_gu_swiglu || g_old_kernels || L.n_ff % kGsUnits != 0 || L.n_embd % Fmt<TG>::qk != 0) return false;
         const int calls = (int) (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb;
         const dim3 grid((unsigned) (L.n_ff / kGsUnits), gy);
+        if constexpr (TG == 23) {
+            if (L.n_embd == kGsInputBlocks * 32 && L.n_ff == 512 && L.gu_row == kGsIQ4Row &&
+                ((uintptr_t) X & 15) == 0) {
+                iq4_gu_swiglu_kernel<<<grid, kGsThreads, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                return true;
+            }
+        }
         switch ((calls + 31) / 32) {
 #define GS_KI(KI) case KI: native_gu_swiglu_kernel<TG, KI><<<grid, kGsThreads, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); return true;
             GS_KI(2) GS_KI(3) GS_KI(4)

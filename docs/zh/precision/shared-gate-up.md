@@ -1,6 +1,6 @@
 # 验证阶段共享专家的门控及上投影
 
-[English](../../precision/shared-gate-up.md) · [下投影](shared-down.md) · [Ada 验证](ada.md)
+[English](../../precision/shared-gate-up.md) · [下投影](shared-down.md) · [路由专家](routed-gate-up.md) · [Ada 验证](ada.md)
 
 精确模式下，对于符合条件的窗口，验证器在同一个网格中执行共享专家的门控投影和上投影。
 两行内核用于 Qwen4 Q8_0 的五至八个 token（每个矩阵 2,048 个输入、512 个输出），

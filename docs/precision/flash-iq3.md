@@ -7,16 +7,28 @@ experts from the routed expert IDs and residency table. Each warp
 computes two rows of an expert. With 2,560 inputs this takes two full
 passes of 32 blocks each, then a half pass. The IQ3_XXS path keeps the
 full passes in a loop to shorten the lifetime of the decoded weights.
-All 256 threads load one codebook entry each and the mask barrier
-makes the table available to the block.
+All 256 threads load one codebook entry each. A block barrier makes
+the table visible before the first integer dot product.
+
+For a single token with at most 32 routes, the first warp of each
+block matches identical expert IDs, skips invalid and nonresident
+entries, and keeps the earliest occurrence of each resident expert.
+A ballot and population count assign consecutive indices in routing
+order. Each expert now has exactly one entry. The lead block writes
+the plan for the later projections, including the final offset even
+when no experts are resident. This specialization uses the same
+IQ3_XXS decoder, Q8_1 inputs and `DP4A` dot products. It bypasses
+the shared mask table and inter-warp scans. Other windows use the
+general plan.
 
 For four through eight tokens, the block copies the Q8_1 inputs to
 shared memory asynchronously while building its routing plan. It
 waits at the plan barrier before using the inputs. Shorter windows,
 windows beyond eight and inputs without 16-byte alignment use direct
-loads. The kernel reserves an extra 22.5 KiB of shared memory per
-block even on the direct path. Persistent memory and expert slots do
-not change.
+loads. The general kernel reserves an extra 22.5 KiB of shared
+memory per block even on its direct path. The single-token
+specialization omits that buffer. Persistent memory and expert
+slots do not change.
 
 This applies to matching IQ3_XXS gate and up projections in the
 640-unit routing kernel. The separate publication block, CPU expert
@@ -33,7 +45,9 @@ Three GPU experts recur across tokens, four GPU experts are private
 to each token and three routes are off the GPU. The test checks both
 projections before SwiGLU. It rotates the inputs through all positions
 at widths one through eight and offsets the eight-token input by four
-bytes to check direct loads on the same values.
+bytes to check direct loads on the same values. The single-token
+checks cover 32 and 33 routes, repeated IDs, out-of-range IDs and
+an empty GPU plan. They also verify that skipped rows stay untouched.
 
 The raw gate/up floats matched the unfused grouped reference bit for
 bit and retained the `669088fd` hash `4cc94b6f42bdd515`. Against scalar
@@ -46,9 +60,9 @@ synchronization errors or races. The 160 routing cases, full grouped
 suite and `dec_moe_parity --kq --exclusive-cuda` passed, including
 late-arriving weights and the CPU publication block.
 
-## Kernel measurements
+## Loop and shared memory
 
-Development A/B on an RTX 4090 at 450 W. Run
+Development A/B on an RTX 4090 at 450 W, `669088fd` to `ead1704c`. Run
 `native_grouped_parity --exclusive-cuda --glue-iq3 --bench`.
 The graph replays the production routing and gate/up nodes on 48
 independent sets of weights with the engine's shared memory preference.
@@ -138,3 +152,70 @@ measurable, but a consistent single-request speedup remains unproven.
 
 Fresh 16,384-token prefill took 2,127.45 → 2,126.15 ms
 (7,701.2 → 7,705.9 tokens/s, +0.06%).
+
+## Single-token routing
+
+Development A/B against `ead1704c` on the RTX 4090 at 450 W, with
+the same 48-layer graph and placement controls as above. At one token
+and seven resident experts, the mean of the two run medians fell
+from 12.384 to 11.979 µs (−3.27%, 709.0 → 733.0 GB/s). At two through
+eight tokens the changes ranged from −0.19% to +1.06%. A prototype
+that put both paths in the same compiled kernel slowed some wide
+windows by 3–7%, so dispatch selects the specialization before launch.
+
+In cold Nsight Compute captures the one-token kernel executed
+4.13 → 3.74 million warp instructions. Barrier stalls fell from
+3.32% to 2.92%, while long scoreboard stalls rose from 55.76% to
+62.35%. DRAM traffic barely changed (8.855 → 8.835 MB read).
+Static shared memory fell from 33,888 to 9,792 bytes per block and
+registers per thread fell from 108 to 71. The grid keeps the same
+work budget to leave room for the shared expert. The sm_86 build
+also used 71 registers with no spills. Only sm_89 was run.
+Parallel `nvcc --time` totals for `dec_moe.cu` were 301.27 s
+(sm_89) and 296.78 s (sm_86).
+
+The paired MTP traces produced identical IDs for all 339 tokens.
+The single-token path ran on 6,020 of 9,072 IQ3_XXS calls. Both
+grids used 224 work blocks plus the publication block. Interval
+definitions and trace workload match the verification test above.
+
+| Tokens | Calls | Kernel µs | GPU interval µs | Full interval µs |
+|---:|---:|---:|---:|---:|
+| 1 | 6,020 | 13.632 → 12.096 | 26.528 → 24.928 | 308.923 → 290.796 |
+| 2 | 1,512 | 20.928 → 20.864 | 36.624 → 36.559 | 508.457 → 487.081 |
+| 3 | 364 | 22.336 → 21.919 | 38.751 → 38.607 | 861.348 → 826.197 |
+| 8 | 1,176 | 27.360 → 28.048 | 52.591 → 53.231 | 1,714.072 → 1,703.176 |
+
+For one token, median kernel time fell by 11.27% and the GPU interval
+by 6.03%. The full interval also fell for the unchanged IQ4_XS and
+IQ2_S controls (403.066 → 385.371 and 270.044 → 253.597 µs).
+The full interval includes host waits and cannot isolate the GPU gain.
+
+Across the same twelve long prompts, all 768 greedy tokens matched
+for MTP and all 768 for DFlash2. GPU slot counts matched at each
+step (MTP 7,233 → 7,208 → 7,131 and DFlash2 7,233 → 7,210 → 7,139).
+The full mirror supplied every displaced expert. DFlash2 proposal or
+acceptance counts differed on ten prompts, so only output IDs are
+compared for DFlash2.
+
+### End-to-end rates
+
+Development `qwada-bench` on the RTX 4090 at 450 W against `ead1704c`.
+Each mode ran in A/B/B/A order with two repetitions per process,
+seed 47, the same fixed placement settings and a 32,768-token cap.
+Columns are independent medians of four samples per build.
+
+| Mode | Workload | Verify ms | ms/window | Tokens/window | Passes/s | Tokens/s | Rate change |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MTP | conv | 18.342 → 18.232 | 19.739 → 19.492 | 1.962 | 50.66 → 51.30 | 98.38 → 99.62 | +1.27% |
+| MTP | prose | 18.982 → 18.837 | 20.085 → 19.843 | 1.894 | 49.79 → 50.40 | 93.84 → 94.98 | +1.22% |
+| Plain | conv | 11.937 → 11.964 | 12.607 → 12.603 | 1.000 | 79.32 → 79.35 | 79.32 → 79.35 | +0.04% |
+
+The MTP runs had identical window counts and acceptance. Single-token
+windows made up 35.57% of conversation and 37.44% of prose. All 868
+windows per plain run had one token. Plain decode went in opposite
+directions in the two pairs. The MTP sample ranges also overlap
+(conversation 97.76–99.46 vs 98.36–100.12 tokens/s, prose 93.09–94.66
+vs 93.79–95.29). The kernel saving is measurable, but these runs do
+not establish a consistent end-to-end gain. Fresh 16,384-token prefill
+took 2,127.35 → 2,127.55 ms (7,701.6 → 7,700.9 tokens/s).

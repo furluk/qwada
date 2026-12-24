@@ -756,6 +756,38 @@ void check_glue_iq3(cudaStream_t s, bool bench) {
         }
         if (bench) bench_glue_iq3(s, S, a, 3 + 4 * width);
     }
+    // The one-token v1 call left a reference row for each blob at the start of out.
+    std::vector<uint32_t> rows(S.n_blobs * H);
+    ck(cudaMemcpy(rows.data(), S.out, rows.size() * 4, cudaMemcpyDeviceToHost), "reference rows");
+    for (int groups : {32, 33, 3, 0}) {
+        a.k = std::max(K, groups);
+        std::vector<int32_t> routes(a.k, N - 1);
+        if (groups >= 32) std::iota(routes.begin(), routes.end(), 0);
+        if (groups == 3) routes = {-1, 4, N, 4, 1, N - 1, 1, N - 1, 4, 0};
+        ck(cudaMemcpy(S.dst, routes.data(), a.k * 4, cudaMemcpyHostToDevice), "edge ids");
+        ck(cudaMemsetAsync(plan, 0xff, sizeof(*plan), s), "stale plan");
+        ck(cudaMemsetAsync(S.out, 0xff, a.k * H * 4, s), "stale rows");
+        k::dec_moe_glue(S.L, a, S.scr, S.out, a.k, s);
+        ck(cudaStreamSynchronize(s), "one-token glue");
+        k::DmPlan P;
+        ck(cudaMemcpy(&P, plan, sizeof P, cudaMemcpyDeviceToHost), "plan");
+        std::vector<uint32_t> got(a.k * H);
+        ck(cudaMemcpy(got.data(), S.out, got.size() * 4, cudaMemcpyDeviceToHost), "rows");
+        bool ok = P.counts[0] == groups && P.counts[1] == groups && P.start[groups] == groups;
+        int g = 0;
+        for (int i = 0; i < a.k; ++i) {
+            const int id = routes[i];
+            const auto here = routes.begin() + i;
+            const bool live = id >= 0 && id < N && table[id] && std::find(routes.begin(), here, id) == here;
+            if (live) {
+                ok &= P.start[g] == g && P.ptr[g] == table[id] && P.dst[g] == i && P.tok[g] == 0;
+                ++g;
+            }
+            for (int j = 0; j < H; ++j)
+                ok &= got[i * H + j] == (live ? rows[(id % S.n_blobs) * H + j] : 0xffffffffu);
+        }
+        if (!ok || g != groups) { std::printf("IQ3_XXS one-token plan or rows, %d groups  FAIL\n", groups); ++g_fail; }
+    }
     cudaFree(plan);
     cudaFree(ptab);
     double maxabs = 0, maxref = 0, maxrounded = 0;

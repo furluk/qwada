@@ -85,7 +85,10 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
         case 14: go(dm_glue_gu1_kernel<14>, dm_glue1_blocks<14>()); break;
         case 16: go(dm_glue_gu_kernel<16>, dm_glue_blocks<16>()); break;
         case 17: go(dm_glue_gu_kernel<17>, dm_glue_blocks<17>()); break;
-        case 18: go(dm_glue_gu_kernel<18>, dm_glue_blocks<18>()); break;
+        case 18:
+            if (a.n_tok == 1 && a.k <= 32) go(dm_glue_gu_kernel<18, 18, true>, dm_glue_blocks<18, 18, true>());
+            else go(dm_glue_gu_kernel<18>, dm_glue_blocks<18>());
+            break;
         case 21: go(dm_glue_gu_kernel<21>, dm_glue_blocks<21>()); break;
         case 22: go(dm_glue_gu_kernel<22>, dm_glue_blocks<22>()); break;
         case 23: go(dm_glue_gu_kernel<23>, dm_glue_blocks<23>()); break;

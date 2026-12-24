@@ -414,7 +414,7 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
 constexpr int kDmGlueExperts = 1024;   // expert ids the mask table covers
 constexpr int kDmGlueTokens = 16;      // tokens a mask holds
 
-template<int TG, int TU = TG>
+template<int TG, int TU = TG, bool Single = false>
 __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, NativeExpertLayout L,
                                                             float* __restrict__ gate, float* __restrict__ up,
                                                             block_q8_1* __restrict__ hq) {
@@ -442,8 +442,10 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     }
     unsigned lw_need = 0u, lw_have = 0u;
     if (tid == 0) dm_landed_read(a, lw_need, lw_have);
-    for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
-    if (tid == 0) s_dup = 0;
+    if constexpr (!Single) {
+        for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
+        if (tid == 0) s_dup = 0;
+    }
     constexpr bool iq3 = TG == 18 && TU == 18;
     const uint32_t* s_grid;
     if constexpr (iq3) {
@@ -457,6 +459,53 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     }
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+    if constexpr (Single) {
+        static_assert(iq3);
+        // With one token each resident expert has one entry. Compact first occurrences in routing order.
+        __shared__ int groups;
+        pdl_wait();
+        if (tid == 0) dm_landed_wait(a, lw_need, lw_have);
+        if (tid < 32) {
+            const int id = tid < n ? __ldcg(a.ids + tid) : -1;
+            const auto ptr = (unsigned) id < (unsigned) a.n_expert ? a.ptab[id] : 0ull;
+            const unsigned lower = (1u << tid) - 1u;
+            const unsigned peers = __match_any_sync(0xffffffffu, id);
+            const bool first = ptr != 0 && !(peers & lower);
+            const unsigned heads = __ballot_sync(0xffffffffu, first);
+            const int g = __popc(heads & lower), ng = __popc(heads);
+            if (first) {
+                s_ptr[g] = ptr;
+                s_tok[g] = 0;
+            }
+            if (tid == 0) groups = ng;
+            if (lead) {
+                DmPlan* P = a.plan;
+                if (first) {
+                    P->ptr[g] = ptr;
+                    P->start[g] = g;
+                    P->dst[g] = tid;
+                    P->tok[g] = 0;
+                }
+                if (tid == 0) {
+                    P->counts[0] = P->counts[1] = ng;
+                    P->start[ng] = ng;
+                }
+                __threadfence();
+            }
+        }
+        __syncthreads();   // grid, pointers and plan
+        constexpr int nx = 2 * 640 / GU2_ROWS;
+        const int items = nx * groups;
+        for (int it = blockIdx.x; it < items; it += nwork) {
+            const int g = it / nx, row = it % nx * GU2_ROWS + 2 * (tid >> 5);
+            const bool high = row >= 640;
+            const int r = high ? row - 640 : row, rb = (int) (high ? L.up_row : L.gu_row);
+            const auto* w = (const uint8_t*) s_ptr[g] + (high ? L.up_off : 0) + (size_t) r * rb;
+            gu2::rows2<18, 1, 80, true>(w, rb, r, g, 1, s_tok, (const block_q8_1*) a.xq,
+                                        high ? up : gate, 640, s_grid, tid & 31);
+        }
+        return;
+    }
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     __syncthreads();   // the masks are zero before any entry marks one
     pdl_wait();
@@ -550,17 +599,19 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
 }
 
 // co-resident blocks on the current device, an eighth of the SMs left to the side streams (shared expert, ring)
-template<int TG, int TU = TG> int dm_glue_blocks() {
+template<int TG, int TU = TG, bool Single = false> int dm_glue_blocks() {
     static int b[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
     if (b[dev] == 0) {
         int sms = 0, per = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu_kernel<TG, TU>, 256, 0) != cudaSuccess) {
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu_kernel<TG, TU, Single>, 256, 0) != cudaSuccess) {
             cudaGetLastError();
             return 0;
         }
+        // Keep the single-token grid at the paired kernel's work budget, even with fewer registers.
+        if constexpr (Single) per = std::min(per, 2);
         b[dev] = std::max(1, (sms - sms / 8) * per);
     }
     return b[dev];

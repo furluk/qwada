@@ -266,6 +266,14 @@ struct GroupIn {
 __device__ __forceinline__ void group_in(const DecRecArgs& a, const HeadMap& hm, int head, int rank, int tid,
                                          RecSmem& sm, GroupIn& g) {
     const int rg = tid / 32, col = rank * 32 + tid % 32, gh = hm.gh, qk = S * a.h_k;
+    // Stage both gate rows while the state and convolution data load.
+    for (int i = tid; i < 2 * 32 * NJ; i += S) {
+        const int r = i / (32 * NJ), k = i % (32 * NJ);
+        const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
+                     "l"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
     const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
 #pragma unroll
@@ -279,13 +287,6 @@ __device__ __forceinline__ void group_in(const DecRecArgs& a, const HeadMap& hm,
     }
 #pragma unroll
     for (int j = 0; j < 3; ++j) { g.hq[j] = hist[g.cq * 3 + j]; g.hk[j] = hist[g.ck * 3 + j]; g.hv[j] = hist[g.cv * 3 + j]; }
-    for (int i = tid; i < 2 * 32 * NJ; i += S) {
-        const int r = i / (32 * NJ), k = i % (32 * NJ);
-        const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
-                     "l"(src) : "memory");
-    }
-    asm volatile("cp.async.commit_group;" ::: "memory");
     g.dt = a.dt[gh]; g.sa = a.ssm_a[gh]; g.gam = a.gamma[col];
 }
 
@@ -532,7 +533,7 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
         if (rank == 1) a.beta[(size_t) tid * a.h_v + gh] = sm.b[tid];
     }
     stamp(a, 4, head * 4 + rank);
-    rec_sync<SUB>(rank);
+    __syncwarp();   // each warp reads only the keys written by its own lanes
     stamp(a, 5, head * 4 + rank);
 
     float kv = 0.0f;
@@ -541,7 +542,7 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
     sm.red_kv[0][rg][lane] = kv;
     rec_sync<SUB>(rank);
     for (int t = 0; t < T; ++t) {
-        const int p = t & 1, tn = t + 1 < T ? t + 1 : t;   // the last token's kv pass is discarded
+        const int p = t & 1;
         const float gt = __expf(sm.g[t]);
         const float kv_col =
             sm.red_kv[p][0][lane] + sm.red_kv[p][1][lane] + sm.red_kv[p][2][lane] + sm.red_kv[p][3][lane];
@@ -551,10 +552,10 @@ __device__ __forceinline__ void split_block(const DecRecArgs& a, int T, int head
         for (int r = 0; r < RPG; ++r) {
             g.s[r] = fmaf(gt, g.s[r], sm.kn[t][rg * RPG + r] * delta);
             o = fmaf(g.s[r], sm.qn[t][rg * RPG + r], o);
-            kv_next = fmaf(g.s[r], sm.kn[tn][rg * RPG + r], kv_next);
+            if (t + 1 < T) kv_next = fmaf(g.s[r], sm.kn[t + 1][rg * RPG + r], kv_next);
         }
         sm.red_o[p][rg][lane] = o;
-        sm.red_kv[p ^ 1][rg][lane] = kv_next;
+        if (t + 1 < T) sm.red_kv[p ^ 1][rg][lane] = kv_next;
         rec_sync<SUB>(rank);
         if (rg == 0)
             a.o[(size_t) t * value_dim + head * S + col] =
@@ -692,21 +693,23 @@ __device__ __forceinline__ void norm_rank(const DecRecArgs& a, int T, int head, 
 // One block per value head and column group, rec_split_kernel's work; the head's last block to finish then
 // normalizes the head's tokens, one warp per rank (norm_rank).  a.done[head] counts the finished blocks and is left
 // zero.
-template<int MAXT>
-__global__ void __launch_bounds__(S) rec_quad_kernel(const DecRecArgs a, int T) {
+template<int T>
+__global__ void __launch_bounds__(S) rec_quad_kernel(const DecRecArgs a) {
+    // The butterflies need a power of two, but the recurrence can use the exact window.
+    constexpr int MAXT = T <= 2 ? T : T <= 4 ? 4 : 8;
     __shared__ RecSmem sm;
-    __shared__ bool last;
     const int head = blockIdx.x / 4;
     split_block<MAXT>(a, T, head, blockIdx.x % 4, sm);
-    __threadfence();   // the block's output is visible device-wide before its count
+    // Publish all columns through the leader. The last arrival acquires the other groups' stores.
     __syncthreads();
+    bool last = false;
     if (threadIdx.x == 0) {
-        last = atomicAdd(&a.done[head], 1u) == 3u;
+        unsigned prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(a.done + head) : "memory");
+        last = prev == 3u;
         if (last) a.done[head] = 0u;
     }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
+    if (!__syncthreads_or(last)) return;
     stamp(a, 7, blockIdx.x);
     norm_rank<MAXT>(a, T, head, a.nk > 0 ? a.nk * (a.h_v / a.h_k) : a.h_v, threadIdx.x / 32, threadIdx.x % 32, sm);
     stamp(a, 8, blockIdx.x);
@@ -759,9 +762,12 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     // a block per column group for a window of several tokens, or when a head's four blocks fit in one wave
     if (a.o != nullptr && a.done != nullptr && (n_tok > 1 || 4 * (int) grid.x <= device_sm_count())) {
         const dim3 qgrid(grid.x * 4), block(S);
-        if (n_tok <= 2) launch_pdl(rec_quad_kernel<2>, qgrid, block, 0, s, a, n_tok);
-        else if (n_tok <= 4) launch_pdl(rec_quad_kernel<4>, qgrid, block, 0, s, a, n_tok);
-        else launch_pdl(rec_quad_kernel<kDecMaxT>, qgrid, block, 0, s, a, n_tok);
+        static void (*const by_width[])(DecRecArgs) = {
+            rec_quad_kernel<1>, rec_quad_kernel<2>, rec_quad_kernel<3>, rec_quad_kernel<4>,
+            rec_quad_kernel<5>, rec_quad_kernel<6>, rec_quad_kernel<7>, rec_quad_kernel<8>,
+        };
+        static_assert(sizeof(by_width) / sizeof(*by_width) == kDecMaxT);
+        launch_pdl(by_width[n_tok - 1], qgrid, block, 0, s, a);
     } else if (n_tok <= 2) launch_head(rec_kernel<2>, grid, s, a, n_tok);
     else if (n_tok <= 4) launch_head(rec_kernel<4>, grid, s, a, n_tok);
     else launch_head(rec_kernel<kDecMaxT>, grid, s, a, n_tok);

@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/dec_gdn_parity.cpp - the verify window's GDN block around dec_gdn_rec against the per-stage verify
 // kernels, bitwise.
 //
-//     build/dec_gdn_parity [--bench | --bench-only]
+//     build/dec_gdn_parity [--exclusive-cuda] [--bench | --bench-only | --rec-only | --bench-rec]
 //
 // The reference is the verify window's GDN sequence: native_quantize_q8_1 + native_mmvq (qkv, z),
 // gdn_conv_l2_multi, gdn_ab_multi, gdn_step_norm_multi, native_quantize_q8_1 + native_mmvq (out).  The path under
@@ -19,9 +19,9 @@
 // device table of segments (1, 2, 5 or 8 segments, mixed tokens per segment, windows past kDecMaxT rows) against the
 // current kernels called once per segment (bitwise) and a CPU reference (tolerance).
 //
-// --bench: the reference and the four modes timed for each model shape as CUDA graphs over enough layers' distinct
-// weights that the L2 holds none of them, per stage and whole, in microseconds per layer and GB/s over the bytes each
-// must move.
+// --bench times the reference and the four modes in CUDA graphs, per stage and whole.
+// --rec-only checks mode 4 against the stage kernels and CPU. --bench-rec streams one state per recurrent layer.
+#include "../../../exclusive_cuda.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
@@ -133,9 +133,12 @@ struct Layer {
 Layer make_layer(int tq, int tz, int to, std::mt19937& rng) {
     Layer L{};
     L.tq = tq; L.tz = tz; L.to = to;
-    L.wqkv = rand_mat(tq, N, C, rng);
-    L.wz = rand_mat(tz, N, ZV, rng);
-    L.wo = rand_mat(to, ZV, N, rng);
+    if (tq) {
+        L.wqkv = rand_mat(tq, N, C, rng);
+        L.wz = rand_mat(tz, N, ZV, rng);
+        L.wo = rand_mat(to, ZV, N, rng);
+        L.bytes = mat_bytes(tq, N, C) + mat_bytes(tz, N, ZV) + mat_bytes(to, ZV, N);
+    }
     L.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
     std::vector<float> dt = randn(HV, 1.f, rng), sa(HV), gm(S);
     for (auto& v : sa) v = -std::exp(randn(1, 1.f, rng)[0]);
@@ -148,8 +151,7 @@ Layer make_layer(int tq, int tz, int to, std::mt19937& rng) {
     for (auto& v : a) v = bf16(nd(rng));
     for (auto& v : b) v = bf16(nd(rng));
     L.wa = upload(a); L.wb = upload(b);
-    L.bytes = mat_bytes(tq, N, C) + mat_bytes(tz, N, ZV) + mat_bytes(to, ZV, N) + 2 * a.size() * 2 + (size_t) C * 16 +
-              st.size() * 4;
+    L.bytes += 2 * a.size() * 2 + (size_t) C * 16 + st.size() * 4;
     return L;
 }
 
@@ -211,7 +213,7 @@ bool g_in_place = false;   // a.state_out = the layer's state (one token)
 unsigned* g_done = nullptr;   // dec_gdn_rec's per-head counters (mode 4)
 constexpr int kDoneMax = 64;
 void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int stages = 7,
-              unsigned long long* = nullptr) {
+              float* y = nullptr) {
     const bool fork = (g_gdnf == 2 || g_gdnf == 3) && stages == 7;
     auto z_side = [&] {
         CK(cudaEventRecord(g_fork, s));
@@ -223,7 +225,7 @@ void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, in
     DecRecArgs a;
     a.state = L.state; a.qkv = b.qkv; a.conv_w = L.conv_w; a.x = x; a.w_alpha = L.wa; a.w_beta = L.wb;
     a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = b.z; a.gamma = L.gamma; a.h = b.h; a.gate = b.gate; a.beta = b.beta;
-    a.y = nullptr; a.yq = b.yq; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
+    a.y = y; a.yq = b.yq; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
     a.o = b.y;
     if (g_gdnf == 4) a.done = g_done;
     if (g_in_place) a.state_out = L.state;
@@ -470,6 +472,79 @@ double max_err(const float* a, const float* b, size_t n) {
     return m;
 }
 
+void free_bufs(const Bufs& b) {
+    for (auto* p : {b.qkv, b.z, b.h, b.gate, b.beta, b.y, b.bo}) CK(cudaFree(p));
+    CK(cudaFree(b.xq)); CK(cudaFree(b.yq));
+}
+
+void free_rec(const Layer& L) {
+    for (auto* p : {L.state, L.conv_w, L.dt, L.ssm_a, L.gamma}) CK(cudaFree(p));
+    CK(cudaFree(L.wa)); CK(cudaFree(L.wb));
+}
+
+// Mode 4 with direct projection inputs. Each shorter window must reproduce the reference prefix.
+bool parity_rec(cudaStream_t s) {
+    std::mt19937 rng(97);
+    Layer L = make_layer(0, 0, 0, rng);
+    const size_t ns = (size_t) S * HV * S;
+    const auto st = down(L.state, ns + (size_t) C * 3);
+    const auto qkv = randn((size_t) kDecMaxT * C, 1.f, rng), z = randn((size_t) kDecMaxT * ZV, 1.f, rng);
+    float* x = upload(randn((size_t) kDecMaxT * N, 1.f, rng));
+    Bufs r = make_bufs(), b = make_bufs();
+    float* y = nullptr;
+    CK(cudaMalloc(&y, z.size() * sizeof(float)));
+    CK(cudaMemcpyAsync(r.qkv, qkv.data(), qkv.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CK(cudaMemcpyAsync(r.z, z.data(), z.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    run_ref(L, x, r, kDecMaxT, s, 2);
+    native_quantize_q8_1(r.y, r.yq, ZV, kDecMaxT, s);
+    CK(cudaStreamSynchronize(s));
+    const auto gate = down(r.gate, (size_t) kDecMaxT * HV), beta = down(r.beta, (size_t) kDecMaxT * HV);
+    const auto cpu = cpu_seg(st, qkv, z, down(L.conv_w, (size_t) C * 4), down(L.gamma, S), gate, beta, kDecMaxT);
+    const auto commit = cpu_commit(st, cpu.h.data(), qkv.data(), gate.data(), beta.data(), 1);
+    bool ok = true;
+    g_gdnf = 4;
+    for (int i = 1; i <= kDecMaxT + 1; ++i) {
+        g_in_place = i > kDecMaxT;
+        const int T = g_in_place ? 1 : i;
+        const size_t nh = (size_t) T * C, ny = (size_t) T * ZV, ng = (size_t) T * HV;
+        clear(b, s);
+        CK(cudaMemsetAsync(y, 0xff, ny * sizeof(float), s));
+        CK(cudaMemcpyAsync(b.qkv, r.qkv, nh * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(b.z, r.z, ny * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        run_gdnf(L, x, b, T, s, 2, y);
+        CK(cudaStreamSynchronize(s));
+        double ma = 0;
+        long long d = cmp_f("h", r.h, b.h, nh, ma);
+        d += cmp_f("gate", r.gate, b.gate, ng, ma);
+        d += cmp_f("beta", r.beta, b.beta, ng, ma);
+        d += cmp_f("y", r.y, y, ny, ma);
+        d += cmp_b("yq", r.yq, b.yq, native_q8_1_bytes(ZV, T));
+        const auto state = down(L.state, st.size());
+        const size_t offset = g_in_place ? ns : 0;
+        if (std::memcmp(state.data() + offset, st.data() + offset, (st.size() - offset) * sizeof(float))) ++d;
+        for (unsigned v : down(g_done, kDoneMax)) if (v) ++d;
+        const double eh = max_err(down(b.h, nh).data(), cpu.h.data(), nh);
+        const double ey = max_err(down(y, ny).data(), cpu.y.data(), ny);
+        const double es = g_in_place ? max_err(state.data(), commit.data(), ns) : 0;
+        uint64_t hash = 14695981039346656037ULL;
+        auto mix = [&](const void* p, size_t bytes) {
+            for (uint8_t v : down(static_cast<const uint8_t*>(p), bytes)) hash = (hash ^ v) * 1099511628211ULL;
+        };
+        mix(b.h, nh * sizeof(float)); mix(b.gate, ng * sizeof(float)); mix(b.beta, ng * sizeof(float));
+        mix(y, ny * sizeof(float)); mix(b.yq, native_q8_1_bytes(ZV, T));
+        if (g_in_place) mix(L.state, ns * sizeof(float));
+        std::printf("rec N=%d T=%d write=%d hash=%016llx vs ref %s CPU max rel err h %.2g y %.2g state %.2g\n",
+                    N, T, (int) g_in_place, (unsigned long long) hash, d ? "DIFF" : "bitwise", eh, ey, es);
+        ok = ok && !d && eh < 1e-4 && ey < 1e-3 && es < 1e-3;
+    }
+    g_in_place = false;
+    free_rec(L);
+    free_bufs(r); free_bufs(b);
+    CK(cudaFree(y));
+    CK(cudaFree(x));
+    return ok;
+}
+
 bool parity_seg(cudaStream_t s) {
     std::mt19937 rng(97);
     bool ok = true;
@@ -682,6 +757,59 @@ bool parity_ple_hist(cudaStream_t s) {
     return ok;
 }
 
+template<class Body>
+double graph_us(cudaStream_t s, int layers, int reps, Body record) {
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    {
+        PdlScope ps(true, true);
+        record();
+    }
+    CK(cudaStreamEndCapture(s, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    for (int w = 0; w < 3; ++w) CK(cudaGraphLaunch(ge, s));
+    CK(cudaEventRecord(e0, s));
+    for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(ge, s));
+    CK(cudaEventRecord(e1, s));
+    CK(cudaEventSynchronize(e1));
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, e0, e1));
+    CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    return ms * 1000.0 / reps / layers;
+}
+
+void bench_rec(cudaStream_t s) {
+    std::mt19937 rng(7);
+    const int nl = qwada::models::qwen4exp::shape_is_flash() ? 36 : 30;
+    std::vector<Layer> layers;
+    for (int i = 0; i < nl; ++i) layers.push_back(make_layer(0, 0, 0, rng));
+    Bufs b = make_bufs();
+    float* x = upload(randn((size_t) kDecMaxT * N, 1.f, rng));
+    const auto qkv = randn((size_t) kDecMaxT * C, 1.f, rng), z = randn((size_t) kDecMaxT * ZV, 1.f, rng);
+    CK(cudaMemcpyAsync(b.qkv, qkv.data(), qkv.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CK(cudaMemcpyAsync(b.z, z.data(), z.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    g_gdnf = 4;
+    run_gdnf(layers.front(), x, b, 1, s, 2);
+    CK(cudaStreamSynchronize(s));
+    for (int i = 1; i <= kDecMaxT + 1; ++i) {
+        // Run the mutating graph last so all read-only graphs start from the same states.
+        g_in_place = i > kDecMaxT;
+        const int T = g_in_place ? 1 : i;
+        const double us = graph_us(s, nl, 100, [&] {
+            for (const auto& L : layers) run_gdnf(L, x, b, T, s, 2);
+        });
+        std::printf("bench rec N=%d T=%d write=%d layers=%d %.3f us/layer\n", N, T, (int) g_in_place, nl, us);
+    }
+    g_in_place = false;
+    for (const auto& L : layers) free_rec(L);
+    free_bufs(b);
+    CK(cudaFree(x));
+}
+
 void bench(cudaStream_t s) {
     std::mt19937 rng(7);
     constexpr int NL = 12;   // distinct layers per graph: far more weight than the L2 holds
@@ -700,8 +828,6 @@ void bench(cudaStream_t s) {
                 tot / 1e6 / NL, totw[0] / 1e6 / NL, totw[1] / 1e6 / NL, totw[2] / 1e6 / NL);
     Bufs b = make_bufs();
     float* x = upload(randn((size_t) kDecMaxT * N, kXsd, rng));
-    cudaEvent_t e0, e1;
-    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     const char* names[4] = {"in-proj", "conv+ab+rec", "out-proj", "whole"};
     const int masks[4] = {1, 2, 4, 7};
     for (int T : {1, 2, 3, 4, 6, 8}) {
@@ -709,29 +835,12 @@ void bench(cudaStream_t s) {
             double us[5];
             for (int path = 0; path < 5; ++path) {
                 g_gdnf = path;
-                cudaGraph_t g;
-                cudaGraphExec_t ge;
-                CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                {
-                    PdlScope ps(true, true);
+                us[path] = graph_us(s, NL, 20, [&] {
                     for (const Layer& L : Ls) {
                         if (path == 0) run_ref(L, x, b, T, s, masks[k]);
                         else run_gdnf(L, x, b, T, s, masks[k]);
                     }
-                }
-                CK(cudaStreamEndCapture(s, &g));
-                CK(cudaGraphInstantiate(&ge, g, 0));
-                for (int w = 0; w < 3; ++w) CK(cudaGraphLaunch(ge, s));
-                const int R = 20;
-                CK(cudaEventRecord(e0, s));
-                for (int i = 0; i < R; ++i) CK(cudaGraphLaunch(ge, s));
-                CK(cudaEventRecord(e1, s));
-                CK(cudaEventSynchronize(e1));
-                float ms = 0;
-                CK(cudaEventElapsedTime(&ms, e0, e1));
-                us[path] = ms * 1000.0 / R / NL;
-                CK(cudaGraphExecDestroy(ge));
-                CK(cudaGraphDestroy(g));
+                });
             }
             const double bytes = (k == 3 ? (double) tot : (double) totw[k]) / NL;
             std::printf("T=%d %-12s ref %6.2f us (%5.0f GB/s)  gdnf1 %6.2f  gdnf2 %6.2f  gdnf3 %6.2f us (%5.0f GB/s)"
@@ -823,6 +932,19 @@ void bench_seg(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::string mode;
+    bool exclusive = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--exclusive-cuda") exclusive = true;
+        else if (mode.empty() && (arg == "--bench" || arg == "--bench-only" || arg == "--rec-only" || arg == "--bench-rec"))
+            mode = arg;
+        else {
+            std::printf("usage: dec_gdn_parity [--exclusive-cuda] [--bench | --bench-only | --rec-only | --bench-rec]\n");
+            return 2;
+        }
+    }
+    if (exclusive && !qwada::test::claim_cuda()) return 1;
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
@@ -831,28 +953,32 @@ int main(int argc, char** argv) {
                 p.sharedMemPerBlockOptin >> 10);
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-    const std::string mode = argc > 1 ? argv[1] : "";
     CK(cudaStreamCreateWithFlags(&g_side, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&g_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&g_join, cudaEventDisableTiming));
     CK(cudaMalloc(&g_done, sizeof(unsigned) * kDoneMax));
-    CK(cudaMemset(g_done, 0, sizeof(unsigned) * kDoneMax));
+    CK(cudaMemsetAsync(g_done, 0, sizeof(unsigned) * kDoneMax, s));
     bool ok = true;
-    for (int i = 0; i < qwada::models::qwen4exp::kShapeCount && mode != "--bench-only"; ++i) {
+    const bool check = mode != "--bench-only" && mode != "--bench-rec";
+    for (int i = 0; check && i < qwada::models::qwen4exp::kShapeCount; ++i) {
         qwada::models::qwen4exp::active_shape_index_ref() = i;
         const auto& sh = qwada::models::qwen4exp::active_shape();
         N = sh.embd; HV = sh.gdn_v; C = sh.conv(); ZV = sh.value();
         std::printf("-- hidden %d, %d value heads\n", N, HV);
-        ok = ok && parity_gdnf(s) && parity_seg(s) && parity_ple_hist(s);
+        ok = ok && parity_rec(s);
+        if (mode != "--rec-only") ok = ok && parity_gdnf(s) && parity_seg(s) && parity_ple_hist(s);
     }
-    if (mode != "--bench-only") std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
-    for (int i = 0; ok && (mode == "--bench" || mode == "--bench-only") && i < qwada::models::qwen4exp::kShapeCount; ++i) {
+    if (check) std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
+    for (int i = 0; ok && (!check || mode == "--bench") && i < qwada::models::qwen4exp::kShapeCount; ++i) {
         qwada::models::qwen4exp::active_shape_index_ref() = i;
         const auto& sh = qwada::models::qwen4exp::active_shape();
         N = sh.embd; HV = sh.gdn_v; C = sh.conv(); ZV = sh.value();
         std::printf("-- bench: hidden %d, %d value heads\n", N, HV);
-        if (i == qwada::models::qwen4exp::kFlashShape) bench_seg(s);
-        bench(s);
+        if (mode == "--bench-rec") bench_rec(s);
+        else {
+            if (i == qwada::models::qwen4exp::kFlashShape) bench_seg(s);
+            bench(s);
+        }
     }
     return ok ? 0 : 1;
 }

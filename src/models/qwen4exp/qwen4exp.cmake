@@ -4,6 +4,7 @@
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/decode/dflash2_kernels.cu
   src/models/qwen4exp/decode/dflash2_attention.cu
+  src/models/qwen4exp/decode/dflash2_wide.cu
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_gdn_rec.cu
   src/models/qwen4exp/kernels/dec_moe.cu
@@ -62,6 +63,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/native_head.cpp
   src/models/qwen4exp/decode/native_dense.cpp
   src/models/qwen4exp/decode/dflash2.cpp
+  src/models/qwen4exp/decode/dflash2_batch.cpp
   src/models/qwen4exp/decode/dflash2_load.cpp
   src/models/qwen4exp/decode/verify/batch_capture.cpp
   src/models/qwen4exp/decode/verify/batch_execution.cpp

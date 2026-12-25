@@ -2,6 +2,9 @@
 
 [English](../../precision/draft-projections.md) · [Qwen4](qwen4-35b-a3b.md) · [Flash-Next](qwen38-flash-next.md)
 
+这些投影写入提示词和单独运行的请求的上下文。草稿块改用[宽投影](shared-drafts.md)，
+因此下文中 FFN 和注意力尺寸的计时仅描述内核本身。
+
 精确模式下，以下 Q4_K 投影读取 Q8_1 激活并输出 BF16。宽度以元素计。
 其他形状和单 token 调用沿用通用分派方式。
 

@@ -2,6 +2,10 @@
 
 [简体中文](../zh/precision/draft-projections.md) · [Qwen4](qwen4-35b-a3b.md) · [Flash-Next](qwen38-flash-next.md)
 
+These projections write the context of prompts and lone requests. The
+draft blocks use the [wide projections](shared-drafts.md) instead, so the
+timings of FFN and attention shapes below describe the kernels only.
+
 In exact mode the following Q4_K projections read Q8_1 activations and
 write BF16 output. Widths are in elements. Other shapes and single-token
 calls keep their generic dispatch.

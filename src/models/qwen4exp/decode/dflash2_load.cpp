@@ -270,9 +270,13 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             }
             auto* norm = next->allocate<float>(gamma.size());
             check(cudaMemcpy(norm, gamma.data(), sizeof(gamma), cudaMemcpyHostToDevice));
-            return State::Hc{norm, load(p + "input_mix_weight_down.weight", rank, hc * H),
-                            load(p + "input_mix_weight_up.weight", hc * H, rank),
-                            inject ? load(p + "block_inject_weight.weight", hc, hc * H) : nullptr};
+            // The injection's rows follow the down projection's, in a group of eight.
+            const int rows = rank + (inject ? 8 : 0);
+            auto* down = next->allocate<uint16_t>((size_t) rows * hc * H);
+            check(cudaMemset(down + (size_t) rank * hc * H, 0, (size_t) (rows - rank) * hc * H * sizeof(uint16_t)));
+            file.upload(p + "input_mix_weight_down.weight", {rank, hc * H}, down);
+            if (inject) file.upload(p + "block_inject_weight.weight", {hc, hc * H}, down + (size_t) rank * hc * H);
+            return State::Hc{norm, down, load(p + "input_mix_weight_up.weight", hc * H, rank)};
         };
         if (dmtp) {
             next->dmtp = std::make_unique<State::Dmtp>();
@@ -379,6 +383,8 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             for (size_t i = 0; i < draft_vocab.size(); ++i)
                 next->kind[(size_t) draft_vocab[i]] = (int) i < n_base ? State::kBase : State::kAdded;
         }
+        next->init_work(next->work, 1, B - 1, next->n_rows ? next->n_rows : vocab);
+        if (slots > 0) next->init_batch(slots);
         state_ = std::move(next);
         qwada::log::info("qwada dflash2", "%s, %d layers, %d proposals, %d context cells, head rows %d (%d base), %.1f MiB allocated",
                          dmtp ? "DMTP Q4_K projections" : quant == 3 ? "Q4_K projections and codebooks" :

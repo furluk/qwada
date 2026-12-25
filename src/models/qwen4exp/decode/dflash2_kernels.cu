@@ -47,10 +47,10 @@ __global__ void swiglu_kernel(const Bf16* x, Bf16* y, int width) {
 }
 
 template <int Width>
-__global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out, bool centered) {
+__global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out, bool centered, int per_block) {
     __shared__ float sums[8];
     const int row = blockIdx.x, t = threadIdx.x;
-    x += row * Width;
+    x += (row + (per_block ? row / per_block + 1 : 0)) * Width;
     out += row * Width;
     float sum = 0;
     for (int col = t; col < Width; col += 256) {
@@ -69,14 +69,14 @@ __global__ void norm_kernel(const Bf16* x, const Bf16* weight, Bf16* out, bool c
 
 template <bool Post, bool FloatOutput = false, int Width = H>
 __global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, Bf16* out, Bf16* residual,
-                            float* wide = nullptr, float limit = 0) {
+                            int per_block, float* wide = nullptr, float limit = 0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = i / Width, col = i % Width;
     const int group = col / 16;
     const Bf16* coef = delta + row * (Width / 4) + (Post ? 2 * (Width / 16) : 0) + group;
     const Bf16* filter = base + (Post ? 2 * Width : 0) + col;
     float value = (float(filter[0]) + float(coef[0])) * float(x[i]);
-    if (row > 0) value = fmaf(float(filter[Width]) + float(coef[(Width / 16)]), float(x[i - Width]), value);
+    if (row % per_block > 0) value = fmaf(float(filter[Width]) + float(coef[(Width / 16)]), float(x[i - Width]), value);
     const Bf16 rounded = __float2bfloat16_rn(value);
     if constexpr (FloatOutput) {
         const float f = rounded;
@@ -89,10 +89,10 @@ __global__ void conv_kernel(const Bf16* x, const Bf16* delta, const Bf16* base, 
 }
 
 template <bool Context, int D, int R, bool Flash = false>
-__device__ __forceinline__ void qkv_head(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
-                                         Bf16* v, int64_t pos, int capacity) {
+__device__ __forceinline__ void qkv_head(int row, const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
+                                         Bf16* v, int64_t position, int capacity) {
     // One warp handles a head; each lane holds both rotary pairs.
-    const int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
+    const int head = blockIdx.y, lane = threadIdx.x;
     constexpr int queries = Flash ? flash.queries : heads;
     constexpr int Q = D * queries, KV = D * (Flash ? flash.keys : kv_heads);
     const bool query = !Context && head < queries;
@@ -110,7 +110,6 @@ __device__ __forceinline__ void qkv_head(const Bf16* x, const Bf16* wq, const Bf
         const float weight = norm_weight[lane + i * 32];
         data[i] = float(__float2bfloat16_rn(data[i] * inv * (D == dim ? weight : 1.0f + weight)));
     }
-    const int64_t position = pos + row;
     const int out_row = Context ? (int) (position % (D == dim ? W : capacity)) : row;
     Bf16* dst = query ? q + row * Q + hi * D : k + out_row * KV + hi * D;
     for (int i = 0; i < R / 64; ++i) {
@@ -130,8 +129,28 @@ __device__ __forceinline__ void qkv_head(const Bf16* x, const Bf16* wq, const Bf
 
 template <bool Context, bool FromDevice, int D = dim, int R = D, bool Flash = false>
 __global__ void qkv_kernel(const Bf16* x, const Bf16* wq, const Bf16* wk, Bf16* q, Bf16* k,
-                          Bf16* v, int64_t pos_value, const int64_t* pos_device, int capacity) {
-    qkv_head<Context, D, R, Flash>(x, wq, wk, q, k, v, FromDevice ? *pos_device : pos_value, capacity);
+                          Bf16* v, int64_t pos_value, const int64_t* pos_device, int per_block, int capacity) {
+    const int row = blockIdx.x;
+    const int64_t position = FromDevice ? pos_device[row / per_block] + row % per_block : pos_value + row;
+    qkv_head<Context, D, R, Flash>(row, x, wq, wk, q, k, v, position, capacity);
+}
+
+// Kept rows of a window over several conversations, each into its own conversation's rings.
+template <int D, int R, bool Flash>
+__global__ void store_rows_kernel(const __grid_constant__ StoreRows s, const Bf16* x) {
+    const auto& at = s.row[blockIdx.x];
+    const auto& ring = s.ring[at.ring];
+    const int layer = s.layer + blockIdx.z;
+    constexpr int width = 2 * D * (Flash ? flash.keys : kv_heads);
+    qkv_head<true, D, R, Flash>(at.from, x + (size_t) blockIdx.z * s.rows * width, nullptr,
+                                reinterpret_cast<const Bf16*>(s.norm[layer]), nullptr,
+                                reinterpret_cast<Bf16*>(ring.k[layer]), reinterpret_cast<Bf16*>(ring.v[layer]), at.pos,
+                                layer == taps - 1 ? ring.capacity : W);
+}
+
+// The context rows of every block's conversation into the block's own copy of the draft vocabulary.
+__global__ void context_ids_kernel(const BlockContext* blocks, int32_t* maps, int stride, int first) {
+    maps[(size_t) blockIdx.x * stride + first + threadIdx.x] = blocks[blockIdx.x].draft_rows[first + threadIdx.x];
 }
 
 // Candidates index a row of `stride` logits; `map`, when given, turns that index into the token id.  `conf`, when
@@ -155,11 +174,18 @@ __device__ __forceinline__ float code(const void* table, int token, int index) {
 template <bool FromDevice, bool Q4 = false>
 __global__ void select_kernel(const float* logits, const int* ids, const int32_t* map, int stride, const Bf16* x,
                               const void* pred, const void* succ, int anchor_value, const int32_t* anchor_device,
-                              int count, int* out, float* conf) {
+                              int anchor_stride, int map_stride, int count, int* out, float* conf) {
+    const size_t block = blockIdx.x;
+    logits += block * count * stride;
+    ids += block * count * top_k;
+    x += block * count * rank;
+    out += block * count;
+    if (conf) conf += block * count;
+    if (map) map += block * map_stride;
     __shared__ float scores[top_k];
     __shared__ int tokens[top_k];
     __shared__ int previous;
-    if (!threadIdx.x) previous = FromDevice ? *anchor_device : anchor_value;
+    if (!threadIdx.x) previous = FromDevice ? anchor_device[block * anchor_stride] : anchor_value;
     __syncthreads();
     const int c = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int i = 0; i < count; ++i) {
@@ -324,13 +350,13 @@ __global__ void project_context(ContextLayers layers, const Bf16* x, Bf16* y, in
 
 __global__ void store_context(ContextLayers layers, const Bf16* y, int64_t pos) {
     const auto& layer = layers.layer[blockIdx.z];
-    qkv_head<true, dim, dim>(y + blockIdx.z * gridDim.x * 2 * kv, nullptr, bf(layer.norm), nullptr,
-                             bf(layer.keys), bf(layer.values), pos, W);
+    const int row = blockIdx.x;
+    qkv_head<true, dim, dim>(row, y + blockIdx.z * gridDim.x * 2 * kv, nullptr, bf(layer.norm), nullptr,
+                             bf(layer.keys), bf(layer.values), pos + row, W);
 }
 }  // namespace
 
-void append_context(const ContextLayers& layers, const uint16_t* x, uint16_t* scratch, int rows, int64_t pos,
-                    cudaStream_t s) {
+void project_layers(const ContextLayers& layers, const uint16_t* x, uint16_t* scratch, int rows, cudaStream_t s) {
     static_assert((2 * kv) % kPromptCols == 0 && H % (32 * kProjWarps) == 0);
     if (rows >= kPromptRows) {
         const dim3 grid(2 * kv / kPromptCols, (rows + kPromptRows - 1) / kPromptRows, taps);
@@ -339,6 +365,11 @@ void append_context(const ContextLayers& layers, const uint16_t* x, uint16_t* sc
         const dim3 grid(2 * kv / 8, (rows + B - 1) / B, taps);
         project_context<<<grid, 32 * kProjWarps, 0, s>>>(layers, bf(x), bf(scratch), rows);
     }
+}
+
+void append_context(const ContextLayers& layers, const uint16_t* x, uint16_t* scratch, int rows, int64_t pos,
+                    cudaStream_t s) {
+    project_layers(layers, x, scratch, rows, s);
     store_context<<<dim3(rows, kv_heads, taps), 32, 0, s>>>(layers, bf(scratch), pos);
 }
 
@@ -373,73 +404,85 @@ void capture(const float* rows, uint16_t* out, int count, int slot, cudaStream_t
 void widen(const uint16_t* src, float* dst, int count, cudaStream_t s) {
     widen_kernel<<<(count + 255) / 256, 256, 0, s>>>(bf(src), dst, count);
 }
-void norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, cudaStream_t s, bool centered, int width) {
+void norm(const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, cudaStream_t s, bool centered, int width,
+          int per_block) {
     if (width == flash.width)
-        norm_kernel<flash.width><<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered);
-    else norm_kernel<H><<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered);
+        norm_kernel<flash.width><<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered, per_block);
+    else norm_kernel<H><<<rows, 256, 0, s>>>(bf(x), bf(w), bf(out), centered, per_block);
 }
 void conv(const uint16_t* x, const uint16_t* delta, const uint16_t* base, uint16_t* out,
-          int rows, bool post, uint16_t* residual, cudaStream_t s, int width) {
+          int rows, bool post, uint16_t* residual, cudaStream_t s, int width, int per_block) {
     if (width == flash.width) {
         if (post) conv_kernel<true, false, flash.width><<<rows * width / 256, 256, 0, s>>>(
-            bf(x), bf(delta), bf(base), bf(out), bf(residual));
+            bf(x), bf(delta), bf(base), bf(out), bf(residual), per_block);
         else conv_kernel<false, false, flash.width><<<rows * width / 256, 256, 0, s>>>(
-            bf(x), bf(delta), bf(base), bf(out), nullptr);
-    } else if (post) conv_kernel<true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), bf(residual));
-    else conv_kernel<false><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), nullptr);
+            bf(x), bf(delta), bf(base), bf(out), nullptr, per_block);
+    } else if (post) conv_kernel<true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), bf(residual),
+                                                                      per_block);
+    else conv_kernel<false><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), bf(out), nullptr, per_block);
 }
 void qkv(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
          int rows, int64_t pos, cudaStream_t s) {
     if (q) qkv_kernel<false, false><<<dim3(rows, heads + kv_heads), 32, 0, s>>>(
-        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), pos, nullptr, W);
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), pos, nullptr, rows, W);
     else qkv_kernel<true, false><<<dim3(rows, kv_heads), 32, 0, s>>>(
-        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, W);
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, rows, W);
 }
 void select(const float* logits, const int* ids, const uint16_t* x, const uint16_t* pred,
             const uint16_t* succ, int anchor, int count, int* out, cudaStream_t s, const int32_t* map, int stride) {
     select_kernel<false><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), bf(pred), bf(succ), anchor, nullptr,
-                                                  count, out, nullptr);
+                                                  1, 0, count, out, nullptr);
 }
 void store_kv(const uint16_t* x, const uint16_t* wk, uint16_t* k, uint16_t* v, int rows,
               int64_t pos, bool flash_next, cudaStream_t s) {
     if (flash_next) qkv_kernel<true, false, dim, dim, true><<<dim3(rows, flash.keys), 32, 0, s>>>(
-        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, W);
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, rows, W);
     else qkv(x, nullptr, wk, nullptr, k, v, rows, pos, s);
 }
 void qkv_dev(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k, uint16_t* v,
-             int rows, const int64_t* pos, cudaStream_t s, bool flash_next) {
+             int rows, const int64_t* pos, cudaStream_t s, bool flash_next, int per_block) {
     if (flash_next) qkv_kernel<false, true, dim, dim, true><<<dim3(rows, flash.queries + flash.keys), 32, 0, s>>>(
-        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, W);
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, per_block, W);
     else if (q) qkv_kernel<false, true><<<dim3(rows, heads + kv_heads), 32, 0, s>>>(
-        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, W);
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, per_block, W);
     else qkv_kernel<true, true><<<dim3(rows, kv_heads), 32, 0, s>>>(
-        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), 0, pos, W);
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), 0, pos, per_block, W);
 }
 void select_dev(const float* logits, const int* ids, const uint16_t* x, const void* pred,
                 const void* succ, const int32_t* anchor, int count, int* out, float* conf, cudaStream_t s,
-                const int32_t* map, int stride, bool q4_codebooks) {
+                const int32_t* map, int stride, bool q4_codebooks, int blocks, int anchor_stride,
+                int map_stride) {
     if (q4_codebooks)
-        select_kernel<true, true><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), pred, succ, 0, anchor,
-                                                          count, out, conf);
+        select_kernel<true, true><<<blocks, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), pred, succ, 0, anchor,
+                                                               anchor_stride, map_stride, count, out, conf);
     else
-        select_kernel<true><<<1, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), pred, succ, 0, anchor,
-                                                    count, out, conf);
+        select_kernel<true><<<blocks, top_k * 32, 0, s>>>(logits, ids, map, stride, bf(x), pred, succ, 0, anchor,
+                                                         anchor_stride, map_stride, count, out, conf);
 }
 
 void conv_post_f32(const uint16_t* x, const uint16_t* delta, const uint16_t* base, float* out,
                    int rows, float clip, cudaStream_t s) {
-    conv_kernel<true, true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), nullptr, nullptr, out, clip);
+    conv_kernel<true, true><<<rows * H / 256, 256, 0, s>>>(bf(x), bf(delta), bf(base), nullptr, nullptr, B, out, clip);
 }
 
 void dmtp_context_kv(const uint16_t* x, const uint16_t* wk, uint16_t* k, uint16_t* v,
                      int rows, int64_t pos, int capacity, cudaStream_t s) {
     qkv_kernel<true, false, dmtp_dim, 64><<<dim3(rows, kv_heads), 32, 0, s>>>(
-        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, capacity);
+        bf(x), nullptr, bf(wk), nullptr, bf(k), bf(v), pos, nullptr, rows, capacity);
 }
 void dmtp_qkv(const uint16_t* x, const uint16_t* wq, const uint16_t* wk, uint16_t* q, uint16_t* k,
-              uint16_t* v, const int64_t* pos, cudaStream_t s) {
-    qkv_kernel<false, true, dmtp_dim, 64><<<dim3(B, heads + kv_heads), 32, 0, s>>>(
-        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, W);
+              uint16_t* v, const int64_t* pos, cudaStream_t s, int blocks) {
+    qkv_kernel<false, true, dmtp_dim, 64><<<dim3(blocks * B, heads + kv_heads), 32, 0, s>>>(
+        bf(x), bf(wq), bf(wk), bf(q), bf(k), bf(v), 0, pos, B, W);
+}
+void store_rows(const StoreRows& rows, const uint16_t* x, int layers, bool dmtp, bool flash_next, cudaStream_t s) {
+    const dim3 grid(rows.n, flash_next ? flash.keys : kv_heads, layers);
+    if (dmtp) store_rows_kernel<dmtp_dim, 64, false><<<grid, 32, 0, s>>>(rows, bf(x));
+    else if (flash_next) store_rows_kernel<dim, dim, true><<<grid, 32, 0, s>>>(rows, bf(x));
+    else store_rows_kernel<dim, dim, false><<<grid, 32, 0, s>>>(rows, bf(x));
+}
+void context_ids(const BlockContext* blocks, int32_t* maps, int stride, int first, int n, cudaStream_t s) {
+    context_ids_kernel<<<n, context_rows, 0, s>>>(blocks, maps, stride, first);
 }
 namespace {
 __global__ void dmtp_gate_kernel(Bf16* x, const Bf16* gate) {
@@ -450,16 +493,24 @@ __global__ void dmtp_stack_kernel(const Bf16* x, const Bf16* delta, float* stack
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = blockIdx.y;
     float value = x[row * H + col];
-    if (row == 1) value = float(__float2bfloat16_rn(value + float(delta[col])));
+    if (row % B == 1) value = float(__float2bfloat16_rn(value + float(delta[row / B * H + col])));
 #pragma unroll
     for (int c = 0; c < hc; ++c) stack[(row * hc + c) * H + col] = value;
 }
 
+__global__ void first_heads_kernel(const BlockContext* blocks, Bf16* out) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    out[blockIdx.y * H + col] = __float2bfloat16_rn(blocks[blockIdx.y].first_head[col]);
 }
-void dmtp_gate(uint16_t* x, const uint16_t* gate, cudaStream_t s) {
-    dmtp_gate_kernel<<<B * dmtp_q / 256, 256, 0, s>>>(bf(x), bf(gate));
+
 }
-void dmtp_condition_stack(const uint16_t* embedding, const uint16_t* delta, float* stack, cudaStream_t s) {
-    dmtp_stack_kernel<<<dim3(H / 256, B), 256, 0, s>>>(bf(embedding), bf(delta), stack);
+void first_heads(const BlockContext* blocks, uint16_t* out, int n, cudaStream_t s) {
+    first_heads_kernel<<<dim3(H / 256, n), 256, 0, s>>>(blocks, bf(out));
+}
+void dmtp_gate(uint16_t* x, const uint16_t* gate, cudaStream_t s, int blocks) {
+    dmtp_gate_kernel<<<blocks * B * dmtp_q / 256, 256, 0, s>>>(bf(x), bf(gate));
+}
+void dmtp_condition_stack(const uint16_t* embedding, const uint16_t* delta, float* stack, cudaStream_t s, int blocks) {
+    dmtp_stack_kernel<<<dim3(H / 256, blocks * B), 256, 0, s>>>(bf(embedding), bf(delta), stack);
 }
 }  // namespace qwada::core::dflash2

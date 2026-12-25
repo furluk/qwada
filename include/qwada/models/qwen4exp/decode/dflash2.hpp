@@ -67,8 +67,13 @@ public:
     bool copy_store(int from, int to, int64_t cells, std::string& err);
     /// Gives back what the slot backs past `cells`.
     void trim_store(int slot, int64_t cells);
-    /// Context from window rows [row, row + rows), which slot `slot` holds from `pos` on.
-    bool commit_slot(int slot, int row, int64_t pos, int rows, std::string& err);
+    struct SlotRows {
+        int slot;
+        int row, rows;   ///< the window rows it keeps, [row, row + rows)
+        int64_t pos;     ///< of the first
+    };
+    /// Context from the kept rows of a window of `window_rows`.
+    bool commit_slots(const SlotRows* kept, int n, int window_rows, std::string& err);
     struct SlotDraft {
         int slot;
         int32_t anchor;
@@ -76,12 +81,10 @@ public:
         int count;
         int32_t* drafts;   ///< with DMTP, drafts[0] and conf[0] are the native MTP's
         float* conf;
-        const float* mtp_hidden = nullptr;   ///< DMTP: the MTP head input, and the stream that writes it
-        void* mtp_stream = nullptr;
+        const float* mtp_head = nullptr;   ///< DMTP: the head input the native draft came from
     };
-    /// Starts a slot's block; the slots' blocks run at the same time.
-    bool launch_slot(const SlotDraft& draft, std::string& err);
-    /// Waits for the launched blocks.
+    /// Starts the slots' blocks in one graph, with DMTP after the event `heads_ready`, and waits for them.
+    bool launch_slots(const SlotDraft* drafts, int n, std::string& err, void* heads_ready = nullptr);
     bool collect_slots(const SlotDraft* drafts, int n, std::string& err);
 
     /// Runs once, right after propose launches the draft, while it runs.

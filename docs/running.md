@@ -19,8 +19,8 @@ each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gi
 is refused with a 400 that names the length. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
 
 Every slot drafts for its own request, and the slots' tokens and drafts share windows of up to eight rows, or 16 on
-Qwen4 while one GPU holds every expert. With DFlash2, each slot keeps its own drafter context and scratch (20 MiB on Qwen4, 52 MiB on
-Flash-Next). The likeliest drafts get the free rows, as many as pay for the window time they add. A request that runs alone decodes
+Qwen4 while one GPU holds every expert. With DFlash2, one graph drafts for all slots, and each slot keeps its own drafter context (11 MiB on
+Qwen4, 42 MiB on Flash-Next). The likeliest drafts get the free rows, as many as pay for the window time they add. A request that runs alone decodes
 as it does without `--parallel`, but with a smaller expert cache when the experts do not all fit in VRAM.
 
 On one GPU, a slot takes VRAM for its state, KV and draft KV with its first request, out of the expert cache. A finished conversation

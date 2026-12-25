@@ -10,7 +10,7 @@ namespace {
 using Bf16 = __nv_bfloat16;
 namespace wmma = nvcuda::wmma;
 
-constexpr int kKeys = 64;
+constexpr int kKeys = attention_tile_cells;
 constexpr int kQueries = 16;
 constexpr int kWarps = 4;
 constexpr int kThreads = 32 * kWarps;
@@ -60,13 +60,26 @@ __device__ void stage_kv(Tile<D>& tile, const Bf16* draft, const Bf16* prefix, i
 
 template <int D, bool Full, bool Flash = false>
 __global__ void attention_mma_tiles(const Bf16* q, const Bf16* k, const Bf16* v, const Bf16* context_k,
-                                    const Bf16* context_v, const int64_t* position, int rows, float* partial) {
+                                    const Bf16* context_v, const int64_t* position, int rows, float* partial,
+                                    const BlockContext* blocks, int layer) {
     constexpr int stride = D + 8;
-    const int pos = (int) *position;
+    const int pos = (int) position[blockIdx.z];
     const int prefix = Full ? pos : min(pos, D == dim ? W - 1 : W);
     const int start = (int) blockIdx.y * kKeys - prefix;
     const int last = rows - 1;
     if (start > last) return;
+    int tiles = gridDim.y;
+    if (blocks) {
+        const auto& own = blocks[blockIdx.z];
+        context_k = reinterpret_cast<const Bf16*>(own.k[layer]);
+        context_v = reinterpret_cast<const Bf16*>(own.v[layer]);
+        partial = own.partial;
+        if (Full) tiles = own.tiles;
+        const size_t before = (size_t) blockIdx.z * rows * D;
+        q += before * Groups<Flash>::queries;
+        k += before * Groups<Flash>::keys;
+        v += before * Groups<Flash>::keys;
+    }
 
     __shared__ __align__(32) Tile<D> tile;
     const int group = blockIdx.x, head = group % Groups<Flash>::keys, row0 = group / Groups<Flash>::keys * Groups<Flash>::rows;
@@ -101,7 +114,7 @@ __global__ void attention_mma_tiles(const Bf16* q, const Bf16* k, const Bf16* v,
     wmma::store_matrix_sync(tile.score[0] + warp * 16, scores, kKeys, wmma::mem_row_major);
     __syncthreads();
 
-    float* out = partial + ((size_t) group * gridDim.y + blockIdx.y) * kQueries * stride;
+    float* out = partial + ((size_t) group * tiles + blockIdx.y) * kQueries * stride;
     const int qr = t / 8, key_lane = lane % 8;
     const int row = row0 + qr / Groups<Flash>::per_key;
     const int left = Full ? -prefix : max(-prefix, row - W + (D == dim ? 1 : 0));
@@ -159,13 +172,19 @@ __global__ void attention_mma_tiles(const Bf16* q, const Bf16* k, const Bf16* v,
 }
 
 template <int D, bool Full, bool Flash = false>
-__global__ void attention_mma_join(const float* partial, Bf16* out, int tiles, int rows, const int64_t* position) {
+__global__ void attention_mma_join(const float* partial, Bf16* out, int tiles, int rows, const int64_t* position,
+                                   const BlockContext* blocks) {
     constexpr int stride = D + 8, tile_stride = kQueries * stride;
     const int col = threadIdx.x, lane = col % 32, warp = col / 32;
     const int item = blockIdx.x, row = item / Groups<Flash>::queries, head = item % Groups<Flash>::queries;
     const int group = row / Groups<Flash>::rows * Groups<Flash>::keys + head / Groups<Flash>::per_key;
     const int query = (row % Groups<Flash>::rows) * Groups<Flash>::per_key + head % Groups<Flash>::per_key;
-    const int pos = (int) *position;
+    const int pos = (int) position[blockIdx.y];
+    if (blocks) {
+        partial = blocks[blockIdx.y].partial;
+        if (Full) tiles = blocks[blockIdx.y].tiles;
+        out += (size_t) blockIdx.y * gridDim.x * D;
+    }
     const int prefix = Full ? pos : min(pos, D == dim ? W - 1 : W);
     const int splits = (prefix + (D == dim && !Flash ? row + 1 : rows) + kKeys - 1) / kKeys;
     const float* first = partial + (size_t) group * tiles * tile_stride + query * stride;
@@ -202,34 +221,37 @@ __global__ void attention_mma_join(const float* partial, Bf16* out, int tiles, i
     out[item * D + col] = __float2bfloat16_rn(val / denominator);
 }
 
-int split_count(int capacity) { return (capacity + B + kKeys - 1) / kKeys; }
-
 template <int D, bool Full, bool Flash = false>
 void launch(const Bf16* q, const Bf16* k, const Bf16* v, const Bf16* ck, const Bf16* cv, int rows,
-            const int64_t* pos, int tiles, float* partial, Bf16* out, cudaStream_t s) {
+            const int64_t* pos, int tiles, float* partial, Bf16* out, cudaStream_t s, const BlockContext* blocks, int layer,
+            int n) {
     const int groups = Groups<Flash>::keys * ((rows + Groups<Flash>::rows - 1) / Groups<Flash>::rows);
-    attention_mma_tiles<D, Full, Flash><<<dim3(groups, tiles), kThreads, 0, s>>>(q, k, v, ck, cv, pos, rows, partial);
-    attention_mma_join<D, Full, Flash><<<rows * Groups<Flash>::queries, D, tiles * sizeof(float), s>>>(partial, out, tiles, rows, pos);
+    attention_mma_tiles<D, Full, Flash><<<dim3(groups, tiles, n), kThreads, 0, s>>>(q, k, v, ck, cv, pos, rows, partial,
+                                                                                 blocks, layer);
+    attention_mma_join<D, Full, Flash><<<dim3(rows * Groups<Flash>::queries, n), D, tiles * sizeof(float), s>>>(partial, out, tiles,
+                                                                                                    rows, pos, blocks);
 }
 }  // namespace
 
+int attention_tiles(int capacity) { return (capacity + B + kKeys - 1) / kKeys; }
+
 size_t attention_workspace(int dimension, int capacity) {
-    return (size_t) B * heads * split_count(capacity) * (dimension + 8);
+    return (size_t) B * heads * attention_tiles(capacity) * (dimension + 8);
 }
 
 void attention_mma(const uint16_t* q, const uint16_t* k, const uint16_t* v, const uint16_t* ck, const uint16_t* cv,
                    int rows, int dimension, const int64_t* pos, int capacity, bool full, float* partial,
-                   uint16_t* out, cudaStream_t s, bool flash_next) {
+                   uint16_t* out, cudaStream_t s, bool flash_next, const BlockContext* blocks, int layer, int n) {
     const auto* qb = reinterpret_cast<const Bf16*>(q);
     const auto* kb = reinterpret_cast<const Bf16*>(k);
     const auto* vb = reinterpret_cast<const Bf16*>(v);
     const auto* ckb = reinterpret_cast<const Bf16*>(ck);
     const auto* cvb = reinterpret_cast<const Bf16*>(cv);
     auto* ob = reinterpret_cast<Bf16*>(out);
-    const int tiles = split_count(full ? capacity : W);
-    if (flash_next) launch<dim, false, true>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s);
-    else if (dimension == dim) launch<dim, false>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s);
-    else if (full) launch<dmtp_dim, true>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s);
-    else launch<dmtp_dim, false>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s);
+    const int tiles = attention_tiles(full ? capacity : W);
+    if (flash_next) launch<dim, false, true>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s, blocks, layer, n);
+    else if (dimension == dim) launch<dim, false>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s, blocks, layer, n);
+    else if (full) launch<dmtp_dim, true>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s, blocks, layer, n);
+    else launch<dmtp_dim, false>(qb, kb, vb, ckb, cvb, rows, pos, tiles, partial, ob, s, blocks, layer, n);
 }
 }  // namespace qwada::core::dflash2

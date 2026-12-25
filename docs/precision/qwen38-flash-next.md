@@ -201,7 +201,7 @@ Quality: the Q6_K against Q8_0 dense row of [measured costs](#measured-costs).
 The [drafter](../models/qwen38-flash-next.md#drafting) averages four residual streams after layers 5, 15, 25, 35 and 45 (zero-based).
 Each of its five layers has 32 query and eight KV heads of width 128. The rotary base is 10,000. Sliding attention covers
 2,048 tokens and all eight draft rows even for fewer proposals. The target retains its own weights and KV format.
-[Q4_K FFN projections](draft-projections.md) share Q8_1 inputs across four rows with the same FP32 sum order and BF16 rounding.
+The Q4_K FFN and the vocabulary head run on tensor cores with BF16 activations ([shared drafts](shared-drafts.md)).
 DFlash2 shares Qwen4's [window rule](../models/qwen4-35b-a3b.md#drafting). Native MTP uses its own rule.
 Draft precision can affect expert placement and adaptive swaps. Pin both for greedy comparisons.
 

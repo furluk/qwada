@@ -2,6 +2,7 @@
 #include "expert_plan.hpp"
 #include "qwada/core/load_progress.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
 #include "qwada/core/on_device.hpp"
 #include "qwada/core/peer_experts.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_gdn.hpp"
@@ -22,11 +23,17 @@ using namespace verify_detail;
 
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
+int Verifier::wide_batch_rows(const ModelGeometry& g, int slots, int stages) {
+    using namespace qwada::kernels;
+    return slots >= 2 && stages == 1 && hc_fused_supported() && (int64_t) kBatchMaxT * g.n_expert_used <= kResidentPlanMax
+               ? kBatchMaxT : 0;
+}
+
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
-    if (slots.empty() || (int) slots.size() > max_t_) {
-        err = "verify: init_slots needs 1.." + std::to_string(max_t_) + " sessions";
+    if (slots.empty() || (int) slots.size() > solo_t_) {
+        err = "verify: init_slots needs 1.." + std::to_string(solo_t_) + " sessions";
         return false;
     }
     for (SessionState* x : slots) {
@@ -160,7 +167,7 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
     if (!bind_session(s, err)) return false;
     refresh_ar();
     bool ok = capture_commit(err);
-    for (int T = 1; ok && T <= max_t_; ++T) ok = capture(T, err);
+    for (int T = 1; ok && T <= solo_t_; ++T) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;
@@ -168,10 +175,10 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
 
 bool Verifier::warm_graphs(std::string& err) {
     refresh_ar();
-    for (int T = 1; T <= max_t_; ++T)
+    for (int T = 1; T <= solo_t_; ++T)
         if (!capture(T, err)) return false;
     if (slots_.empty()) return true;
-    for (int R = 1; R <= max_t_; ++R)
+    for (int R = 1; R <= batch_max_t(); ++R)
         if (!capture_batch(R, 0, err) || !capture_commit_batch(R, err)) return false;
     return true;
 }

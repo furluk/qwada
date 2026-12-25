@@ -4,7 +4,9 @@
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 #include "qwada/models/qwen4exp/decode/native_head.hpp"
 #include "qwada/kernels/elementwise.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/qwen4exp/kernels/cvec.hpp"
+#include "qwada/models/qwen4exp/kernels/hc_fused.hpp"
 #include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <string>
 
@@ -29,6 +31,25 @@ using namespace verify_detail;
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     WindowRecorder recorder(*this, T, cs, err);
     return recorder.run();
+}
+
+void Verifier::WindowRecorder::hc_read(const kernels::HcFusedArgs& h) {
+    using namespace qwada::kernels;
+    const int n = h.T;
+    row_groups(n, [&](int t, int m) {
+        HcFusedArgs a = h;
+        a.T = m;
+        const auto rows = [&](auto*& p, int64_t stride) { if (p != nullptr) p += t * stride; };
+        const auto packed = [&](void*& p) { if (p != nullptr) p = (uint8_t*) p + q8_rows(N, t); };
+        rows(a.R, HC * N); rows(a.R_out, HC * N); rows(a.xn, HC * N);
+        rows(a.bo_prev, N); rows(a.mixed, N);
+        rows(a.inj_prev, HC); rows(a.inject_out, HC); rows(a.rs, HC);
+        rows(a.lo, g.hc_lr); rows(a.logits, NE); rows(a.ids, K); rows(a.weights, K); rows(a.gate_sh, 1);
+        packed(a.xq); packed(a.xq_sh);
+        if (t + m < n)
+            for (auto& p : a.pf) p = nullptr;   // the next read's weights only after the last group
+        hc_fused_read(a, cs);
+    });
 }
 
 bool Verifier::WindowRecorder::run() {

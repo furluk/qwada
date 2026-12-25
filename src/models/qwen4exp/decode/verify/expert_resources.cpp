@@ -72,7 +72,7 @@ bool Verifier::dm_init(std::string& err) {
         why = "every expert is resident";
         try_host_warm_ = exp_flag("host_cpu_warm") != 0;
     } else if (hits_.h_res == nullptr) why = "no host residency table";
-    else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
+    else if ((int64_t) solo_t_ * ss_->k > kDmCap) why = "the window is too large";
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
         if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) why = "an expert format the kernels do not cover";

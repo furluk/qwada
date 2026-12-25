@@ -56,8 +56,8 @@ bool QfnRuntime::batch_step() {
         std::printf("ERR %s\n", why);
         return false;
     };
-    constexpr int MR = qwada::kernels::kVerifyMaxT;
-    const int MB = std::min(MR, ver.max_t());   // the row budget is this verifier capacity; MR only sizes the arrays
+    constexpr int MR = qwada::kernels::kBatchMaxT, kSeqRows = qwada::kernels::kVerifyMaxT;
+    const int MB = std::min(MR, ver.batch_max_t());   // the row budget is this verifier capacity; MR only sizes the arrays
     int S = 0, R = 0;
     int rows[MR] = {}, lens[MR] = {}, n_keep[MR] = {}, r0s[MR] = {};
     int32_t tok[MR] = {}, outb[MR] = {};
@@ -71,10 +71,10 @@ bool QfnRuntime::batch_step() {
             if (!bs[(size_t) b].active) continue;
             qwada::core::SessionState& u = *bslot_ss[0][(size_t) b];
             const int64_t backed = qwada::core::session_kv_cells(u), at = bs[(size_t) b].p;
-            if (at + 2 * MR + 64 <= backed && !(dflash2 && dflash2->wants_grant(at + 2 * MR + 64, b))) continue;
+            if (at + 2 * kSeqRows + 64 <= backed && !(dflash2 && dflash2->wants_grant(at + 2 * kSeqRows + 64, b))) continue;
             std::string ke;
             if (!ov_active && ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
-            if (kv_fit(u, at + kKvGrowCells, ke, !ov_active, at + 2 * MR + 64, b)) continue;
+            if (kv_fit(u, at + kKvGrowCells, ke, !ov_active, at + 2 * kSeqRows + 64, b)) continue;
             if (!ke.empty() && kv_short) {   // the expert cache's floor: this slot's reply ends here
                 BSlot& sl = bs[(size_t) b];
                 qwada::log::warn("qwada batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
@@ -89,7 +89,7 @@ bool QfnRuntime::batch_step() {
                 continue;
             }
             if (!ke.empty()) { std::printf("ERR %s\n", ke.c_str()); return false; }
-            if (at + 2 * MR > backed) kv_wait[(size_t) b] = 1;
+            if (at + 2 * kSeqRows > backed) kv_wait[(size_t) b] = 1;
         }
     for (int b = 0; b < (int) bs.size() && S < MR; ++b)
         if (bs[(size_t) b].active && !kv_wait[(size_t) b]) {
@@ -108,7 +108,6 @@ bool QfnRuntime::batch_step() {
         // least likely to be accepted
         int Tw[MR] = {};
         float val[MR][8] = {};
-        const double need = dflash2 ? qwada::spec::BlockLength::min_chance(*bcosts) : 0.0;
         for (int sg = 0; sg < S; ++sg) {
             BSlot& sl = bs[(size_t) rows[sg]];
             int T = 1;
@@ -116,7 +115,7 @@ bool QfnRuntime::batch_step() {
                 float chance = 1.0f;
                 for (int j = 0; j < 7; ++j)
                     val[sg][j] = chance *= j < sl.n_dr ? (float) block_len.rate(sl.dprob[j], dflash2->uses_mtp() && j == 0) : 0.0f;
-                while (T - 1 < sl.n_dr && val[sg][T - 1] >= need) ++T;
+                T += sl.n_dr;
                 Tw[sg] = (int) std::max<int64_t>(1, std::min<int64_t>(T, slot_cap[(size_t) rows[sg]] - sl.p - 1));
                 continue;
             }
@@ -160,12 +159,21 @@ bool QfnRuntime::batch_step() {
             sum = 0;
             for (int sg = 0; sg < S; ++sg) sum += Tw[sg];
         }
-        while (sum > MB) {
+        // the weakest of the slots' last drafts goes first: a block's chances fall from draft to draft
+        auto drop = [&] {
             int pick = -1;
             for (int sg = 0; sg < S; ++sg)
                 if (Tw[sg] > 1 && (pick < 0 || val[sg][Tw[sg] - 2] < val[pick][Tw[pick] - 2])) pick = sg;
             --Tw[pick];
             --sum;
+        };
+        while (sum > MB) drop();
+        if (dflash2) {
+            float chance[MR];
+            int n = 0;
+            for (int sg = 0; sg < S; ++sg) n = std::copy_n(val[sg], Tw[sg] - 1, chance + n) - chance;
+            std::sort(chance, chance + n, std::greater<float>());
+            for (const int keep = S + window_rows.choose(S, chance, n); sum > keep;) drop();
         }
         for (int sg = 0; sg < S; ++sg) {
             BSlot& sl = bs[(size_t) rows[sg]];
@@ -182,7 +190,7 @@ bool QfnRuntime::batch_step() {
             if (sl.script.empty()) continue;
             const int64_t avail = (int64_t) sl.script.size() - sl.produced;
             const int64_t room = slot_cap[(size_t) rows[sg]] - sl.p - 2;
-            const int want = (int) std::min<int64_t>({(int64_t) (sl.rng() % (uint64_t) (extra + 1)), avail, room});
+            const int want = (int) std::min<int64_t>({(int64_t) (sl.rng() % (uint64_t) (extra + 1)), avail, room, kSeqRows - 1});
             if (want <= 0) continue;
             drafts[sg].assign(sl.script.begin() + sl.produced, sl.script.begin() + sl.produced + want);
             if (sl.rng() % 2 == 0) {   // a wrong draft at a random place
@@ -396,7 +404,7 @@ bool QfnRuntime::batch_step() {
             // slot go to the slots most likely to use them; the others only advance their draft K/V.
             int cont[MR], nc = 0;
             for (int sg = 0; sg < S; ++sg) if (fin_of[sg] == nullptr) cont[nc++] = sg;
-            int nfull = std::min(nc, MR - nc);
+            int nfull = std::min(nc, MB - nc);
             sort_small(cont, nc, [&](int x1, int x2) {
                 const BSlot& s1 = bs[(size_t) rows[x1]];
                 const BSlot& s2 = bs[(size_t) rows[x2]];
@@ -438,7 +446,7 @@ bool QfnRuntime::batch_step() {
         if (bt_windows > 3) {
             int kept = 0;
             for (int sg = 0; sg < S; ++sg) kept += n_keep[sg];
-            bcosts->observe(false, R, kept - 1, 0, msd(w0, Clock::now()));
+            window_rows.observe(R, kept, msd(w0, Clock::now()));
         }
     }
     if (overlap) {
@@ -508,7 +516,7 @@ bool QfnRuntime::draft_blocks(const int* rows, const int* lens, const int* r0s, 
         if (fin_of[sg] != nullptr) continue;
         // no more drafts than the rows the other slots leave it
         const int64_t room = std::min<int64_t>(slot_cap[(size_t) b] - sl.p, sl.max_new - sl.produced) - 1;
-        const int limit = (int) std::clamp<int64_t>(std::min<int64_t>(room, draft_share(ver.max_t(), nc)), 0, S_all - 1);
+        const int limit = (int) std::clamp<int64_t>(std::min<int64_t>(room, draft_share(ver.batch_max_t(), nc)), 0, S_all - 1);
         int count = 0;
         if (dmtp) {
             const float* own = residual + (size_t) r0s[sg] * (size_t) (g.hc * g.n_embd);
@@ -544,7 +552,7 @@ int QfnRuntime::init_batch() {
     batch_spec = (mtp_on || dflash2) && main_store() > 0 && o.batch > 0;
     S_all = S;
     bpolicy.emplace(S);   // the lookup-or-MTP choice, costs per row
-    bcosts.emplace(ver.max_t());
+    window_rows = {};
     bt_draft = 0;
     bt_draft_last = 0;
     bt_slotwin = 0;

@@ -26,6 +26,7 @@ struct Verifier::WindowRecorder {
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
     bool post(int64_t l);
     bool head();
+    void hc_read(const kernels::HcFusedArgs& h);   // a hyper-connection read of every row
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t l, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);

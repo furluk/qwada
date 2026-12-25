@@ -67,13 +67,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 if (ple_fork) {
                     cudaEventRecord(v_.ev_fork_, cs);
                     cudaStreamWaitEvent(pside, v_.ev_fork_, 0);
-                    bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16,
+                    gemv_rows(v_.ple_, N, ss.ple.w.value_bf16,
                                               v_.z_, N, N, N, n, pside);
                     cudaEventRecord(v_.ev_join_, pside);
                 }
-                ple_key_rows(v_.ple_, n, ss.ple.w, v_.xn_, v_.ple_q8_, cs);
+                row_groups(n, [&](int t, int m) {
+                    ple_key_rows(v_.ple_ + t * N, m, ss.ple.w, v_.xn_ + t * HC * N,
+                                 (uint8_t*) v_.ple_q8_ + q8_rows(N, t), cs);
+                });
                 if (ple_fork) cudaStreamWaitEvent(cs, v_.ev_join_, 0);
-                else bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16,
+                else gemv_rows(v_.ple_, N, ss.ple.w.value_bf16,
                                                v_.z_, N, N, N, n, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify PLE multi: ") + e.what();
@@ -147,7 +150,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                                v_.qs_[0] != nullptr;
             }
             h.pf[0] = wn[1]->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float);
-            hc_fused_read(h, cs);
+            hc_read(h);
         } else {
             gr_read_group(0, pending, v_.inj2_, v_.inj_);
         }
@@ -217,7 +220,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 } else if (!dm && qwada::kernels::cpu::expert_layout().native) {
                     h.xq = v_.nat_xq_;   // the routed experts' q8_1 rows: quantize_q8_1_rows' bits
                     read_xq = true;
-                    if (v_.ar_on() && n * (int) K <= kResidentPlanMax) {   // and their plan: resident_plan's
+                    if (v_.ar_on() && n <= kVerifyMaxT && n * (int) K <= kResidentPlanMax) {   // and their plan: resident_plan's
                         h.plan.res = v_.hits_.d_res + l * g.n_expert; h.plan.n_expert = (int) g.n_expert;
                         h.plan.cache_base = v_.hits_.cache_base; h.plan.slot_off = v_.slot_off_d_;
                         h.plan.blob = (long long) v_.hits_.blob; h.plan.pl = v_.plan_;
@@ -236,7 +239,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (l + 1 < g.n_layers) next_norm = LayerView(wt, l + 1).get("hc_attn_norm.weight");
             else next_norm = wt.find("output_hc_norm.weight");
             if (next_norm != nullptr) { h.pf[0] = next_norm->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float); }
-            hc_fused_read(h, cs);
+            hc_read(h);
         } else {
             gr_read_group(1, true, v_.inj_, v_.inj2_);
         }
@@ -251,7 +254,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
+            gemv_rows(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                       NE, n, cs);
             native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs);
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
@@ -368,11 +371,19 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                                    native_mmvq_prefer_pair(nsw.gate_type, (int) N, (int) g.n_ff, n));
                 cudaStream_t up_stream = pair ? nullptr : v_.sh_hi2_;
                 if (up_stream) cudaStreamWaitEvent(up_stream, v_.ev_fork_, 0);
-                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, up_stream,
-                                         v_.ev_sh2_);
+                row_groups(n, [&](int t, int m) {
+                    NativeSharedWeights w = nsw;
+                    w.q8_1 = (uint8_t*) nsw.q8_1 + q8_rows(N, t);
+                    shared_expert_multi_rows(m, w, v_.sh_gate_ + t * g.n_ff, v_.sh_up_ + t * g.n_ff, v_.shared_ + t * N, N,
+                                             g.n_ff, sh_stream, up_stream, v_.ev_sh2_);
+                });
             } else
-                shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
-                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
+                row_groups(n, [&](int t, int m) {
+                    NativeSharedWeights w = nsw;
+                    w.q8_1 = (uint8_t*) nsw.q8_1 + q8_rows(N, t);
+                    shared_expert_multi(m, xm + t * N, w, (const uint16_t*) wgi->data, v_.sh_gate_ + t * g.n_ff,
+                                        v_.sh_up_ + t * g.n_ff, v_.sh_g_ + t, v_.shared_ + t * N, N, g.n_ff, sh_stream);
+                });
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

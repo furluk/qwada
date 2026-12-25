@@ -96,14 +96,16 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
         err = "verify head: the exact pass failed";
         return false;
     }
-    if (!uses_q6k_screen(T)) return true;   // this window's head was exact
     const OnDevice on_device(device_);
     const int N = (int) g_->n_embd;
     try {
-        if (q6k_head_supported(N, T))
-            q6k_head_mmvq(head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
-        else
-            native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
+        row_groups(T, [&](int t, int n) {
+            if (!uses_q6k_screen(n)) return;   // these rows' head was exact
+            const uint8_t* x = (const uint8_t*) xq_ + q8_rows(N, t);
+            float* y = head_logits_ + (size_t) t * (size_t) n_vocab_;
+            if (q6k_head_supported(N, n)) q6k_head_mmvq(head_->weights(), x, y, N, (int) n_vocab_, n, cs_);
+            else native_mmvq(head_->type(), head_->weights(), x, y, N, (int) n_vocab_, n, cs_);
+        });
     } catch (const std::exception& e) {
         err = std::string("verify head: ") + e.what();
         return false;

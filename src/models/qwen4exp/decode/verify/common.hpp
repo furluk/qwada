@@ -1,5 +1,6 @@
 #pragma once
 
+#include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 #include "qwada/core/peer_experts.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa.hpp"
@@ -61,6 +62,18 @@ constexpr int kCommitBlocks = 32;
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
+/// The bytes of `n` packed q8_1 rows; any number of rows.
+inline size_t q8_rows(int64_t n_in, int64_t n) { return (size_t) n * kernels::native_q8_1_bytes((int) n_in); }
+/// A window's rows in groups the row kernels take: f(first row, rows).  The groups of one matrix run back to back, so
+/// the later ones find it in L2.
+template <class F>
+void row_groups(int n, F&& f) {
+    for (int t = 0; t < n; t += kernels::kVerifyMaxT) f(t, n - t < kernels::kVerifyMaxT ? n - t : kernels::kVerifyMaxT);
+}
+/// native_quantize_q8_1 over any number of rows.
+void quantize_rows(const float* x, void* xq, int n_in, int n, void* s);
+/// bf16_gemv_fp32_mmvf_multi over any number of rows.
+void gemv_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out, int n, void* s);
 double card_bandwidth(int dev);
 
 }  // namespace qwada::core::verify_detail

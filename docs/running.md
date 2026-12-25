@@ -18,14 +18,14 @@ beside `bin/`. Use `--expert-profile` to set a different expert profile. [Suppor
 each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gives four slots of 65,536). A request longer than its slot
 is refused with a 400 that names the length. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
 
-Every slot drafts for its own request, and the slots' tokens and drafts share windows of up to eight rows. With DFlash2, each slot
-keeps its own drafter context and scratch (20 MiB on Qwen4, 52 MiB on Flash-Next), and a draft gets a row when its chance of being accepted is worth
-the row's time at the speed all slots reach together. A request that runs alone decodes as it does without `--parallel`,
-but with a smaller expert cache when the experts do not all fit in VRAM.
+Every slot drafts for its own request, and the slots' tokens and drafts share windows of up to eight rows, or 16 on
+Qwen4 while one GPU holds every expert. With DFlash2, each slot keeps its own drafter context and scratch (20 MiB on Qwen4, 52 MiB on
+Flash-Next). The likeliest drafts get the free rows, as many as pay for the window time they add. A request that runs alone decodes
+as it does without `--parallel`, but with a smaller expert cache when the experts do not all fit in VRAM.
 
 On one GPU, a slot takes VRAM for its state, KV and draft KV with its first request, out of the expert cache. A finished conversation
 stays in its slot until other requests have run for 15 seconds. It then moves to RAM, and the experts get the slot's VRAM back.
-The start-up plan sets aside about 54 MiB per slot for window graphs.
+The start-up plan sets aside about 54 MiB per slot for window graphs, and 108 MiB for 16-row windows.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 

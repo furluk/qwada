@@ -17,6 +17,7 @@
 #include "qwada/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "qwada/models/qwen4exp/kernels/qsa_select.hpp"
+#include <algorithm>
 
 namespace qwada::core {
 using namespace verify_detail;
@@ -81,12 +82,18 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // attention chunks
     const bool qhalf = qsaf_wide &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
+    auto qproj = [&](int half, int blocks, cudaStream_t q) {
+        row_groups(n, [&](int t, int m) {
+            qsa_qproj_half(wq->native_type, wq->native_data, (const uint8_t*) v_.xq_ + q8_rows(N, t),
+                           v_.qfull_ + t * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), m, half, blocks, q);
+        });
+    };
     // the indexer appends gate the scores, the K/V appends the attention chunks: each on its own branch,
     // joined after the query post, which runs beside them
     if (qsaf_wide) {
         {
             PdlScope ps(pdl);   // after the hc read
-            if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+            if (!read_q8) quantize_rows(xm, v_.xq_, (int) N, n, cs);
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
@@ -98,7 +105,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
             PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
+            gemv_rows(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
                                       n, v_.qs_[2]);
         }
         {
@@ -109,7 +116,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+            gemv_rows(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, v_.qs_[1]);
         }
         {
@@ -128,8 +135,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         {
             PdlScope pq(pdl);   // after the q8_1 kernel
             if (qhalf)
-                qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
-                               0, cs);
+                qproj(0, 0, cs);
             else
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
         }
@@ -138,15 +144,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
         if (qhalf) {
             // The gate writes disjoint rows and only the merge reads them.
-            const auto gate = qsa_gate_launch(wq->native_type, (int) N, n);
+            const auto gate = qsa_gate_launch(wq->native_type, (int) N, std::min(n, kVerifyMaxT));
             if (!gate.early) {
                 cudaEventRecord(v_.qev_[0], cs);
                 cudaStreamWaitEvent(v_.qs_[2], v_.qev_[0], 0);
             }
             {
                 PdlScope pg(false);
-                qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 1,
-                               gate.blocks, v_.qs_[2]);
+                qproj(1, gate.blocks, v_.qs_[2]);
             }
             cudaEventRecord(v_.qev_[1], v_.qs_[2]);
         }
@@ -155,8 +160,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     } else {
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
-        if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+        if (!read_q8) quantize_rows(xm, v_.xq_, (int) N, n, cs);
+        if (qb) gemv_rows(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
@@ -207,7 +212,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
         if (fused_pre && qb)
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+            gemv_rows(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
     }
     if (fused_pre) {   // the query split, norms and RoPEs in one launch
@@ -224,7 +229,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         norm_rope(v_.qcur_, wqn, (int) (n * NH), (int) HD, v_.pos_);
         if (st.kv_rot) fwht256_inplace_cuda(v_.qcur_, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
-        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID,
+        gemv_rows(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID,
                                   N, IQ * ID, n, cs);
         norm_rope(v_.qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
     } else {
@@ -301,7 +306,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 14);
     PdlScope ps(pdl);   // after the gate kernel
-    if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
+    if (!attn_q8) quantize_rows(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
     return true;
 }

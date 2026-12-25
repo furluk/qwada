@@ -150,12 +150,18 @@ public:
     /// verifier refuses every later window.  True when the streams finished.
     bool release_gpu_waits(int timeout_ms);
 
-    /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
+    /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).  `batch_t` <= kBatchMaxT:
+    /// the rows of a batch window, 0 for `max_t`.
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-              const NativeHead* head, int max_t, std::string& err);
+              const NativeHead* head, int max_t, std::string& err, int batch_t = 0);
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
-    int max_t() const { return max_t_; }
+    int max_t() const { return solo_t_; }
+    /// The rows a batch window over `slots` sequences gets beyond one sequence's window where the whole expert plan of
+    /// it fits, else 0 (init's batch_t).
+    static int wide_batch_rows(const ModelGeometry& g, int slots, int stages);
+    /// The rows a batch window may hold now: beyond `max_t` only while every expert is in VRAM.
+    int batch_max_t() const { return ar_on() ? max_t_ : solo_t_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
@@ -493,7 +499,7 @@ private:
     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
     std::map<uint64_t, cudaGraphExec_t> exec_bm_;
     std::map<int, cudaGraphExec_t> commit_bm_;
-    int last_rows_[8] = {};                ///< the slot of each row of the last batch window
+    int last_rows_[kernels::kBatchMaxT] = {};                ///< the slot of each row of the last batch window
     const int32_t* bh_d_ = nullptr;        ///< set_batch_history
     int bh_len_ = 0;
     int last_nseg_ = 0, last_seg_slot_[8] = {}, last_seg_len_[8] = {};   ///< its segments
@@ -509,7 +515,7 @@ private:
     bool b_running_ = false;
     int64_t b_k_ = 0, b_steps_ = 0;
     std::chrono::steady_clock::time_point b_last_;
-    int32_t b_out_[8] = {};
+    int32_t b_out_[kernels::kBatchMaxT] = {};
     std::vector<qwada::kernels::SamplerParams> slot_sp_;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
@@ -527,10 +533,11 @@ private:
     std::vector<qwada::kernels::QsaSegSlot*> d_qslots_;   ///< per QSA layer ordinal: [slot] (null outside the stage)
     float** d_ple_slots_ = nullptr;        ///< each slot's PLE history
     float* ple_work_ = nullptr;            ///< each row's PLE history while the window runs
+    bool batch_ple_ = false;               ///< the staged batch window's PLE rows are gathered behind its launch
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
     void* arena_b_ = nullptr;
-    int64_t last_pos_b_[8] = {};
+    int64_t last_pos_b_[kernels::kBatchMaxT] = {};
     bool capture_batch(int R, int hbase, std::string& err);
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
     bool capture_commit_batch(int R, std::string& err);
@@ -588,10 +595,11 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
-    int max_t_ = 0;
+    int max_t_ = 0;    // the row stride of every buffer: the widest window, batch windows included
+    int solo_t_ = 0;   // the widest window of one sequence
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    int32_t last_tokens_[kernels::kBatchMaxT] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;

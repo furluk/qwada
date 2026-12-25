@@ -73,7 +73,7 @@ void DFlash2::State::init(const NativeHead& native, int slots) {
     // A lone conversation's prompt taps share its attention scratch.
     prefill_features = slots == 0 ? reinterpret_cast<uint16_t*>(main().work.attn_partial)
                                   : allocate<uint16_t>((size_t) W * h * taps);
-    verify_features = allocate<uint16_t>(B * h * taps);
+    verify_features = allocate<uint16_t>((size_t) (slots == 0 ? B : kernels::kBatchMaxT) * h * taps);
     // The context projection consumes the captured features before the layer projections need their scratch.
     static_assert(2 * flash.kv_width() <= flash.width && 2 * kv <= H);
     prompt.kv = dmtp ? allocate<uint16_t>(W * 2 * dmtp_kv) : prefill_features;

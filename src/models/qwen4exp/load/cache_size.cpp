@@ -100,6 +100,9 @@ int cache_size(Context& context) {
             constexpr int64_t kSlotWindowsMib = 54;   // one session's solo windows, or the batch windows
             if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
+            constexpr int64_t kWideWindowsMib = 108;   // the wider batch windows' graphs and buffers
+            if (o.serve && slot0_is_solo && qwada::core::Verifier::wide_batch_rows(g, o.batch, 1) > 0)
+                late_room += kWideWindowsMib << 20;
         }
         const int64_t reserve_b = std::max<int64_t>((int64_t) keep_mib << 20,
                                                     late_room + ((int64_t) free_floor_mib << 20));

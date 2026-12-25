@@ -30,7 +30,7 @@ bool Verifier::WindowRecorder::head() {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
+            for (int t = 0; !dec_hc && t < T; ++t) {
                 FusedGrArgs& a = fa[t];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
                 a.bo_prev = v_.bo_ + t * N; a.inj_prev = v_.inj2_ + t * HC;
@@ -49,7 +49,7 @@ bool Verifier::WindowRecorder::head() {
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
-                hc_fused_read(h, cs);
+                hc_read(h);
             } else {
                 fused_gr_read_multi(fa, T, v_.xn_, cs);
             }
@@ -68,7 +68,7 @@ bool Verifier::WindowRecorder::head() {
         if (v_.dflash2_ && v_.dflash2_->uses_mtp()) v_.dflash2_->tap_verify(g.n_layers, v_.head_mixed_, T, cs);
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                quantize_rows(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 const int32_t* col_from = v_.batch_rec_ ? nullptr : v_.tok_ + T;
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
@@ -82,7 +82,21 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
+                if (T > kVerifyMaxT) {
+                    row_groups(T, [&](int t, int m) {
+                        const uint8_t* x = (const uint8_t*) v_.xq_ + q8_rows(N, t);
+                        float* y = v_.head_logits_ + (size_t) t * (size_t) v_.n_vocab_;
+                        const int type = v_.head_->type(), rows = (int) v_.n_vocab_;
+                        if (v_.uses_q6k_screen(m))
+                            q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), x, y, (int) N, rows, m, v_.vhead_scratch_, cs, nullptr);
+                        else if (type == 14 && q6k_head_supported((int) N, m))
+                            q6k_head_mmvq(v_.head_->weights(), x, y, (int) N, rows, m, cs);
+                        else if (v_.head_->planes())
+                            q80p_mmvq(v_.head_->weights(), x, y, (int) N, rows, m, cs);
+                        else
+                            native_mmvq(type, v_.head_->weights(), x, y, (int) N, rows, m, cs);
+                    });
+                } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input beside its own screen, then writes the list into its columns
                     const int r0 = v_.hs_rows_, r1 = (int) v_.n_vocab_ - r0;

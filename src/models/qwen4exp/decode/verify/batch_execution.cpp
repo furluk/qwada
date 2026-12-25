@@ -31,7 +31,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, int hbase, 
     using namespace qwada::kernels;
     int R = 0;
     for (int s = 0; s < S && s < 9; ++s) R += lens != nullptr ? lens[s] : 1;
-    if (S < 1 || S > max_t_ || R < S || R > max_t_ || hbase < 0 || (hbase > 0 && hbase + R > (int) slots_.size())) {
+    refresh_ar();
+    if (S < 1 || S > solo_t_ || R < S || R > batch_max_t() || hbase < 0 || (hbase > 0 && hbase + R > (int) slots_.size())) {
         err = "verify: batch rows out of range (init_slots)";
         return false;
     }
@@ -51,7 +52,6 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, int hbase, 
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
-    refresh_ar();
     if (!capture_batch(R, hbase, err) || !capture_commit_batch(R, err)) return false;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -59,12 +59,14 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, int hbase, 
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const bool do_ple = ss_->ple.ready() && ple_stage();
-    uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+    fl_.ple_rows.resize((size_t) kBatchMaxT * PLE_N_HEADS);
+    uint32_t* const ple_rows = fl_.ple_rows.data();   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < kQsaSegMaxRows + 8; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
     for (int sg = 0, r0 = 0; sg < S; ++sg) {
         const int n = lens != nullptr ? lens[sg] : 1;
+        if (n > solo_t_) { err = "verify: a batch segment is longer than one sequence's window"; return false; }
         const SessionState& sx = *slots_[(size_t) slots[sg]];
         int32_t prev[2] = {sx.ple_prev[0], sx.ple_prev[1]};
         h_qseg_[kQsaSegMaxRows + sg] = QsaSeg{slots[sg], r0, n, 0};
@@ -84,6 +86,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, int hbase, 
                 ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
+                ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
             h_qseg_[t] = QsaSeg{slots[sg], r0, n, 0};
             SegRow& e = h_segb_[t];   // the state of layer 0 of the slot's session
@@ -97,7 +100,9 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, int hbase, 
         last_seg_len_[sg] = n;
         r0 += n;
     }
-    if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+    // The zero-doorbell graph waits for the rows at layer 1, so run_slot_segs gathers them behind its launch.
+    batch_ple_ = do_ple && ar_on() && hbase == 0;
+    if (do_ple && !batch_ple_ && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -177,6 +182,13 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
+    if (batch_ple_) {
+        batch_ple_ = false;
+        if (!ss_->ple.table->gather_batch(fl_.ple_rows.data(), (size_t) R, h_ple_, err)) {
+            release_gpu_waits(5000);
+            return false;
+        }
+    }
     if (ar_on()) ar_handoff();
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;

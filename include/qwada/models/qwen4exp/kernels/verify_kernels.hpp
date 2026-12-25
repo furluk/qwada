@@ -21,7 +21,8 @@
 
 namespace qwada::kernels {
 
-inline constexpr int kVerifyMaxT = 8;
+inline constexpr int kVerifyMaxT = 8;   ///< rows of one sequence in a window
+inline constexpr int kBatchMaxT = 16;   ///< rows of a window over several sequences
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.

@@ -62,6 +62,7 @@
 namespace qwada::models::qwen4exp { std::shared_ptr<qwada::program::ProbePeerPath> make_probe_peer_path(); }
 #include "qwada/spec/block_length.hpp"
 #include "qwada/spec/draft_policy.hpp"
+#include "qwada/spec/window_rows.hpp"
 #include "qwada/spec/suffix_drafter.hpp"
 #include "qwada/core/progress.hpp"
 #include "qwada/vision/encoder_cuda.hpp"
@@ -225,7 +226,7 @@ private:
     // tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for the widest window; a
     // request without penalties gets a null buffer and takes the byte-for-byte neutral path (no upload, no buffer
     // handed to the sampler).
-    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) qwada::kernels::kVerifyMaxT;
+    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) qwada::kernels::kBatchMaxT;
     int32_t* d_hist{};
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
@@ -345,7 +346,7 @@ private:
     bool solo_draft_in0{};
     int S_all{};
     std::optional<qwada::spec::DraftPolicy> bpolicy;
-    std::optional<qwada::spec::DraftPolicy> bcosts;   ///< whole batch windows: the price of a row for a block's drafts
+    qwada::spec::WindowRows window_rows;   ///< whole batch windows: the drafts worth their rows
     double bt_draft{};
     double bt_draft_last{};
     int64_t bt_slotwin{};

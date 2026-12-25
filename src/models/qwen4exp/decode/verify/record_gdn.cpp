@@ -8,6 +8,7 @@
 #include "qwada/kernels/pdl.hpp"
 #include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
+#include <algorithm>
 
 namespace qwada::core {
 using namespace verify_detail;
@@ -55,9 +56,9 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     {
     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = (N == models::qwen4exp::active_shape().embd && n <= kDecMaxT) ? dec_gdnf_mode() : 0;
+    const int gdnf = (N == models::qwen4exp::active_shape().embd && (n <= kDecMaxT || v_.batch_rec_)) ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
-        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
+        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kDecMaxT), cs);
         else dec_gdn_rec(ra, n, cs);
     };
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
@@ -68,7 +69,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_cs_);
         cudaEventRecord(v_.ev_join_, v_.sh_cs_);
     };
-    if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+    if (!read_q8) quantize_rows(xm, v_.xq_, (int) N, n, cs);
     // qkv and z in one dense_tc_pair launch for every window width (a batch window without it: one after the other),
     // then the one-launch recurrence with the gated norm
     if (gdnf && !pair_ok)
@@ -80,8 +81,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         } else {
             PdlScope pp(pdl);   // after the hc read or the q8_1 kernel
-            kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C,
-                                   wg->native_type, wg->native_data, v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
+            row_groups(n, [&](int t, int m) {
+                kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv + t * C, (int) C, wg->native_type,
+                                       wg->native_data, v_.z_ + t * ZV, (int) ZV,
+                                       (const uint8_t*) v_.xq_ + q8_rows(N, t), (int) N, m, cs);
+            });
         }
         for (int i = 2; i <= 5; ++i) stamp(l, i);
         DecRecArgs ra;
@@ -183,7 +187,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     gdn_step_norm_multi(state, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data, EPS, v_.y_, (int) HK,
                         (int) HV, T, nullptr, cs, 0);
     stamp(l, 6);
-    native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
+    quantize_rows(v_.y_, v_.xq_, (int) ZV, n, cs);
     dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
     gdn_done:;
     return true;

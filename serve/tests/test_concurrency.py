@@ -9,7 +9,8 @@ from pathlib import Path
 
 from serve.config import build_parser, model_settings
 from serve.engine.mock import MockEngine
-from serve.engine.slots import AdmissionQueue
+from serve.engine.process import ProcessEngine
+from serve.engine.slots import AdmissionQueue, ControlQueue
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
@@ -321,6 +322,86 @@ class Admission(unittest.TestCase):
         self.assertEqual([q.may_go(w, hit=True) for w in rest], [True, True, False])
         self.assertFalse(q.may_go(rest[0]))             # without a hit it still waits its turn
         self.assertTrue(q.may_go(head))
+
+
+class ControlLines(unittest.TestCase):
+    """The order in which waiting requests get the engine's control lines."""
+
+    def test_first_come_first_served(self):
+        q = ControlQueue()
+        a, b = q.join(q.arrive(), 10), q.join(q.arrive(), 1)
+        self.assertIs(q.next(), a)
+        q.leave(a, took=True)
+        self.assertIs(q.next(), b)
+
+    def test_a_request_that_waits_again_keeps_its_place(self):
+        q = ControlQueue()
+        first, second = q.arrive(), q.arrive()
+        q.join(second, 10)
+        again = q.join(first, 10)
+        self.assertIs(q.next(), again)
+
+    def test_a_read_that_gave_way_lets_one_shorter_prompt_pass(self):
+        q = ControlQueue()
+        long, near, short, short2 = (q.arrive() for _ in range(4))
+        q.join(near, 80)
+        s1 = q.join(short, 10)
+        q.join(short2, 10)
+        read = q.join(long, 100, gave_way=True)
+        self.assertIs(q.next(), s1)
+        q.leave(s1, took=True)
+        self.assertIs(q.next(), read)
+
+    def test_a_read_that_gave_way_goes_on_when_the_shorter_one_left(self):
+        q = ControlQueue()
+        long, short = q.arrive(), q.arrive()
+        s1 = q.join(short, 10)
+        read = q.join(long, 100, gave_way=True)
+        q.leave(s1)
+        self.assertIs(q.next(), read)
+
+    def engine(self):
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.__dict__.update(slot_cv=threading.Condition(), turns=ControlQueue(), ctl=threading.Lock())
+        e.alive = lambda: True
+        return e
+
+    def wait_all(self, e, n, cancelled=()):
+        """n requests that wait one after another while the lines are held past the waiters' own timeouts."""
+        got, cancels, threads = [], [threading.Event() for _ in range(n)], []
+
+        def request(i):
+            turn = e._take_control(cancels[i], 100, e.turns.arrive())
+            try:
+                while True:
+                    next(turn)
+            except StopIteration as end:
+                if end.value:
+                    got.append(i)
+                    time.sleep(0.02)
+                    e.ctl.release()
+        e.ctl.acquire()
+        for i in range(n):
+            threads.append(threading.Thread(target=request, args=(i,)))
+            threads[-1].start()
+            end = time.time() + 5
+            while e.waiting <= i and time.time() < end:
+                time.sleep(0.005)
+        for i in cancelled:
+            cancels[i].set()
+        time.sleep(1.2)
+        e.ctl.release()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(e.waiting, 0)
+        self.assertFalse(e.ctl.locked())
+        return got
+
+    def test_waiters_get_the_lines_in_arrival_order(self):
+        self.assertEqual(self.wait_all(self.engine(), 8), list(range(8)))
+
+    def test_a_cancelled_waiter_leaves_the_queue(self):
+        self.assertEqual(self.wait_all(self.engine(), 5, cancelled=(0, 2)), [1, 3, 4])
 
 
 class ParallelOption(unittest.TestCase):

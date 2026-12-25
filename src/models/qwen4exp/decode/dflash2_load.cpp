@@ -215,7 +215,7 @@ bool DFlash2::uses_mtp(const std::string& directory) {
 }
 
 bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t n_vocab, int context_cap,
-                   const std::vector<int32_t>& draft_vocab, std::string& err, bool flash_next) {
+                   const std::vector<int32_t>& draft_vocab, std::string& err, bool flash_next, int slots) {
     using namespace dflash2;
     try {
         require(n_vocab == vocab, "unsupported target vocabulary");
@@ -356,12 +356,8 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
                 layer.gate_up = w;
                 layer.down = load(p + "mlp.down_proj.weight", h, width);
             }
-            if (dmtp && i == taps - 1) continue;
-            const size_t cells = W * (dmtp ? dmtp_kv : keys);
-            layer.context_k = next->allocate<uint16_t>(cells);
-            layer.context_v = next->allocate<uint16_t>(cells);
         }
-        next->init(head);
+        next->init(head, slots);
         // the draft vocabulary's rows of a Q6_K head; another head is scored whole
         if (!draft_vocab.empty() && head.type() == GGML_TYPE_Q6_K && !head.planes()) {
             for (const int32_t id : draft_vocab) require(id >= 0 && id < vocab, "draft vocabulary id out of range");
@@ -372,9 +368,7 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
             std::vector<int32_t> rows(draft_vocab.size() + context_rows, -1);
             std::copy_n(draft_vocab.begin(), n_base, rows.begin());
             std::copy(draft_vocab.begin() + n_base, draft_vocab.end(), rows.begin() + n_base + context_rows);
-            next->draft_rows = next->allocate<int32_t>(rows.size());
-            check(cudaMemcpy(next->draft_rows, rows.data(), rows.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-            next->host_context = next->allocate_host<int32_t>(context_rows);
+            next->init_vocabulary(rows);
             next->n_base = n_base;
             next->n_rows = (int) rows.size();
             next->kind.assign(vocab, State::kNone);
@@ -386,8 +380,8 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
                          dmtp ? "DMTP Q4_K projections" : quant == 3 ? "Q4_K projections and codebooks" :
                          quant == 2 ? "Q4_K projections" :
                          quant == 1 ? "Q4_K FFN" : "BF16", taps, B - 1, dmtp ? state_->dmtp->prefix.limit : W,
-                         state_->draft_rows ? state_->n_rows - context_rows : vocab,
-                         state_->draft_rows ? state_->n_base : vocab, state_->device_bytes / 1048576.0);
+                         state_->n_rows ? state_->n_rows - context_rows : vocab,
+                         state_->n_rows ? state_->n_base : vocab, state_->device_bytes / 1048576.0);
         return true;
     } catch (const std::exception& e) {
         err = std::string("DFlash2: ") + e.what();

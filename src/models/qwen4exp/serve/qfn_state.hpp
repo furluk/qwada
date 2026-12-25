@@ -452,6 +452,7 @@ private:
     void solo_draft_back(bool keep) override;
     bool slot_digest(int b, int64_t upto, uint64_t* part);
     bool batch_step();
+    void report_kv_stream(const qwada::core::SessionState& s, const char* what);
     qwada::core::Verifier& stage_verifier(int k);
     bool pipe_inflight();
     bool group_active(int gi);

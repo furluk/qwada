@@ -136,21 +136,7 @@ void QfnRequest::report_request(const DoneCounts& dc) {
         qwada::log::info("qwada serve", "expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                              "%.1f MB read", (long long) req_hits, (long long) runtime_.src.ram_reads(),
                      (long long) runtime_.src.file_reads(), (double) runtime_.src.file_read_bytes() / 1e6);
-    if (runtime_.g.n_qsa_layers() > 0 && runtime_.ss.qsa_states[runtime_.ss.qsa_primary()].kv_mode == 1) {
-        // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
-        // (this device's owned ordinals; a split's other stages hold theirs)
-        uint64_t miss = 0, look = 0;
-        bool over = false;
-        for (int64_t j = 0; j < runtime_.ss.qsa_alloc; ++j) {
-            const qwada::kernels::KvStreamCounters c =
-                qwada::kernels::kv_stream_counters(runtime_.ss.qsa_states[runtime_.ss.qsa_ord0 + j].map);
-            miss += c.misses; look += c.lookups; over = over || c.overflow;
-        }
-        qwada::log::info("qwada serve", "KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                             "from RAM%s", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                     (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
-                     over ? " - OVERFLOW (too few resident cells)" : "");
-    }
+    runtime_.report_kv_stream(runtime_.ss, "KV streaming");
     if (sfx_windows > 0)
         qwada::log::info("qwada serve", "suffix drafts: %lld windows, %lld of %lld drafts accepted",
                      (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);

@@ -27,6 +27,23 @@ uint64_t QfnRuntime::row_hash(int t) {
     return h;
 }
 
+// KV streaming: blocks the selections named against blocks read from RAM, since the session's state was last reset
+// (this device's owned ordinals; a split's other stages hold theirs)
+void QfnRuntime::report_kv_stream(const qwada::core::SessionState& s, const char* what) {
+    if (g.n_qsa_layers() <= 0 || s.qsa_states[s.qsa_primary()].kv_mode != 1) return;
+    uint64_t miss = 0, look = 0;
+    bool over = false;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const qwada::kernels::KvStreamCounters c = qwada::kernels::kv_stream_counters(s.qsa_states[s.qsa_ord0 + j].map);
+        miss += c.misses; look += c.lookups; over = over || c.overflow;
+    }
+    const double block = (double) qwada::kernels::kv_block_bytes(qwada::kernels::qsa_real_shapes(),
+                                                                 qwada::core::qsa_kv_format(s.qsa_states[s.qsa_primary()]));
+    qwada::log::info("qwada serve", "%s: %.2f%% of %llu block reads hit VRAM, %.1f MiB read from RAM%s", what,
+                 look ? 100.0 * (double) (look - miss) / (double) look : 100.0, (unsigned long long) look,
+                 (double) miss * block / 1048576.0, over ? " - OVERFLOW (too few resident cells)" : "");
+}
+
 // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
 // so it keeps the conversation it holds
 bool QfnRuntime::batch_step() {
@@ -334,6 +351,7 @@ bool QfnRuntime::batch_step() {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
             std::printf("BDONE %d %lld %s %.1f %lld %lld\n", b, (long long) sl.produced, fin_of[sg], ms,
                         (long long) sl.drafts_accepted, (long long) sl.drafts_offered);
+            report_kv_stream(*bslot_ss[0][(size_t) b], ("slot " + std::to_string(b) + " KV streaming").c_str());
             sl.active = false;
             sl.cached = o.prompt_cache > 0;   // its sessions hold sl.ids for the next turn
             sl.idle_busy = busy_now();

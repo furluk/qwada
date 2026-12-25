@@ -31,7 +31,6 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, int hbase, 
     using namespace qwada::kernels;
     int R = 0;
     for (int s = 0; s < S && s < 9; ++s) R += lens != nullptr ? lens[s] : 1;
-    refresh_ar();
     if (S < 1 || S > solo_t_ || R < S || R > batch_max_t() || hbase < 0 || (hbase > 0 && hbase + R > (int) slots_.size())) {
         err = "verify: batch rows out of range (init_slots)";
         return false;

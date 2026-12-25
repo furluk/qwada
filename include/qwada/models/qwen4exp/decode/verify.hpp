@@ -161,7 +161,7 @@ public:
     /// it fits, else 0 (init's batch_t).
     static int wide_batch_rows(const ModelGeometry& g, int slots, int stages);
     /// The rows a batch window may hold now: beyond `max_t` only while every expert is in VRAM.
-    int batch_max_t() const { return ar_on() ? max_t_ : solo_t_; }
+    int batch_max_t() { refresh_ar(); return ar_on() ? max_t_ : solo_t_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.

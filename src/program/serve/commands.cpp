@@ -58,8 +58,12 @@ Flow Runtime::dispatch() {
             got = try_next_line(line);
             if (!got) capture_idle();
         }
-        // After a second, service other idle slots and the VRAM timeout.
+        // The conversations whose time in VRAM is up leave now, one of them even before a waiting request: it runs with
+        // the experts they displaced.
         std::string pe;
+        while (park_idle_engine(pe) && !got && !(got = try_next_line(line))) {}
+        if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
+        // After a second, service other idle slots and the VRAM timeout.
         if (!got) report_cache();
         while (!got && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);

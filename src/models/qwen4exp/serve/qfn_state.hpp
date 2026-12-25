@@ -423,6 +423,8 @@ private:
     void xq_settle();
     bool xq_round(std::vector<Swap>* ranked = nullptr);
     bool xq_advance(bool wait);
+    bool xq_direct_ok() const;
+    bool xq_direct();
     bool xq_drain();
     void save_profile(const char* why);
     void make_view(qwada::core::SessionState& v, int b);

@@ -12,8 +12,10 @@ Routing counts rank the experts outside VRAM. A round replaces the least-used re
 On one GPU, layers rank together when their expert blobs have the same size. Otherwise each layer chooses its own replacements.
 With a peer GPU, the main card takes its share first.
 
-A server round spans three windows. It saves evicted experts that need RAM copies, loads incoming experts on a side stream,
-then uses them. A full RAM mirror already holds the outgoing experts. Counts decay after each round. Moving experts can
+With a full, page-locked RAM mirror on one GPU, a server round takes effect in the next window. The mirror already holds the
+outgoing experts, so the incoming ones are copied straight into their slots in layer order, and each layer waits for its own copies.
+When evicted experts need a RAM copy first, a round spans three windows: it saves them, loads the incoming experts on a side
+stream, then uses them. Counts decay after each round. Moving experts can
 change rounding, so generated tokens may vary between runs.
 
 ## Settings

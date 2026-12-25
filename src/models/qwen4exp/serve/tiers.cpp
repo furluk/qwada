@@ -342,11 +342,59 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     }
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
-    if (!xq.empty()) {
+    if (!xq.empty() && xq_direct_ok()) {
+        if (!xq_direct()) return false;
+    } else if (!xq.empty()) {
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
+    return true;
+}
+
+// The round's swaps need no copy out of VRAM, and the next window's gate/up launches can wait for the copies in.
+bool QfnRuntime::xq_direct_ok() const {
+    return xq_pin != nullptr && ver.landed_ok() && std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
+        return !x.xchg && !x.p2p && !x.promo && srcp->pinned(x.layer, x.in);
+    });
+}
+
+// The three steps at once, between two windows: the residency, then the copies in layer order, each layer's landed
+// word behind its own.
+bool QfnRuntime::xq_direct() {
+    ++xq_no;
+    uint32_t* w = xq_pin + (size_t) (xq_no % kXqPinRounds) * (size_t) (g.n_layers + 1);
+    for (int64_t l = 0; l <= g.n_layers; ++l) w[l] = xq_no;
+    for (const XSwap& x : xq) {
+        host_res[(size_t) x.lout * g.n_expert + x.out] = qwada::core::kNotResident;
+        host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        w[x.layer] = xq_no - 1;
+        xq_released.emplace_back(x.layer, x.in);
+    }
+    std::string perr;
+    // ahead of the copies in the copy queue
+    if (!ver.dm_presync(perr) || !ver.landed_need(xq_no, perr) || !ver.dm_fence(adapt_stream)) {
+        qwada::log::error("qwada serve", "an adaptive round's residency upload failed %s", perr.c_str());
+        return false;
+    }
+    std::stable_sort(xq.begin(), xq.end(), [](const XSwap& a, const XSwap& b) { return a.layer < b.layer; });
+    const auto& lay = qwada::kernels::cpu::expert_layout();
+    bool ok = cudaMemcpyAsync(ver.landed_words(), w, (size_t) g.n_layers * 4, cudaMemcpyHostToDevice, adapt_stream) ==
+              cudaSuccess;
+    for (size_t k = 0; ok && k < xq.size(); ++k) {
+        const XSwap& x = xq[k];
+        ok = cudaMemcpyAsync(xcache.device_slot(x.slot), srcp->blob(x.layer, x.in), (size_t) lay.blob_bytes(x.layer),
+                             cudaMemcpyHostToDevice, adapt_stream) == cudaSuccess;
+        if (ok && (k + 1 == xq.size() || xq[k + 1].layer != x.layer))
+            ok = cudaMemcpyAsync(ver.landed_words() + x.layer, w + g.n_layers, 4, cudaMemcpyHostToDevice, adapt_stream) ==
+                 cudaSuccess;
+    }
+    if (!ok) {
+        qwada::log::error("qwada serve", "an adaptive swap copy failed: %s", cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    cudaEventRecord(adapt_ev, adapt_stream);
+    xq_unsettled = true;
     return true;
 }
 
@@ -529,6 +577,7 @@ int QfnRuntime::init_tiers() {
     // are resident and their RAM places free.  Step (2) waits for the eviction copies; at step (3) the next
     // window's gate/up launches wait for their own layer's incoming copies (the landed words below), so the loop
     // does not, and where an expert runs depends only on the window count, as with the plain rounds.
+    // A round that evicts nothing the RAM lacks takes them at once (xq_direct).
     adapt_fast = !multi_gpu;
     // Its rounds come every --adapt-every windows, so the counts decay less per round than the plain default
     // (--adapt-decay when given, else 0.85): the routing counts stay large enough for the thresholds and the peer

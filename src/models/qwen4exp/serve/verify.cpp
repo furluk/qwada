@@ -207,7 +207,8 @@ int QfnRuntime::capture_windows() {
             qwada::log::error("qwada serve", "cannot size the elastic KV budget");
             return 1;
         }
-        grant_prefix(dflash2 ? dflash2->prefix_bytes(0) : 0);
+        if (dflash2)
+            for (int i = 0; i <= dflash2->main_store(); ++i) grant_prefix((int64_t) dflash2->prefix_bytes(0, i), i);
         kv_budget.start(kv_committed(), (int64_t) free, o.vram_reserve_mib);
         qwada::log::info("qwada serve", "elastic KV: experts and KV limited to %lld MiB",
                          (long long) (kv_budget.limit >> 20));

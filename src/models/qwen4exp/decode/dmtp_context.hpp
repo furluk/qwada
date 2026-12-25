@@ -8,7 +8,7 @@ namespace qwada::core::dflash2 {
 
 constexpr size_t feature_bytes = (size_t) W * H * taps * sizeof(uint16_t);
 
-// Only the last layer needs the complete prefix. Its partial sums share storage with the prefill taps.
+// Only the last layer needs the complete prefix. Its partial sums can share storage with the prefill taps.
 struct DmtpContext {
     static constexpr int page = 2 * W;
     static constexpr int max_positions = 262144;
@@ -16,6 +16,7 @@ struct DmtpContext {
     bool active = true;
     KvArena arena;
     uint64_t budget = UINT64_MAX;
+    int64_t asked = 0;   // a grant was asked for up to these cells
 
     uint64_t backing(int64_t cells) const {
         return arena.mapped_bytes() + (active ? arena.grow_bytes(std::min<int64_t>(cells, limit)) : 0);
@@ -24,7 +25,8 @@ struct DmtpContext {
     // Even a short proposal evaluates all query rows.
     bool fits(int64_t next) const { return next >= 0 && next <= limit - B; }
 
-    bool open(int target, int64_t positions, std::string& err) {
+    // `with_taps`: back enough partial sums from the start to hold the prefill taps.
+    bool open(int target, int64_t positions, std::string& err, bool with_taps = true) {
         if (target <= 0 || positions <= 0) {
             err = "invalid DMTP context size";
             return false;
@@ -33,7 +35,7 @@ struct DmtpContext {
         constexpr size_t kv_bytes = page * dmtp_kv * sizeof(uint16_t);
         const size_t tail = attention_workspace(dmtp_dim, 0) * sizeof(float);
         const size_t partial = attention_workspace(dmtp_dim, page) * sizeof(float) - tail;
-        initial = (int) ((feature_bytes - tail + partial - 1) / partial) * page;
+        initial = with_taps ? (int) ((feature_bytes - tail + partial - 1) / partial) * page : page;
         if (limit <= initial || !vmm::supported()) {
             cap = initial = limit;
             return true;

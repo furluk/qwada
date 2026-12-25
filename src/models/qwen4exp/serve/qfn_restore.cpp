@@ -8,7 +8,7 @@ bool QfnRequest::cvec_wanted() const { return qwada::kernels::cvec().loaded() ? 
 void QfnRequest::set_cvec() { if (qwada::kernels::cvec().loaded()) qwada::kernels::cvec_set_enabled(want_cvec); }
 void QfnRequest::select_view() { rview = &(runtime_.rviews[(size_t) std::max(slot_b, 0)]); }
 bool QfnRequest::slot_draft_in(int slot) {
-    if (runtime_.batch_spec && !runtime_.copy_draft(slot, runtime_.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
+    if (runtime_.batch_spec && !runtime_.move_draft(slot, runtime_.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
         runtime_.err.clear();
         return false;
     }
@@ -41,7 +41,7 @@ void QfnRequest::slot_draft_out() {
         // solo session's) until the request ends, unless that store holds slot 0's own cached conversation
         if (runtime_.batch_spec && !runtime_.solo_draft_in0 && runtime_.live_ok && !runtime_.live.empty() &&
             !runtime_.bs[0].cached) {
-            if (runtime_.copy_draft(runtime_.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err))
+            if (runtime_.move_draft(runtime_.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err))
                 runtime_.solo_draft_in0 = true;
             runtime_.err.clear();
         }
@@ -127,7 +127,7 @@ Flow QfnRequest::make_room() {
         qwada::core::SessionState& from = *runtime_.bslot_ss[0][(size_t) slot_source];
         const int64_t had = qwada::core::session_kv_cells(from);
         std::string he;
-        if (runtime_.hold_slot(slot_source, slot_ck, he) && runtime_.kv_release(from, 0, he)) {
+        if (runtime_.hold_slot(slot_source, slot_ck, he) && runtime_.kv_release(from, 0, he, runtime_.kNoStore)) {
             runtime_.bs[(size_t) slot_source].cached = false;   // its cells are this request's now
             solo_moved = &from == &runtime_.ss;
             if (solo_moved) runtime_.solo_out = nullptr;
@@ -296,6 +296,8 @@ void QfnRequest::draft_begin() {
                         qwada::log::info("qwada dflash2", "restored checkpoint context at %lld", (long long) resume);
                         break;
                     }
+        } else if (reset_dflash) {   // the slot's context, for this prompt
+            runtime_.dflash2->prepare_request(n, false, !runtime_.req_imgs.empty());
         }
         runtime_.dflash2->begin_request(ids.data(), (int64_t) ids.size(), resume);
     }

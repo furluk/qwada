@@ -330,7 +330,8 @@ private:
     int64_t draft_budget{};   // includes the prefix's approved but not yet mapped pages
     int64_t kv_committed() const;
     int64_t kv_room(int64_t held = 0) const;
-    void grant_prefix(int64_t bytes);
+    static constexpr int kNoStore = -2;   // a KV move that leaves every drafter prefix alone
+    void grant_prefix(int64_t bytes, int store = -1);
     int64_t kv_moves{};
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
@@ -438,8 +439,8 @@ private:
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
     bool peer_due_apply(std::string& e);
-    bool kv_fit(qwada::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
-    bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e);
+    bool kv_fit(qwada::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1, int store = -1);
+    bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store = -1);
     uint64_t row_hash(int t);
     bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);
     std::vector<std::pair<double, int>> idle_list(const qwada::core::SessionState* s, bool any);
@@ -452,9 +453,11 @@ private:
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     void solo_draft_back(bool keep) override;
     int main_store() const;   ///< the draft store the request path works on; the slots' are 0..--batch - 1
+    bool move_draft(int from, int to, int64_t cells, std::string& e);   ///< `from` holds nothing after
     bool copy_draft(int from, int to, int64_t cells, std::string& e);
-    bool draft_blocks(const int* rows, const int* r0s, const int* n_keep, const int64_t* p0s, const char* const* fin_of,
-                      int n_segs);
+    void drop_draft(int store);   ///< gives back what the block drafter backs for it
+    bool draft_blocks(const int* rows, const int* lens, const int* r0s, const int* n_keep, const int64_t* p0s,
+                      const int32_t* picks, const char* const* fin_of, int n_segs, int n_rows);
     bool slot_digest(int b, int64_t upto, uint64_t* part);
     bool batch_step();
     void report_kv_stream(const qwada::core::SessionState& s, const char* what);

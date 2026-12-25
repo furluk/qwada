@@ -69,7 +69,8 @@ more in parallel. [Piggy12 Qwen4-35B-A3B DMTP](https://huggingface.co/Piggy12/Qw
 qwada serve PACK --dflash2 /path/to/dmtp-checkpoint
 ```
 
-DMTP serves one request at a time. It quantizes its large projections to Q4_K when it loads and scores the same head rows as DFlash2. The window rule
+DMTP serves [parallel slots](../running.md#concurrent-requests---parallel-n) too. Each slot keeps its own text prefix, 4 KiB of VRAM a
+token, and a slot whose prefix does not fit falls back to native MTP alone. DMTP quantizes its large projections to Q4_K when it loads and scores the same head rows as DFlash2. The window rule
 rates MTP's proposal by its probability, with acceptance rates learned apart from the block's.
 
 To try skipping DMTP's parallel proposals when the first proposal looks unlikely, set `--exp dmtp_min_prob=0.9`.

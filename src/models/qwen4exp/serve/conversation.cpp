@@ -424,8 +424,8 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
         }
     auto spill = [&](const qwada::core::SessionState& s, const std::vector<int32_t>& ids,
                      const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec,
-                     qwada::core::ConversationDiskPrefix& prefix) {
-        const qwada::core::ConversationView view{ids, imgs, cks, cvec, dflash2};
+                     qwada::core::ConversationDiskPrefix& prefix, int store) {
+        const qwada::core::ConversationView view{ids, imgs, cks, cvec, dflash2, store};
         size_t bytes = 0;
         std::string se;
         if (!qwada::core::conversation_snapshot_bytes(view, s, g, mtp_kv, bytes, se)) {
@@ -467,17 +467,17 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (mtp_on && !mtp.use_main(se)) se.clear();
     const bool slot0_cached = slot0_is_solo && !bs.empty() && bs[0].cached;
     const bool solo_holds = live_ok && !live.empty() && !slot0_cached;
-    if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached, disk_prefix);
+    if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached, disk_prefix, solo_draft_in0 ? 0 : -1);
     if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
-        if (batch_spec && !copy_draft(b, main_store(), (int64_t) sl.ids.size(), se)) {
+        if (batch_spec && mtp_on && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
             se.clear();
             continue;
         }
         make_view(rviews[(size_t) b], b);
-        spill(rviews[(size_t) b], sl.ids, sl.imgs, sl.checks, sl.cvec, sl.disk_prefix);
+        spill(rviews[(size_t) b], sl.ids, sl.imgs, sl.checks, sl.cvec, sl.disk_prefix, b);
     }
     if (at_exit) disk.flush();
     return written;
@@ -528,11 +528,12 @@ int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, 
         const int b = idle.second;
         const qwada::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
         const uint64_t had = qsa_kv_mapped(u);
+        const int64_t granted = draft_budget;
         if (!park_one(b, e)) {
             if (!e.empty()) return -1;
             continue;
         }
-        given += (int64_t) (had - qsa_kv_mapped(u));
+        given += (int64_t) (had - qsa_kv_mapped(u)) + granted - draft_budget;
     }
     return given;
 }
@@ -638,6 +639,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     for (int64_t j = 0; j < u.qsa_alloc; ++j)
         if (qwada::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena) arenas.push_back(a);
     if (!qwada::core::KvArena::unmap_all(arenas, kv_floor, e)) { e = "elastic KV: " + e; return false; }
+    if (batch_spec && (b >= 0 || solo_out == nullptr || solo_draft_in0)) drop_draft(store);
     ++kv_moves;
     char where[64];
     if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);

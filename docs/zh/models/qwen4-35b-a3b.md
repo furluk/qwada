@@ -65,7 +65,8 @@ DFlash2 和 DMTP 按置信度学习接受率，只要前缀的联合接受概率
 qwada serve PACK --dflash2 /path/to/dmtp-checkpoint
 ```
 
-DMTP 每次处理一个请求。它在加载时将大投影矩阵量化为 Q4_K，并与 DFlash2 计算相同的输出头行。窗口规则按 MTP 提议的概率评估它，其接受率与块内提议分开学习。
+DMTP 也支持[并行槽位](../running.md#并发请求--parallel-n)。每个槽位保留自己的文本前缀，每个 token 占 4 KiB 显存；
+前缀放不下的槽位单独回退到原生 MTP。DMTP 在加载时将大投影矩阵量化为 Q4_K，并与 DFlash2 计算相同的输出头行。窗口规则按 MTP 提议的概率评估它，其接受率与块内提议分开学习。
 
 可设置 `--exp dmtp_min_prob=0.9`，尝试在首个提议概率较低时跳过 DMTP 的并行提议。
 原生 MTP 给出的概率低于该阈值时，窗口只保留原生提议供验证。默认值为 0（关闭）。

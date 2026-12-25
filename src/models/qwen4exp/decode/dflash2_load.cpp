@@ -276,8 +276,12 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
         };
         if (dmtp) {
             next->dmtp = std::make_unique<State::Dmtp>();
-            if (!next->dmtp->prefix.open(context_cap, member(cfg, "max_position_embeddings").i64(), err))
-                throw std::runtime_error(err);
+            const int64_t positions = member(cfg, "max_position_embeddings").i64();
+            next->conversations.resize((size_t) slots + 1);
+            for (auto& own : next->conversations) {
+                own.prefix = std::make_unique<DmtpContext>();
+                if (!own.prefix->open(context_cap, positions, err, slots == 0)) throw std::runtime_error(err);
+            }
             next->dmtp->fc = load_q4("fc.weight", H, taps * H);
             next->dmtp->final_hc = load_hc("hc_mixer.", false);
             next->dmtp->condition_norm = load("mtp_prefix_conditioner.norm.weight", H);
@@ -379,7 +383,7 @@ bool DFlash2::load(const std::string& directory, const NativeHead& head, int64_t
         qwada::log::info("qwada dflash2", "%s, %d layers, %d proposals, %d context cells, head rows %d (%d base), %.1f MiB allocated",
                          dmtp ? "DMTP Q4_K projections" : quant == 3 ? "Q4_K projections and codebooks" :
                          quant == 2 ? "Q4_K projections" :
-                         quant == 1 ? "Q4_K FFN" : "BF16", taps, B - 1, dmtp ? state_->dmtp->prefix.limit : W,
+                         quant == 1 ? "Q4_K FFN" : "BF16", taps, B - 1, dmtp ? state_->main().prefix->limit : W,
                          state_->n_rows ? state_->n_rows - context_rows : vocab,
                          state_->n_rows ? state_->n_base : vocab, state_->device_bytes / 1048576.0);
         return true;

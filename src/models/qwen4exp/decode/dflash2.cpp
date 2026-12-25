@@ -30,7 +30,10 @@ DFlash2::State::~State() {
     }
     for (void* ptr : allocations) cudaFree(ptr);
     for (void* ptr : pinned) cudaFreeHost(ptr);
-    for (auto& c : conversations) if (c.stream) cudaStreamDestroy(c.stream);
+    for (auto& c : conversations) {
+        if (c.stream) cudaStreamDestroy(c.stream);
+        if (c.head_ready) cudaEventDestroy(c.head_ready);
+    }
 }
 
 void DFlash2::State::discard_graphs(Conversation& c) {
@@ -41,18 +44,18 @@ void DFlash2::State::discard_graphs(Conversation& c) {
         }
 }
 
-void DFlash2::State::resize_dmtp(int64_t cells) {
-    auto& prefix = dmtp->prefix;
+void DFlash2::State::resize_dmtp(Conversation& c, int64_t cells) {
+    auto& prefix = *c.prefix;
     const int previous = prefix.cap;
     std::string err;
     if (!prefix.resize(cells, err)) {
         log::warn("qwada dflash2", "DMTP using native MTP: %s", err.c_str());
         prefix.active = false;
-        main().end = -1;
+        c.end = -1;
     }
     if (previous == prefix.cap) return;
     // The captured full-attention grid and partial strides depend on the backed prefix.
-    discard_graphs(main());
+    discard_graphs(c);
     log::info("qwada dflash2", "DMTP mapped %d cells, %llu MiB", prefix.cap,
               (unsigned long long) (prefix.arena.mapped_bytes() >> 20));
 }
@@ -63,59 +66,49 @@ void DFlash2::State::init(const NativeHead& native, int slots) {
     const int h = shape.width;
     head = &native;
     conversations.resize((size_t) slots + 1);
-    for (auto& c : conversations) init_conversation(c);
-    auto& own = main();
-    if (dmtp && dmtp->prefix.arena.valid()) {
-        auto& prefix = dmtp->prefix;
-        own.k.back() = reinterpret_cast<uint16_t*>(prefix.arena.array(0));
-        own.v.back() = reinterpret_cast<uint16_t*>(prefix.arena.array(1));
-        own.work.attn_partial = reinterpret_cast<float*>(prefix.arena.array(2));
-        log::info("qwada dflash2", "DMTP mapped %d cells, %llu MiB", prefix.cap,
-                  (unsigned long long) (prefix.arena.mapped_bytes() >> 20));
-    } else {
-        if (dmtp) {
-            const size_t cells = (size_t) dmtp->prefix.cap * dmtp_kv;
-            own.k.back() = allocate<uint16_t>(cells);
-            own.v.back() = allocate<uint16_t>(cells);
-        }
-        const size_t elems = dmtp ? attention_workspace(dmtp_dim, std::max(dmtp->prefix.cap, W))
-                                  : attention_workspace(dim, W) * shape.queries / heads;
-        own.work.attn_partial = allocate<float>(std::max(elems, (size_t) W * h * taps / 2));
-    }
-    prefill_features = reinterpret_cast<uint16_t*>(own.work.attn_partial);
+    for (auto& c : conversations) init_conversation(c, slots == 0);
+    if (dmtp && main().prefix->arena.valid())
+        log::info("qwada dflash2", "DMTP mapped %d cells, %llu MiB%s", main().prefix->cap,
+                  (unsigned long long) (main().prefix->arena.mapped_bytes() >> 20), slots > 0 ? " per conversation" : "");
+    // A lone conversation's prompt taps share its attention scratch.
+    prefill_features = slots == 0 ? reinterpret_cast<uint16_t*>(main().work.attn_partial)
+                                  : allocate<uint16_t>((size_t) W * h * taps);
     verify_features = allocate<uint16_t>(B * h * taps);
     // The context projection consumes the captured features before the layer projections need their scratch.
     static_assert(2 * flash.kv_width() <= flash.width && 2 * kv <= H);
-    own.work.context_kv = dmtp ? allocate<uint16_t>(W * 2 * dmtp_kv) : prefill_features;
-    init_work(own.work, W);
-    if (dmtp) {
-        dmtp->stack = allocate<float>(B * hc * H);
-        dmtp->mix = allocate<float>(B * H);
-        dmtp->block_out = allocate<float>(B * H);
-        dmtp->inj = allocate<float>(2 * B * hc);
-        dmtp->lo = allocate<float>(B * rank);
-        dmtp->rs = allocate<float>(B * hc);
-        dmtp->xn = allocate<float>(B * hc * H);
-        dmtp->first_head = allocate<float>(H);
-        dmtp->gate = allocate<uint16_t>(B * dmtp_q);
-        dmtp->condition = allocate<uint16_t>(H);
-    }
-    for (int i = 0; i < slots; ++i) {
-        auto& w = conversations[(size_t) i].work;
-        w.attn_partial = allocate<float>(attention_workspace(dim, W) * shape.queries / heads);
+    prompt.kv = dmtp ? allocate<uint16_t>(W * 2 * dmtp_kv) : prefill_features;
+    prompt.hidden = allocate<uint16_t>((size_t) W * h);
+    if (slots == 0) return;
+    for (auto& c : conversations) {
         // one projection writes every layer's rows
-        w.context_kv = allocate<uint16_t>((size_t) taps * B * 2 * shape.kv_width());
-        init_work(w, B);
+        c.window.kv = allocate<uint16_t>((size_t) taps * B * 2 * (dmtp ? dmtp_kv : shape.kv_width()));
+        c.window.hidden = allocate<uint16_t>(B * h);
     }
 }
 
-void DFlash2::State::init_conversation(Conversation& c) {
+void DFlash2::State::init_conversation(Conversation& c, bool holds_taps) {
     check(cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
+    check(cudaEventCreateWithFlags(&c.head_ready, cudaEventDisableTiming));
     const size_t cells = (size_t) W * (dmtp ? dmtp_kv : shape.kv_width());
     for (int i = 0; i < taps - (dmtp ? 1 : 0); ++i) {
         c.k[i] = allocate<uint16_t>(cells);
         c.v[i] = allocate<uint16_t>(cells);
     }
+    if (dmtp && c.prefix->arena.valid()) {
+        c.k.back() = reinterpret_cast<uint16_t*>(c.prefix->arena.array(0));
+        c.v.back() = reinterpret_cast<uint16_t*>(c.prefix->arena.array(1));
+        c.work.attn_partial = reinterpret_cast<float*>(c.prefix->arena.array(2));
+    } else {
+        if (dmtp) {
+            const size_t all = (size_t) c.prefix->cap * dmtp_kv;
+            c.k.back() = allocate<uint16_t>(all);
+            c.v.back() = allocate<uint16_t>(all);
+        }
+        const size_t elems = dmtp ? attention_workspace(dmtp_dim, std::max(c.prefix->cap, W))
+                                  : attention_workspace(dim, W) * shape.queries / heads;
+        c.work.attn_partial = allocate<float>(holds_taps ? std::max(elems, (size_t) W * shape.width * taps / 2) : elems);
+    }
+    init_work(c.work);
     c.pos_dev = allocate<int64_t>(1);
     c.anchor_dev = allocate<int32_t>(1);
     c.block_ids = allocate<int32_t>(B);
@@ -135,11 +128,10 @@ void DFlash2::State::init_vocabulary(const std::vector<int32_t>& rows) {
     }
 }
 
-void DFlash2::State::init_work(Work& w, int context_cells) {
+void DFlash2::State::init_work(Work& w) {
     const int h = shape.width;
     const int q_width = dmtp ? dmtp_q : shape.q_width();
     const int kv_width = dmtp ? dmtp_kv : shape.kv_width();
-    w.context = allocate<uint16_t>((size_t) context_cells * h);
     w.residual = allocate<uint16_t>(B * h);
     w.normalized = allocate<uint16_t>(B * h);
     w.convolved = allocate<uint16_t>(B * h);
@@ -162,6 +154,18 @@ void DFlash2::State::init_work(Work& w, int context_cells) {
     check(cudaMemset(w.candidate_counters, 0, (B - 1) * sizeof(unsigned)));
     w.selected = allocate<int32_t>(B - 1);
     w.selected_conf = allocate<float>(B - 1);
+    if (dmtp) {
+        w.stack = allocate<float>(B * hc * H);
+        w.mix = allocate<float>(B * H);
+        w.block_out = allocate<float>(B * H);
+        w.inj = allocate<float>(2 * B * hc);
+        w.lo = allocate<float>(B * rank);
+        w.rs = allocate<float>(B * hc);
+        w.xn = allocate<float>(B * hc * H);
+        w.first_head = allocate<float>(H);
+        w.gate = allocate<uint16_t>(B * dmtp_q);
+        w.condition = allocate<uint16_t>(H);
+    }
 }
 
 void DFlash2::State::project(const uint16_t* x, const void* w, uint16_t* y, int rows, int n, int in,
@@ -178,17 +182,19 @@ void DFlash2::State::project(const uint16_t* x, const void* w, uint16_t* y, int 
 void DFlash2::State::append(Conversation& c, const uint16_t* features, int64_t pos, int rows, cudaStream_t s) {
     if (rows == 0) return;
     auto& w = c.work;
+    const auto& out = &c == &main() ? prompt : c.window;
     if (dmtp) {
-        if (!dmtp->prefix.active) return;
-        if ((pos != 0 && pos != c.end) || !dmtp->prefix.fits(pos + rows)) {
-            dmtp->prefix.active = false;
+        auto& prefix = *c.prefix;
+        if (!prefix.active) return;
+        if ((pos != 0 && pos != c.end) || !prefix.fits(pos + rows)) {
+            prefix.active = false;
             c.end = -1;
-            resize_dmtp(0);
+            resize_dmtp(c, 0);
             return;
         }
-        if (pos + rows > dmtp->prefix.cap) {
-            resize_dmtp(pos + rows);
-            if (!dmtp->prefix.active) return;
+        if (pos + rows > prefix.cap) {
+            resize_dmtp(c, pos + rows);
+            if (!prefix.active) return;
         }
         // Each local ring only needs the suffix that survives this append. Keep whole verification groups.
         const int local_start = std::max(0, rows - W) / B * B;
@@ -200,43 +206,43 @@ void DFlash2::State::append(Conversation& c, const uint16_t* features, int64_t p
             const int left = (prefix_only ? local_start : rows) - r;
             const int n = left < B ? left : std::min(limit, left / B * B);
             // The unused tail of the KV output buffer holds the packed prompt columns.
-            auto* packed = n > B ? reinterpret_cast<uint8_t*>(w.context_kv + batch * 2 * dmtp_kv) : w.x_q8;
+            auto* packed = n > B ? reinterpret_cast<uint8_t*>(out.kv + batch * 2 * dmtp_kv) : w.x_q8;
             const auto project_rows = n > B ? kernels::native_q4_k_prompt_bf16 : kernels::native_q4_k_mmvq_bf16;
             kernels::native_quantize_q8_1_bf16(features + (size_t) r * taps * H, packed, n * taps * H, 1, s);
-            project_rows(dmtp->fc, packed, w.context, taps * H, H, n, s);
-            norm(w.context, hidden_norm, w.context, n, s, true);
-            kernels::native_quantize_q8_1_bf16(w.context, packed, n * H, 1, s);
+            project_rows(dmtp->fc, packed, out.hidden, taps * H, H, n, s);
+            norm(out.hidden, hidden_norm, out.hidden, n, s, true);
+            kernels::native_quantize_q8_1_bf16(out.hidden, packed, n * H, 1, s);
             for (int i = prefix_only ? taps - 1 : 0; i < taps; ++i) {
                 const auto& layer = layers[i];
-                project_rows(dmtp->layers[i].kv, packed, w.context_kv, H, 2 * dmtp_kv, n, s);
-                dmtp_context_kv(w.context_kv, layer.k_norm, c.k[i], c.v[i], n,
-                                 pos + r, i == taps - 1 ? dmtp->prefix.cap : W, s);
+                project_rows(dmtp->layers[i].kv, packed, out.kv, H, 2 * dmtp_kv, n, s);
+                dmtp_context_kv(out.kv, layer.k_norm, c.k[i], c.v[i], n,
+                                 pos + r, i == taps - 1 ? prefix.cap : W, s);
             }
             r += n;
         }
     } else {
         const int h = shape.width, keys = shape.kv_width();
-        project(features, fc, w.context, rows, h, taps * h, w.x_q8, s);
-        norm(w.context, hidden_norm, w.context, rows, s, false, h);
+        project(features, fc, out.hidden, rows, h, taps * h, w.x_q8, s);
+        norm(out.hidden, hidden_norm, out.hidden, rows, s, false, h);
         if (!flash_next && !q4_projections) {
             ContextLayers batch;
             for (int i = 0; i < taps; ++i) {
                 const auto& l = layers[i];
                 batch.layer[i] = {static_cast<const uint16_t*>(l.qkv) + H * H, l.k_norm, c.k[i], c.v[i]};
             }
-            append_context(batch, w.context, w.context_kv, rows, pos, s);
+            append_context(batch, out.hidden, out.kv, rows, pos, s);
         } else {
             // Reuse each block of quantized activations across all five K/V projections.
             const size_t offset = shape.q_width() * (q4_projections ? ggml_row_size(GGML_TYPE_Q4_K, h) : h * sizeof(uint16_t));
             for (int r = 0; r < rows; r += B) {
                 const int n = std::min(B, rows - r);
-                if (q4_projections) kernels::native_quantize_q8_1_bf16(w.context + r * h, w.x_q8, h, n, s);
+                if (q4_projections) kernels::native_quantize_q8_1_bf16(out.hidden + r * h, w.x_q8, h, n, s);
                 for (int i = 0; i < taps; ++i) {
                     const auto& l = layers[i];
                     const auto* weight = static_cast<const uint8_t*>(l.qkv) + offset;
-                    if (q4_projections) kernels::native_q4_k_mmvq_bf16(weight, w.x_q8, w.context_kv, h, 2 * keys, n, s);
-                    else project(w.context + r * h, weight, w.context_kv, n, 2 * keys, h, w.x_q8, s);
-                    store_kv(w.context_kv, l.k_norm, c.k[i], c.v[i], n, pos + r, flash_next, s);
+                    if (q4_projections) kernels::native_q4_k_mmvq_bf16(weight, w.x_q8, out.kv, h, 2 * keys, n, s);
+                    else project(out.hidden + r * h, weight, out.kv, n, 2 * keys, h, w.x_q8, s);
+                    store_kv(out.kv, l.k_norm, c.k[i], c.v[i], n, pos + r, flash_next, s);
                 }
             }
         }
@@ -338,31 +344,31 @@ void DFlash2::State::record_dmtp(Conversation& c, int count) {
         std::array<FusedGrArgs, B> args{};
         for (int r = 0; r < rows; ++r) {
             auto& a = args[r];
-            a.R = a.R_out = dmtp->stack + r * hc * H;
+            a.R = a.R_out = w.stack + r * hc * H;
             a.apply = previous_injection != nullptr;
-            a.bo_prev = dmtp->block_out + r * H;
+            a.bo_prev = w.block_out + r * H;
             if (a.apply) a.inj_prev = previous_injection + r * hc;
             a.w_norm = mix.norm; a.w_down = mix.down; a.w_up = mix.up; a.w_inject = mix.inject;
-            a.lo = dmtp->lo + r * rank; a.rs = dmtp->rs + r * hc;
+            a.lo = w.lo + r * rank; a.rs = w.rs + r * hc;
             a.inject_out = inject + r * hc;
-            a.mixed = dmtp->mix + r * H;
+            a.mixed = w.mix + r * H;
         }
-        kernels::fused_gr_read_multi(args.data(), rows, dmtp->xn, stream);
-        kernels::f32_to_bf16_bulk(dmtp->mix, w.normalized, rows * H, stream);
+        kernels::fused_gr_read_multi(args.data(), rows, w.xn, stream);
+        kernels::f32_to_bf16_bulk(w.mix, w.normalized, rows * H, stream);
     };
     auto q4 = [&](const uint8_t* weight, const uint16_t* x, uint16_t* y, int n, int in) {
         project_q4_k(weight, x, y, B, n, in, w.x_q8, stream);
     };
     native_embed()->gather_dev(c.block_ids, B, w.x_f32, stream);
     kernels::f32_to_bf16_bulk(w.x_f32, w.residual, B * H, stream);
-    kernels::f32_to_bf16_bulk(dmtp->first_head, dmtp->condition, H, stream);
-    norm(dmtp->condition, dmtp->condition_norm, dmtp->condition, 1, stream);
+    kernels::f32_to_bf16_bulk(w.first_head, w.condition, H, stream);
+    norm(w.condition, dmtp->condition_norm, w.condition, 1, stream);
     // The conditioner stays BF16 even when the block projections use Q4_K.
-    dflash2::project(dmtp->condition_down, dmtp->condition, dmtp->gate, 1, rank, H, stream);
-    dflash2::project(dmtp->condition_up, dmtp->gate, dmtp->condition, 1, H, rank, stream);
-    dmtp_condition_stack(w.residual, dmtp->condition, dmtp->stack, stream);
-    float* const attn_inj = dmtp->inj;
-    float* const mlp_inj = dmtp->inj + B * hc;
+    dflash2::project(dmtp->condition_down, w.condition, w.gate, 1, rank, H, stream);
+    dflash2::project(dmtp->condition_up, w.gate, w.condition, 1, H, rank, stream);
+    dmtp_condition_stack(w.residual, w.condition, w.stack, stream);
+    float* const attn_inj = w.inj;
+    float* const mlp_inj = w.inj + B * hc;
     for (int i = 0; i < taps; ++i) {
         const auto& layer = layers[i];
         const auto& dl = dmtp->layers[i];
@@ -372,12 +378,12 @@ void DFlash2::State::record_dmtp(Conversation& c, int count) {
         kernels::native_quantize_q8_1_bf16(w.convolved, w.x_q8, H, B, stream);
         kernels::native_q4_k_mmvq_bf16(dl.qkv, w.x_q8, w.qkv_rows, H, dmtp_q + 2 * dmtp_kv, B, stream);
         dmtp_qkv(w.qkv_rows, layer.q_norm, layer.k_norm, w.q, w.k, w.v, c.pos_dev, stream);
-        attention_mma(w.q, w.k, w.v, c.k[i], c.v[i], B, dmtp_dim, c.pos_dev, dmtp->prefix.cap,
+        attention_mma(w.q, w.k, w.v, c.k[i], c.v[i], B, dmtp_dim, c.pos_dev, c.prefix->cap,
                        i == taps - 1, w.attn_partial, w.attn, stream);
-        kernels::native_q4_k_mmvq_bf16(dl.gate, w.x_q8, dmtp->gate, H, dmtp_q, B, stream);
-        dmtp_gate(w.attn, dmtp->gate, stream);
+        kernels::native_q4_k_mmvq_bf16(dl.gate, w.x_q8, w.gate, H, dmtp_q, B, stream);
+        dmtp_gate(w.attn, w.gate, stream);
         q4(dl.out, w.attn, w.out, H, dmtp_q);
-        conv_post_f32(w.out, w.delta, layer.attn_conv.base, dmtp->block_out, B, 0, stream);
+        conv_post_f32(w.out, w.delta, layer.attn_conv.base, w.block_out, B, 0, stream);
 
         read(dl.mlp_hc, attn_inj, mlp_inj, B);
         q4(dl.mlp_conv, w.normalized, w.delta, conv_coeffs, H);
@@ -385,7 +391,7 @@ void DFlash2::State::record_dmtp(Conversation& c, int count) {
         q4(static_cast<const uint8_t*>(layer.gate_up), w.convolved, w.gate_up, 2 * dmtp_ff, H);
         kernels::native_swiglu_quantize_q8_1_bf16(w.gate_up, w.x_q8, dmtp_ff, B, stream);
         kernels::native_q4_k_mmvq_bf16(layer.down, w.x_q8, w.out, dmtp_ff, H, B, stream);
-        conv_post_f32(w.out, w.delta, layer.mlp_conv.base, dmtp->block_out, B, 1000.0f, stream);
+        conv_post_f32(w.out, w.delta, layer.mlp_conv.base, w.block_out, B, 1000.0f, stream);
     }
     read(dmtp->final_hc, mlp_inj, attn_inj, count);
     record_selector(c, w.normalized + H, c.block_ids + 1, count - 1);
@@ -430,29 +436,55 @@ void DFlash2::State::launch(Conversation& c, int32_t anchor, int64_t pos, int co
     check(cudaGraphLaunch(c.graphs[c.tier][count], c.stream));
 }
 
-uint64_t DFlash2::prefix_bytes(int64_t cells) const {
-    return state_->dmtp ? state_->dmtp->prefix.backing(cells) : 0;
+uint64_t DFlash2::prefix_bytes(int64_t cells, int slot) const {
+    return state_->dmtp ? state_->at(slot).prefix->backing(cells) : 0;
 }
 
-void DFlash2::limit_prefix(uint64_t bytes) {
-    if (state_->dmtp) state_->dmtp->prefix.budget = bytes;
+void DFlash2::limit_prefix(uint64_t bytes, int slot) {
+    if (state_->dmtp) state_->at(slot).prefix->budget = bytes;
+}
+
+uint64_t DFlash2::prefix_grant(int slot) const { return state_->dmtp ? state_->at(slot).prefix->budget : 0; }
+
+uint64_t DFlash2::prefix_grants() const {
+    uint64_t sum = 0;
+    if (state_->dmtp)
+        for (const auto& c : state_->conversations) sum += c.prefix->budget;
+    return sum;
+}
+
+bool DFlash2::wants_grant(int64_t cells, int slot) {
+    if (!state_->dmtp) return false;
+    auto& prefix = *state_->at(slot).prefix;
+    cells = std::min<int64_t>(cells, prefix.limit);
+    if (!prefix.active || cells <= prefix.asked || prefix.backing(cells) <= prefix.budget) return false;
+    prefix.asked = cells + DmtpContext::page;
+    return true;
+}
+
+void DFlash2::trim_store(int slot, int64_t cells) {
+    auto& c = state_->at(slot);
+    if (c.end > cells) c.end = -1;
+    if (state_->dmtp && cells < c.prefix->cap) state_->resize_dmtp(c, cells);
 }
 
 void DFlash2::prepare_request(int64_t n, bool reset, bool images) {
     State& s = *state_;
+    auto& c = s.main();
     if (reset) {
-        s.main().start = 0;
-        s.main().end = -1;
-        s.main().tier_recent = 0;
-        if (s.dmtp) s.dmtp->saved = {};
+        c.start = 0;
+        c.end = -1;
+        c.tier_recent = 0;
+        c.saved = {};
     }
     if (!s.dmtp) return;
-    auto& prefix = s.dmtp->prefix;
+    auto& prefix = *c.prefix;
     prefix.active = !images && prefix.fits(n);
+    prefix.asked = 0;
     // Return unused backing before the target sizes its own KV pools.
     const int64_t keep = prefix.active ? std::min<int64_t>(n, prefix.cap) : 0;
-    if (s.main().end > keep) s.main().end = -1;
-    s.resize_dmtp(keep);
+    if (c.end > keep) c.end = -1;
+    s.resize_dmtp(c, keep);
 }
 
 void DFlash2::State::note(Conversation& c, int32_t token) {
@@ -474,8 +506,8 @@ void DFlash2::begin_request(const int64_t* prompt, int64_t n, int64_t resume) {
     State& s = *state_;
     auto& c = s.main();
     if (s.dmtp && resume > 0 && c.end != resume) {
-        s.dmtp->prefix.active = false;
-        s.resize_dmtp(0);
+        c.prefix->active = false;
+        s.resize_dmtp(c, 0);
     }
     if (!active() || !s.n_rows) return;
     // the pinned ids of the last request's copies are reused; a failure here shows at the next draft
@@ -499,10 +531,10 @@ void DFlash2::begin_request(const int64_t* prompt, int64_t n, int64_t resume) {
     for (int64_t i = from; i < n; ++i) s.note(c, (int32_t) prompt[i]);
 }
 bool DFlash2::uses_mtp() const { return state_->dmtp != nullptr; }
-bool DFlash2::active() const { return !state_->dmtp || state_->dmtp->prefix.active; }
+bool DFlash2::active(int slot) const { return !state_->dmtp || state_->at(slot).prefix->active; }
 bool DFlash2::ready(int64_t next, int slot) const {
     const auto& c = state_->at(slot);
-    return active() && c.end == next && c.start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
+    return active(slot) && c.end == next && c.start <= (uses_mtp() ? 0 : std::max<int64_t>(0, next - W + 1));
 }
 namespace {
 // DMTP reads W previous rows, DFlash2 includes the anchor in W.
@@ -561,7 +593,7 @@ bool transfer_context(State& s, Conversation& own, Checkpoint& c, int64_t end) {
     if (s.dmtp) {
         constexpr int64_t page = DmtpContext::page;
         for (int64_t i = 0; i < end / page; ++i) {
-            auto& saved = s.dmtp->saved[i];
+            auto& saved = own.saved[i];
             if constexpr (std::is_const_v<Checkpoint>) {
                 const auto& p = c.draft_pages[i];
                 if (!p || !transfer_prefix(own, p->data.data(), i * page, page)) return false;
@@ -590,7 +622,7 @@ size_t DFlash2::context_bytes(int64_t pos, const std::vector<ConversationCheckpo
     const size_t pages = uses_mtp() ? (size_t) (pos / DmtpContext::page) : 0;
     size_t bytes = payload_bytes(*state_, pos) + pages * sizeof(DraftPagePtr);
     for (size_t i = 0; i < pages; ++i) {
-        const auto p = state_->dmtp->saved[i].lock();
+        const auto p = state_->at(slot).saved[i].lock();
         if (!p || (held && std::none_of(held->begin(), held->end(), [&](const auto& c) {
                 return i < c.draft_pages.size() && c.draft_pages[i] == p;
             }))) bytes += sizeof(ConversationDraftPage);
@@ -624,10 +656,10 @@ bool DFlash2::restore_context(const ConversationCheckpoint& checkpoint) {
     auto& own = s.main();
     own.end = -1;
     if (s.dmtp) {
-        if (!s.dmtp->prefix.fits(end) || checkpoint.draft_pages.size() != (size_t) (end / DmtpContext::page)) return false;
+        if (!own.prefix->fits(end) || checkpoint.draft_pages.size() != (size_t) (end / DmtpContext::page)) return false;
         // kv_fit has granted the prefix a budget. Mapping can still fail.
-        if (end > s.dmtp->prefix.cap) s.resize_dmtp(end);
-        if (!active() || end > s.dmtp->prefix.cap) return false;
+        if (end > own.prefix->cap) s.resize_dmtp(own, end);
+        if (!active() || end > own.prefix->cap) return false;
     }
     if (!transfer_context(s, own, checkpoint, end)) {
         log::warn("qwada dflash2", "could not restore draft context");
@@ -711,7 +743,7 @@ bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, s
             if (count == 1) return wait(err);
             if (!mtp_hidden) throw std::runtime_error("DMTP requires the MTP head input");
             c.host_drafts[0] = drafts[0];
-            check(cudaMemcpyAsync(s.dmtp->first_head, mtp_hidden, H * sizeof(float), cudaMemcpyDeviceToDevice, c.stream));
+            check(cudaMemcpyAsync(c.work.first_head, mtp_hidden, H * sizeof(float), cudaMemcpyDeviceToDevice, c.stream));
         }
         s.launch(c, anchor, pos, count);
         decode_events().record(DecodeEvents::kDraftPost, c.stream);
@@ -733,13 +765,21 @@ bool DFlash2::propose(int32_t anchor, int64_t pos, int count, int32_t* drafts, s
 
 int DFlash2::main_store() const { return (int) state_->conversations.size() - 1; }
 
+void DFlash2::move_store(int from, int to) {
+    if (from == to) return;
+    auto& src = state_->at(from);
+    std::swap(src, state_->at(to));
+    src.end = -1;   // what the destination held is not the source's
+    src.saved = {};
+}
+
 bool DFlash2::copy_store(int from, int to, int64_t cells, std::string& err) {
     if (from == to) return true;
     try {
         State& s = *state_;
         const auto& src = s.at(from);
         auto& dst = s.at(to);
-        const size_t stride = (size_t) s.shape.kv_width() * sizeof(uint16_t);
+        const size_t stride = (size_t) (s.dmtp ? dmtp_kv : s.shape.kv_width()) * sizeof(uint16_t);
         check(cudaStreamSynchronize(src.stream));
         dst.end = -1;
         dst.tier_recent = src.tier_recent;
@@ -754,10 +794,23 @@ bool DFlash2::copy_store(int from, int to, int64_t cells, std::string& err) {
             s.flush_context(dst);
         }
         if (src.end != cells) return true;   // no context for these tokens: the next request reads its own
+        auto copy = [&](uint16_t* to_rows, const uint16_t* from_rows, int64_t rows) {
+            check(cudaMemcpyAsync(to_rows, from_rows, (size_t) rows * stride, cudaMemcpyDeviceToDevice, dst.stream));
+        };
+        if (s.dmtp) {
+            auto& prefix = *dst.prefix;
+            prefix.active = src.prefix->active && prefix.fits(cells);
+            if (prefix.active && cells > prefix.cap) s.resize_dmtp(dst, cells);
+            if (!prefix.active) return true;
+            copy(dst.k.back(), src.k.back(), cells);
+            copy(dst.v.back(), src.v.back(), cells);
+            dst.saved = src.saved;
+        }
         const int64_t rows = std::min<int64_t>(cells, W);   // the ring's used part
-        for (int i = 0; i < taps; ++i)
-            for (const auto [d, h] : {std::pair{dst.k[i], src.k[i]}, std::pair{dst.v[i], src.v[i]}})
-                check(cudaMemcpyAsync(d, h, (size_t) rows * stride, cudaMemcpyDeviceToDevice, dst.stream));
+        for (int i = 0; i < taps - (s.dmtp ? 1 : 0); ++i) {
+            copy(dst.k[i], src.k[i], rows);
+            copy(dst.v[i], src.v[i], rows);
+        }
         check(cudaStreamSynchronize(dst.stream));
         dst.start = src.start;
         dst.end = src.end;
@@ -780,15 +833,37 @@ bool DFlash2::commit_slot(int slot, int row, int64_t pos, int rows, std::string&
     }
 }
 
-bool DFlash2::propose_slots(const SlotDraft* drafts, int n, std::string& err) {
+bool DFlash2::launch_slot(const SlotDraft& d, std::string& err) {
     try {
         State& s = *state_;
-        for (int i = 0; i < n; ++i) s.launch(s.at(drafts[i].slot), drafts[i].anchor, drafts[i].pos, drafts[i].count);
+        auto& c = s.at(d.slot);
+        if (d.count < 1 || d.count >= block) throw std::runtime_error("draft count out of range");
+        if (s.dmtp) {
+            if (!d.mtp_hidden) throw std::runtime_error("DMTP requires the MTP head input");
+            c.host_drafts[0] = d.drafts[0];
+            // On its producer's stream: the next slot's MTP step overwrites it.
+            const auto producer = (cudaStream_t) d.mtp_stream;
+            check(cudaMemcpyAsync(c.work.first_head, d.mtp_hidden, H * sizeof(float), cudaMemcpyDeviceToDevice, producer));
+            check(cudaEventRecord(c.head_ready, producer));
+            check(cudaStreamWaitEvent(c.stream, c.head_ready, 0));
+        }
+        s.launch(c, d.anchor, d.pos, d.count);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("DFlash2 slot draft: ") + e.what();
+        return false;
+    }
+}
+
+bool DFlash2::collect_slots(const SlotDraft* drafts, int n, std::string& err) {
+    try {
+        const int prefix = state_->dmtp ? 1 : 0;
         for (int i = 0; i < n; ++i) {
-            const auto& c = s.at(drafts[i].slot);
+            const auto& d = drafts[i];
+            const auto& c = state_->at(d.slot);
             check(cudaStreamSynchronize(c.stream));
-            std::copy_n(c.host_drafts, drafts[i].count, drafts[i].drafts);
-            std::copy_n(c.host_conf, drafts[i].count, drafts[i].conf);
+            std::copy_n(c.host_drafts + prefix, d.count - prefix, d.drafts + prefix);
+            std::copy_n(c.host_conf + prefix, d.count - prefix, d.conf + prefix);
         }
         return true;
     } catch (const std::exception& e) {

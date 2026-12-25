@@ -85,7 +85,7 @@ void QfnRequest::slot_state_back(int slot) {
 }
 
 bool QfnRequest::slot_draft_keep(int slot) {
-    return !runtime_.batch_spec || runtime_.copy_draft(runtime_.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
+    return !runtime_.batch_spec || runtime_.move_draft(runtime_.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
 }
 
 void QfnRequest::slot_set_sampling(int slot) { runtime_.ver.set_slot_sampling(slot, req_sp); }

@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -33,16 +34,10 @@ struct DFlash2::State {
         const uint8_t *qkv, *kv, *out, *gate, *attn_conv, *mlp_conv;
     };
     struct Dmtp {
-        dflash2::DmtpContext prefix;
-        // Only checkpoints own pages. Eviction must release their host memory.
-        std::array<std::weak_ptr<const ConversationDraftPage>,
-                   dflash2::DmtpContext::max_positions / dflash2::DmtpContext::page> saved{};
         const uint8_t* fc;
         std::array<DmtpLayer, dflash2::taps> layers{};
         Hc final_hc{};
         uint16_t *condition_norm, *condition_down, *condition_up;
-        float *stack, *mix, *block_out, *inj, *lo, *rs, *xn, *first_head;
-        uint16_t *gate, *condition;
     };
     struct Layer {
         Conv attn_conv, mlp_conv;
@@ -52,7 +47,6 @@ struct DFlash2::State {
     };
     // Scratch of one draft at a time.
     struct Work {
-        uint16_t *context, *context_kv;
         uint16_t *residual, *normalized, *convolved, *delta, *qkv_rows, *q, *k, *v, *attn;
         uint16_t *gate_up, *activated = nullptr, *out, *selector_rows;
         float *x_f32, *attn_partial, *logits;
@@ -60,12 +54,23 @@ struct DFlash2::State {
         unsigned* candidate_counters;
         int32_t *candidate_ids, *selected;
         float* selected_conf;
+        // DMTP's hyper-connections, gate and native MTP input
+        float *stack, *mix, *block_out, *inj, *lo, *rs, *xn, *first_head;
+        uint16_t *gate, *condition;
     };
+    // Projected context rows on their way into the rings.
+    struct ContextRows { uint16_t *hidden = nullptr, *kv = nullptr; };
     // What the drafter knows of one conversation, with the inputs and results of its draft graphs.
     struct Conversation {
         cudaStream_t stream = nullptr;   // the slots draft at the same time, each on its own stream and scratch
         Work work{};
+        ContextRows window{};   // a batch window's; the main conversation's go through `prompt`
         std::array<uint16_t*, dflash2::taps> k{}, v{};   // context rings; DMTP's last layer keeps the whole prefix
+        std::unique_ptr<dflash2::DmtpContext> prefix;   // DMTP only
+        // Only checkpoints own pages. Eviction must release their host memory.
+        std::array<std::weak_ptr<const ConversationDraftPage>,
+                   dflash2::DmtpContext::max_positions / dflash2::DmtpContext::page> saved{};
+        cudaEvent_t head_ready = nullptr;   // the native MTP input has been copied
         int64_t start = 0, end = -1;
         int64_t *pos_dev = nullptr, *host_pos = nullptr;
         int32_t *anchor_dev = nullptr, *host_anchor = nullptr;
@@ -96,10 +101,10 @@ struct DFlash2::State {
         return ptr;
     }
     void init(const NativeHead& head, int slots);
-    void init_work(Work& w, int context_cells);
-    void init_conversation(Conversation& c);
+    void init_work(Work& w);
+    void init_conversation(Conversation& c, bool holds_taps);
     void init_vocabulary(const std::vector<int32_t>& rows);
-    void resize_dmtp(int64_t cells);
+    void resize_dmtp(Conversation& c, int64_t cells);
     static void discard_graphs(Conversation& c);
     void project(const uint16_t* x, const void* weight, uint16_t* y, int rows, int out, int in,
                  uint8_t* x_q8, cudaStream_t stream);
@@ -115,7 +120,7 @@ struct DFlash2::State {
 
     const NativeHead* head = nullptr;
     std::vector<void*> allocations;
-    std::vector<Conversation> conversations;   // one per slot, then the request path's
+    std::vector<Conversation> conversations;   // one per slot, then the request path's; a move swaps two
     bool cache_context = true;
     uint64_t context_key = 0;
     std::array<Layer, dflash2::taps> layers{};
@@ -128,6 +133,7 @@ struct DFlash2::State {
     uint16_t *hidden_norm, *final_norm, *selector;
     const void *predecessor, *successor;
     uint16_t *prefill_features, *verify_features;
+    ContextRows prompt{};
     enum RowKind : uint8_t { kNone, kBase, kAdded };
     std::vector<uint8_t> kind;   // by token, empty when the head is scored whole
     int n_base = 0, n_rows = 0;

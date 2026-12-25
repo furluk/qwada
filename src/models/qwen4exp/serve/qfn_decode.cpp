@@ -253,7 +253,8 @@ inline int QfnRequest::before_window(int T, int64_t) {
             runtime_.apply_pending(true);
         }
         // the elastic KV: the next window's cells backed before it runs (between windows, rare)
-        if (runtime_.kv_floor > 0 && p + T + 64 > qwada::core::session_kv_cells(*runtime_.rsp)) {
+        if (runtime_.kv_floor > 0 && (p + T + 64 > qwada::core::session_kv_cells(*runtime_.rsp) ||
+                                      (runtime_.dflash2 && runtime_.dflash2->wants_grant(p + T + 64)))) {
             if (adapt_thr.joinable()) adapt_thr.join();
             if (copy_live) { runtime_.src.commit_exchanges(); copy_live = false; }   // as at the request's end
             if (!runtime_.kv_fit(*runtime_.rsp, p + runtime_.kKvGrowCells, runtime_.err, true, p + runtime_.kKvWindowCells)) {

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -80,5 +82,109 @@ void rank_across(std::vector<ExpertSwap>& swaps, const std::vector<float>& usage
         append(low[i], out);
     }
 }
+
+// Layers whose experts have the same size can take each other's slots: one pool of layers per size.
+inline std::vector<std::vector<int32_t>> slot_pools(const std::vector<int64_t>& blob_bytes) {
+    std::vector<std::vector<int32_t>> pools;
+    std::vector<int64_t> size;
+    for (size_t l = 0; l < blob_bytes.size(); ++l) {
+        const size_t p = (size_t) (std::find(size.begin(), size.end(), blob_bytes[l]) - size.begin());
+        if (p == size.size()) { size.push_back(blob_bytes[l]); pools.emplace_back(); }
+        pools[p].push_back((int32_t) l);
+    }
+    return pools;
+}
+
+// Each pool's missing experts against its cheapest residents, all pools by descending gain.
+inline void rank_pools(std::vector<ExpertSwap>& swaps, const std::vector<float>& score, const std::vector<int32_t>& resident,
+                       const std::vector<std::vector<int32_t>>& pools, int32_t width) {
+    constexpr float least = 2.0f, margin = 1.5f;
+    swaps.clear();
+    std::vector<LayerScore> cand, vict;
+    for (const std::vector<int32_t>& pool : pools) {
+        cand.clear();
+        vict.clear();
+        for (const int32_t l : pool)
+            for (int32_t i = l * width; i < (l + 1) * width; ++i) {
+                if (resident[(size_t) i] >= 0) vict.emplace_back(score[(size_t) i], i);
+                else if (score[(size_t) i] >= least) cand.emplace_back(score[(size_t) i], i);
+            }
+        const size_t n = std::min(cand.size(), vict.size());
+        std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t) n, cand.end(), [](const LayerScore& a, const LayerScore& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) n, vict.end());
+        for (size_t i = 0; i < n && cand[i].first >= vict[i].first + margin; ++i)
+            swaps.push_back({cand[i].first - vict[i].first, cand[i].second / width, cand[i].second % width,
+                             vict[i].second % width, vict[i].second / width});
+    }
+    std::stable_sort(swaps.begin(), swaps.end(), [](const ExpertSwap& a, const ExpertSwap& b) { return a.gain > b.gain; });
+}
+
+// How often each expert is used in the long run: the mean over blocks of rounds of the block's log counts, each block
+// at unit length.  `prior` is relative to the last expert that would fit its pool's slots, so it adds to the recent
+// counts at any length of history.  It counts only as far as the recent use resembles the mean: a history of one topic
+// must not hold its experts against another.
+struct LongRunUsage {
+    static constexpr int kBlock = 48;
+    static constexpr float kMost = 4.0f;
+    static constexpr double kUnlike = 0.6, kAlike = 0.9;   // the cosines at which the prior counts not at all, and fully
+    std::vector<float> block, sum, prior;
+    int rounds = 0;
+
+    /// How far the prior counts for these decayed counts, 0 to 1.
+    float weight(const std::vector<float>& usage, float fresh) const {
+        if (sum.size() != usage.size()) return 0.0f;
+        double dot = 0.0, uu = 0.0, ss = 0.0;
+        for (size_t i = 0; i < usage.size(); ++i) {
+            const double s = sum[i];
+            ss += s * s;
+            if (usage[i] <= 0.0f) continue;
+            const double u = std::log1p(usage[i] * fresh * (float) kBlock);
+            dot += u * s;
+            uu += u * u;
+        }
+        if (uu <= 0.0 || ss <= 0.0) return 0.0f;
+        return (float) std::clamp((dot / std::sqrt(uu * ss) - kUnlike) / (kAlike - kUnlike), 0.0, 1.0);
+    }
+
+    /// One round's decayed counts, `fresh` being the share of them a round adds.
+    void add(const std::vector<float>& usage, float fresh, const std::vector<int32_t>& resident,
+             const std::vector<std::vector<int32_t>>& pools, int32_t width) {
+        if (block.size() != usage.size()) {
+            block.assign(usage.size(), 0.0f);
+            sum = prior = block;
+            rounds = 0;
+        }
+        for (size_t i = 0; i < usage.size(); ++i) block[i] += usage[i];
+        if (++rounds % kBlock != 0) return;
+        double sq = 0.0;
+        for (float& b : block) {
+            b = std::log1p(b * fresh);
+            sq += (double) b * b;
+        }
+        const float unit = sq > 0.0 ? (float) (1.0 / std::sqrt(sq)) : 0.0f;
+        for (size_t i = 0; i < block.size(); ++i) {
+            sum[i] += block[i] * unit;
+            block[i] = 0.0f;
+        }
+        std::vector<float> order;
+        for (const std::vector<int32_t>& pool : pools) {
+            order.clear();
+            size_t slots = 0;
+            for (const int32_t l : pool)
+                for (int32_t i = l * width; i < (l + 1) * width; ++i) {
+                    order.push_back(sum[(size_t) i]);
+                    slots += resident[(size_t) i] >= 0;
+                }
+            slots = std::min(slots, order.size() - 1);
+            std::nth_element(order.begin(), order.begin() + (ptrdiff_t) slots, order.end(), std::greater<float>());
+            const float last = order[slots];
+            for (const int32_t l : pool)
+                for (size_t i = (size_t) l * (size_t) width; i < (size_t) (l + 1) * (size_t) width; ++i)
+                    prior[i] = last > 0.0f ? std::min(kMost, sum[i] / last) : sum[i] > 0.0f ? 1.0f : 0.0f;
+        }
+    }
+};
 
 }  // namespace qwada::models::qwen4exp::serve

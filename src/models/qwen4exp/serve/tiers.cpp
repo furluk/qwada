@@ -146,6 +146,14 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
         rank_across(swaps, drive.d.usage, host_res, prof_rank, (int32_t) g.n_expert, peer, promote_margin, base, limit);
         return;
     }
+    if (!slot_pool.empty()) {
+        long_run.add(drive.d.usage, 1.0f - fast_decay, host_res, slot_pool, (int32_t) g.n_expert);
+        std::vector<float> score = drive.d.usage;
+        const float w = long_run.weight(score, 1.0f - fast_decay);
+        for (size_t i = 0; w > 0.0f && i < score.size(); ++i) score[i] += w * long_run.prior[i];
+        rank_pools(swaps, score, host_res, slot_pool, (int32_t) g.n_expert);
+        return;
+    }
     swaps.clear();
     std::vector<LayerScore> cand((size_t) g.n_expert), vict((size_t) g.n_expert);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -590,6 +598,13 @@ int QfnRuntime::init_tiers() {
     xq_across = xpeers.empty() && !peer_excl;
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
         xq_across = qwada::kernels::cpu::expert_layout().blob_bytes(l) == qwada::kernels::cpu::expert_layout().blob_bytes(0);
+    // otherwise, without a peer, they rank over the layers whose blobs have the same size
+    slot_pool.clear();
+    if (adapt_fast && !xq_across && !peer.valid() && xpeers.empty()) {
+        std::vector<int64_t> bytes;
+        for (int64_t l = 0; l < g.n_layers; ++l) bytes.push_back((int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(l));
+        slot_pool = slot_pools(bytes);
+    }
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap

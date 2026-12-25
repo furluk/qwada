@@ -9,8 +9,14 @@ context's KV has taken part of the cache (elastic KV). The defaults are the fast
 ## How a round works
 
 Routing counts rank the experts outside VRAM. A round replaces the least-used residents with the most-used missing experts.
-On one GPU, layers rank together when their expert blobs have the same size. Otherwise each layer chooses its own replacements.
-With a peer GPU, the main card takes its share first.
+On one GPU, layers whose expert blobs have the same size rank together and can take each other's slots. With a layer split, or
+with a peer GPU and layers of different sizes, each layer chooses its own replacements. With a peer GPU, the main card takes
+its share first.
+
+When blob sizes differ between layers on one GPU, a round also counts long-run use: every 48 rounds it adds the logarithm of
+that block's counts to an average, which joins the recent counts in the ranking. The less the recent counts resemble the
+average, the less it weighs, so a long stretch on one topic does not hold its experts against the next. It starts empty with
+each engine start.
 
 With a full, page-locked RAM mirror on one GPU, a server round takes effect in the next window. The mirror already holds the
 outgoing experts, so the incoming ones are copied straight into their slots in layer order, and each layer waits for its own copies.

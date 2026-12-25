@@ -262,6 +262,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     // the adaptation and the draft policy start again, as after a load
     std::fill(drive.d.usage.begin(), drive.d.usage.end(), 0.0f);
     std::fill(heat.begin(), heat.end(), 0.0);
+    long_run = {};
     rounds = 0;
     ba_win = 0;
     xq_saturated = false;

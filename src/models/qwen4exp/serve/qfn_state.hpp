@@ -289,6 +289,8 @@ private:
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
     bool peer_excl{};
     bool xq_across{};
+    std::vector<std::vector<int32_t>> slot_pool{};   // the layers that share slots; empty: the rounds rank another way
+    LongRunUsage long_run{};
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};

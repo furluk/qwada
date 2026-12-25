@@ -41,7 +41,7 @@
     "pool-affinity": "auto",
     "adapt-every": 1,
     "adapt-swaps": 160,
-    "adapt-decay": 0.85
+    "adapt-decay": 0.95
   },
   "server": {
     "local-tool-review": true,

@@ -74,7 +74,7 @@ bool QfnRequest::tiers_settle() {
 
 // the draft layer's cell for the prompt's last token (it pairs with the first generated one)
 bool QfnRequest::admit_draft() {
-    return !runtime_.batch_spec || runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
+    return !runtime_.batch_spec || !runtime_.mtp_on || runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
 }
 
 void QfnRequest::slot_state_back(int slot) {
@@ -85,7 +85,7 @@ void QfnRequest::slot_state_back(int slot) {
 }
 
 bool QfnRequest::slot_draft_keep(int slot) {
-    return !runtime_.batch_spec || runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
+    return !runtime_.batch_spec || runtime_.copy_draft(runtime_.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
 }
 
 void QfnRequest::slot_set_sampling(int slot) { runtime_.ver.set_slot_sampling(slot, req_sp); }

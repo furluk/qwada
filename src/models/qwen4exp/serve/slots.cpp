@@ -47,8 +47,7 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
         }
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
     }
-    if (batch_spec && !mtp.copy_store(mtp.main_store(), b, upto, e)) return false;   // the draft layer's K/V
-    return true;
+    return !batch_spec || copy_draft(main_store(), b, upto, e);
 }
 
 bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
@@ -114,8 +113,14 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
     }
     if (held) slot_held = SlotHeld{};
-    if (batch_spec && !mtp.copy_store(b, mtp.main_store(), upto, e)) return false;
-    return true;
+    return !batch_spec || copy_draft(b, main_store(), upto, e);
+}
+
+int QfnRuntime::main_store() const { return dflash2 ? dflash2->main_store() : mtp.main_store(); }
+
+// a conversation's draft state (the draft layer's K/V, the block drafter's context) from one store into another
+bool QfnRuntime::copy_draft(int from, int to, int64_t cells, std::string& e) {
+    return (!mtp_on || mtp.copy_store(from, to, cells, e)) && (!dflash2 || dflash2->copy_store(from, to, cells, e));
 }
 
 // the solo conversation's draft K/V from slot 0's store back into the main sequence once a request in another slot
@@ -124,7 +129,7 @@ void QfnRuntime::solo_draft_back(bool keep) {
     if (!solo_draft_in0) return;
     solo_draft_in0 = false;
     std::string e;
-    if (keep && live_ok && !live.empty() && !mtp.copy_store(0, mtp.main_store(), (int64_t) live.size(), e))
+    if (keep && live_ok && !live.empty() && !copy_draft(0, main_store(), (int64_t) live.size(), e))
         qwada::log::warn("qwada serve", "the solo conversation's draft K/V: %s", e.c_str());
 }
 

@@ -30,9 +30,13 @@ double BlockLength::rate(float conf, bool head) const {
     return (held_[t][b] + kPriorN * kPrior[b]) / (seen_[t][b] + kPriorN);
 }
 
-int BlockLength::choose(const float* conf, int n, const DraftPolicy& costs, bool head) const {
+double BlockLength::min_chance(const DraftPolicy& costs) {
     const double token = costs.token_cost_ms(), speed = costs.tokens_per_ms();
-    const double need = token > 0 && speed > 0 ? std::min(speed * token, kMaxThreshold) : kStartThreshold;
+    return token > 0 && speed > 0 ? std::min(speed * token, kMaxThreshold) : kStartThreshold;
+}
+
+int BlockLength::choose(const float* conf, int n, const DraftPolicy& costs, bool head) const {
+    const double need = min_chance(costs);
     double chance = 1.0;
     int k = 0;
     for (; k < n; ++k) {

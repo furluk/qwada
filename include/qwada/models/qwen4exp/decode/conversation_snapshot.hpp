@@ -97,6 +97,7 @@ struct ConversationView {
     const std::vector<ConversationCheckpoint>& checkpoints;
     bool cvec;
     const DFlash2* drafter = nullptr;
+    int draft_slot = -1;   ///< the slot whose draft context goes along, -1: the main conversation's
 };
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);

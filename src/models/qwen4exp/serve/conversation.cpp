@@ -425,8 +425,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     auto spill = [&](const qwada::core::SessionState& s, const std::vector<int32_t>& ids,
                      const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec,
                      qwada::core::ConversationDiskPrefix& prefix) {
-        // Batch slots do not own the solo drafter, even at the same token count.
-        const qwada::core::ConversationView view{ids, imgs, cks, cvec, &s == &ss ? dflash2 : nullptr};
+        const qwada::core::ConversationView view{ids, imgs, cks, cvec, dflash2};
         size_t bytes = 0;
         std::string se;
         if (!qwada::core::conversation_snapshot_bytes(view, s, g, mtp_kv, bytes, se)) {
@@ -473,7 +472,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
-        if (batch_spec && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
+        if (batch_spec && !copy_draft(b, main_store(), (int64_t) sl.ids.size(), se)) {
             se.clear();
             continue;
         }
@@ -568,9 +567,9 @@ bool QfnRuntime::park_one(int b, std::string& e) {
         make_view(rviews[(size_t) b], b);
         cap = &rviews[(size_t) b];
     }
-    const int store = b >= 0 ? b : solo_draft_in0 ? 0 : mtp.main_store();
+    const int store = b >= 0 ? b : solo_draft_in0 ? 0 : main_store();
     std::string se;
-    const qwada::core::ConversationView view{ids, imgs, cks, cvec};
+    const qwada::core::ConversationView view{ids, imgs, cks, cvec, dflash2, store};
     size_t est = 0;
     if (!qwada::core::conversation_snapshot_bytes(view, *cap, g, mtp_kv, est, se)) {
         qwada::log::warn("qwada serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
@@ -606,7 +605,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
         try {
             qwada::core::SavedConversation image;
             const std::vector<ConvCheckpoint> none;
-            const qwada::core::ConversationView bare{ids, imgs, none, cvec};
+            const qwada::core::ConversationView bare{ids, imgs, none, cvec, dflash2, store};
             if (!qwada::core::conversation_snapshot_save(image, bare, *cap, g,
                     static_cast<const qwada::core::QsaState*>(nullptr), se) ||
                 (mtp_kv != nullptr && !mtp.save_store(store, (int64_t) ids.size(), image.kv.emplace_back(), se))) {

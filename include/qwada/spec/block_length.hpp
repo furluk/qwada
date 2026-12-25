@@ -21,6 +21,8 @@ public:
     /// The drafts to verify of the `n` proposed.  `head`: the first draft is an MTP head's, `conf[0]` its probability,
     /// whose acceptance rates are learned apart from the block's.
     int choose(const float* conf, int n, const DraftPolicy& costs, bool head = false) const;
+    /// The least chance of being accepted a draft needs for its row at the current costs.
+    static double min_chance(const DraftPolicy& costs);
     /// After a window: `offered` of the `n` proposed drafts were verified and `accepted` held; `next_held`: the window's
     /// next token equals the first draft left out (read only when all offered held and offered < n).
     void observe(const float* conf, int n, int offered, int accepted, bool next_held, bool head = false);

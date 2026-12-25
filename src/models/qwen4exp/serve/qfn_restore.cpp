@@ -8,7 +8,7 @@ bool QfnRequest::cvec_wanted() const { return qwada::kernels::cvec().loaded() ? 
 void QfnRequest::set_cvec() { if (qwada::kernels::cvec().loaded()) qwada::kernels::cvec_set_enabled(want_cvec); }
 void QfnRequest::select_view() { rview = &(runtime_.rviews[(size_t) std::max(slot_b, 0)]); }
 bool QfnRequest::slot_draft_in(int slot) {
-    if (runtime_.batch_spec && !runtime_.mtp.copy_store(slot, runtime_.mtp.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
+    if (runtime_.batch_spec && !runtime_.copy_draft(slot, runtime_.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
         runtime_.err.clear();
         return false;
     }
@@ -41,7 +41,7 @@ void QfnRequest::slot_draft_out() {
         // solo session's) until the request ends, unless that store holds slot 0's own cached conversation
         if (runtime_.batch_spec && !runtime_.solo_draft_in0 && runtime_.live_ok && !runtime_.live.empty() &&
             !runtime_.bs[0].cached) {
-            if (runtime_.mtp.copy_store(runtime_.mtp.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err))
+            if (runtime_.copy_draft(runtime_.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err))
                 runtime_.solo_draft_in0 = true;
             runtime_.err.clear();
         }
@@ -287,9 +287,10 @@ void QfnRequest::draft_begin() {
         runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
     }
     if (runtime_.dflash2) {
-        if (reset_dflash || !resume) {
+        // (the context a slot gave back came with its conversation)
+        if (!resume || (reset_dflash && !(slot_source >= 0 && runtime_.dflash2->ready(resume)))) {
             runtime_.dflash2->prepare_request(n, true, !runtime_.req_imgs.empty());
-            if (resume > 0 && !from_live)
+            if (resume > 0 && (!from_live || slot_source >= 0))
                 for (const auto& c : runtime_.checks)
                     if ((int64_t) c.ids.size() == resume && runtime_.dflash2->restore_context(c)) {
                         qwada::log::info("qwada dflash2", "restored checkpoint context at %lld", (long long) resume);

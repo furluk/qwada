@@ -198,8 +198,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     qwada::core::qsa_set_kv_resident(o.kv_resident);
     if (!o.dflash2.empty()) {
-        if (!o.serve || multi_gpu || o.batch > 0 || o.spec < 2 || o.spec > qwada::core::DFlash2::block)
-            return fatal_start_error("--dflash2 requires serve, one target stage, no batch, and --spec 2 through 8");
+        if (!o.serve || multi_gpu || o.spec < 2 || o.spec > qwada::core::DFlash2::block)
+            return fatal_start_error("--dflash2 requires serve, one target stage, and --spec 2 through 8");
+        if (o.batch > 0 && qwada::core::DFlash2::uses_mtp(o.dflash2))
+            return fatal_start_error("a DMTP checkpoint does not run with --batch");
         o.suffix_draft = 0;
     }
     const bool no_spec = cli::normalize_speculation_options(o);

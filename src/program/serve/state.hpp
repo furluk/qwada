@@ -252,6 +252,8 @@ public:
         float dprob[16] = {};
         int n_dr = 0;
         qwada::core::DraftCumAdapt cum;
+        qwada::core::BlockDraftPolicy block;   ///< a block drafter's pause rule
+        bool landed = false;           ///< the last window's first draft held, or would have
         std::unique_ptr<qwada::spec::SuffixDrafter> sfx;
         int32_t sbuf[16] = {};
         int sk = 0, smatch = 0;        ///< the proposal the policy weighed (0: none) and its match length

@@ -344,6 +344,7 @@ private:
     bool solo_draft_in0{};
     int S_all{};
     std::optional<qwada::spec::DraftPolicy> bpolicy;
+    std::optional<qwada::spec::DraftPolicy> bcosts;   ///< whole batch windows: the price of a row for a block's drafts
     double bt_draft{};
     double bt_draft_last{};
     int64_t bt_slotwin{};
@@ -450,6 +451,10 @@ private:
     bool hold_slot(int b, const ConvCheckpoint* at, std::string& e);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     void solo_draft_back(bool keep) override;
+    int main_store() const;   ///< the draft store the request path works on; the slots' are 0..--batch - 1
+    bool copy_draft(int from, int to, int64_t cells, std::string& e);
+    bool draft_blocks(const int* rows, const int* r0s, const int* n_keep, const int64_t* p0s, const char* const* fin_of,
+                      int n_segs);
     bool slot_digest(int b, int64_t upto, uint64_t* part);
     bool batch_step();
     void report_kv_stream(const qwada::core::SessionState& s, const char* what);

@@ -47,7 +47,7 @@ Use `--exp dflash_quant=N` to choose which draft weights the loader packs into Q
 
 All modes keep the draft KV and selector hidden projection in BF16. The target verifies every proposal. This option leaves DMTP unchanged.
 
-DFlash2 uses one target stage and one request at a time. `--spec` sets the verification-width cap from 2 to 8, defaulting to 8.
+DFlash2 uses one target stage and serves [parallel slots](../running.md#concurrent-requests---parallel-n). `--spec` sets the verification-width cap from 2 to 8, defaulting to 8.
 Each draft proposes its whole block, up to the cap and the remaining reply and context. Each proposal carries a confidence:
 its share of the selector's candidate scores. DFlash2 and DMTP learn acceptance rates by confidence and verify a prefix
 while its joint acceptance probability meets the threshold. Recent windows supply both the committed tokens per millisecond
@@ -69,7 +69,7 @@ more in parallel. [Piggy12 Qwen4-35B-A3B DMTP](https://huggingface.co/Piggy12/Qw
 qwada serve PACK --dflash2 /path/to/dmtp-checkpoint
 ```
 
-DMTP quantizes its large projections to Q4_K when it loads and scores the same head rows as DFlash2. The window rule
+DMTP serves one request at a time. It quantizes its large projections to Q4_K when it loads and scores the same head rows as DFlash2. The window rule
 rates MTP's proposal by its probability, with acceptance rates learned apart from the block's.
 
 To try skipping DMTP's parallel proposals when the first proposal looks unlikely, set `--exp dmtp_min_prob=0.9`.

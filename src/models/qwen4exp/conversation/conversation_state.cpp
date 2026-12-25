@@ -324,7 +324,7 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     for (const auto& c : view.checkpoints)
         if ((!metadata_only || c.source != ConversationCheckpoint::kPeriodic) && !metadata_bytes(c, view.checkpoints.data(), bytes))
             return fail(error, "checkpoint byte count overflow");
-    if (view.drafter && !add(bytes, view.drafter->context_bytes((int64_t) view.ids.size(), &view.checkpoints)))
+    if (view.drafter && !add(bytes, view.drafter->context_bytes((int64_t) view.ids.size(), &view.checkpoints, view.draft_slot)))
         return fail(error, "draft context byte count overflow");
     if (metadata_only) return true;
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
@@ -405,7 +405,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         stream->layers.resize(captured.kv.size());
     }
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
-    if (view.drafter) view.drafter->save_context(captured.live);
+    if (view.drafter) view.drafter->save_context(captured.live, view.draft_slot);
     const int64_t upto = (int64_t) view.ids.size();
     for (size_t j = 0; j < layers; ++j) {
         if (yield && yield()) return false;

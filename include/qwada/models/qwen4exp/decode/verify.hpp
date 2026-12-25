@@ -347,8 +347,8 @@ public:
     /// path, the end of a run) calls wait_commit() first.
     static void set_commit_async(bool on);
     /// A window of one token writes its GDN state in place and its commit takes only the conv history.  For a caller
-    /// that commits every window, keeping its first token, before the next runs (one stage, no paired windows, no
-    /// batch); set before the windows are captured.
+    /// that commits every window, keeping its first token, before the next runs (one stage, no paired windows).  Batch
+    /// windows leave the state to their commit.  Set before the windows are captured.
     void set_state_in_place(bool on) { state_in_place_ = on; }
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.

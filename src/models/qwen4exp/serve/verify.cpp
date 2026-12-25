@@ -138,7 +138,7 @@ int QfnRuntime::init_verify() {
         qwada::log::error("qwada serve", "%s", err.c_str());
         return 1;
     }
-    ver.set_state_in_place(n_stages == 1 && !pipe_on && o.batch == 0);   // each window commits before the next
+    ver.set_state_in_place(n_stages == 1 && !pipe_on);   // each window commits before the next
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
         qwada::log::error("qwada serve", "pipelined windows: %s", err.c_str());
         return 1;

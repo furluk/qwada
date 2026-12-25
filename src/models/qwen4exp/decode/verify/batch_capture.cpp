@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "qwada/core/graph.hpp"
 #include "qwada/core/load_progress.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 #include "qwada/kernels/elementwise.hpp"
@@ -49,6 +50,7 @@ bool Verifier::capture_batch(int R, int hbase, std::string& err) {
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    prefer_shared_carveout(graph);   // the window's side branches run beside its main chain
     if (!instantiate_batch(ex, graph, err, true)) {
         if (pdl_try) return retry_plain(err);
         return false;

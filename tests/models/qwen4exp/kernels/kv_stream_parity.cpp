@@ -71,6 +71,20 @@ struct Pools {   // one K/V pool set of `pages` pages
             p.v_pool = host ? halloc<uint16_t>(rows * s.head_dim) : dalloc<uint16_t>(rows * s.head_dim);
         }
     }
+    void junk(int64_t p0, int64_t p1, const k::QsaShapes& s, int fmt) {   // pages [p0, p1) of a device pool
+        const size_t rows = (size_t) s.n_head_kv * s.page_size;
+        auto fill = [&](void* base, size_t page) {
+            ck(cudaMemset((uint8_t*) base + (size_t) p0 * page, 0x7f, (size_t) (p1 - p0) * page), "junk");
+        };
+        if (fmt == k::kKvQ4) {
+            for (uint8_t* b : {p.k_q4, p.v_q4}) fill(b, rows * k::kv_q4_bytes_per_head((int) s.head_dim));
+        } else if (fmt == k::kKvInt8) {
+            for (int8_t* b : {p.k_q, p.v_q}) fill(b, rows * s.head_dim);
+            for (uint16_t* b : {p.k_scale, p.v_scale}) fill(b, rows * 4 * 2);
+        } else {
+            for (uint16_t* b : {p.k_pool, p.v_pool}) fill(b, rows * s.head_dim * 2);
+        }
+    }
     k::QsaAttnPools attn(const int32_t* table) const {
         k::QsaAttnPools a;
         a.k_pool = p.k_pool; a.v_pool = p.v_pool; a.k_q = p.k_q; a.v_q = p.v_q; a.k_scale = p.k_scale;
@@ -157,6 +171,9 @@ bool run(int fmt) {
     m.ctl = dalloc<int32_t>(k::kKvCtlInts);
     m.n_blocks = n_blocks; m.n_slots = n_slots;
     k::kv_stream_reset(m, nullptr);
+    k::kv_stream_resize(m, n_slots, nullptr);
+    int64_t live = n_slots;
+    int shrinks = 0;
 
     float* kc = dalloc<float>(H * D);
     float* vc = dalloc<float>(H * D);
@@ -182,6 +199,14 @@ bool run(int fmt) {
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
         append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
         if (pos % 131 != 130 && pos != N - 1) continue;
+        // the pool grows and shrinks between batches; what closed slots held is lost
+        if (batches % 3 == 2) {
+            const int64_t min_live = NQ * (cap / s.page_size + 2), was = live;
+            live = min_live + (int64_t) (rng() % (uint32_t) (n_slots - min_live + 1));
+            k::kv_stream_resize(m, live, nullptr);
+            slots.junk(live, n_slots, s, fmt);
+            shrinks += live < was;
+        }
         // a batch: n_q queries at the last n_q positions (as a verify window), each with its own selection
         const int n_q = 1 + (int) (rng() % NQ);
         std::vector<int32_t> hids((size_t) NQ * cap, 0), hst(NQ * 4, 0);
@@ -211,7 +236,7 @@ bool run(int fmt) {
         ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
         ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
         for (int64_t bk = 0; bk < n_blocks; ++bk) {
-            if (pt[bk] < -1 || pt[bk] >= n_slots || (pt[bk] >= 0 && sb[pt[bk]] != bk)) {
+            if (pt[bk] < -1 || pt[bk] >= live || (pt[bk] >= 0 && sb[pt[bk]] != bk)) {
                 if (bad++ < 5) std::fprintf(stderr, "  map broken at block %lld (table %d)\n", (long long) bk, pt[bk]);
                 break;
             }
@@ -224,6 +249,8 @@ bool run(int fmt) {
     std::printf("  %s: %d batches, %llu block lookups, %llu misses (%.1f%% hit), overflow %d, %d failures\n",
                 name, batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
+    std::printf("  %s: %d shrinks\n", name, shrinks);
+    if (shrinks == 0) ++bad;
     if (c.overflow || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
 
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
@@ -299,6 +326,7 @@ bool run_segments(bool bench) {
         m.ctl = dalloc<int32_t>(k::kKvCtlInts);
         m.n_blocks = n_blocks; m.n_slots = n_slots;
         k::kv_stream_reset(m, nullptr);
+        k::kv_stream_resize(m, n_slots, nullptr);
         return m;
     };
     auto seg_slot = [](const Pools& p, int32_t* table) {

@@ -670,6 +670,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
         qwada::kernels::kv_stream_reset(st.map, nullptr);
+        qwada::kernels::kv_stream_resize(st.map, p.slots, nullptr);
     } else {
         qwada::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }

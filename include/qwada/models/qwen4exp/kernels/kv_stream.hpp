@@ -55,17 +55,23 @@ struct KvStreamMap {
     int32_t* miss_block = nullptr;  ///< (n_slots,)
     int32_t* miss_slot = nullptr;   ///< (n_slots,)
     int64_t n_blocks = 0;
-    int64_t n_slots = 0;
+    int64_t n_slots = 0;            ///< the slots the arrays hold; the resolve uses the first ctl[kKvCtlLive]
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+inline constexpr int kKvCtlLive = 10;   ///< ctl index of the live slot count
 /// The fewest slots a streamed map may have: one step of the resolve's clock sweep (one thread per slot).
 inline constexpr int64_t kKvStreamMinSlots = 1024;
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
-/// Every block evicted: page table all -1, slots free, counters zero.
+/// Every block evicted: page table all -1, slots free, counters zero. The live slot count stays.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+
+/// The resolve uses the first `live` slots from now on (kKvStreamMinSlots to n_slots). The blocks in the slots past them
+/// leave the page table, so once `stream` has run this their memory may go: the host copy has every cell. A map is
+/// reset and sized once before its first use.
+void kv_stream_resize(const KvStreamMap& m, int64_t live, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call

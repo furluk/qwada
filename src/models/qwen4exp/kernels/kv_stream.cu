@@ -119,7 +119,7 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int need = s_nmiss, n = m.ctl[kKvCtlLive];
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -218,7 +218,22 @@ __global__ void reset_kernel(KvStreamMap m) {
         m.slot_stamp[i] = -1;
         m.slot_ref[i] = 0;
     }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    if (i0 < kKvCtlInts && i0 != kKvCtlLive) m.ctl[i0] = 0;
+}
+
+__global__ void resize_kernel(KvStreamMap m, int live) {
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+    for (long long i = live + i0; i < m.n_slots; i += st) {
+        const int b = m.slot_block[i];
+        if (b >= 0) m.page_table[b] = -1;
+        m.slot_block[i] = -1;
+        m.slot_stamp[i] = -1;
+        m.slot_ref[i] = 0;
+    }
+    if (i0 == 0) {
+        m.ctl[kKvCtlLive] = live;
+        if (m.ctl[1] >= live) m.ctl[1] = 0;   // the hand
+    }
 }
 
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
@@ -239,6 +254,16 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
+}
+
+void kv_stream_resize(const KvStreamMap& m, int64_t live, void* stream) {
+    if (live < kKvStreamMinSlots || live > m.n_slots) {
+        qwada::log::error("qwada", "kv_stream: %lld live slots, outside %lld to %lld", (long long) live,
+                          (long long) kKvStreamMinSlots, (long long) m.n_slots);
+        std::exit(1);
+    }
+    resize_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(m, (int) live);
+    check("resize");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,

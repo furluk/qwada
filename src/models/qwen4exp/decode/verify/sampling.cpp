@@ -10,6 +10,7 @@
 #include "qwada/models/qwen4exp/kernels/q6k_head.hpp"
 #include "qwada/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "qwada/kernels/sampler.hpp"
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <vector>
@@ -40,16 +41,29 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
-int Verifier::head_keep() const {
+int Verifier::head_keep_of(const qwada::kernels::SamplerParams& sp, bool history) const {
     using namespace qwada::kernels;
-    if (!head_sampling_) return 1;   // the recorded greedy pick only
-    if (sampling_.logit_bias != nullptr) return 0;
-    if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
-        (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
+    if (sp.logit_bias != nullptr) return 0;
+    if (history && sp.penalty_last_n > 0 &&
+        (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
         return 0;
-    if (sampling_.greedy || sampling_.temperature <= 0.0f) return 1;
-    const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);
+    if (sp.greedy || sp.temperature <= 0.0f) return 1;
+    const int n = sampler_list_len(sp.top_k, (int) n_vocab_);
     return n <= kQ80pKeepMax ? n : 0;
+}
+
+int Verifier::head_keep() const {
+    return head_sampling_ ? head_keep_of(sampling_, hist_d_ != nullptr) : 1;   // 1: the recorded greedy pick only
+}
+
+int Verifier::batch_head_keep() const {
+    int keep = 1;
+    for (int t = 0; t < last_t_; ++t) {
+        const int k = head_keep_of(slot_sp_[(size_t) last_rows_[t]], bh_d_ != nullptr);
+        if (k == 0) return 0;
+        keep = std::max(keep, k);
+    }
+    return keep;
 }
 
 void Verifier::set_head_keep(int keep) {

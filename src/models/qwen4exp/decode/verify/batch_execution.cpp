@@ -165,7 +165,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         return false;
     }
     order_after_commit();
-    set_head_keep(0);   // the slots sample with their own parameters: every row exact
+    set_head_keep(batch_head_keep());
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R, 0)], cs_);
     if (le != cudaSuccess) {
@@ -307,13 +307,15 @@ bool Verifier::sample_rows(int S, std::string& err) {
                         qwada::kernels::sampler_list_len(sp.top_k, (int) n_vocab_) > qwada::kernels::kSamplerNarrowMax);
     }
     if (wide && !exact_head_rows(S, err)) return false;
-    for (int t = 0; t < S; ++t) {
+    for (int t = 0, n = 0; t < S; t += n) {   // one launch per slot: its rows are consecutive positions
+        n = 1;
+        while (t + n < S && last_rows_[t + n] == last_rows_[t]) ++n;
         qwada::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         if ((sp.greedy || sp.temperature <= 0.0f) && !pen) continue;   // the recorded greedy pick stands
-        sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
+        sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for each position
         if (!pen) sp.penalty_last_n = 0;
-        qwada::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+        qwada::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, n, (int) n_vocab_,
                                        pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
                                        m_out_ + t, cs_);
         any = true;
@@ -331,7 +333,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     gs_split_ = false;
     if (!stage_batch(rows, nullptr, S, base, tokens, pos, err)) return false;
     order_after_commit();
-    set_head_keep(0);   // the slots sample with their own parameters: every row exact
+    set_head_keep(batch_head_keep());
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(S, base)], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(commit_bm_[S], cs_);   // right behind it: every row is kept

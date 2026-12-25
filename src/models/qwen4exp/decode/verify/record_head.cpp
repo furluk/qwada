@@ -123,8 +123,8 @@ bool Verifier::WindowRecorder::head() {
                               v_.vhead_scratch_, cs, col_from);
                 else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs, col_from);
-                // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
-                // split too every row is scored here on CUDA0
+                // the exact list's rows, the rest bounded; a batch window scores every row here on CUDA0, with the
+                // two-stage split too
                 else if (v_.head_->planes() && v_.head_keep_d_ != nullptr)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);

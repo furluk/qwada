@@ -444,6 +444,8 @@ private:
     bool uses_q6k_screen(int T) const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
     void set_head_keep(int keep);
+    int head_keep_of(const qwada::kernels::SamplerParams& sp, bool history) const;   ///< one sampling's list length, 0: exact rows
+    int batch_head_keep() const;                     ///< the longest list the last window's slots need, 0 when one needs exact rows
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
     bool head_exact_again() const;
     bool window_intact(std::string& err);   // after a window's sync: false when a bounded device wait of it timed out

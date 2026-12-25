@@ -97,7 +97,7 @@ int cache_size(Context& context) {
         {
             const char* ml = std::getenv("CUDA_MODULE_LOADING");
             constexpr int64_t kLazyKernelsMib = 96;
-            constexpr int64_t kSlotWindowsMib = 24;   // one session's solo windows, or the batch windows
+            constexpr int64_t kSlotWindowsMib = 54;   // one session's solo windows, or the batch windows
             if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
         }

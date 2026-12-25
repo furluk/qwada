@@ -12,7 +12,7 @@ namespace qwada::core {
 KvArena::~KvArena() { close(); }
 
 bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
-                   const std::vector<uint64_t>& tail_bytes) {
+                   const std::vector<uint64_t>& tail_bytes, const std::vector<int64_t>& max_pages) {
     close();
     if (pages <= 0 || page_cells <= 0 || page_bytes.empty()) {
         err = "KvArena: empty layout";
@@ -30,7 +30,8 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         Array a;
         a.page_bytes = pb;
         a.tail_bytes = i < tail_bytes.size() ? tail_bytes[i] : 0;
-        a.reserved = (pb * (uint64_t) pages + a.tail_bytes + gran_ - 1) / gran_ * gran_;
+        a.pages = i < max_pages.size() && max_pages[i] > 0 ? std::min(max_pages[i], pages) : pages;
+        a.reserved = (pb * (uint64_t) a.pages + a.tail_bytes + gran_ - 1) / gran_ * gran_;
         a.base = vmm::reserve(a.reserved);
         if (a.base == nullptr) {
             err = "KvArena: cannot reserve the address range of a KV pool";
@@ -58,16 +59,27 @@ void KvArena::close() {
 }
 
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
-    const int64_t pages = std::min<int64_t>(pages_, (std::max<int64_t>(cells, 0) + page_cells_ - 1) / page_cells_);
+    const int64_t pages = std::min<int64_t>(a.pages, (std::max<int64_t>(cells, 0) + page_cells_ - 1) / page_cells_);
     if (pages == 0) return 0;
     return std::min(a.reserved, ((uint64_t) pages * a.page_bytes + a.tail_bytes + gran_ - 1) / gran_ * gran_);
 }
 
 void KvArena::recount() {
     int64_t pages = pages_;
-    for (const Array& a : arrays_)
-        pages = std::min<int64_t>(pages, (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes));
+    for (const Array& a : arrays_) {
+        const int64_t held = (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes);
+        if (held < a.pages) pages = std::min(pages, held);   // an array with all its pages holds none back
+    }
     cells_ = pages * page_cells_;
+}
+
+bool KvArena::tell(int64_t cells, std::string& err) {
+    if (!resized_) return true;
+    resized_(cells / page_cells_);
+    const cudaError_t status = cudaStreamSynchronize(nullptr);
+    if (status == cudaSuccess) return true;
+    err = std::string("resizing the KV pools failed: ") + cudaGetErrorString(status);
+    return false;
 }
 
 uint64_t KvArena::mapped_bytes() const {
@@ -130,6 +142,9 @@ bool KvArena::map_all(const std::vector<KvArena*>& arenas, int64_t cells, std::s
         err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(status);
         return false;
     }
+    if (!fills.empty())
+        for (KvArena* a : arenas)
+            if (!a->tell(a->cells_, err)) return false;
     if (!complete) err = "the driver has no VRAM for the KV pools";
     return complete;
 }
@@ -175,6 +190,12 @@ bool KvArena::unmap_all(const std::vector<KvArena*>& arenas, int64_t cells, std:
 }
 
 bool KvArena::trim(int64_t cells, std::string& err, vmm::Transfer* pages, bool& synced) {
+    const bool cuts = std::any_of(arrays_.begin(), arrays_.end(), [&](const Array& a) {
+        return !a.extents.empty() && a.extents.back().cut >= need(a, cells);
+    });
+    if (!cuts) return true;
+    // nothing may name a page once its memory goes
+    if (!tell(std::min(cells_, (cells + page_cells_ - 1) / page_cells_ * page_cells_), err)) return false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         while (!a.extents.empty() && a.extents.back().cut >= want) {
@@ -196,7 +217,7 @@ bool KvArena::trim(int64_t cells, std::string& err, vmm::Transfer* pages, bool& 
         }
     }
     recount();
-    return true;
+    return tell(cells_, err);
 }
 
 }  // namespace qwada::core

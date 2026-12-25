@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -159,6 +160,29 @@ int main(int argc, char** argv) {
         if (!one.open(page_bytes, kPages, kPage, err) || !one.map(kGrid, err) || !one.map(8 * kGrid, err) ||
             !one.unmap(2 * kGrid + 1, err) || one.mapped_bytes() != one.bytes_for(8 * kGrid))
             return fail("one mapping per call stays", err);
+    }
+    // an array with a page count of its own (a streamed layer's pool) stops there while the others follow the cells; the
+    // hook hears of a shrink while the pages are still there, and of a growth once they are
+    {
+        constexpr int64_t kGrid = 128 * kPage, kPool = 256;
+        qwada::core::KvArena d;
+        if (!d.open(page_bytes, kPages, kPage, err, {}, {kPool, kPool})) return fail("open capped", err);
+        d.set_extent_cells(kGrid);
+        std::vector<std::pair<int64_t, uint64_t>> heard;
+        d.on_resize([&](int64_t pages) { heard.emplace_back(pages, d.mapped_bytes()); });
+        if (!d.map(kGrid, err) || d.cells() != kGrid || heard.size() != 1 || heard[0].first != 128) return fail("map below the cap", err);
+        const uint64_t small = d.mapped_bytes(), pool = d.bytes_for(kPool * kPage);
+        // (the small arrays round up to a granule, so the cells may run past the ones asked for)
+        if (!d.map(8 * kGrid, err) || d.cells() < 8 * kGrid || heard.size() != 2 || heard[1].first != d.cells() / kPage ||
+            heard[1].second != d.mapped_bytes()) return fail("map past the cap", err);
+        if (d.mapped_bytes() - pool >= 2 * 6 * kGrid / kPage * page_bytes[0] || d.grow_bytes(8 * kGrid) != 0 ||
+            !d.map(d.max_cells(), err) || d.cells() != d.max_cells()) return fail("the capped arrays stopped", err);
+        const uint64_t full = d.mapped_bytes();
+        heard.clear();
+        if (!d.unmap(kGrid, err) || d.cells() != kGrid || d.mapped_bytes() != small || heard.size() != 2 ||
+            heard[0] != std::pair<int64_t, uint64_t>(128, full) || heard[1] != std::pair<int64_t, uint64_t>(128, small))
+            return fail("unmap below the cap", err);
+        if (!d.unmap(kGrid, err) || heard.size() != 2) return fail("an unmap of nothing is not heard", err);
     }
     // Session growth can combine existing pools, table data shorter than its mapping and a fresh draft pool.
     {

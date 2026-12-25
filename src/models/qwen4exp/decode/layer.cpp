@@ -433,11 +433,12 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
-// A state is elastic when the process asks for it and its K/V is whole in VRAM: the K/V pools, the indexer's pooled
-// keys and the rope tables then live in the state's arena, backed by prefix.  The pooled keys are one row per
+// A state is elastic when the process asks for it and it is no ring: the K/V pools, the indexer's pooled keys and the
+// rope tables then live in the state's arena, backed by prefix.  A streamed state's pools grow with the conversation up
+// to their slots.  The pooled keys are one row per
 // idx_block cells, so they page with the K/V only when a page holds a whole number of rows.
 bool kv_elastic_state(const QsaShapes& s, const KvPlan& p) {
-    return g_kv_elastic > 0 && p.mode == 0 && s.idx_block > 0 && s.page_size % s.idx_block == 0;
+    return g_kv_elastic > 0 && p.mode != 2 && s.idx_block > 0 && s.page_size % s.idx_block == 0;
 }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
@@ -515,6 +516,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         // the state that owns the rope table, its cos and sin rows
         const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
         page_bytes.push_back((uint64_t) (s.page_size / s.idx_block) * row);
+        const std::vector<int64_t> pool_pages(n_kv, p.slots);
         std::vector<uint64_t> tails(page_bytes.size(), 0);
         tails.back() = 2 * row;
         if (share_rope == nullptr) {
@@ -531,7 +533,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         KvArena* a = new KvArena();
         std::string err;
-        if (!a->open(page_bytes, pages, s.page_size, err, tails)) {
+        if (!a->open(page_bytes, pages, s.page_size, err, tails, pool_pages)) {
             qwada::log::error("qwada", "elastic KV: %s", err.c_str());
             delete a;
             return 0;
@@ -670,7 +672,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
         qwada::kernels::kv_stream_reset(st.map, nullptr);
-        qwada::kernels::kv_stream_resize(st.map, p.slots, nullptr);
+        const auto resize = [map = st.map](int64_t held) {
+            qwada::kernels::kv_stream_resize(map, std::min(held, map.n_slots), nullptr);
+        };
+        resize(st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : p.slots);
+        if (st.kv_arena != nullptr) st.kv_arena->on_resize(resize);
     } else {
         qwada::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
@@ -690,7 +696,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // elastic: only the backed pages (the rest has no memory; mapping more zeroes it)
-    const int64_t pages = st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
+    const int64_t pages = st.kv_arena != nullptr ? std::min(st.n_slots, st.kv_arena->cells() / s.page_size) : st.n_slots;
     const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);

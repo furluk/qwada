@@ -253,7 +253,7 @@ Windows Release 开发 ABBA 运行使用上述配置，**450 W**；预热会话�
 - **glue 路径格式**（Q5_K/Q6_K gate/up 行、IQ4_XS gate/up 行、(IQ3_S|IQ4_XS)/Q8_0 对）。行点积与累加顺序相同，只融合
   启动；`dec_moe_parity --kq` 与 `native_grouped_parity --glue` 在 sm_89 上逐位通过。
 - **批量 K/V 流式**（`kv_stream` 的分段 resolve，`--kv-resident` 配 `--batch`）。相同的行经分段游标读取；
-  `kv_stream_parity` 在 sm_89 上通过。
+  `kv_stream_parity` 在 sm_89 上通过，内存池在窗口之间扩缩时亦然。
 
 在部署的 IQ4_XS pack 上，64 个贪心 token（prose ids、int8 KV、expert cache 700、swaps 0、单张 450 W 的 RTX 4090）在
 合并前的构建与本构建之间逐位相同。

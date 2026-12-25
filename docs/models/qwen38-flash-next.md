@@ -30,10 +30,11 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
 - **Cards:** every card after the main one is an expert tier, up to three. Matched cards may split the layers instead
   ([GPUs](../configuration/gpus.md)).
-- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or a layer split), each session
+- **Elastic KV:** with `--max-context` above 32,768 (and not with `--vram-elastic` or a layer split), each session
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
   not. The experts they displace keep a RAM copy: the lent slots' own, or one copied from the file beside the prompt read. An idle
-  conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures.
+  conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures. With `--kv-resident N` a
+  session's K/V stops taking VRAM at N cells and the rest is read from RAM; the index keys still grow with the conversation.
 
 ## Long prompts
 

@@ -3,12 +3,15 @@
 // Each pool array (K and V codes, their scales) gets an address range sized for the whole context, but only the
 // pages in use are backed by VRAM.  The addresses never move, so the captured graphs and every kernel argument that
 // points into a pool stay valid; mapping more pages or giving the tail back changes only the backing.  The pools'
-// layout is page-major ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
+// A streamed layer's pools hold at most a fixed number of pages: those arrays stop growing there, and the others (the
+// indexer's keys, the rope tables) follow the conversation.  The pools' layout is page-major ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qwada::core {
@@ -24,9 +27,13 @@ public:
     /// Reserves one range per array, `page_bytes[i] * pages + tail_bytes[i]` bytes each (rounded up to the
     /// granularity).  The tail is a few rows past the last page that an array keeps once it has any page (the
     /// indexer's spare rows).  Nothing is backed yet.  False with `err` when the driver offers no virtual memory
-    /// management.
+    /// management.  `max_pages[i]` > 0: array `i` never holds more pages than that, and `cells` past them ask nothing
+    /// more of it.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
-              const std::vector<uint64_t>& tail_bytes = {});
+              const std::vector<uint64_t>& tail_bytes = {}, const std::vector<int64_t>& max_pages = {});
+    /// `fn(pages)` runs on every change of the backing, before pages leave and after they arrive, with the pages that
+    /// every array has throughout; the device work it queues on the legacy stream is waited for.
+    void on_resize(std::function<void(int64_t)> fn) { resized_ = std::move(fn); }
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
     void set_contents(size_t i, std::vector<uint8_t> bytes);
@@ -71,6 +78,7 @@ private:
         uint64_t page_bytes = 0;
         uint64_t tail_bytes = 0;
         uint64_t reserved = 0;
+        int64_t pages = 0;             // the most it holds
         std::vector<uint8_t> contents;
         std::vector<Extent> extents;   // back to back from offset 0
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
@@ -80,6 +88,8 @@ private:
     bool extend(int64_t cells, std::vector<Fill>& fills, bool* oom, vmm::Transfer* pages);
     bool trim(int64_t cells, std::string& err, vmm::Transfer* pages, bool& synced);
     void recount();
+    bool tell(int64_t cells, std::string& err);
+    std::function<void(int64_t)> resized_;
     std::vector<Array> arrays_;
     int64_t pages_ = 0;
     int64_t page_cells_ = 0;

@@ -28,10 +28,11 @@ QwAda 基准测试使用 `Qwen3.8-FN-UD-IQ4_XS.basalt`。[上游模型包仓库]
   RAM；没有缓冲占用的部分在补充之前先还回去。副本之后在驱动页跟踪之外留出 `--ram-reserve-mib`（专家留在 SSD 时打印
   `RAM floor X GiB of N GiB free`）。
 - **卡：** 主卡之后的每张卡都是专家层，最多三张。匹配的卡可以改为拆分各层（[GPU](../configuration/gpus.md)）。
-- **弹性 KV：** `--max-context` 超过 32,768 时（且未使用 `--kv-resident`、`--vram-elastic` 或层拆分），每个会话
+- **弹性 KV：** `--max-context` 超过 32,768 时（且未使用 `--vram-elastic` 或层拆分），每个会话
   在启动时为它的前 32,768 个 cell 提供后端。请求需要更多 cell 时从专家缓存借，不需要时还回。被它们挤出的专家在 RAM
   中保有副本：出借槽位自己的副本，或在读 prompt 的同时从文件复制的一份。空闲会话的 KV 在 15 秒后移到 RAM。启动行
-  `elastic KV: ...` 给出具体数字。
+  `elastic KV: ...` 给出具体数字。使用 `--kv-resident N` 时，会话的 K/V 占用到 N 个 cell 后不再增加 VRAM，其余从 RAM
+  读取；索引键仍随会话增长。
 
 ## 长提示词
 

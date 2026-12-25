@@ -91,10 +91,12 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
 
-/// qsa_dec_attn over rows of different sequences (INT8 pools when `int8`, else FP16). Same outputs and scratch.
+/// qsa_dec_attn over rows of different sequences (INT8 pools when `int8`, else FP16). Same outputs, scratch and
+/// merge_after.
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
+                      void* merge_after = nullptr);
 
 struct QsaSegCommitLayer {
     const QsaSegSlot* slots = nullptr;   ///< this layer's slots

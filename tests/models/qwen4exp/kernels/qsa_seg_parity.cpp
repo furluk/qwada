@@ -273,13 +273,19 @@ int main(int argc, char** argv) {
         if (!int8) return;
         k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, cs);
     };
+    cudaStream_t gate_cs;
+    cudaEvent_t gate_ev;
+    ck(cudaStreamCreate(&gate_cs), "stream");
+    ck(cudaEventCreate(&gate_ev), "event");
     auto seg_rest = [&](const Window& w, int l, bool int8) {
         const k::QsaSegTable t = seg_table(w, l);
         k::qsa_dec_q_post(q_args(O[1], 0), w.R, S_, sc, cs);
         k::qsa_block_scores_seg(t, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs);
         k::qsa_block_topk(O[1].scores, steps, w.R, MAXB, cap, S_, O[1].ids, cs);
+        // the merge waits for the gate rows, as when they are projected on another stream
+        ck(cudaEventRecord(gate_ev, gate_cs), "record");
         k::qsa_dec_attn_seg(O[1].qcur, t, int8, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
-                            O[1].gated, O[1].xq);
+                            O[1].gated, O[1].xq, gate_ev);
     };
     auto commit_solo = [&](const Window& w, int j) {
         for (int l = 0; l < NL; ++l) {

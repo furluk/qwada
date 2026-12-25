@@ -101,7 +101,8 @@ void DFlash2::State::init(const NativeHead& native, int slots) {
     }
     if (slots > 0) {
         slot_work.attn_partial = allocate<float>(attention_workspace(dim, W) * shape.queries / heads);
-        slot_work.context_kv = allocate<uint16_t>(B * 2 * shape.kv_width());
+        // one projection writes every layer's rows
+        slot_work.context_kv = allocate<uint16_t>((size_t) taps * B * 2 * shape.kv_width());
         init_work(slot_work, B);
     }
 }

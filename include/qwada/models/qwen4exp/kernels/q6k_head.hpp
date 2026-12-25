@@ -34,13 +34,14 @@ void q6k_proxy_pack(const void* q6k_rows, int n_in, int64_t row0, int64_t n, voi
                     const int32_t* rows = nullptr);
 
 /// q5k_proxy_top1 for Q6_K rows: the approximate pass over the 2-bit copy, the near-best rows rescored exactly (the
-/// same bits as the rows' one-column logits), the exact best is the pick.  `scratch`: q5k_proxy_scratch_bytes(n_cap).
+/// same bits as the rows' one-column logits), the exact best is the pick.  `scratch` and `n_cols`: as
+/// there.
 /// `rows_by_map`: q6k_rows is the whole head and the copy's row r is its row map[r] (map entries >= 0).
 /// `step_end`: the draft chain's step end for the pick (draft_step_end.hpp), done by the pick's own kernel.  False
 /// (nothing launched): n_in is not supported.
 bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_in, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
-                    bool rows_by_map = false, const DraftStepEnd* step_end = nullptr);
+                    bool rows_by_map = false, const DraftStepEnd* step_end = nullptr, int n_cols = 1);
 
 /// The verify head's 2-bit copy of all n rows of a Q6_K head (n_in 2560, n a multiple of 16), fitted as the draft
 /// copy (head_proxy.cuh) and laid out for int8 tensor-core scoring; q6k_vproxy_bytes(n) bytes.

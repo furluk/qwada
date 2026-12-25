@@ -98,18 +98,24 @@ __device__ __forceinline__ void load_xe(const Q81Block* __restrict__ x, int4* __
     }
 }
 
-// One block: the rows near the best approximate score are scored exactly (a warp per row, two rows in flight), the
-// exact best is the pick.  `by_map`: w is the whole head and row r is w's row map[r].
+// One block per column: the rows near the best approximate score are scored exactly (a warp per row, two rows in
+// flight), the exact best is the pick.  `by_map`: w is the whole head and row r is w's row map[r].
 __global__ void __launch_bounds__(512) q80_proxy_final_kernel(const uint8_t* __restrict__ w,
                                                               const Q81Block* __restrict__ x, int n_tiles,
                                                               const int32_t* __restrict__ map,
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
                                                               float* __restrict__ out_prob, int by_map,
-                                                              DraftStepEnd se) {
+                                                              DraftStepEnd se, int stride) {
     __shared__ __align__(16) int4 xe[BPR * 4];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int col = (int) blockIdx.x;
+    x += col * BPR;
+    cand += (size_t) col * stride;
+    part += (size_t) col * stride;
+    out_id += col;
+    out_prob += col;
     pdl_wait();
     if (tid == 0) f.cnt = 0;
     load_xe(x, xe);
@@ -172,24 +178,21 @@ void q80_proxy_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, 
 
 bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map,
-                    const DraftStepEnd* step_end) {
+                    const DraftStepEnd* step_end, int n_cols) {
     if (n_rows <= 0 || n_rows > n_cap || !proxy || !q80_rows || !x_q8_1 || !map || !out_id || !out_prob || !scratch)
         return false;
     const DraftStepEnd se = step_end ? *step_end : DraftStepEnd{};
-    if (!draft_step_end_ok(se)) {
+    if (!draft_step_end_ok(se) || n_cols < 1 || (n_cols > 1 && step_end)) {
         qwada::log::error("qwada", "q80_proxy_top1: bad step end");
         std::exit(1);
     }
     const int tiles = (int) px::tiles(n_rows);
-    const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, px::kNw4);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
-    launch_pdl(px::score_kernel<px::kNw4>, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
-               (const px::X81*) x_q8_1, n_rows, map, cand, part);
-    launch_pdl(q80_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const uint8_t*) q80_rows,
-               (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
-               rows_by_map ? 1 : 0, se);
+    px::launch_score<px::kNw4>(proxy, x_q8_1, n_cols, n_rows, n_cap, map, cand, (cudaStream_t) stream);
+    launch_pdl(q80_proxy_final_kernel, dim3((unsigned) n_cols), dim3(512), 0, (cudaStream_t) stream,
+               (const uint8_t*) q80_rows, (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand,
+               (const float2*) part, out_id, out_prob, rows_by_map ? 1 : 0, se, (int) px::scratch_len(n_cap));
     check("q80_proxy_top1");
     return true;
 }

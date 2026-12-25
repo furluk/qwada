@@ -6,6 +6,7 @@
 // head against the row map one column at a time.
 //   q6k_head_parity [--exclusive-cuda] [rows] [iters]
 #include "../../../exclusive_cuda.hpp"
+#include "proxy_cols.hpp"
 #include "qwada/artifact/dequant.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/qwen4exp/kernels/q5k_head.hpp"
@@ -414,6 +415,8 @@ int main(int argc, char** argv) {
             ck(cudaMalloc(&d_map_i, map.size() * 4), "map");
             ck(cudaMemcpy(d_map_i, map.data(), map.size() * 4, cudaMemcpyHostToDevice), "map up");
             k::q6k_proxy_pack(w2, wn, 0, rr, proxy, cap, s);
+            if (!proxy_cols_agree("q6k", wn, s, [&](int c) { return k::q5k_proxy_scratch_bytes(cap, c); },
+                                  [&](const void* xc, int c, int* id, float* p, void* sc) { k::q6k_proxy_top1(proxy, w2, xc, wn, rr, cap, d_map_i, id, p, sc, s, false, nullptr, c); })) fail = 1;
             const int trials = 400;
             int miss = 0;
             double max_p_rel = 0, sum_p_rel = 0;

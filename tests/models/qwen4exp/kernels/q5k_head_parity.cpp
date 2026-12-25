@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/kernels/q5k_head_parity.cpp - q5k_head_mmvq against native_mmvq (Q5_K, the exact layout), bitwise, on random
 // Q5_K rows and quantized random columns, 1..8 columns; then a microbench of both at the head's shape.
 //   q5k_head_parity [rows] [iters]
+#include "proxy_cols.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/qwen4exp/kernels/q5k_head.hpp"
 #include "qwada/kernels/sampler.hpp"
@@ -346,6 +347,8 @@ int main(int argc, char** argv) {
                 sum_p_rel += rel;
             }
         }
+        if (!proxy_cols_agree("q5k", n_in, s, [&](int c) { return k::q5k_proxy_scratch_bytes(cap, c); },
+                              [&](const void* xc, int c, int* id, float* p, void* sc) { k::q5k_proxy_top1(proxy, w2, xc, rr, cap, d_map_i, id, p, sc, s, nullptr, c); })) fail = 1;
         // cold time of both heads over the same rows
         float t_px = 0, t_ex = 0;
         for (int rep = 0; rep < 2; ++rep) {

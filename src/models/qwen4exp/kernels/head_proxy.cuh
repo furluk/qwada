@@ -19,12 +19,15 @@ namespace {
 constexpr int kNw4 = 2560 / 64;   // uint4 of weight words per row at n_in 2560
 constexpr int kPer = 4;           // candidates kept per tile of 32 rows
 constexpr int kMaxCand = 64;      // rows rescored exactly
+constexpr int kCols = 4;          // columns one scoring launch takes
 constexpr float kDelta = 5.0f;    // a row is rescored when its approximate score is within this of the best
 
 __host__ __device__ inline int64_t tiles(int64_t n_cap) { return (n_cap + 31) / 32; }
 
 inline size_t bytes(int64_t n_cap, int nw4) { return (size_t) tiles(n_cap) * nw4 * 32 * (16 + 4); }
-inline size_t scratch_bytes(int64_t n_cap) { return (size_t) tiles(n_cap) * (kPer + 1) * sizeof(float2); }
+// a column's scratch: its candidates, then its softmax partials
+inline size_t scratch_len(int64_t n_cap) { return (size_t) tiles(n_cap) * (kPer + 1); }
+inline size_t scratch_bytes(int64_t n_cap, int n_cols) { return (size_t) n_cols * scratch_len(n_cap) * sizeof(float2); }
 inline uint16_t* scales(void* proxy, int64_t n_cap, int nw4) {
     return (uint16_t*) ((char*) proxy + (size_t) tiles(n_cap) * nw4 * 32 * 16);
 }
@@ -89,17 +92,19 @@ __device__ __forceinline__ void pack_group(const float* w, int64_t row, int g, u
 }
 
 // One tile per block, four warps splitting the row length; lane = row.  Writes the tile's best kPer approximate
-// scores and the tile's softmax partial (max, sum of exp(score - max)).
-template <int NW4>
+// scores and the tile's softmax partial (max, sum of exp(score - max)).  C > 1: the first n_cols of up to C columns
+// from one read of the weights, column c's blocks at x + c * 2 * NW4 and its outputs `stride` entries after column c-1's.
+template <int NW4, int C>
 __global__ void __launch_bounds__(128) score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
-                                                   const X81* __restrict__ x, int n_rows,
-                                                   const int32_t* __restrict__ map, float2* __restrict__ cand,
-                                                   float2* __restrict__ part) {
+                                                   const X81* __restrict__ x, int n_cols,
+                                                   int n_rows, const int32_t* __restrict__ map,
+                                                   float2* __restrict__ cand, float2* __restrict__ part, int stride) {
     static_assert(NW4 % 4 == 0, "four warps split the row");
+    static_assert(C <= 4, "a warp reduces one column");
     constexpr int J = NW4 / 4, NX = 2 * NW4;   // uint4 per warp; q8_1 blocks of the column
-    __shared__ __align__(16) int xi[NX * 8];
-    __shared__ float xs[NX], xdd[NX];
-    __shared__ float red[4][32];
+    __shared__ __align__(16) int xi[C][NX * 8];
+    __shared__ float xs[C][NX], xdd[C][NX];
+    __shared__ float red[C][4][32];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x;
     const size_t base = ((size_t) tile * NW4 + warp * J) * 32 + lane;
     uint4 w[J];
@@ -110,45 +115,53 @@ __global__ void __launch_bounds__(128) score_kernel(const uint4* __restrict__ wq
         s[j] = __ldcs(sc + base + (size_t) j * 32);
     }
     const int row = tile * 32 + lane;
-    const int32_t id = (warp == 0 && row < n_rows) ? __ldg(map + row) : 0;
+    const int32_t id = (warp < C && row < n_rows) ? __ldg(map + row) : 0;
     pdl_wait();
-    for (int i = tid; i < NX * 8; i += 128) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
-    if (tid < NX) {
-        const int* q = reinterpret_cast<const int*>(x[tid].qs);
-        int sum = 0;
+    const int nc = C == 1 ? 1 : n_cols;
+    for (int c = 0; c < nc; ++c) {
+        const X81* xc = x + c * NX;
+        for (int i = tid; i < NX * 8; i += 128) xi[c][i] = reinterpret_cast<const int*>(xc[i / 8].qs)[i % 8];
+        if (tid < NX) {
+            const int* q = reinterpret_cast<const int*>(xc[tid].qs);
+            int sum = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
-        const float d8 = __low2float(x[tid].ds);
-        xdd[tid] = d8;
-        xs[tid] = d8 * (float) sum;
-    }
-    __syncthreads();
-    float acc = 0.0f;
-#pragma unroll
-    for (int j = 0; j < J; ++j) {
-        const int w4 = warp * J + j;
-        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int g = 2 * w4 + h;
-            int P = 0;
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const uint32_t v = ww[2 * h + c];
-                const int4 x0 = *reinterpret_cast<const int4*>(&xi[g * 8 + c * 4]);
-                P = DP4A((int) (v & 0x03030303u), x0.x, P);
-                P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
-                P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
-                P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
-            }
-            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
-            acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
+            for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
+            const float d8 = __low2float(xc[tid].ds);
+            xdd[c][tid] = d8;
+            xs[c][tid] = d8 * (float) sum;
         }
     }
-    red[warp][lane] = acc;
     __syncthreads();
-    if (warp != 0) return;
-    float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+    for (int c = 0; c < nc; ++c) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const int w4 = warp * J + j;
+            const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int g = 2 * w4 + h;
+                int P = 0;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const uint32_t v = ww[2 * h + k];
+                    const int4 x0 = *reinterpret_cast<const int4*>(&xi[c][g * 8 + k * 4]);
+                    P = DP4A((int) (v & 0x03030303u), x0.x, P);
+                    P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
+                    P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
+                    P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+                }
+                const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
+                acc += sg * (xdd[c][g] * (float) P - 1.5f * xs[c][g]);
+            }
+        }
+        red[c][warp][lane] = acc;
+    }
+    __syncthreads();
+    if (warp >= nc) return;   // warp c reduces column c
+    cand += (size_t) warp * stride;
+    part += (size_t) warp * stride;
+    float v = red[warp][0][lane] + red[warp][1][lane] + red[warp][2][lane] + red[warp][3][lane];
     if (row >= n_rows || id < 0) v = __int_as_float(0xff800000);
     float m = v;
 #pragma unroll
@@ -335,6 +348,26 @@ __device__ __forceinline__ void pick(const Final& f, int n, int n_tiles, const i
         *out_prob = p;
         if (se.tok_dst) draft_step_end(se, id, p);
     }
+}
+
+// The scoring launches of n_cols columns over rows [0, n_rows).
+template <int NW4>
+inline void launch_score(const void* proxy, const void* x, int n_cols, int n_rows, int64_t n_cap, const int32_t* map,
+                         float2* cand, cudaStream_t stream) {
+    const uint4* wq = (const uint4*) proxy;
+    const uint32_t* sc = (const uint32_t*) scales(const_cast<void*>(proxy), n_cap, NW4);
+    const dim3 grid((unsigned) tiles(n_rows));
+    const int stride = (int) scratch_len(n_cap);
+    float2* part = cand + (size_t) tiles(n_cap) * kPer;
+    if (n_cols == 1) {
+        launch_pdl(score_kernel<NW4, 1>, grid, dim3(128), 0, stream, wq, sc, (const X81*) x, 1, n_rows, map, cand, part,
+                   stride);
+        return;
+    }
+    for (int c = 0; c < n_cols; c += kCols)
+        launch_pdl(score_kernel<NW4, kCols>, grid, dim3(128), 0, stream, wq, sc, (const X81*) x + (size_t) c * 2 * NW4,
+                   n_cols - c < kCols ? n_cols - c : kCols, n_rows, map, cand + (size_t) c * stride,
+                   part + (size_t) c * stride, stride);
 }
 
 }  // namespace

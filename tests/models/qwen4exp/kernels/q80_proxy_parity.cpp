@@ -8,6 +8,7 @@
 //   4. Cold microbench at the draft head's shape: q80_proxy_top1 against the streamed head + mask + top-prob it
 //      replaces.
 //   q80_proxy_parity [head rows] [trials]
+#include "proxy_cols.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/qwen4exp/kernels/q5k_head.hpp"
 #include "qwada/models/qwen4exp/kernels/q80_proxy.hpp"
@@ -226,6 +227,8 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&d_slot, 16 * 8), "slot");
         ck(cudaMalloc(&d_hist, 16 * 4), "hist");
         int se_bad = 0;
+        if (!proxy_cols_agree("q80", n_in, s, [&](int c) { return k::q5k_proxy_scratch_bytes(nsub, c); },
+                              [&](const void* xc, int c, int* id, float* p, void* sc) { k::q80_proxy_top1(pb, wp, xc, nsub, nsub, d_map, id, p, sc, s, true, nullptr, c); })) fail = 1;
         for (int tr = 0; tr < trials; ++tr) {
             for (auto& v : hxf) v = 0.8f * xs * nd(rng);
             const int gap = (int) (rng() % 5);   // runner-up 0..4 units behind

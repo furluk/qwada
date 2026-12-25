@@ -38,11 +38,14 @@ void q5k_proxy_pack(const void* q5k_rows, int64_t row0, int64_t n, void* proxy, 
 /// The head's argmax and its softmax probability over rows [0, n_rows) (rows with a negative `map` entry are skipped),
 /// by the 2-bit copy: every row is scored approximately, the rows whose approximate score is near the best are scored
 /// exactly from the Q5_K rows (the same arithmetic as q5k_head_top1), and the exact best is the pick.  The probability
-/// replaces those rows' approximate terms by their exact ones.  `scratch`: q5k_proxy_scratch_bytes(n_cap), zeroed once.
+/// replaces those rows' approximate terms by their exact ones.  `scratch`: q5k_proxy_scratch_bytes(n_cap, n_cols),
+/// zeroed once.
 /// `step_end`: the draft chain's step end for the pick (draft_step_end.hpp), done by the pick's own kernel.
-size_t q5k_proxy_scratch_bytes(int64_t n_cap);
+/// `n_cols`: columns, one after another in x_q8_1, each with its own pick (out_id[c], out_prob[c]) and the bits of a
+/// one-column call; without a step end when more than one.
+size_t q5k_proxy_scratch_bytes(int64_t n_cap, int n_cols = 1);
 bool q5k_proxy_top1(const void* proxy, const void* q5k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
-                    const DraftStepEnd* step_end = nullptr);
+                    const DraftStepEnd* step_end = nullptr, int n_cols = 1);
 
 }  // namespace qwada::kernels

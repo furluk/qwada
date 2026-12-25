@@ -347,7 +347,8 @@ __global__ void q6k_proxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t r
     px::pack_group<true, B * QK / 64>(w, row, g, wq, sc);
 }
 
-// One block: the rows near the best approximate score are scored exactly (a warp per row), the exact best is the pick.
+// One block per column: the rows near the best approximate score are scored exactly (a warp per row), the exact best
+// is the pick.
 // `by_map`: w is the whole head and row r is w's row map[r].
 template <int B>
 __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __restrict__ w,
@@ -356,11 +357,17 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
                                                               float* __restrict__ out_prob, int by_map,
-                                                              DraftStepEnd se) {
+                                                              DraftStepEnd se, int stride) {
     constexpr int NX = B * QK / Q8K;   // q8_1 blocks of the column
     __shared__ __align__(16) int2 xe[NX * 8];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int col = (int) blockIdx.x;
+    x += col * NX;
+    cand += (size_t) col * stride;
+    part += (size_t) col * stride;
+    out_id += col;
+    out_prob += col;
     pdl_wait();
     if (tid == 0) f.cnt = 0;
     for (int i = tid; i < NX * 8; i += blockDim.x) {
@@ -779,38 +786,35 @@ namespace {
 template <int B>
 void proxy_top1_launch(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
                        const int32_t* map, int* out_id, float* out_prob, void* scratch, cudaStream_t stream,
-                       bool rows_by_map, const DraftStepEnd& se) {
+                       bool rows_by_map, const DraftStepEnd& se, int n_cols) {
     constexpr int NW4 = B * QK / 64;
     const int tiles = (int) px::tiles(n_rows);
-    const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, NW4);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
-    launch_pdl(px::score_kernel<NW4>, dim3((unsigned) tiles), dim3(128), 0, stream, wq, sc, (const px::X81*) x_q8_1,
-               n_rows, map, cand, part);
-    launch_pdl(q6k_proxy_final_kernel<B>, dim3(1), dim3(512), 0, stream, (const Q6KBlock*) q6k_rows,
+    px::launch_score<NW4>(proxy, x_q8_1, n_cols, n_rows, n_cap, map, cand, stream);
+    launch_pdl(q6k_proxy_final_kernel<B>, dim3((unsigned) n_cols), dim3(512), 0, stream, (const Q6KBlock*) q6k_rows,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
-               rows_by_map ? 1 : 0, se);
+               rows_by_map ? 1 : 0, se, (int) px::scratch_len(n_cap));
 }
 }  // namespace
 
 bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_in, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map,
-                    const DraftStepEnd* step_end) {
+                    const DraftStepEnd* step_end, int n_cols) {
     if (!q6k_proxy_supported(n_in) || n_rows <= 0 || n_rows > n_cap || !proxy || !q6k_rows || !x_q8_1 || !map ||
         !out_id || !out_prob || !scratch)
         return false;
     const DraftStepEnd se = step_end ? *step_end : DraftStepEnd{};
-    if (!draft_step_end_ok(se)) {
+    if (!draft_step_end_ok(se) || n_cols < 1 || (n_cols > 1 && step_end)) {
         qwada::log::error("qwada", "q6k_proxy_top1: bad step end");
         std::exit(1);
     }
     if (n_in == 8 * QK)
         proxy_top1_launch<8>(proxy, q6k_rows, x_q8_1, n_rows, n_cap, map, out_id, out_prob, scratch,
-                             (cudaStream_t) stream, rows_by_map, se);
+                             (cudaStream_t) stream, rows_by_map, se, n_cols);
     else
         proxy_top1_launch<BPR>(proxy, q6k_rows, x_q8_1, n_rows, n_cap, map, out_id, out_prob, scratch,
-                               (cudaStream_t) stream, rows_by_map, se);
+                               (cudaStream_t) stream, rows_by_map, se, n_cols);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         qwada::log::error("qwada", "q6k_proxy_top1: %s", cudaGetErrorString(e));

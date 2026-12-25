@@ -241,10 +241,22 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     carve(real);
     vram_ += count.used;
     if (n_stores_ > 0) {
-        if (cudaMalloc((void**) &rstage_, T * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
-        vram_ += T * HC * N * sizeof(float);
         if (cudaMalloc((void**) &rkeep_, kKeepRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
         vram_ += kKeepRows * HC * N * sizeof(float);
+        tok_bytes_ = (T * 4 + 15) / 16 * 16;
+        step_bytes_ = R2 * 4 * 4;
+        pos_bytes_ = (R2 * NH * 4 + 15) / 16 * 16;
+        first_.resize((size_t) n_stores_);
+        for (First& f : first_) {
+            auto pair = [](size_t bytes, auto*& h, auto*& d) { return mapped(bytes, (void**) &h, (void**) &d); };
+            if (!pair(tok_bytes_, f.host.tok, f.dev.tok) || !pair(step_bytes_, f.host.step, f.dev.step) ||
+                !pair(pos_bytes_, f.host.pos, f.dev.pos) || !pair(16, f.host.row, f.dev.row) || !pair(16, f.host.out, f.dev.out) ||
+                cudaMalloc((void**) &f.head, N * sizeof(float)) != cudaSuccess) {
+                err = "mtp: the first drafts' staging does not fit";
+                return false;
+            }
+            vram_ += N * sizeof(float);
+        }
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);

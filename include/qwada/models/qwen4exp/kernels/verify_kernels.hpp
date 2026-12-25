@@ -219,6 +219,11 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
 /// False (nothing launched) when the build has no conditional graph nodes.
 bool mtp_draft_cond(unsigned long long h, const float* probs, const int32_t* row, const int32_t* th_bits,
                     void* stream, const float* hist, int j);
+/// Up to kCopyRanges device ranges copied by one launch (many small copies otherwise cost a launch each).  Addresses and
+/// sizes are multiples of 16 bytes, and no range's destination overlaps another's source.
+struct CopyRange { void* dst; const void* src; int64_t bytes; };
+constexpr int kCopyRanges = 32;
+void copy_ranges(const CopyRange* ranges, int n, void* stream);
 /// The draft round's staging in one launch: each of up to 6 int segments (dst, host-mapped src, count) by a block of its
 /// own, and `n_f` floats (a multiple of 4, 16-byte aligned) from `f_src` to `f_dst` by the other blocks; the same copies
 /// as copy_i32_from_mapped and copy_from_mapped.

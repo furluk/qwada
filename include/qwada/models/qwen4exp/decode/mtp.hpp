@@ -170,6 +170,11 @@ public:
     const float* keep_rows(const float* R_rows, int rows, std::string& err);
     bool draft_seq(int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                    std::string& err, float* probs, int* n_drafts);
+    /// The first draft only of several sequences: every `launch_first` (with its own k < main_store()) queues one
+    /// sequence's round behind the others', `collect_first` waits for it.  `R_rows` as `draft_seq`'s.
+    bool launch_first(int k, int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, std::string& err);
+    bool collect_first(int k, int32_t& draft, float& prob, std::string& err);
+    const float* first_head(int k) const { return first_[(size_t) k].head; }
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
     bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     /// The same, later: the rows are kept and their cells are computed by the next `draft_seq` (or `flush`) of the
@@ -315,7 +320,6 @@ private:
     int64_t dirty_lo_ = 0, dirty_hi_ = 0;   // empty when hi <= lo
     static constexpr int kKeepRows = 16;
     float* rkeep_ = nullptr;    ///< a window's rows, kept while the slots draft one after another
-    float* rstage_ = nullptr;   ///< draft_seq's copy of the rows
     // the window rows live on another GPU than the drafter (a layer split's last stage): `relay_src_` is where
     // they are, `own_R_` takes the rows a round reads and `relay_` the blocks of a prompt's rows
     const float* relay_src_ = nullptr;
@@ -324,6 +328,18 @@ private:
     static constexpr int kRelayRows = 256;
     bool draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
                     int* n_drafts);   ///< `draft` with the rows already in the window buffer
+    // a round's host inputs, and where its draft arrives
+    struct RoundInputs { int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *row = nullptr; uint64_t* out = nullptr; };
+    void prepare_round(int T, const int32_t* tokens, int64_t p, int a);
+    void write_round(const RoundInputs& in, int T, const int32_t* tokens, int64_t p, int a, int steps) const;
+    struct First {
+        RoundInputs host, dev;   ///< mapped
+        float* head = nullptr;
+        SessionState* ple = nullptr;
+        int32_t ple_prev[2] = {0, 0};
+    };
+    std::vector<First> first_;   ///< by k
+    size_t tok_bytes_ = 0, step_bytes_ = 0, pos_bytes_ = 0;   ///< of a round's inputs
     static constexpr int kPendRows = 32;
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens

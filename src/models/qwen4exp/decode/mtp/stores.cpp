@@ -54,12 +54,17 @@ void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
         const int64_t ring = work ? work_ring : store_ring_[(size_t) id];
         return ring > 0 ? ring - p % ring : b - p;
     };
+    qwada::kernels::CopyRange ranges[qwada::kernels::kCopyRanges];
+    int nr = 0;
     for (int64_t p = a; p < b;) {
         const int64_t n = std::min({b - p, run(to, to_work, p), run(from, from_work, p)});
         for (int i = 0; i < na; ++i)
-            cudaMemcpyAsync(at(to, to_work, i, p), at(from, from_work, i, p), (size_t) ((uint64_t) n * lay[i].page_bytes),
-                            cudaMemcpyDeviceToDevice, cs_);
+            ranges[nr++] = {at(to, to_work, i, p), at(from, from_work, i, p), (int64_t) ((uint64_t) n * lay[i].page_bytes)};
         p += n;
+        if (nr + na > qwada::kernels::kCopyRanges || p >= b) {
+            qwada::kernels::copy_ranges(ranges, nr, cs_);
+            nr = 0;
+        }
     }
 }
 

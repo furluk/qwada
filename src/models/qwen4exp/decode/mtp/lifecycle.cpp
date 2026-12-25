@@ -19,8 +19,12 @@ MtpDrafter::~MtpDrafter() {
                                          [&](const auto& a) { return a->array(0) == stores_[id][0]; });
         for (void* a : stores_[id]) if (a && !elastic) cudaFree(a);
     }
-    if (rstage_) cudaFree(rstage_);
     if (rkeep_) cudaFree(rkeep_);
+    for (First& f : first_) {
+        for (void* h : {(void*) f.host.tok, (void*) f.host.step, (void*) f.host.pos, (void*) f.host.row, (void*) f.host.out})
+            if (h) cudaFreeHost(h);
+        if (f.head) cudaFree(f.head);
+    }
     if (own_R_) cudaFree(own_R_);
     if (relay_) cudaFree(relay_);
     for (float* r : pend_R_) if (r) cudaFree(r);

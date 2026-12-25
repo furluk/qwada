@@ -1038,6 +1038,45 @@ bool mtp_draft_cond(unsigned long long, const float*, const int32_t*, const int3
 #endif
 
 namespace {
+constexpr int kCopyChunk = 1024;   // 16-byte units a block copies
+struct CopyArgs {
+    uint4* dst[kCopyRanges];
+    const uint4* src[kCopyRanges];
+    long long units[kCopyRanges];
+};
+__global__ void copy_ranges_kernel(CopyArgs a) {
+    long long chunk = blockIdx.x;
+    int r = 0;
+    for (; chunk >= (a.units[r] + kCopyChunk - 1) / kCopyChunk; ++r) chunk -= (a.units[r] + kCopyChunk - 1) / kCopyChunk;
+    const long long first = chunk * kCopyChunk, end = min(first + kCopyChunk, a.units[r]);
+    const uint4* const src = a.src[r];
+    uint4* const dst = a.dst[r];
+    for (long long i = first + threadIdx.x; i < end; i += blockDim.x) dst[i] = src[i];
+}
+}  // namespace
+
+void copy_ranges(const CopyRange* ranges, int n, void* stream) {
+    CopyArgs a{};
+    long long blocks = 0;
+    int used = 0;
+    for (int i = 0; i < n; ++i) {
+        const CopyRange& r = ranges[i];
+        if (n > kCopyRanges || r.bytes < 0 || (((uintptr_t) r.dst | (uintptr_t) r.src | (uintptr_t) r.bytes) & 15) != 0) {
+            qwada::log::error("qwada", "copy_ranges: bad arguments");
+            std::exit(1);
+        }
+        if (r.bytes == 0) continue;
+        a.dst[used] = (uint4*) r.dst;
+        a.src[used] = (const uint4*) r.src;
+        a.units[used] = r.bytes / 16;
+        blocks += (a.units[used++] + kCopyChunk - 1) / kCopyChunk;
+    }
+    if (blocks == 0) return;
+    copy_ranges_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(a);
+    check("copy_ranges");
+}
+
+namespace {
 struct MtpStageArgs {
     MtpStageSeg s[6];
     int ns;

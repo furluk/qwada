@@ -128,28 +128,22 @@ __host__ __device__ constexpr int row_block_vt(int b, int c) { return row_block(
 
 // Each virtual thread's sums are added in the cross-warp order before the same xor tree.  The next row's weights are
 // loaded while this one is computed.
-template <int NC, bool TOP = false, int B = BPR, bool GATHER = false>
+template <int NC, bool TOP = false, int B = BPR>
 __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const int2* const* xc, float* __restrict__ y,
                                          int n_out, int row0, int stride, int lane, Top* top = nullptr,
                                          const int32_t* __restrict__ map = nullptr) {
     static_assert(!TOP || NC == 1);
     W6 cur[B];
-    // Look up each draft id one iteration before loading that row's weights.
-    int id = GATHER && row0 < n_out ? map[row0] : row0;
-    int next_id = GATHER && row0 + stride < n_out ? map[row0 + stride] : 0;
     if (row0 < n_out) {
-        const int src = GATHER ? max(id, 0) : row0;
 #pragma unroll
-        for (int c = 0; c < B; ++c) cur[c] = q6_load(w + (size_t) src * B + row_block(B, c), lane);
+        for (int c = 0; c < B; ++c) cur[c] = q6_load(w + (size_t) row0 * B + row_block(B, c), lane);
     }
     for (int row = row0; row < n_out; row += stride) {
         const int nrow = row + stride;
-        const int after = GATHER && nrow + stride < n_out ? map[nrow + stride] : 0;
         W6 nxt[B];
         if (nrow < n_out) {
-            const int src = GATHER ? max(next_id, 0) : nrow;
 #pragma unroll
-            for (int c = 0; c < B; ++c) nxt[c] = q6_load(w + (size_t) src * B + row_block(B, c), lane);
+            for (int c = 0; c < B; ++c) nxt[c] = q6_load(w + (size_t) nrow * B + row_block(B, c), lane);
         }
         float p[VT][NC];
 #pragma unroll
@@ -167,10 +161,9 @@ __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const i
 #pragma unroll
             for (int v = 1; v < VT; ++v) t += p[v][j];
             if constexpr (NC >= 7) {
-                p[0][j] = GATHER && id < 0 ? __int_as_float(0xff800000) : t;
+                p[0][j] = t;
             } else {
                 t = warp_sum(t);
-                if (GATHER && id < 0) t = __int_as_float(0xff800000);
                 if constexpr (TOP) {
                     if (map != nullptr && map[row] < 0) t = __int_as_float(0xff800000);
                     else top->take(t, row);
@@ -181,18 +174,16 @@ __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const i
         if constexpr (NC >= 7) store_warp_sums(p[0], y, row, n_out, lane);
 #pragma unroll
         for (int c = 0; c < B; ++c) cur[c] = nxt[c];
-        id = next_id;
-        next_id = after;
     }
 }
 
 constexpr int XBLK = BPR * QK / Q8K;   // q8_1 blocks per column
 
-template <int NC, int B, bool GATHER>
+template <int NC, int B>
 __global__ void __launch_bounds__(WPB * WARP) q6k_head_kernel(const Q6KBlock* __restrict__ w,
                                                               const Q81Block* __restrict__ x, float* __restrict__ y,
-                                                              int n_out, const int32_t* rows, const int* col_from) {
-    if (!GATHER && col_from && *col_from >= NC) return;
+                                                              int n_out, const int* col_from) {
+    if (col_from && *col_from >= NC) return;
     constexpr int XB = B * QK / Q8K;
     extern __shared__ __align__(16) int2 xe[];
     for (int i = threadIdx.x; i < NC * XB * 8; i += blockDim.x) {
@@ -207,7 +198,7 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_kernel(const Q6KBlock* __
 #pragma unroll
     for (int j = 0; j < NC; ++j) xc[j] = xe + (size_t) j * XB * 8;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    q6k_rows<NC, false, B, GATHER>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane, nullptr, rows);
+    q6k_rows<NC, false, B>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane);
 }
 
 // One column, n_in 2560: the logits, and the argmax (first on ties) with its softmax probability over all rows,
@@ -276,9 +267,8 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
     }
 }
 
-template <int NC, int B, bool GATHER = false>
-void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s, const int32_t* rows = nullptr,
-               const int* col_from = nullptr) {
+template <int NC, int B>
+void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s, const int* col_from) {
     // one resident wave: every warp walks rows with the grid's stride
     static int grid_max[64] = {};
     static std::atomic<bool> ready[64];
@@ -287,32 +277,32 @@ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s
     if (!ready[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!ready[dev].load(std::memory_order_relaxed)) {
-            opt_in_check(cudaFuncSetAttribute(q6k_head_kernel<NC, B, GATHER>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            opt_in_check(cudaFuncSetAttribute(q6k_head_kernel<NC, B>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                               (int) smem),
                          "q6k_head");
             int sms = 0, per_sm = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC, B, GATHER>, WPB * WARP, smem);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC, B>, WPB * WARP, smem);
             grid_max[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
             ready[dev].store(true, std::memory_order_release);
         }
     }
     const long long want = ((long long) n_out + WPB - 1) / WPB;
     const unsigned grid = (unsigned) (want < grid_max[dev] ? want : grid_max[dev]);
-    q6k_head_kernel<NC, B, GATHER><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out, rows, col_from);
+    q6k_head_kernel<NC, B><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out, col_from);
 }
 
 template <int B>
 void launch_cols(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s, const int* col_from) {
     switch (ncols) {
-        case 1: launch_nc<1, B>(w, x, y, n_out, s, nullptr, col_from); break;
-        case 2: launch_nc<2, B>(w, x, y, n_out, s, nullptr, col_from); break;
-        case 3: launch_nc<3, B>(w, x, y, n_out, s, nullptr, col_from); break;
-        case 4: launch_nc<4, B>(w, x, y, n_out, s, nullptr, col_from); break;
-        case 5: launch_nc<5, B>(w, x, y, n_out, s, nullptr, col_from); break;
-        case 6: launch_nc<6, B>(w, x, y, n_out, s, nullptr, col_from); break;
-        case 7: launch_nc<7, B>(w, x, y, n_out, s, nullptr, col_from); break;
-        default: launch_nc<8, B>(w, x, y, n_out, s, nullptr, col_from); break;
+        case 1: launch_nc<1, B>(w, x, y, n_out, s, col_from); break;
+        case 2: launch_nc<2, B>(w, x, y, n_out, s, col_from); break;
+        case 3: launch_nc<3, B>(w, x, y, n_out, s, col_from); break;
+        case 4: launch_nc<4, B>(w, x, y, n_out, s, col_from); break;
+        case 5: launch_nc<5, B>(w, x, y, n_out, s, col_from); break;
+        case 6: launch_nc<6, B>(w, x, y, n_out, s, col_from); break;
+        case 7: launch_nc<7, B>(w, x, y, n_out, s, col_from); break;
+        default: launch_nc<8, B>(w, x, y, n_out, s, col_from); break;
     }
 }
 
@@ -754,18 +744,6 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         qwada::log::error("qwada", "q6k_head_mmvq: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
-void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_in, int n_out,
-                    int ncols, void* stream) {
-    const auto s = (cudaStream_t) stream;
-    if (n_in == 8 * QK && ncols == 6) launch_nc<6, 8, true>(weights, x, y, n_out, s, rows);
-    else if (n_in == 8 * QK && ncols == 7) launch_nc<7, 8, true>(weights, x, y, n_out, s, rows);
-    else if (n_in == 10 * QK && ncols == 7) launch_nc<7, 10, true>(weights, x, y, n_out, s, rows);
-    else {
-        qwada::log::error("qwada", "q6k_draft_head: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
 }

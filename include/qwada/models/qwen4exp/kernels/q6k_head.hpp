@@ -17,9 +17,6 @@ bool q6k_head_supported(int n_in, int ncols);
 /// A device cutoff >= ncols discards the entire window. Partial windows still score every column.
 void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream,
                    const int* col_from = nullptr);
-/// Six or seven draft columns at width 2048, seven at width 2560. Output row r reads weights[rows[r]], or gets -inf for a negative id.
-void q6k_draft_head(const void* weights, const int32_t* rows, const void* x, float* y, int n_in, int n_out,
-                    int ncols, void* stream);
 
 /// One column: the logits as above, and in the same launch the first row of the largest logit (through `map` when
 /// non-null; rows with a negative id are skipped, their logits set to -inf) and its softmax probability over the

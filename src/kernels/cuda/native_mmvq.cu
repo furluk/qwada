@@ -154,19 +154,14 @@ __device__ __forceinline__ void store_q8_1(float xi, Q81Block* y, int i) {
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
-template <class T, bool SwiGlu = false>
+template <class T>
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_quantize_q8_1_kernel(const T* __restrict__ x, Q81Block* __restrict__ y,
-                                           int n_total, int width) {
+                                           int n_total) {
     pdl_wait();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_total) return;
-    if constexpr (SwiGlu) {
-        const int j = i / width * (2 * width) + i % width;
-        const float gate = f32_from_bf16(x[j]);
-        const float value = gate / (1 + expf(-gate)) * f32_from_bf16(x[j + width]);
-        store_q8_1(f32_from_bf16(bf16_from_f32(value)), y, i);
-    } else if constexpr (std::is_same_v<T, uint16_t>) {
+    if constexpr (std::is_same_v<T, uint16_t>) {
         store_q8_1(f32_from_bf16(x[i]), y, i);
     } else {
         store_q8_1(x[i], y, i);
@@ -1964,7 +1959,7 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
-template <class T, bool SwiGlu = false>
+template <class T>
 static void quantize_q8_1(const T* x, void* x_q8_1, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
     validate_pointer(x);
@@ -1974,8 +1969,8 @@ static void quantize_q8_1(const T* x, void* x_q8_1, int n_in, int ncols, void* s
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
-    launch_pdl(native_quantize_q8_1_kernel<T, SwiGlu>, dim3(blocks), dim3(QUANT_THREADS), 0,
-               static_cast<cudaStream_t>(stream), x, static_cast<Q81Block*>(x_q8_1), n_total, n_in);
+    launch_pdl(native_quantize_q8_1_kernel<T>, dim3(blocks), dim3(QUANT_THREADS), 0,
+               static_cast<cudaStream_t>(stream), x, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
 }
 
@@ -1985,10 +1980,6 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 
 void native_quantize_q8_1_bf16(const uint16_t* x, void* x_q8_1, int n_in, int ncols, void* stream) {
     quantize_q8_1(x, x_q8_1, n_in, ncols, stream);
-}
-
-void native_swiglu_quantize_q8_1_bf16(const uint16_t* gate_up, void* x_q8_1, int width, int ncols, void* stream) {
-    quantize_q8_1<uint16_t, true>(gate_up, x_q8_1, width, ncols, stream);
 }
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,

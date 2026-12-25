@@ -32,10 +32,7 @@ It still preloads one proxy tile per block. The full Q6_K pass runs
 before the sampler reads the logits. Batched and split heads keep their
 existing behavior.
 
-The mapped DFlash2 head uses one warp per selected row for seven columns
-at both widths. DMTP also uses this path at six columns on Qwen4.
-Unused IDs produce negative infinity. Weight formats, accumulation order,
-the selection algorithm and persistent memory use are unchanged.
+Drafters score their vocabulary with the [wide head](shared-drafts.md).
 
 ## Validation · RTX 4090 at 450 W
 
@@ -44,7 +41,6 @@ Use the full model geometries and fixed random inputs.
 ```
 q6k_head_parity --exclusive-cuda 248320 36
 q6k_vhead_parity --exclusive-cuda 248320 36
-dflash2_parity --exclusive-cuda
 mmvq_multi_parity --exclusive-cuda
 ```
 
@@ -55,19 +51,16 @@ For each supported shape the same captured graph runs with all columns
 discarded, only the last column needed, then all columns needed.
 The first replay preserves a sentinel and both live replays match every
 bit of the unguarded result.
-The mapped test also checks holes and the ordering of the output rows.
 Maximum absolute and relative errors against the GPU references were zero. The hashes cover the
-first 257 rows of each full-head column or all 10,003 mapped rows.
+first 257 rows of each column.
 The full-head CPU comparison divides by at least 1e-30 for relative error
 and bounds absolute error by 2e-6 times the sum of absolute products
-to handle cancellation. The mapped test uses a relative floor of 1e-4.
+to handle cancellation.
 
 | Head | Inputs | Frozen hash | CPU max absolute | CPU max relative |
 |---|---:|---|---:|---:|
 | Full | 2,048 | `1a568313bf36e084` | 7.067323e-4 | 7.749776e-2 |
 | Full | 2,560 | `1a1469ce3574c4e6` | 7.028580e-4 | 1.515861e-1 |
-| Mapped | 2,048 | `a2aeb4686e3d7dad` | 2.588138e-6 | 3.536519e-3 |
-| Mapped | 2,560 | `ce0523ce0b1705ce` | 2.746216e-6 | 3.306678e-3 |
 
 The two-stage head passed both spread and flat inputs for one to eight
 columns, including discarded columns, exact near-top scores, the CPU
@@ -83,12 +76,10 @@ With `nvcc --time`, `q6k_head.cu` took 22.4 s and
 
 ## Kernel timings · RTX 4090 at 450 W, development A/B
 
-Baseline is `2f80d6e9`. Compare the full head at 248,320 rows and
-the mapped head with ascending IDs in each of two shuffled vocabulary
-partitions. Rotate the kernel order, drop four warmups and take the
-median of three runs of 36 full-head calls or at least 60 mapped calls
-per variant. Bandwidth counts the nominal Q6_K row bytes divided by time.
-Base rows can fit in cache. The Flash-Next full-head rows below exercise
+Baseline is `2f80d6e9`. Compare the full head at 248,320 rows.
+Rotate the kernel order, drop four warmups and take the
+median of three runs of 36 calls per variant.
+Bandwidth counts the nominal Q6_K row bytes divided by time. The Flash-Next full-head rows below exercise
 the exact fallback.
 
 | Head | Inputs | Rows | Columns | µs before → after | GB/s after | Time saved |
@@ -98,27 +89,19 @@ the exact fallback.
 | Full | 2,048 | 248,320 | 8 | 460.1 → 434.2 | 961 | 5.6% |
 | Full | 2,560 | 248,320 | 7 | 536.6 → 536.6 | 972 | 0.0% |
 | Full | 2,560 | 248,320 | 8 | 562.2 → 541.7 | 963 | 3.6% |
-| Mapped | 2,048 | 40,282 | 7 | 68.6 → 62.3 | 1,086 | 9.2% |
-| Mapped | 2,560 | 40,525 | 7 | 143.4 → 89.1 | 955 | 37.9% |
-| Mapped | 2,048 | 106,056 | 7 | 200.1 → 199.3 | 894 | 0.4% |
-| Mapped | 2,560 | 106,299 | 7 | 384.9 → 245.7 | 909 | 36.2% |
 
 Nsight Compute application range replay, one launch after a warm call,
 with cache and clock controls disabled. DRAM and L2 quantities are MiB.
 L2 reads count requested 32-byte sectors. Warp instructions are in millions.
-Profiled mapped rows use the seven-column DFlash2 head.
 
 | Inputs | Rows | Columns | DRAM read | DRAM write | L2 read | Warp instructions |
 |---:|---:|---:|---:|---:|---:|---:|
 | 2,048 | 248,320 | 5 | 397.9 → 397.9 | 4.5 → 4.2 | 445.1 → 400.6 | 368.51 → 217.79 |
 | 2,048 | 248,320 | 8 | 397.9 → 397.9 | 6.9 → 6.6 | 402.3 → 402.6 | 299.26 → 277.16 |
-| 2,560 | 40,525 | 7 | 69.5 → 67.9 | 0.7 → 0.8 | 106.5 → 85.8 | 100.18 → 52.10 |
-| 2,560 | 106,299 | 7 | 215.1 → 215.1 | 2.5 → 2.3 | 277.2 → 221.6 | 262.78 → 135.70 |
 
 At five columns, Qwen4 reduces L2 read traffic by 10% and reads
 the same amount from DRAM. At eight columns its L2 reads rise by less
-than 0.1%. For Flash-Next both mapped sizes request about 20% fewer
-bytes from L2. The base case has a small increase in DRAM writes.
+than 0.1%.
 
 A separate Nsight Systems comparison used Flash-Next MTP on prompts of
 8,192, 19 and 32,767 tokens. The 384 generated tokens matched across

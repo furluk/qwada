@@ -662,8 +662,8 @@ void resident_combine(int n, int k, uint64_t expected, bool bench) {
                     std::copy_n(p.data() + (b * k + row) * n, n,
                                 (j < mp.counts[1] ? local.data() : cpu) + row * n);
                 }
-                ck(cudaMemcpy(plan, &mp, sizeof(mp), cudaMemcpyHostToDevice), "host plan");
-                ck(cudaMemcpy(gpu, local.data(), t * k * n * sizeof(float), cudaMemcpyHostToDevice), "host hits");
+                ck(cudaMemcpyAsync(plan, &mp, sizeof(mp), cudaMemcpyHostToDevice, s), "host plan");
+                ck(cudaMemcpyAsync(gpu, local.data(), t * k * n * sizeof(float), cudaMemcpyHostToDevice, s), "host hits");
                 for (const float* gate : {dg + b, (float*) nullptr}) {
                     auto separate = [&] {
                         K::copy_rows_from_mapped(scratch, cpu, t * k, n, plan->dst, plan->counts + 1, s);

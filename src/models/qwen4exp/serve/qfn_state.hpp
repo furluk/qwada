@@ -440,6 +440,7 @@ private:
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
     bool peer_due_apply(std::string& e);
     bool kv_fit(qwada::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1, int store = -1);
+    int64_t kv_base(const qwada::core::SessionState& s) const { return s.lazy() ? 0 : kv_floor; }   ///< the cells an empty session backs
     bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store = -1);
     uint64_t row_hash(int t);
     bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);

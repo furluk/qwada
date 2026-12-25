@@ -21,7 +21,7 @@ std::vector<std::pair<int, int64_t>> kv_giveback_order(const std::vector<KvHold>
     std::vector<Spare> v;
     for (size_t i = 0; i < holds.size(); ++i) {
         const KvHold& h = holds[i];
-        const int64_t kept = std::max(h.keep, floor);
+        const int64_t kept = h.lazy && h.keep <= 0 ? 0 : std::max(h.keep, floor);
         if (h.backed > kept) v.push_back({(int) i, kept, h.backed - kept, h.active});
     }
     std::stable_sort(v.begin(), v.end(), [](const Spare& a, const Spare& b) {

@@ -271,7 +271,7 @@ int cache_size(Context& context) {
     uint64_t kv_tail_bytes = 0;
     if (kv_floor > 0) {
         auto add = [&](const qwada::core::SessionState& s) {
-            kv_tail_bytes += qwada::core::session_kv_bytes_for(s, s.max_cells) - qwada::core::session_kv_bytes_for(s, kv_floor);
+            kv_tail_bytes += qwada::core::session_kv_bytes_for(s, s.max_cells) - qwada::core::session_kv_mapped_bytes(s);
         };
         add(ss);
         if (!bslot_ss.empty())

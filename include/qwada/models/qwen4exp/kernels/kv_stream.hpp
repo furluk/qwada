@@ -68,7 +68,7 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero. The live slot count stays.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
-/// The resolve uses the first `live` slots from now on (kKvStreamMinSlots to n_slots). The blocks in the slots past them
+/// The resolve uses the first `live` slots from now on (kKvStreamMinSlots to n_slots, or none while nothing reads). The blocks in the slots past them
 /// leave the page table, so once `stream` has run this their memory may go: the host copy has every cell. A map is
 /// reset and sized once before its first use.
 void kv_stream_resize(const KvStreamMap& m, int64_t live, void* stream);

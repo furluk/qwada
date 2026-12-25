@@ -216,6 +216,40 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     session_release(ss);
     cudaFree(sb);
 }
+
+// A lazy session holds nothing until its first cells, gets them zeroed, and gives everything back.
+void run_lazy(bool streamed) {
+    qsa_set_kv_int8(true);
+    qsa_set_kv_q4(false);
+    qsa_set_kv_hybrid(false);
+    const ModelGeometry g;
+    const int64_t K = 10, floor = 4096, cells = streamed ? qsa_kv_resident_min() + 3000 : 9000;
+    const size_t gdn = (size_t) session_bytes(g, cells, K) - (size_t) session_bytes(g, cells, K, 0, -1, true);
+    std::string err;
+    SessionState s;
+    void* b = nullptr;
+    qsa_set_kv_resident(streamed ? qsa_kv_resident_min() : 0);
+    qsa_set_kv_elastic(floor);
+    CHECK(cudaMalloc(&b, session_bytes(g, cells, K, 0, -1, true)) == cudaSuccess &&
+          session_init(g, cells, K, b, s, 0, -1, true) > 0);
+    qsa_set_kv_elastic(0);
+    qsa_set_kv_resident(0);
+    CHECK(s.lazy() && session_kv_cells(s) == 0 && session_kv_mapped_bytes(s) == 0);
+    session_zero(s, g, nullptr, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const uint64_t first = session_kv_grow_bytes(s, floor);
+    for (int turn = 0; turn < 2; ++turn) {
+        CHECK(session_kv_map(s, floor, err) && session_kv_cells(s) >= floor && session_kv_mapped_bytes(s) == first);
+        const std::vector<uint8_t> state = get(s.gdn_state, gdn);
+        CHECK(std::all_of(state.begin(), state.end(), [](uint8_t v) { return v == 0; }));
+        fill(s.gdn_state, gdn);
+        CHECK(session_kv_map(s, cells, err) && session_kv_cells(s) >= cells && session_kv_unmap(s, 0, err));
+        CHECK(session_kv_cells(s) == 0 && session_kv_mapped_bytes(s) == 0);
+    }
+    std::printf("prompt_split_state_test: lazy session%s: %s\n", streamed ? ", streamed" : "", g_fail ? "FAILED" : "ok");
+    session_release(s);
+    cudaFree(b);
+}
 }  // namespace
 
 int main() {
@@ -234,6 +268,8 @@ int main() {
         run_format("q4", false, true, false, dev, true);
         if (n < 2) break;
     }
+    run_lazy(false);
+    run_lazy(true);
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }
     std::printf("prompt_split_state_test: ok\n");
     return 0;

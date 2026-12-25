@@ -12,6 +12,7 @@
 #include "qwada/models/qwen4exp/geometry.hpp"
 #include "qwada/models/qwen4exp/kernels/ngram.hpp"
 #include "qwada/platform/compiler.hpp"
+#include "qwada/log.hpp"
 
 #include <cuda_runtime.h>
 
@@ -46,7 +47,8 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) qwada::kernels::NG_HIST * qwada::kernels::ple_hc_dim() * sizeof(float);
 }
 
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       bool lazy) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -56,7 +58,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
-    n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    if (!lazy) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it.
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -67,8 +69,26 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
+namespace {
+// The recurrent state in an arena that comes and goes with the first cells, and nothing backed yet.
+bool make_lazy(const ModelGeometry& g, SessionState& s) {
+    const int64_t page = qwada::kernels::qsa_real_shapes().page_size;
+    std::string err;
+    s.gdn_arena = new KvArena();
+    s.kv_extra.push_back(s.gdn_arena);
+    if (s.qsa_states[s.qsa_ord0].kv_arena == nullptr) err = "a lazy session needs an elastic KV";
+    else if (s.gdn_arena->open({(uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4}, (s.max_cells + page - 1) / page, page,
+                               err, {}, {1}) && session_kv_unmap(s, 0, err)) {
+        s.gdn_state = (float*) s.gdn_arena->array(0);
+        return true;
+    }
+    qwada::log::error("qwada", "slot session: %s", err.c_str());
+    return false;
+}
+}  // namespace
+
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, bool lazy) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -91,7 +111,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    if (!lazy) s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -120,10 +140,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
-    return used;
+    return !lazy || make_lazy(g, s) ? used : 0;
 }
 
 void session_release(SessionState& s) {
+    s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.gdn_arena), s.kv_extra.end());
+    delete s.gdn_arena;
+    s.gdn_arena = nullptr;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) qsa_state_release(s.qsa_states[s.qsa_ord0 + j]);
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (s.qsa_states[j].owns_rope) {
@@ -198,7 +221,8 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    if (!s.lazy() || s.gdn_arena->cells() > 0)
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would

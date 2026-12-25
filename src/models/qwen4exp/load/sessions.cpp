@@ -276,6 +276,7 @@ int sessions(Context& context) {
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);
         slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's
+        const bool lazy = kv_floor > 0;   // a slot beyond the solo one takes its state's VRAM with its first request
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -284,8 +285,9 @@ int sessions(Context& context) {
             const qwada::core::OnDevice on_k(dev);
             uint64_t total = 0;
             for (int b = 0; b < fit; ++b) {
-                const uint64_t bytes = qwada::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi);
-                if (k == 0 && b == 0 && slot0_is_solo) {
+                const bool solo = k == 0 && b == 0 && slot0_is_solo;
+                const uint64_t bytes = qwada::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi, lazy && !solo);
+                if (solo) {
                     bslot_ss[0].push_back(SlotSession(&ss, SlotDelete{false}));
                     qwada::log::info("qwada generate", "--batch: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
                                  (double) bytes / 1073741824.0);
@@ -293,7 +295,7 @@ int sessions(Context& context) {
                 }
                 SlotSession u(new qwada::core::SessionState());
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || qwada::core::session_init(g, slot_cap[(size_t) b], K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || qwada::core::session_init(g, slot_cap[(size_t) b], K, buf, *u, lo, hi, lazy) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -329,9 +331,9 @@ int sessions(Context& context) {
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session allocated, solo state included
                 for (int b = 0; b < o.batch; ++b)
                 {
-                    const uint64_t sb = qwada::core::session_bytes(g, slot_cap[(size_t) b], K, k == 0 ? 0 : stages[k - 1]->lb,
-                                                                    k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
                     const qwada::core::SessionState& u = *bslot_ss[k][(size_t) b];
+                    const uint64_t sb = qwada::core::session_bytes(g, slot_cap[(size_t) b], K, k == 0 ? 0 : stages[k - 1]->lb,
+                                                                    k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le, u.lazy());
                     qwada::core::LoadProgress::kv(
                         qwada::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
                         sb + qwada::core::session_kv_mapped_bytes(u), slot_cap[(size_t) b], "slot",
@@ -343,9 +345,9 @@ int sessions(Context& context) {
             // were first carved when a later stage ran out)
             uint64_t kept = 0;
             for (int b = slot0_is_solo ? 1 : 0; b < o.batch; ++b)
-                kept += qwada::core::session_bytes(g, slot_cap[(size_t) b], K, 0, multi_gpu ? split_at[0] : -1);
+                kept += qwada::core::session_bytes(g, slot_cap[(size_t) b], K, 0, multi_gpu ? split_at[0] : -1, lazy);
             slot_kv_cuda0 = kept;
-            const uint64_t per_slot = qwada::core::session_bytes(g, slot_cap[0], K, 0, multi_gpu ? split_at[0] : -1);
+            const uint64_t per_slot = qwada::core::session_bytes(g, slot_cap[0], K, 0, multi_gpu ? split_at[0] : -1, lazy);
             qwada::log::info("qwada generate", "--batch %d: %.2f GiB of KV cache and state per slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
@@ -360,7 +362,7 @@ int sessions(Context& context) {
         o.read_beside = false;
     }
 
-    // the drafter's K/V is elastic like the sessions' (MtpDrafter::load keeps it whole with a K/V per batch slot)
+    // the drafter's K/V is elastic like the sessions'
     qwada::core::qsa_set_kv_elastic(kv_floor);
     if (!slot0_is_solo)
         qwada::core::LoadProgress::kv(qwada::core::LoadProgress::cuda(0),
@@ -372,7 +374,12 @@ int sessions(Context& context) {
     if (!o.mtp.empty()) {
         if (o.spec < 2) o.mtp.clear();
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
-        if (o.batch > 0) mtp.set_stores(o.batch, slot_cap);   // a draft K/V per batch slot
+        if (o.batch > 0) {   // a draft K/V per batch slot
+            std::vector<qwada::core::SessionState*> owners;
+            if (kv_floor > 0)
+                for (const auto& u : bslot_ss[0]) owners.push_back(u.get());
+            mtp.set_stores(o.batch, slot_cap, std::move(owners));
+        }
         // the draft layer is the canonical model's MTP head (all its experts) even when the target is pruned: the model's
         // widths with the drafter's own expert count; `static` because MtpDrafter keeps a reference
         static qwada::core::ModelGeometry draft_geometry;

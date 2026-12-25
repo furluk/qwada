@@ -257,8 +257,8 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 }
 
 void kv_stream_resize(const KvStreamMap& m, int64_t live, void* stream) {
-    if (live < kKvStreamMinSlots || live > m.n_slots) {
-        qwada::log::error("qwada", "kv_stream: %lld live slots, outside %lld to %lld", (long long) live,
+    if ((live != 0 && live < kKvStreamMinSlots) || live > m.n_slots) {
+        qwada::log::error("qwada", "kv_stream: %lld live slots, neither none nor %lld to %lld", (long long) live,
                           (long long) kKvStreamMinSlots, (long long) m.n_slots);
         std::exit(1);
     }

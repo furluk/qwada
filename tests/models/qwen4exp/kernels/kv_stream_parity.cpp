@@ -203,6 +203,10 @@ bool run(int fmt) {
         if (batches % 3 == 2) {
             const int64_t min_live = NQ * (cap / s.page_size + 2), was = live;
             live = min_live + (int64_t) (rng() % (uint32_t) (n_slots - min_live + 1));
+            if (shrinks % 5 == 4) {   // now and then through nothing at all, as an empty slot's pool
+                k::kv_stream_resize(m, 0, nullptr);
+                slots.junk(0, n_slots, s, fmt);
+            }
             k::kv_stream_resize(m, live, nullptr);
             slots.junk(live, n_slots, s, fmt);
             shrinks += live < was;

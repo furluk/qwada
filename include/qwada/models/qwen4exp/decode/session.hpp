@@ -36,12 +36,14 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    KvArena* gdn_arena = nullptr;   ///< a lazy session's `gdn_state`, backed with its first cells; in `kv_extra` too
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
     /// Elastic arenas of state that grows with the sequence but is not a QSA layer of this session (the MTP draft
     /// layer's K/V): `session_kv_*` below map and give back theirs with the layers'.  Not owned.
     std::vector<KvArena*> kv_extra;
+    bool lazy() const { return gdn_arena != nullptr; }   ///< an empty one holds no K/V and no recurrent state
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;
 
@@ -97,11 +99,13 @@ struct SessionState {
 /// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model); the
 /// default full range is the whole-model carve.  Pure arithmetic - safe to call for a candidate range before anything
 /// is allocated, which is how the layer-split search prices a placement.
+/// `lazy` (elastic K/V only): the recurrent state is an arena of its own and nothing is backed until `session_kv_map`
+/// backs the first cells, which arrive zeroed; the session must have cells backed before anything writes its state.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool lazy = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, bool lazy = false);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the rope
 /// kernels' registered angle table), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

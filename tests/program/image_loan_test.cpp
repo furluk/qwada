@@ -69,6 +69,13 @@ int main() {
             CHECK(o[2].first == 0 && o[2].second == 19000);
         }
     }
+    // an empty lazy session gives everything back, one with cells to keep stops at the floor
+    {
+        std::vector<KvHold> h = {{4096, 0, false, true}, {8192, 100, false, true}, {8192, 0, false, false}};
+        const auto o = kv_giveback_order(h, 4096);
+        CHECK(o.size() == 3);
+        for (const auto& [i, keep] : o) CHECK(keep == (i == 0 ? 0 : 4096));
+    }
     // a session that holds all it backs gives nothing
     {
         std::vector<KvHold> h = {{200000, 200000, false}, {28672, 30000, true}};

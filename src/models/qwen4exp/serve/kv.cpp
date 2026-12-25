@@ -309,7 +309,6 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
         return dflash2 ? (int64_t) dflash2->prefix_bytes(cells, store) - prefix : 0;
     };
     if (add <= 0 && draft_growth() <= previous_grant - prefix) return true;
-    idle_prompt.reset();
     const auto t0 = Clock::now();
     const int64_t had = qwada::core::session_kv_cells(s);
     if (shrink && !kv_drain(e)) return false;
@@ -318,6 +317,10 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     // Replan the optional prefix after prepare_request has trimmed it.
     grant_prefix(prefix, store);
     int64_t room = kv_room();
+    if (idle_prompt && add + draft_growth() > room) {   // the kept prompt buffers go before any expert
+        idle_prompt.reset();
+        room = kv_room();
+    }
     if (!shrink && add > room) { e.clear(); return false; }
     // the KV of idle conversations whose time is up goes before the expert cache's slots, any idle one's before
     // a refusal
@@ -411,6 +414,7 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     if (!qwada::core::session_kv_map(s, cells, e, &oom, &pages)) {
         if (!oom) { e = "elastic KV: " + e; return false; }
         // Mapped extents stay valid. Return unused handles before retrying the missing pages.
+        idle_prompt.reset();
         pages.clear();
         const int64_t keep = xcache.shrink_limit(xcache.mapped_bytes() - 64 * ElasticBudget::mib);
         const bool retry = shrink && xcache.segmented() && keep < xcache.mapped_bytes() &&
@@ -447,14 +451,14 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
 
 bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store) {
     if (kv_floor <= 0) return true;
-    cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
+    cells = cells <= 0 ? kv_base(s) : std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
     const bool drafts = dflash2 && store != kNoStore;
     const int64_t granted = drafts ? (int64_t) dflash2->prefix_grant(store) : 0;
     const int64_t prefix = drafts ? std::min(granted, (int64_t) dflash2->prefix_bytes(cells, store)) : 0;
     const int64_t returned = granted - prefix;
     if (returned == 0 && qwada::core::session_kv_bytes_for(s, qwada::core::session_kv_cells(s)) <=
         qwada::core::session_kv_bytes_for(s, cells)) return true;
-    idle_prompt.reset();
+    if (xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()) idle_prompt.reset();   // the cache takes the room
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = qwada::core::session_kv_cells(s);
@@ -495,7 +499,7 @@ bool QfnRuntime::kv_give_back(int64_t ss_keep, const qwada::core::SessionState* 
                 return;
             }
         sess.push_back(&s);
-        holds.push_back({qwada::core::session_kv_cells(s), keep, active});
+        holds.push_back({qwada::core::session_kv_cells(s), keep, active, s.lazy()});
         stores.push_back(store);
     };
     add(ss, ss_keep, false, solo_draft_in0 ? 0 : kNoStore);

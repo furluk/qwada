@@ -722,7 +722,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     // elastic: the pooled rows of the backed pages and the spare rows past them (mapping more zeroes the rest)
     const int64_t pooled_rows =
-        st.kv_arena != nullptr ? std::min(st.idx_pooled_rows, st.kv_arena->cells() / s.idx_block + 2) : st.idx_pooled_rows;
+        st.kv_arena == nullptr ? st.idx_pooled_rows
+        : st.kv_arena->cells() > 0 ? std::min(st.idx_pooled_rows, st.kv_arena->cells() / s.idx_block + 2) : 0;
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) pooled_rows * s.idx_dim * 4, cs);
 }
 

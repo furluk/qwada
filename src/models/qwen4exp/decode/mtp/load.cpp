@@ -122,8 +122,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's), except where a
-    // store per batch slot copies whole pools
+    // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's); beside stores the
+    // working one holds any sequence and stays whole, and the slots' stores are elastic (open_store)
     const int64_t kv_elastic_was = qsa_kv_elastic();
     if (n_stores_ > 0) qsa_set_kv_elastic(0);
     uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
@@ -147,7 +147,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     cudaDeviceSynchronize();
     vram_ += sb;
     cur_ = n_stores_;
-    uint64_t draft_kv_bytes = sb;
+    uint64_t draft_kv_bytes = sb, store_kv_rest = 0;   // the rest: what the elastic stores may still take
     if (n_stores_ > 0) {   // one K/V per slot beside the working one (batch windows)
         KvArr lay[4];
         const int na = kv_layout(lay);
@@ -164,7 +164,13 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             const int64_t ring_pages = store_ring > 0 ? store_ring : st_.n_pages;
             store_ring_.assign((size_t) n_stores_ + 1, 0);
             for (size_t id = 0; id < stores_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
-            for (size_t id = 0; id < stores_.size(); ++id)
+            for (size_t id = 0; id < stores_.size(); ++id) {
+                if (kv_elastic_was > 0 && id < store_owners_.size() && store_owners_[id] != nullptr) {
+                    if (!open_store((int) id, lay, na, kv_elastic_was, err)) return false;
+                    draft_kv_bytes += store_arenas_.back()->mapped_bytes();
+                    store_kv_rest += store_arenas_.back()->bytes_for(store_arenas_.back()->max_cells()) - store_arenas_.back()->mapped_bytes();
+                    continue;
+                }
                 for (int i = 0; i < na; ++i) {
                     auto& st = stores_[id];
                     const uint64_t bytes = (uint64_t) store_ring_[id] * lay[i].page_bytes;
@@ -173,9 +179,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                     vram_ += bytes;
                     draft_kv_bytes += bytes;
                 }
+            }
         }
     }
-    uint64_t draft_kv_max = draft_kv_bytes;
+    uint64_t draft_kv_max = draft_kv_bytes + store_kv_rest;
     if (st_.kv_arena != nullptr) {   // the elastic working K/V: what is backed now, and what the whole context takes
         draft_kv_bytes += st_.kv_arena->mapped_bytes();
         draft_kv_max += st_.kv_arena->bytes_for(st_.kv_arena->max_cells());

@@ -20,7 +20,11 @@ is refused with a 400 that names the length. `--slot-full-context` gives every s
 
 Every slot drafts for its own request, and the slots' tokens and drafts share windows of up to eight rows. With DFlash2, each slot
 keeps its own drafter context and scratch (20 MiB on Qwen4, 52 MiB on Flash-Next), and a draft gets a row when its chance of being accepted is worth
-the row's time at the speed all slots reach together. A request that runs alone decodes as it does without `--parallel`.
+the row's time at the speed all slots reach together. A request that runs alone decodes as it does without `--parallel`,
+but with a smaller expert cache when the experts do not all fit in VRAM.
+
+On one GPU, a slot takes VRAM for its state, KV and draft KV with its first request, out of the expert cache. A finished conversation
+stays in its slot until other requests have run for 15 seconds. It then moves to RAM, and the experts get the slot's VRAM back.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 

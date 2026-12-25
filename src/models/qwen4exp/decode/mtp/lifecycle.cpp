@@ -14,8 +14,11 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    for (auto& st : stores_)
-        for (void* a : st) if (a) cudaFree(a);
+    for (size_t id = 0; id < stores_.size(); ++id) {
+        const bool elastic = std::any_of(store_arenas_.begin(), store_arenas_.end(),
+                                         [&](const auto& a) { return a->array(0) == stores_[id][0]; });
+        for (void* a : stores_[id]) if (a && !elastic) cudaFree(a);
+    }
     if (rstage_) cudaFree(rstage_);
     if (rkeep_) cudaFree(rkeep_);
     if (own_R_) cudaFree(own_R_);

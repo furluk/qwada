@@ -18,6 +18,7 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "qwada/models/qwen4exp/decode/kv_arena.hpp"
 #include "qwada/models/qwen4exp/decode/layer.hpp"
 #include "qwada/core/model_file.hpp"
 #include "qwada/core/on_device.hpp"
@@ -30,6 +31,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -143,7 +145,10 @@ public:
     /// as long as a store's over a host copy that every sequence's appends share.
     /// `cells[i]` (optional) is slot i's context, the main store's the full state's.  With a draft window a store
     /// keeps only its sequence's last cells (the window and a turn's roll-back), as a ring.
-    void set_stores(int n, std::vector<int64_t> cells = {}) { n_stores_ = n; store_cells_ = std::move(cells); }
+    /// `owners[i]` (optional): slot i's session, whose elastic K/V then backs and gives back the store with its own cells.
+    void set_stores(int n, std::vector<int64_t> cells = {}, std::vector<SessionState*> owners = {}) {
+        n_stores_ = n; store_cells_ = std::move(cells); store_owners_ = std::move(owners);
+    }
     int main_store() const { return n_stores_; }
     bool use_store(int id, std::string& err);
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
@@ -292,6 +297,10 @@ private:
     int n_stores_ = 0, cur_ = 0;
     std::vector<int64_t> store_hi_;
     std::vector<int64_t> store_cells_;   ///< set_stores: the slots' contexts
+    std::vector<SessionState*> store_owners_;                ///< set_stores: the slots' sessions
+    std::vector<std::unique_ptr<KvArena>> store_arenas_;     ///< an owned store's memory, listed in its session's kv_extra
+    bool open_store(int id, const KvArr* lay, int na, int64_t floor, std::string& err);
+    void store_backed(int id, int64_t pages);   ///< store `id` holds its first `pages` pages from now on
     std::vector<int64_t> store_pages_;   ///< pages each sequence can reach (the main store: all of st_'s)
     std::vector<int64_t> store_ring_;    ///< pages each store's buffer keeps: the sequence's last ones, page p at p % ring
     /// cells below a sequence's end that a turn may roll back to and still find its draft window in the store

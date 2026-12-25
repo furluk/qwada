@@ -483,16 +483,6 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     return written;
 }
 
-namespace {
-// the VRAM a session's own QSA layers' K/V maps (the drafter's arena aside)
-uint64_t qsa_kv_mapped(const qwada::core::SessionState& u) {
-    uint64_t b = 0;
-    for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
-        if (const qwada::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena) b += a->mapped_bytes();
-    return b;
-}
-}  // namespace
-
 // The idle conversations whose KV may leave VRAM, the longest idle first (the busy clock when each went idle, and
 // its batch slot, -1 for the solo session's): those whose time is up (kParkAfterBusy), or with `any` every one.
 // Idle: a cached batch slot other than `park_keep`, or the solo session's conversation while no request works
@@ -503,7 +493,7 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const qwada::core::Ses
     const double now = busy_now();
     auto holds = [&](const qwada::core::SessionState& u, double since) {
         return (s == nullptr || u.qsa_states != s->qsa_states) && (any || now - since >= kParkAfterBusy) &&
-               qwada::core::session_kv_cells(u) > kv_floor;
+               qwada::core::session_kv_cells(u) > kv_base(u);
     };
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
@@ -527,13 +517,13 @@ int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, 
         if (given >= need) break;
         const int b = idle.second;
         const qwada::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
-        const uint64_t had = qsa_kv_mapped(u);
+        const uint64_t had = qwada::core::session_kv_mapped_bytes(u);
         const int64_t granted = draft_budget;
         if (!park_one(b, e)) {
             if (!e.empty()) return -1;
             continue;
         }
-        given += (int64_t) (had - qsa_kv_mapped(u)) + granted - draft_budget;
+        given += (int64_t) (had - qwada::core::session_kv_mapped_bytes(u)) + granted - draft_budget;
     }
     return given;
 }
@@ -635,10 +625,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     ids.clear();
     imgs.clear();
     cks.clear();
-    std::vector<qwada::core::KvArena*> arenas;
-    for (int64_t j = 0; j < u.qsa_alloc; ++j)
-        if (qwada::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena) arenas.push_back(a);
-    if (!qwada::core::KvArena::unmap_all(arenas, kv_floor, e)) { e = "elastic KV: " + e; return false; }
+    if (!qwada::core::session_kv_unmap(u, kv_base(u), e)) { e = "elastic KV: " + e; return false; }
     if (batch_spec && (b >= 0 || solo_out == nullptr || solo_draft_in0)) drop_draft(store);
     ++kv_moves;
     char where[64];

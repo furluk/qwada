@@ -10,6 +10,8 @@ void QfnRuntime::make_view(qwada::core::SessionState& v, int b) {
     const qwada::core::SessionState& t = *bslot_ss[0][(size_t) b];
     v = ss;
     v.gdn_state = t.gdn_state;
+    v.gdn_arena = t.gdn_arena;
+    v.kv_extra = t.kv_extra;
     v.qsa_states = t.qsa_states;
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;

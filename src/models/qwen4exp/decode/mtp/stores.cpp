@@ -63,6 +63,31 @@ void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
     }
 }
 
+bool MtpDrafter::open_store(int id, const KvArr* lay, int na, int64_t floor, std::string& err) {
+    SessionState& owner = *store_owners_[(size_t) id];
+    const int64_t ps = shapes_of(*g_).page_size, most = store_pages_[(size_t) id];
+    std::vector<uint64_t> page_bytes;
+    for (int i = 0; i < na; ++i) page_bytes.push_back(lay[i].page_bytes);
+    auto a = std::make_unique<KvArena>();
+    if (!a->open(page_bytes, most, ps, err, {}, std::vector<int64_t>((size_t) na, store_ring_[(size_t) id]))) return false;
+    a->set_extent_cells(floor);
+    for (int i = 0; i < na; ++i) stores_[(size_t) id][(size_t) i] = a->array((size_t) i);
+    store_backed(id, 0);
+    a->on_resize([this, id](int64_t pages) { store_backed(id, pages); });
+    if (!owner.lazy() && !a->map(std::min(floor, a->max_cells()), err)) return false;
+    owner.kv_extra.push_back(a.get());
+    store_arenas_.push_back(std::move(a));
+    return true;
+}
+
+// A page that goes takes its cells out of the sequence: nothing copies to or from it until it is written again.
+void MtpDrafter::store_backed(int id, int64_t pages) {
+    const int64_t cells = pages * shapes_of(*g_).page_size;
+    store_pages_[(size_t) id] = pages;
+    store_hi_[(size_t) id] = std::min(store_hi_[(size_t) id], cells);
+    if (cur_ == id) dirty_hi_ = std::min(dirty_hi_, cells);
+}
+
 bool MtpDrafter::use_store(int id, std::string& err) {
     if (id == cur_) return true;
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }

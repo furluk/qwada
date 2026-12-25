@@ -44,6 +44,10 @@ void QfnRuntime::report_kv_stream(const qwada::core::SessionState& s, const char
                  (double) miss * block / 1048576.0, over ? " - OVERFLOW (too few resident cells)" : "");
 }
 
+// The drafts worth making for one of `n` slots: the free rows' equal share and one more, for a slot whose drafts beat
+// the others'.
+static int draft_share(int rows, int n) { return std::min(rows - n, (rows - n + n - 1) / n + 1); }
+
 // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
 // so it keeps the conversation it holds
 bool QfnRuntime::batch_step() {
@@ -504,7 +508,7 @@ bool QfnRuntime::draft_blocks(const int* rows, const int* lens, const int* r0s, 
         if (fin_of[sg] != nullptr) continue;
         // no more drafts than the rows the other slots leave it
         const int64_t room = std::min<int64_t>(slot_cap[(size_t) b] - sl.p, sl.max_new - sl.produced) - 1;
-        const int limit = (int) std::clamp<int64_t>(std::min<int64_t>(room, ver.max_t() - nc), 0, S_all - 1);
+        const int limit = (int) std::clamp<int64_t>(std::min<int64_t>(room, draft_share(ver.max_t(), nc)), 0, S_all - 1);
         int count = 0;
         if (dmtp) {
             const float* own = residual + (size_t) r0s[sg] * (size_t) (g.hc * g.n_embd);

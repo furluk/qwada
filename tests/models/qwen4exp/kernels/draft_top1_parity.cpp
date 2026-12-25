@@ -5,7 +5,10 @@
 //      three kernels, the pick against the CPU argmax (lowest index of the largest value), the probability against the
 //      CPU softmax (double).  With a step end, its token, slot word and hist[j] are the pick's.
 //   2. Warm microbench per width: draft_top1 against the three kernels.
+//   3. mtp_rows_end, the chain step's end of several sequences: tokens, slot words and probabilities as given, and the
+//      conditional against the host's rule and limits, in a graph as the draft chain runs it.  Warm time per row count.
 //   draft_top1_parity [trials]
+#include "qwada/core/draft_cum.hpp"
 #include "qwada/kernels/sampler.hpp"
 #include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 
@@ -24,6 +27,115 @@ namespace k = qwada::kernels;
 namespace {
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
+}
+
+int rows_end(int trials, cudaStream_t s) {
+    constexpr int C = k::kChainRows, H = 16;
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    int32_t *ids = nullptr, *tok = nullptr, *limit = nullptr, *ran = nullptr;
+    float *probs = nullptr, *hist = nullptr, *th = nullptr;
+    uint64_t* out = nullptr;
+    ck(cudaMalloc(&ids, C * 4), "ids"); ck(cudaMalloc(&tok, C * 4), "tok"); ck(cudaMalloc(&limit, C * 4), "limit");
+    ck(cudaMalloc(&ran, 4), "ran"); ck(cudaMalloc(&probs, C * 4), "probs"); ck(cudaMalloc(&hist, C * H * 4), "hist");
+    ck(cudaMalloc(&th, C * 4), "th"); ck(cudaMalloc(&out, H * C * 8), "out");
+    int bad = 0, cond_bad = 0, went_on = 0;
+    for (int tr = 0; tr < trials; ++tr) {
+        const int R = 1 + (int) (rng() % C), j = (int) (rng() % 7);
+        int32_t hi[C], hl[C];
+        float hp[C], ht[C], hh[C * H];
+        for (int r = 0; r < C; ++r) {
+            hi[r] = (int32_t) (rng() % 248320);
+            hp[r] = u(rng);
+            hl[r] = (int) (rng() % 8);
+            ht[r] = 0.8f * u(rng);
+        }
+        for (float& v : hh) v = 0.6f + 0.4f * u(rng);
+        // on s, which does not wait for work outside it
+        ck(cudaMemcpyAsync(ids, hi, sizeof hi, cudaMemcpyHostToDevice, s), "up");
+        ck(cudaMemcpyAsync(probs, hp, sizeof hp, cudaMemcpyHostToDevice, s), "up");
+        ck(cudaMemcpyAsync(limit, hl, sizeof hl, cudaMemcpyHostToDevice, s), "up");
+        ck(cudaMemcpyAsync(th, ht, sizeof ht, cudaMemcpyHostToDevice, s), "up");
+        ck(cudaMemcpyAsync(hist, hh, sizeof hh, cudaMemcpyHostToDevice, s), "up");
+        ck(cudaMemsetAsync(ran, 0, 4, s), "ran");
+        ck(cudaMemsetAsync(tok, 0xff, C * 4, s), "tok");
+        ck(cudaMemsetAsync(out, 0xff, H * C * 8, s), "out");
+        cudaGraph_t top = nullptr, first = nullptr;
+        cudaGraphConditionalHandle h;
+        cudaGraphNode_t end = nullptr, branch = nullptr, body = nullptr;
+        ck(cudaGraphCreate(&top, 0), "graph");
+        ck(cudaGraphConditionalHandleCreate(&h, top, 0, cudaGraphCondAssignDefault), "handle");
+        k::ChainRowsEnd e;
+        e.ids = ids; e.probs = probs; e.tok = tok; e.out = out; e.hist = hist; e.th = th; e.limit = limit;
+        e.cond_h = (unsigned long long) h; e.j = j; e.rows = R; e.cond = 1;
+        ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+        k::mtp_rows_end(e, s);
+        ck(cudaStreamEndCapture(s, &first), "capture end");
+        ck(cudaGraphAddChildGraphNode(&end, top, nullptr, 0, first), "child");
+        cudaGraphNodeParams np{};
+        np.type = cudaGraphNodeTypeConditional;
+        np.conditional.handle = h;
+        np.conditional.type = cudaGraphCondTypeIf;
+        np.conditional.size = 1;
+        ck(cudaGraphAddNode(&branch, top, &end, nullptr, 1, &np), "if");
+        cudaMemsetParams mp{};
+        mp.dst = ran; mp.elementSize = 4; mp.width = 1; mp.height = 1; mp.value = 1;
+        ck(cudaGraphAddMemsetNode(&body, np.conditional.phGraph_out[0], nullptr, 0, &mp), "body");
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaGraphInstantiate(&exec, top, 0), "instantiate");
+        ck(cudaGraphLaunch(exec, s), "launch");
+        ck(cudaStreamSynchronize(s), "sync");
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(first);
+        cudaGraphDestroy(top);
+        bool more = false;
+        for (int r = 0; r < R; ++r) {
+            float c = 1.0f;
+            for (int i = 0; i < j; ++i) c *= qwada::core::draft_cum_acc(hh[r * H + i]);
+            more |= j + 1 < hl[r] && c * qwada::core::draft_cum_acc(hp[r]) >= ht[r];
+        }
+        int32_t gt[C], gr = 0;
+        uint64_t go[H * C];
+        float gh[C * H];
+        ck(cudaMemcpy(gt, tok, sizeof gt, cudaMemcpyDeviceToHost), "down");
+        ck(cudaMemcpy(&gr, ran, 4, cudaMemcpyDeviceToHost), "down");
+        ck(cudaMemcpy(go, out, sizeof go, cudaMemcpyDeviceToHost), "down");
+        ck(cudaMemcpy(gh, hist, sizeof gh, cudaMemcpyDeviceToHost), "down");
+        for (int r = 0; r < R; ++r) hh[r * H + j] = hp[r];
+        bad += std::memcmp(gh, hh, sizeof gh) != 0;
+        for (int i = 0; i < H * C; ++i) {
+            const int r = i - j * C;
+            uint32_t pb = 0;
+            if (r >= 0 && r < R) std::memcpy(&pb, &hp[r], 4);
+            bad += go[i] != (r >= 0 && r < R ? (uint64_t) (uint32_t) hi[r] | ((uint64_t) pb << 32) : ~0ull);
+        }
+        for (int r = 0; r < C; ++r) bad += gt[r] != (r < R ? hi[r] : -1);
+        cond_bad += (gr != 0) != more;
+        went_on += more;
+    }
+    std::printf("mtp_rows_end, %d trials: tokens, words and probabilities %s (%d); conditional %s (%d; the chain goes on in %d)"
+                " | warm", trials, bad ? "FAIL" : "exact", bad, cond_bad ? "FAIL" : "the host's rule", cond_bad, went_on);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    for (int R : {1, 4, 8}) {
+        k::ChainRowsEnd e;
+        e.ids = ids; e.probs = probs; e.tok = tok; e.out = out; e.hist = hist; e.j = 3; e.rows = R;
+        for (int i = 0; i < 210; ++i) {
+            if (i == 10) cudaEventRecord(e0, s);
+            k::mtp_rows_end(e, s);
+        }
+        cudaEventRecord(e1, s);
+        ck(cudaEventSynchronize(e1), "bench");
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        std::printf(" %d rows %.1f us%s", R, ms * 1e3f / 200.0f, R == 8 ? "\n" : ",");
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    for (void* p : {(void*) ids, (void*) tok, (void*) limit, (void*) ran, (void*) probs, (void*) hist, (void*) th, (void*) out})
+        cudaFree(p);
+    return bad || cond_bad;
 }
 }  // namespace
 
@@ -148,6 +260,7 @@ int main(int argc, char** argv) {
     cudaFree(d_tok);
     cudaFree(d_slot);
     cudaFree(d_hist);
+    fail |= rows_end(trials, s);
     std::printf("draft_top1_parity: %s\n", fail ? "FAIL" : "OK");
     return fail;
 }

@@ -76,7 +76,7 @@ constexpr int kQsaSegMaxRows = 16;
 
 /// qsa_dec_kv_post's contract with the per-sequence fields (k_q .. block_pos, tail_snap, max_cells) taken from the
 /// row's slot; `a.tail_snap` non-null: each segment's indexer block first copies its slot's tail to the slot's
-/// tail_snap. `n` is the window's row count.
+/// tail_snap. `n` is the window's row count.  A row with a negative slot appends nothing.
 void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, const QsaShapes& s,
                          const RopeScaling& scaling, void* stream);
 

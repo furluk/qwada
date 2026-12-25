@@ -396,6 +396,36 @@ int main(int argc, char** argv) {
         parity("eight, mixed", 8, {0, 1, 2047, 2051, 3333, 4096, 5400, 100}, 24, mode, 16);
     }
 
+    // ---- a row with a negative slot appends nothing (the K/V part alone, as the draft layer appends)
+    {
+        Window w;
+        w.S = 6;
+        const std::vector<int> pos0 = {40, 700, 2100, 4090, 5000, 900, 1, 2};
+        for (int j = 0; j < w.S; ++j) { w.slot[j] = j; w.first[j] = w.R; w.len[j] = 1 + j % 3; w.R += w.len[j]; }
+        stage(w, pos0, false);
+        std::vector<k::QsaSeg> rows(MAXROWS, k::QsaSeg{-1, 0, 0, 0});
+        for (int j = 0; j < w.S; j += 2)
+            for (int t = 0; t < w.len[j]; ++t) rows[w.first[j] + t] = {w.slot[j], w.first[j], w.len[j], 0};
+        up(d_rows, rows);
+        for (int j = 0; j < w.S; j += 2) {
+            Slot& x = A[0][w.slot[j]];
+            k::QsaDecKvPost a = kv_args(O[0], false, w.first[j]);
+            a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = x.table; a.host = host_of(x);
+            a.part = 1;
+            k::qsa_dec_kv_post(a, w.len[j], S_, sc, cs);
+        }
+        k::QsaDecKvPost a = kv_args(O[1], false, 0);
+        a.part = 1;
+        k::QsaSegTable t;
+        t.slots = d_slots[0]; t.rows = d_rows; t.n_rows = w.R; t.n_seg = 1;
+        k::qsa_dec_kv_post_seg(a, t, w.R, S_, sc, cs);
+        ck(cudaStreamSynchronize(cs), "sync");
+        size_t tot = 0;
+        cmp_state(tot, true);
+        if (tot) ++g_fail;
+        std::printf("rows without a slot: %s\n", tot ? "FAIL" : "bitwise, their slots untouched");
+    }
+
     // ---- microbench: a fixed window of 5 segments (8 rows) and of 8 segments (8 rows), one call vs one per segment
     for (int nseg : {2, 5, 8}) {
         Window w;

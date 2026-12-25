@@ -1138,6 +1138,33 @@ bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, const float* probs
 }
 
 namespace {
+__global__ void mtp_rows_end_kernel(ChainRowsEnd e) {
+    bool more = false;
+    for (int r = 0; r < e.rows; ++r) {
+        const int32_t id = e.ids[r];
+        const float p = e.probs[r];
+        float* const hist = e.hist + r * kDraftChainSteps;
+        e.tok[r] = id;
+        ((volatile unsigned long long*) e.out)[e.j * kChainRows + r] =
+            (unsigned long long) (uint32_t) id | ((unsigned long long) __float_as_uint(p) << 32);
+        if (e.cond && e.j + 1 < e.limit[r]) more |= draft_cum_dev(hist, e.j, p) >= e.th[r];
+        hist[e.j] = p;
+    }
+    if (e.cond) cudaGraphSetConditional((cudaGraphConditionalHandle) e.cond_h, more ? 1u : 0u);
+}
+}  // namespace
+
+void mtp_rows_end(const ChainRowsEnd& e, void* stream) {
+    if (e.j < 0 || e.j >= kDraftChainSteps || e.rows < 1 || e.rows > kChainRows || !e.ids || !e.probs || !e.tok ||
+        !e.out || !e.hist || (e.cond && (!e.th || !e.limit))) {
+        qwada::log::error("qwada", "mtp_rows_end: bad arguments");
+        std::exit(1);
+    }
+    mtp_rows_end_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(e);
+    check("mtp_rows_end");
+}
+
+namespace {
 __global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
     const int q = blockIdx.y;
     int32_t* st = steps + q * 4;

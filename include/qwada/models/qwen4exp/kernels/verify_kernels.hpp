@@ -234,6 +234,23 @@ void mtp_stage(const MtpStageSeg* segs, int n_segs, float* f_dst, const float* f
 /// conditional graph nodes.
 bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, const float* probs, const DraftStepEnd& se,
                   void* stream);
+/// Chain step j's end for one draft of each of `rows` sequences: tok[r] = ids[r], out[j * kChainRows + r] = the token
+/// (low word) and its probability's float bits (host-mapped, one 64-bit store), hist[r * 16 + j] = the probability.
+/// With `cond` the conditional (IF) handle cond_h is set to whether some row has j + 1 < limit[r] and passes
+/// draft_cum.hpp's rule against th[r].
+constexpr int kChainRows = 8;
+struct ChainRowsEnd {
+    const int32_t* ids = nullptr;
+    const float* probs = nullptr;
+    int32_t* tok = nullptr;
+    uint64_t* out = nullptr;
+    float* hist = nullptr;
+    const float* th = nullptr;
+    const int32_t* limit = nullptr;
+    unsigned long long cond_h = 0;
+    int j = 0, rows = 0, cond = 0;
+};
+void mtp_rows_end(const ChainRowsEnd& e, void* stream);
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the

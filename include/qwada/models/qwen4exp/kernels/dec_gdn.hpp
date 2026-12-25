@@ -57,6 +57,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
 /// dec_gdn_rec over a segmented window (verify_kernels.hpp SegRow): each segment's tokens from its own state (the
 /// layer's at rows[].gdn + state_off), one launch for all n_rows window rows; a.state is unused.  max_n: the most rows
 /// a segment holds (at most kDecMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  No a.state_out.
+/// With a.o and a.done (h_v zeroed counters per window row) each segment's head takes a block per column group.
 struct SegRow;
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream);
 

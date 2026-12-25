@@ -26,7 +26,10 @@ before other warps read it.
 A finisher or a lazy layer can process a previous window of a different
 width. All ordinary fused windows of a verifier share the same layout.
 A one-token window that updates state in place owes only convolution
-history. Segmented, split-head and unfused paths retain V replay.
+history. Split-head and unfused paths retain V replay.
+
+A batch window saves deltas in the same layout. The segmented commit
+replays each slot's own accepted prefix on that slot's state.
 
 ## Parity
 
@@ -38,7 +41,9 @@ All 104 cases matched V replay bit for bit for state and convolution
 history under static, dynamic and lazy commit. Outputs, Q8_1 packing,
 K and gates matched the stage kernels. All 18 existing hashes matched.
 
-The full recurrence suite passed, including segmented windows.
+The full recurrence suite passed, including segmented windows. For 24
+mixes of one to eight slots with one to eight rows each, committing
+from deltas and from V left the same bits in every slot.
 `dec_commit_parity --exclusive-cuda` with `--finisher` matched
 static delta replay before, during and after the dynamic commit for
 every nonempty prefix. With `--lazy`, all 175 cases matched.

@@ -65,7 +65,7 @@ bool Verifier::writes_state(int T) const {
 
 // The finisher and lazy layers can replay a different width. Use one layout for the entire graph set.
 bool Verifier::saves_gdn_delta() const {
-    return !batch_rec_ && gs_nk0_ == 0 && g_->n_embd == models::qwen4exp::active_shape().embd &&
+    return gs_nk0_ == 0 && g_->n_embd == models::qwen4exp::active_shape().embd &&
            max_t_ <= kernels::kDecMaxT && kernels::dec_gdnf_mode() != 0;
 }
 

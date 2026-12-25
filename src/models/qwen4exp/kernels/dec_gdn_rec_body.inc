@@ -597,6 +597,19 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     split_block<MAXT>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm);
 }
 
+// The launch's arguments moved to the segment of row `r`.
+__device__ __forceinline__ DecRecArgs seg_args(DecRecArgs a, const SegRow& r, size_t state_off) {
+    const size_t vd = (size_t) S * a.h_v, r0 = (size_t) r.row0;
+    a.state = r.gdn + state_off;
+    a.qkv += r0 * a.C; a.x += r0 * a.n_embd; a.z += r0 * vd; a.h += r0 * a.C;
+    a.gate += r0 * a.h_v; a.beta += r0 * a.h_v;
+    if (a.y) a.y += r0 * vd;
+    if (a.o) a.o += r0 * vd;
+    if (a.done) a.done += r0 * a.h_v;
+    a.yq = static_cast<char*>(a.yq) + r0 * (vd / 32) * sizeof(Q81);
+    return a;
+}
+
 // One block per segment row and value head; only each segment's first row computes.
 template<int MAXT>
 __global__ void __launch_bounds__(4 * S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows,
@@ -606,14 +619,7 @@ __global__ void __launch_bounds__(4 * S) rec_seg_kernel(const DecRecArgs a0, con
     extern __shared__ __align__(16) unsigned char rec_storage[];
     RecSmem* groups = reinterpret_cast<RecSmem*>(rec_storage);
     const int rank = threadIdx.x / S;
-    DecRecArgs a = a0;
-    const size_t vd = (size_t) S * a.h_v, r0 = (size_t) r.row0;
-    a.state = r.gdn + state_off;
-    a.qkv += r0 * a.C; a.x += r0 * a.n_embd; a.z += r0 * vd; a.h += r0 * a.C;
-    a.gate += r0 * a.h_v; a.beta += r0 * a.h_v;
-    if (a.y) a.y += r0 * vd;
-    a.yq = static_cast<char*>(a.yq) + r0 * (vd / 32) * sizeof(Q81);
-    rec_block<MAXT, true>(a, r.n, blockIdx.x, rank, groups[rank], groups);
+    rec_block<MAXT, true>(seg_args(a0, r, state_off), r.n, blockIdx.x, rank, groups[rank], groups);
 }
 
 // token t of value head `head`, one warp: the head's four 32-value sums of squares of a.o (sq32's tree, in one
@@ -710,11 +716,8 @@ __device__ __forceinline__ void norm_rank(const DecRecArgs& a, int T, int head, 
 // One block per value head and column group, rec_split_kernel's work; the head's last block to finish then
 // normalizes the head's tokens, one warp per rank (norm_rank).  a.done[head] counts the finished blocks and is left
 // zero.
-template<int T>
-__global__ void __launch_bounds__(S) rec_quad_kernel(const DecRecArgs a) {
-    // The butterflies need a power of two, but the recurrence can use the exact window.
-    constexpr int MAXT = T <= 2 ? T : T <= 4 ? 4 : 8;
-    __shared__ RecSmem sm;
+template<int MAXT>
+__device__ __forceinline__ void quad_block(const DecRecArgs& a, int T, RecSmem& sm) {
     const int head = blockIdx.x / 4;
     split_block<MAXT>(a, T, head, blockIdx.x % 4, sm);
     // Publish all columns through the leader. The last arrival acquires the other groups' stores.
@@ -730,6 +733,34 @@ __global__ void __launch_bounds__(S) rec_quad_kernel(const DecRecArgs a) {
     stamp(a, 7, blockIdx.x);
     norm_rank<MAXT>(a, T, head, a.nk > 0 ? a.nk * (a.h_v / a.h_k) : a.h_v, threadIdx.x / 32, threadIdx.x % 32, sm);
     stamp(a, 8, blockIdx.x);
+}
+
+template<int T>
+__global__ void __launch_bounds__(S) rec_quad_kernel(const DecRecArgs a) {
+    // The butterflies need a power of two, but the recurrence can use the exact window.
+    constexpr int MAXT = T <= 2 ? T : T <= 4 ? 4 : 8;
+    __shared__ RecSmem sm;
+    quad_block<MAXT>(a, T, sm);
+}
+
+// rec_quad_kernel for every segment, blockIdx.y the row whose segment it computes (only a segment's first row).  A
+// segment's length is known only on the device: each takes the narrowest butterflies that hold it.
+template<int MAXT>
+__global__ void __launch_bounds__(S) rec_quad_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off) {
+    const SegRow r = rows[blockIdx.y];
+    if (r.j != 0) return;
+    __shared__ RecSmem sm;
+    const DecRecArgs a = seg_args(a0, r, state_off);
+    if constexpr (MAXT > 4) {
+        if (r.n > 4) { quad_block<8>(a, r.n, sm); return; }
+    }
+    if constexpr (MAXT > 2) {
+        if (r.n > 2) { quad_block<4>(a, r.n, sm); return; }
+    }
+    if constexpr (MAXT > 1) {
+        if (r.n > 1) { quad_block<2>(a, r.n, sm); return; }
+    }
+    quad_block<1>(a, 1, sm);
 }
 
 }  // namespace
@@ -800,7 +831,13 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     }
     const dim3 grid((unsigned) a.h_v, (unsigned) n_rows);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (max_n <= 2) launch_head(rec_seg_kernel<2>, grid, s, a, rows, state_off);
+    if (a.o != nullptr && a.done != nullptr) {
+        const dim3 qgrid(grid.x * 4, grid.y), block(S);
+        if (max_n <= 1) launch_pdl(rec_quad_seg_kernel<1>, qgrid, block, 0, s, a, rows, state_off);
+        else if (max_n <= 2) launch_pdl(rec_quad_seg_kernel<2>, qgrid, block, 0, s, a, rows, state_off);
+        else if (max_n <= 4) launch_pdl(rec_quad_seg_kernel<4>, qgrid, block, 0, s, a, rows, state_off);
+        else launch_pdl(rec_quad_seg_kernel<kDecMaxT>, qgrid, block, 0, s, a, rows, state_off);
+    } else if (max_n <= 2) launch_head(rec_seg_kernel<2>, grid, s, a, rows, state_off);
     else if (max_n <= 4) launch_head(rec_seg_kernel<4>, grid, s, a, rows, state_off);
     else launch_head(rec_seg_kernel<kDecMaxT>, grid, s, a, rows, state_off);
     const cudaError_t e = cudaGetLastError();

@@ -30,6 +30,11 @@ arrival acquires all four groups’ writes. A block vote passes the
 result to all threads before normalization. Counters return to zero.
 Overlapping invocations need separate counters and output storage.
 
+A batch window gives every slot and value head its own four blocks and
+counter. The launch is compiled for the longest segment, and each block
+uses the reduction tree for its own segment's length, so a slot's result
+does not depend on the other slots.
+
 Projection formats, state precision, FP32 accumulation order, gated
 RMS normalization and Q8_1 packing stay the same.
 
@@ -47,6 +52,16 @@ kernels’ gate values. The table gives maxima of
 |---|---:|---:|---:|---|---|
 | Qwen4 | 1.5e-7 | 8.8e-7 | 1.2e-7 | `44f64435dedf2b91` | `fb16473426a5b006` |
 | Flash-Next | 1.6e-7 | 2.1e-6 | 1.1e-7 | `e8d0cc65a46e8ef7` | `9518ffa73f04ac73` |
+
+For batch windows, `dec_gdn_parity` compares 24 mixes of one to eight
+slots with one to eight rows each, bit for bit, with single-sequence
+windows. Development microbenchmark of the recurrence per layer in µs,
+one block per head → one block per column group, on an RTX 4090 at 450 W:
+
+| Slots × rows | Qwen4 | Flash-Next |
+|---|---:|---:|
+| 8 × 1 | 24.1 → 20.8 | 43.9 → 35.4 |
+| 1 × 8 | 23.9 → 17.3 | 19.6 → 13.0 |
 
 Compute Sanitizer reported no errors in memcheck or synccheck on
 `--rec-only` and no racecheck hazards on the two eight-token launches.

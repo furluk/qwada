@@ -19,8 +19,9 @@ float slot_prob(uint64_t s) {
 }
 constexpr uint64_t kSlotEmpty = 0xffffffffull;   // token -1
 
-// The per-layer rows the window needs if it takes `tok` after `prev`
-void prefetch_rows(SessionState& ss, int32_t* prev, int32_t tok) {
+}  // namespace
+
+void mtp_detail::prefetch_ple_rows(SessionState& ss, int32_t* prev, int32_t tok) {
     if (tok < 0) return;
     uint32_t rows16[qwada::kernels::PLE_N_HEADS];
     qwada::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
@@ -28,7 +29,6 @@ void prefetch_rows(SessionState& ss, int32_t* prev, int32_t tok) {
     prev[1] = tok;
     ss.ple.table->prefetch_rows(rows16);
 }
-}  // namespace
 
 // The K/V range, the context rows and the head tier of a round over T rows
 void MtpDrafter::prepare_round(int T, const int32_t* tokens, int64_t p, int a) {
@@ -45,87 +45,27 @@ void MtpDrafter::prepare_round(int T, const int32_t* tokens, int64_t p, int a) {
     if (tier2_recent_ > 0) --tier2_recent_;
 }
 
-void MtpDrafter::write_round(const RoundInputs& in, int T, const int32_t* tokens, int64_t p, int a, int steps) const {
+void MtpDrafter::write_round(int T, const int32_t* tokens, int64_t p, int a, int steps) const {
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
-        in.step[row * 4 + 0] = (int32_t) cell;
-        in.step[row * 4 + 1] = (int32_t) (cell + 1);
-        in.step[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
-        in.step[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) in.pos[row * NH + h] = (int32_t) cell;
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
     };
     for (int t = 0; t < T; ++t) {
-        in.tok[t] = tokens[t];
+        h_tok_[t] = tokens[t];
         put(t, p + t);
     }
     put(2 * max_t_ - 1, p + a);   // draft 0's cell
     for (int j = 1; j < steps; ++j) put(max_t_ + j - 1, p + a + j);
-    for (int j = 0; j < steps; ++j) ((volatile uint64_t*) in.out)[j] = kSlotEmpty;
-    in.row[0] = a;
-    in.row[1] = 0;
+    for (int j = 0; j < steps; ++j) ((volatile uint64_t*) h_out_)[j] = kSlotEmpty;
+    h_row_[0] = a;
+    h_row_[1] = 0;
     // entry 2 is reserved: the row layout is fixed by the graphs that copy it
     const float cum_th = cum_th_ >= 0.0f ? cum_th_ : draft_cum_base();
-    std::memcpy(&in.row[3], &cum_th, sizeof(float));   // the window's threshold, read by the conditional graph
-}
-
-bool MtpDrafter::launch_first(int k, int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a,
-                              std::string& err) {
-    if (k < 0 || k >= (int) first_.size() || max_drafts_ != 1 || T < 1 || T > std::min(max_t_, qwada::kernels::kVerifyMaxT) ||
-        a < 0 || a >= T) {
-        err = "mtp: first draft arguments out of range";
-        return false;
-    }
-    if (!flush(id, err) || !use_store(id, err)) return false;
-    const OnDevice on_device(device_);
-    prepare_round(T, tokens, p, a);
-    if (!capture_round(T, err)) return false;
-    First& f = first_[(size_t) k];
-    write_round(f.host, T, tokens, p, a, 1);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    // the round reads the shared inputs, so each sequence's reach them on the stream
-    const qwada::kernels::CopyRange in[] = {
-        {(void*) window_R_, R_rows, (int64_t) ((size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float))},
-        {m_tok_, f.dev.tok, (int64_t) tok_bytes_},
-        {m_step_, f.dev.step, (int64_t) step_bytes_},
-        {m_pos_, f.dev.pos, (int64_t) pos_bytes_},
-        {m_row_, f.dev.row, 16}};
-    qwada::kernels::copy_ranges(in, 5, cs_);
-    cs_busy_ = true;
-    if (cudaGraphLaunch(round_exec_[tier_][T], cs_) != cudaSuccess) {
-        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    const qwada::kernels::CopyRange out[] = {{f.head, sample_, (int64_t) (g_->n_embd * sizeof(float))}, {f.dev.out, m_out_, 16}};
-    qwada::kernels::copy_ranges(out, 2, cs_);
-    (void) cudaStreamQuery(cs_);
-    f.ple = ple_ss_ ? ple_ss_ : ss_;
-    if (f.ple != nullptr && f.ple->ple.ready() && f.ple->ple.table != nullptr) {
-        std::copy_n(f.ple->ple_prev, 2, f.ple_prev);
-        prefetch_rows(*f.ple, f.ple_prev, tokens[a]);
-    } else {
-        f.ple = nullptr;
-    }
-    ++rounds;
-    return true;
-}
-
-bool MtpDrafter::collect_first(int k, int32_t& draft, float& prob, std::string& err) {
-    First& f = first_[(size_t) k];
-    uint32_t spins = 0;
-    SpinWait spin;
-    while (slot_token(slot_at(f.host.out, 0)) < 0) {
-        spin();
-        if ((++spins & (spin.yielding() ? 63u : 1023u)) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
-    }
-    const uint64_t s = slot_at(f.host.out, 0);
-    draft = slot_token(s);
-    prob = slot_prob(s);
-    if (draft < 0) {
-        err = std::string("mtp draft: ") + cudaGetErrorString(cudaStreamSynchronize(cs_));
-        return false;
-    }
-    if (f.ple != nullptr && draft_keep(&prob, 0, cum_th_ >= 0.0f ? cum_th_ : draft_cum_base())) prefetch_rows(*f.ple, f.ple_prev, draft);
-    return true;
+    std::memcpy(&h_row_[3], &cum_th, sizeof(float));   // the window's threshold, read by the conditional graph
 }
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
@@ -166,13 +106,13 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         cs_busy_ = false;
     }
     const float cum_th = cum_th_ >= 0.0f ? cum_th_ : draft_cum_base();
-    write_round({h_tok_, h_step_, h_pos_, h_row_, (uint64_t*) h_out_}, T, tokens, p, a, max_steps);
+    write_round(T, tokens, p, a, max_steps);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
     const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
     int32_t ple_prev[2] = {do_ple ? pss->ple_prev[0] : 0, do_ple ? pss->ple_prev[1] : 0};
-    auto prefetch_ple = [&](int32_t tok) { if (do_ple) prefetch_rows(*pss, ple_prev, tok); };
+    auto prefetch_ple = [&](int32_t tok) { if (do_ple) prefetch_ple_rows(*pss, ple_prev, tok); };
 
     int n = 0;
     if (max_steps > 0) {

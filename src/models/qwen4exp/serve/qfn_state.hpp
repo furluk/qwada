@@ -458,7 +458,7 @@ private:
     bool move_draft(int from, int to, int64_t cells, std::string& e);   ///< `from` holds nothing after
     bool copy_draft(int from, int to, int64_t cells, std::string& e);
     void drop_draft(int store);   ///< gives back what the block drafter backs for it
-    bool draft_blocks(const int* rows, const int* lens, const int* r0s, const int* n_keep, const int64_t* p0s,
+    bool draft_blocks(const int* rows, const int* r0s, const int* n_keep, const int64_t* p0s,
                       const int32_t* picks, const char* const* fin_of, int n_segs, int n_rows);
     bool slot_digest(int b, int64_t upto, uint64_t* part);
     bool batch_step();

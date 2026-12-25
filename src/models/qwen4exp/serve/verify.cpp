@@ -197,7 +197,7 @@ int QfnRuntime::capture_windows() {
     S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
     if (dflash2 && dflash2->uses_mtp()) mtp.set_max_drafts(1);
     else if (mtp_on && (pipe_want || S_mtp < S)) mtp.set_max_drafts((pipe_on ? qwada::core::kMtpChainMax : S_mtp) - 1);
-    if (mtp_on && !mtp.prewarm(err)) {
+    if (mtp_on && (!mtp.prewarm(err) || !mtp.prewarm_slots(err))) {
         qwada::log::error("qwada serve", "capturing the draft graphs failed: %s", err.c_str());
         return 1;
     }

@@ -259,8 +259,6 @@ public:
         int sk = 0, smatch = 0;        ///< the proposal the policy weighed (0: none) and its match length
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         bool from_sfx = false;
-        double acc = 0.6;          ///< drafts accepted per offered, smoothed: who gets the free rows
-        int64_t since_draft = 0;   ///< windows since the slot last drafted
         int64_t windows = 0;
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
     };

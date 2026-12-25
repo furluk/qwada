@@ -355,7 +355,6 @@ bool QfnRuntime::batch_step() {
                     sl.landed = a > 0 || (Tw == 1 && next_held);
                 }
             } else if (Tw > 1 && !sl.from_sfx) sl.cum.observe(sl.dprob, Tw - 1, a);
-            if (Tw > 1) sl.acc = 0.8 * sl.acc + 0.2 * ((double) a / (double) (Tw - 1));
             sl.drafts_offered += Tw - 1;
             sl.drafts_accepted += a;
             if (sl.sfx) for (int e = 0; e < k; ++e) sl.sfx->append(outb[r0s[sg] + e]);
@@ -396,49 +395,23 @@ bool QfnRuntime::batch_step() {
     bt_emit += msd(w2, w3);
     if (real) {
         if (dflash2) {
-            if (!draft_blocks(rows, lens, r0s, n_keep, p0s, outb, fin_of, S, R)) {
+            if (!draft_blocks(rows, r0s, n_keep, p0s, outb, fin_of, S, R)) {
                 return failed(err.c_str());
             }
         } else {
-            // the next windows' drafts, one slot at a time on the slot's own draft K/V.  The rows beyond one per
-            // slot go to the slots most likely to use them; the others only advance their draft K/V.
-            int cont[MR], nc = 0;
-            for (int sg = 0; sg < S; ++sg) if (fin_of[sg] == nullptr) cont[nc++] = sg;
-            int nfull = std::min(nc, MB - nc);
-            sort_small(cont, nc, [&](int x1, int x2) {
-                const BSlot& s1 = bs[(size_t) rows[x1]];
-                const BSlot& s2 = bs[(size_t) rows[x2]];
-                return s1.acc + 0.05 * (double) s1.since_draft > s2.acc + 0.05 * (double) s2.since_draft;
-            });
-            const float* Rw = mtp.keep_rows(ver.final_R_all(), R, err);
-            if (Rw == nullptr) return failed(err.c_str());
-            const int64_t HCN = (int64_t) g.hc * g.n_embd;
-            for (int ci = 0; ci < nc; ++ci) {
-                const int sg = cont[ci];
-                const int b = rows[sg];
-                BSlot& sl = bs[(size_t) b];
-                const int Tw = lens[sg];
-                const int a = n_keep[sg] - 1;
-                mtp.set_ple_session(bslot_ss[0][(size_t) b].get());
-                sl.n_dr = 0;
-                if (ci < nfull) {
-                    mtp.set_cum_th(sl.cum.th());
-                    int nd = 0;
-                    if (!mtp.draft_seq(b, Rw + (size_t) r0s[sg] * HCN, Tw, outb + r0s[sg], p0s[sg], a, sl.dr, err, sl.dprob,
-                                       &nd)) {
-                        return failed(err.c_str());
-                    }
-                    sl.n_dr = nd;
-                    sl.since_draft = 0;
-                } else {
-                    ++sl.since_draft;
-                    if (!mtp.defer_rows(b, Rw + (size_t) r0s[sg] * HCN, outb + r0s[sg], n_keep[sg], p0s[sg], err)) {
-                        return failed(err.c_str());
-                    }
-                }
+            // the kept rows into each slot's draft K/V, then the next window's drafts of every slot that goes on
+            qwada::core::MtpDrafter::SlotRound seqs[MR];
+            int nc = 0;
+            for (int sg = 0; sg < S; ++sg) nc += fin_of[sg] == nullptr ? 1 : 0;
+            for (int sg = 0; sg < S; ++sg) {
+                BSlot& sl = bs[(size_t) rows[sg]];
+                const int limit = fin_of[sg] == nullptr && nc < MB ? S_mtp - 1 : 0;
+                seqs[sg] = {rows[sg], r0s[sg], n_keep[sg], p0s[sg], outb + r0s[sg], limit, sl.cum.th(),
+                            bslot_ss[0][(size_t) rows[sg]].get(), sl.dr, sl.dprob};
             }
-            mtp.set_ple_session(rsp);
-            if (!mtp.idle(err)) { return failed(err.c_str()); }   // (the kept rows are copied)
+            if (!mtp.launch_slots(seqs, S, ver.final_R_all(), err) || !mtp.collect_slots(seqs, S, err) || !mtp.idle(err))
+                return failed(err.c_str());
+            for (int sg = 0; sg < S; ++sg) bs[(size_t) rows[sg]].n_dr = seqs[sg].n;
         }
         bt_draft += msd(w3, Clock::now());
         bt_draft_last = msd(w3, Clock::now());
@@ -494,13 +467,10 @@ bool QfnRuntime::batch_step() {
     return true;
 }
 
-// The window's rows into each slot's draft context, then every continuing slot's next block.  With DMTP the native
-// MTP drafts a slot's first token; the blocks of the slots before it run meanwhile.
-bool QfnRuntime::draft_blocks(const int* rows, const int* lens, const int* r0s, const int* n_keep, const int64_t* p0s,
+// The window's rows into each slot's draft context, then every continuing slot's next block.
+bool QfnRuntime::draft_blocks(const int* rows, const int* r0s, const int* n_keep, const int64_t* p0s,
                               const int32_t* picks, const char* const* fin_of, int n_segs, int n_rows) {
     const bool dmtp = dflash2->uses_mtp();
-    const float* residual = dmtp ? mtp.keep_rows(ver.final_R_all(), n_rows, err) : nullptr;
-    if (dmtp && residual == nullptr) return false;
     int nc = 0;
     qwada::core::DFlash2::SlotRows kept[qwada::kernels::kVerifyMaxT];
     for (int sg = 0; sg < n_segs; ++sg) {
@@ -515,15 +485,14 @@ bool QfnRuntime::draft_blocks(const int* rows, const int* lens, const int* r0s, 
         const int64_t left = std::min<int64_t>(slot_cap[(size_t) b] - sl.p, sl.max_new - sl.produced) - 1;
         return (int) std::clamp<int64_t>(std::min<int64_t>(left, draft_share(ver.batch_max_t(), nc)), 0, S_all - 1);
     };
-    // with DMTP every slot's native draft is queued before the first is waited for
-    for (int sg = 0; dmtp && sg < n_segs; ++sg) {
-        if (fin_of[sg] != nullptr) continue;
-        const int b = rows[sg];
-        const float* own = residual + (size_t) r0s[sg] * (size_t) (g.hc * g.n_embd);
-        const int32_t* next = picks + r0s[sg];
-        mtp.set_ple_session(bslot_ss[0][(size_t) b].get());
-        if (!(room(b) == 0 ? mtp.defer_rows(b, own, next, n_keep[sg], p0s[sg], err)
-                           : mtp.launch_first(sg, b, own, lens[sg], next, p0s[sg], n_keep[sg] - 1, err))) return false;
+    qwada::core::MtpDrafter::SlotRound first[qwada::kernels::kVerifyMaxT];
+    if (dmtp) {   // the native MTP drafts every slot's first token
+        for (int sg = 0; sg < n_segs; ++sg) {
+            BSlot& sl = bs[(size_t) rows[sg]];
+            first[sg] = {rows[sg], r0s[sg], n_keep[sg], p0s[sg], picks + r0s[sg], fin_of[sg] == nullptr && room(rows[sg]) > 0,
+                         0.0f, bslot_ss[0][(size_t) rows[sg]].get(), sl.dr, sl.dprob};
+        }
+        if (!mtp.launch_slots(first, n_segs, ver.final_R_all(), err) || !mtp.collect_slots(first, n_segs, err)) return false;
     }
     int n = 0;
     for (int sg = 0; sg < n_segs; ++sg) {
@@ -534,19 +503,15 @@ bool QfnRuntime::draft_blocks(const int* rows, const int* lens, const int* r0s, 
         const int limit = fin_of[sg] != nullptr ? 0 : room(b);
         if (limit == 0) continue;
         if (dmtp) {
-            if (!mtp.collect_first(sg, sl.dr[0], sl.dprob[0], err)) return false;
             sl.n_dr = !dflash2->ready(sl.p, b) ? 1 : sl.block.next_dmtp(previous, sl.landed, limit, false, sl.dprob[0], dmtp_min_prob);
         } else if (dflash2->ready(sl.p, b)) {
             sl.n_dr = sl.block.next(previous, sl.landed, limit);
         }
         if (sl.n_dr > (dmtp ? 1 : 0))
-            blocks[n++] = {b, sl.x, sl.p, sl.n_dr, sl.dr, sl.dprob, dmtp ? mtp.first_head(sg) : nullptr};
+            blocks[n++] = {b, sl.x, sl.p, sl.n_dr, sl.dr, sl.dprob, dmtp ? mtp.slot_head(first[sg].row) : nullptr};
     }
     if (!dflash2->launch_slots(blocks, n, err, dmtp && n > 0 ? mtp.done_event() : nullptr)) return false;
-    if (dmtp) {
-        mtp.set_ple_session(rsp);
-        if (!mtp.idle(err)) return false;   // the kept rows are copied
-    }
+    if (dmtp && !mtp.idle(err)) return false;
     // slots that draft nothing still take their context rows
     return dflash2->collect_slots(blocks, n, err) && dflash2->wait(err);
 }

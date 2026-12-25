@@ -33,10 +33,14 @@ void MtpDrafter::note_cells(int64_t lo, int64_t hi) {
     if (hi <= lo) return;
     if (dirty_hi_ <= dirty_lo_) { dirty_lo_ = lo; dirty_hi_ = hi; }
     else { dirty_lo_ = std::min(dirty_lo_, lo); dirty_hi_ = std::max(dirty_hi_, hi); }
-    if (store_hi_.empty()) return;
+    if (!store_hi_.empty()) note_store(cur_, lo, hi);
+}
+
+void MtpDrafter::note_store(int id, int64_t lo, int64_t hi) {
+    hi = std::min(hi, st_.max_cells);
     // the sequence ends where its latest write ends; a write that starts well below the end (another prompt, a
     // rolled-back turn) starts it again there, past the cells a window writes ahead of its position
-    int64_t& end = store_hi_[(size_t) cur_];
+    int64_t& end = store_hi_[(size_t) id];
     end = lo + 4 * (int64_t) max_t_ + 64 < end ? hi : std::max(end, hi);
 }
 
@@ -117,8 +121,6 @@ bool MtpDrafter::use_store(int id, std::string& err) {
 bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err) {
     if (n_stores_ == 0 || from == to) return true;
     if (from < 0 || from > n_stores_ || to < 0 || to > n_stores_) { err = "mtp: no such K/V store"; return false; }
-    if (!flush(from, err)) return false;
-    pend_tok_[(size_t) to].clear();
     const OnDevice on_device(device_);
     KvArr lay[4];
     const int na = kv_layout(lay);
@@ -137,11 +139,6 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
     if (n_stores_ == 0) return conversation_kv_save(out, st_, *g_, cells, false, err);
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
     const int prev = cur_;
-    if (!pend_tok_[(size_t) id].empty()) {
-        // its deferred rows are computed in the working state; the sequence there comes back whole within its ring
-        note_cells(0, store_hi_[(size_t) prev]);
-        if (!flush(id, err)) return false;
-    }
     // the image comes from the host copy, which a ring shares with every sequence: the one it holds puts its pages
     // back first (another sequence's come from its store, below)
     if (cur_ == id && !ring_to_host(err)) return false;

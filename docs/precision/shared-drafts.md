@@ -24,17 +24,24 @@ graph.
 
 Context rows of a lone request and of prompts keep the [Q8_1 projections](draft-projections.md).
 
-## Native MTP drafts for DMTP
+## Native MTP drafts
 
-Each DMTP block starts from its slot's native MTP step. These steps share one working K/V, so they run one after another. The engine
-queues all of them before it waits for the first. One launch swaps a slot's K/V pages and stages its inputs. The step's kernels and
-arithmetic are the same as for a lone request.
+One round drafts for every slot of a window. With native MTP alone it proposes up to seven tokens per slot. With DMTP it proposes the
+first one, which starts the slot's block. The round needs INT8 K/V.
+
+1. The first graph computes the draft K/V of every row the window kept and appends each row to its own slot's store.
+2. The second graph holds one row per slot, and each step drafts one token for all of them. The next step runs while at least one slot
+   wants another draft. A slot that is done keeps its row but writes no K/V, and its further tokens are ignored.
+
+Weights, activations and K/V have the formats of a lone request. The 2-bit copy of the draft head is read once for up to four slots.
+Each slot's near-best rows are then scored exactly, as for one slot.
 
 ## Checks
 
 `dflash2_batch_parity` compares the projections, the head and the connection read with a double-precision CPU reference on the
 models' geometries, and with themselves at fewer rows. Every kernel that takes several blocks must match one block at a time, bit for
-bit.
+bit. `q5k_head_parity`, `q6k_head_parity` and `q80_proxy_parity` check the same for the native MTP pick with up to 16 slots.
+`draft_top1_parity` compares the end of a shared step, including the decision to go on, with the host's rule.
 
 | Kernel | Normalized RMS error against the CPU |
 |---|---:|
@@ -67,5 +74,18 @@ of all four requests together, 300 tokens each. Means of three rounds for DFlash
 | DFlash2 | 1,002 → 1,052 | 963 → 1,004 | 766 → 835 |
 | DMTP | 845 → 959 | 869 → 974 | 636 → 766 |
 
+Native MTP rounds against `60f50b58`, which drafted one slot after another. The same setup, with Flash-Next UD-IQ4_XS using resident
+experts. Tokens per second of all requests together, medians of four runs.
+
+| Model, drafter, slots | Code | JSON | Prose |
+|---|---:|---:|---:|
+| Qwen4, native MTP, 2 | 688 → 711 | | 577 → 607 |
+| Qwen4, native MTP, 4 | 880 → 963 | 1,047 → 1,216 | 698 → 743 |
+| Qwen4, DMTP, 4 | 969 → 1,004 | 1,264 → 1,301 | 750 → 783 |
+| Flash-Next, native MTP, 4 | 162 → 170 | | 144 → 148 |
+
+The pick for four slots takes 35 µs instead of 87 µs at width 2,048, and 38 µs instead of 122 µs at 2,560 (Q6_K, warm).
+
 Acceptance rates stayed within the spread between runs. Lone requests and Flash-Next with two slots did not change beyond it. All 768
-greedy tokens on Qwen4 and all 192 on Flash-Next matched the baseline.
+greedy tokens on Qwen4 and all 192 on Flash-Next matched the baseline. With native MTP rounds and fixed expert placement, all 1,200
+tokens of eight Flash-Next requests matched too.

@@ -43,6 +43,83 @@ void MtpDrafter::record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t 
     }
 }
 
+// The embedding branch: e2_ <- fc_embedding(rms(embed(tok_)) * w), T rows.
+bool MtpDrafter::record_embed(int T, uint8_t* xq, cudaStream_t cs, std::string& err) {
+    using namespace qwada::kernels;
+    const int64_t N = g_->n_embd;
+    const WeightRef* we = wt_->find("token_embd.weight");
+    if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
+    if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
+        ne->gather_dev(tok_, T, emb_, cs);
+    } else {
+        const auto* codes = (const uint8_t*) we->data;
+        const auto* scales = (const float*) (codes + we->codes_bytes);
+        const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
+        embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
+                             (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
+    }
+    native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+    for (int t = 0; t < T; t += 8) {
+        const int n = std::min(8, T - t);
+        native_quantize_q8_1(en_ + (size_t) t * N, xq, (int) N, n, cs);
+        native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq, e2_ + (size_t) t * N, (int) N, (int) N, n, cs);
+    }
+    return true;
+}
+
+// The drafts of rows [row, row + n) from their head inputs' q8_1 blocks: out_ids_ and probs_. True when the pick's
+// kernel also did the chain step's `end` (one row).
+bool MtpDrafter::record_pick(int row, const uint8_t* xq, const qwada::kernels::DraftStepEnd* end, cudaStream_t cs,
+                             int n) {
+    using namespace qwada::kernels;
+    const int64_t N = g_->n_embd;
+    const bool sub = dvocab_ != nullptr;
+    int32_t* const id = out_ids_ + row;
+    float* const prob = probs_ + row;
+    // the argmax drafts over the base rows only on tier 0
+    const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
+    // The head, its argmax and the argmax's probability in one launch (the probability's sum in
+    // another order: last bits), with the chain step's end when one is pending
+    if (sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr) {
+        const bool done =
+            head_->type() == 13
+                ? q5k_proxy_top1(proxy_, dhead_, xq, (int) nv, n_tier1_, dvocab_, id, prob, proxy_scratch_, cs, end, n)
+            : head_->type() == GGML_Q8_0
+                ? q80_proxy_top1(proxy_, head_->weights(), xq, (int) nv, n_tier1_, dvocab_, id, prob, proxy_scratch_, cs,
+                                 true, end, n)
+                : q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_, xq, (int) N, (int) nv,
+                                 n_tier1_, dvocab_, id, prob, proxy_scratch_, cs, rows_mapped_, end, n);
+        if (done) return end != nullptr;
+    }
+    if (n > 1) {
+        for (int r = 0; r < n; ++r) record_pick(row + r, xq + (size_t) r * native_q8_1_bytes((int) N, 1), nullptr, cs);
+        return false;
+    }
+    if (head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
+        q5k_head_top1(sub ? dhead_ : head_->weights(), xq, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr, id,
+                      prob, top_scratch_, cs))
+        return false;
+    if (rows_mapped_ && head_->type() == GGML_Q8_0)   // the subset's rows of the main head: the bits of a copy's rows
+        q80_mmvq_rows(head_->weights(), dvocab_, xq, head_logits_, (int) N, (int) nv, cs);
+    else if (rows_mapped_)
+        native_q6_k_mmvq_rows(head_->weights(), dvocab_, xq, head_logits_, (int) N, (int) nv, cs);
+    else if (head_->type() == 13 && q5k_head_supported((int) N, 1))   // the same bits
+        q5k_head_mmvq(sub ? dhead_ : head_->weights(), xq, head_logits_, (int) N, (int) nv, 1, cs);
+    else if (head_->planes())   // the whole head, in bit planes (a Q8_0 head's rows are always read by the map)
+        q80p_mmvq(head_->weights(), xq, head_logits_, (int) N, (int) nv, 1, cs);
+    else
+        native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq, head_logits_, (int) N, (int) nv, 1, cs);
+    if (sub && n_xcap_ > 0)   // a context row without a token never wins (the other rows always have one)
+        q5k_head_mask_unmapped(head_logits_ + (size_t) xbase_, dvocab_ + xbase_, (int) n_xcap_, cs);
+    if (diag_ != nullptr)   // the step's logits to the host, for the draft-tree study
+        cudaMemcpyAsync(diag_ + (size_t) chain_j_ * (size_t) diag_stride_, head_logits_, (size_t) nv * sizeof(float),
+                        cudaMemcpyDeviceToHost, cs);
+    if (sample_greedy_top_prob(head_logits_, 1, (int) nv, sub ? dvocab_ : nullptr, id, prob, cs)) return false;
+    // the pick, its probability, the map and the pending step end in one launch
+    draft_top1(head_logits_, (int) nv, sub ? dvocab_ : nullptr, id, prob, end, cs);
+    return end != nullptr;
+}
+
 // The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
 bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err, bool reuse_row) {
     using namespace qwada::kernels;
@@ -85,26 +162,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             native_quantize_q8_1(mixed_, kv_open_ ? xqr_ : xq_, (int) N, T, cs);
         } else {
             // ---- the two input branches
-            const WeightRef* we = wt_->find("token_embd.weight");
-            if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
             // par_: the embedding branch on the second stream, beside the hidden one (or the hidden input the
             // previous step already computed beside its head)
             if (par_) fork(cs);
             const cudaStream_t ce = par_ ? cs2_ : cs;
-            uint8_t* const xqe = par_ ? xq2_ : xq_;
             pscope(true);   // the embedding branch follows the fork
-            if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
-                ne->gather_dev(tok_, T, emb_, ce);
-            } else {
-                const auto* codes = (const uint8_t*) we->data;
-                const auto* scales = (const float*) (codes + we->codes_bytes);
-                const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
-                embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
-                                     (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, ce);
-            }
-            native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, ce);
-            native_quantize_q8_1(en_, xqe, (int) N, T, ce);
-            native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xqe, e2_, (int) N, (int) N, T, ce);
+            if (!record_embed(T, par_ ? xq2_ : xq_, ce, err)) return false;
             pscope_off();
             if (!(have_pre_ && full)) record_hidden(Rin_, T, xq_, cs);
             if (par_) join(cs);
@@ -325,65 +388,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             psc.reset(new PdlScope(true, false));
         }
         if (!mixer_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dvocab_ != nullptr;
-        // the argmax drafts over the base rows only on tier 0
-        const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
-        // The head, its argmax and the argmax's probability in one launch (the probability's sum in
-        // another order: last bits), with the chain step's end when one is pending
-        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr) {
-            qwada::kernels::DraftStepEnd se;
-            const qwada::kernels::DraftStepEnd* end = step_end_args(se, end_j_);
-            const bool done =
-                head_->type() == 13
-                    ? qwada::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
-                                                      proxy_scratch_, cs, end)
-                : head_->type() == GGML_Q8_0
-                    ? qwada::kernels::q80_proxy_top1(proxy_, head_->weights(), xq_, (int) nv, n_tier1_, dvocab_,
-                                                      out_ids_, probs_, proxy_scratch_, cs, true, end)
-                    : qwada::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_,
-                                                      xq_, (int) N, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
-                                                      proxy_scratch_, cs, rows_mapped_, end);
-            if (done) {
-                end_fused_ = end != nullptr;
-                return true;
-            }
-        }
-        if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
-            q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
-                          out_ids_, probs_, top_scratch_, cs))
-            return true;
-        if (rows_mapped_ && head_->type() == GGML_Q8_0)   // the subset's rows of the main head: the bits of a copy's rows
-            q80_mmvq_rows(head_->weights(), dvocab_, xq_, head_logits_, (int) N, (int) nv, cs);
-        else if (rows_mapped_)
-            native_q6_k_mmvq_rows(head_->weights(), dvocab_, xq_, head_logits_, (int) N, (int) nv, cs);
-        else if (head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits
-            q5k_head_mmvq(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
-        else if (head_->planes())   // the whole head, in bit planes (a Q8_0 head's rows are always read by the map)
-            q80p_mmvq(head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
-        else
-            native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
-        if (sub && n_xcap_ > 0)   // a context row without a token never wins (the other rows always have one)
-            for (int t = 0; t < T; ++t)
-                q5k_head_mask_unmapped(head_logits_ + (size_t) t * (size_t) nv + (size_t) xbase_, dvocab_ + xbase_,
-                                       (int) n_xcap_, cs);
-        if (diag_ != nullptr && T == 1)   // the step's logits to the host, for the draft-tree study
-            cudaMemcpyAsync(diag_ + (size_t) chain_j_ * (size_t) diag_stride_, head_logits_, (size_t) nv * sizeof(float),
-                            cudaMemcpyDeviceToHost, cs);
-        if (sample_greedy_top_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, cs))
-            return true;
-        if (T == 1) {   // the pick, its probability, the map and the pending step end in one launch
-            qwada::kernels::DraftStepEnd se;
-            const qwada::kernels::DraftStepEnd* end = step_end_args(se, end_j_);
-            draft_top1(head_logits_, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, end, cs);
-            end_fused_ = end != nullptr;
-            return true;
-        }
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
-        row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-        if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        qwada::kernels::DraftStepEnd se;
+        end_fused_ = record_pick(0, xq_, step_end_args(se, end_j_), cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
         return false;

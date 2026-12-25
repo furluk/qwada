@@ -151,8 +151,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (n_stores_ > 0) {   // one K/V per slot beside the working one (batch windows)
         KvArr lay[4];
         const int na = kv_layout(lay);
-        if ((st_.kv_mode != 0 && st_.kv_mode != 2) || na == 0) {
-            qwada::log::warn("qwada mtp", "batch windows need the draft layer's K/V whole or a ring; no drafts there");
+        if ((st_.kv_mode != 0 && st_.kv_mode != 2) || na != 4) {
+            qwada::log::warn("qwada mtp", "batch windows need the draft layer's K/V in INT8, whole or a ring; no drafts there");
             n_stores_ = cur_ = 0;
         } else {
             stores_.assign((size_t) n_stores_ + 1, std::array<void*, 4>{});
@@ -195,6 +195,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     attn_scratch_floats_ = (int64_t) qwada::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+    // a batch round takes the window's rows through the K/V and one draft row a sequence through the layer
+    const uint64_t A = n_stores_ > 0 ? std::max<uint64_t>(T, kSlotRows) : T, S = std::max<uint64_t>(T, (uint64_t) n_stores_);
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
@@ -203,32 +205,34 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
               mapped(T * 8 + 64, (void**) &h_out_, (void**) &m_out_);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
-        ident_ = b.take<int32_t>(T * (uint64_t) cap_);
-        Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
-        emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
-        hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
-        mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
-        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
-        xn_ = b.take<float>(T * HC * N);
+        tok_ = b.take<int32_t>(A); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
+        ident_ = b.take<int32_t>(S * (uint64_t) cap_);
+        Rin_ = b.take<float>(A * HC * N); R_ = b.take<float>(A * HC * N);
+        emb_ = b.take<float>(A * N); en_ = b.take<float>(A * N); e2_ = b.take<float>(A * N);
+        hn_ = b.take<float>(A * HC * N); h2_ = b.take<float>(A * HC * N);
+        mixed_ = b.take<float>(A * N); inj_ = b.take<float>(A * HC); inj2_ = b.take<float>(S * HC);
+        lo_ = b.take<float>(A * (uint64_t) g.hc_lr); rs_ = b.take<float>(A * HC); bo_ = b.take<float>(S * N);
+        xn_ = b.take<float>(A * HC * N);
         xq_ = b.take<uint8_t>(qwada::kernels::native_q8_1_bytes((int) (NH * HD), 8));
         xq2_ = b.take<uint8_t>(qwada::kernels::native_q8_1_bytes((int) (NH * HD), 8));
         xqr_ = b.take<uint8_t>(qwada::kernels::native_q8_1_bytes((int) N, 1));
-        qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
-        kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
-        attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
-        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
-        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
-        sample_ = b.take<float>(T * N);
-        hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
-        grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
+        qfull_ = b.take<float>(S * NH * 2 * HD); qcur_ = b.take<float>(S * NH * HD);
+        kcur_ = b.take<float>(A * NKV * HD); vcur_ = b.take<float>(A * NKV * HD);
+        attn_ = b.take<float>(S * NH * HD); attn32_ = b.take<float>(S * NH * HD);
+        // the full layer runs one row a sequence
+        attn_scratch_ = b.take<float>(std::max<uint64_t>(1, (uint64_t) n_stores_) * (uint64_t) attn_scratch_floats_);
+        logits_ = b.take<float>(S * (uint64_t) g.n_expert); w_ = b.take<float>(S * K); ids_ = b.take<int32_t>(S * K);
+        shared_ = b.take<float>(S * N); parts_ = b.take<float>(S * K * N); y_ = b.take<float>(S * N);
+        sample_ = b.take<float>(S * N);
+        hit_slot_ = b.take<int32_t>(S * K); hit_dst_ = b.take<int32_t>(S * K); hit_count_ = b.take<int32_t>(4);
+        grp_ptr_ = b.take<unsigned long long>(S * K); grp_start_ = b.take<int32_t>(S * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(qwada::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        hit_xq_ = b.take<uint8_t>(S * (N / 32) * 34); hit_xs_ = b.take<float>(S * (N / 32));
+        hit_scratch_ = b.take<uint8_t>(qwada::kernels::moe_hit_grouped_scratch_bytes((int64_t) (S * K), g.n_embd, g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(qwada::kernels::shared_expert_scratch_bytes(g.n_ff));
-        out_ids_ = b.take<int32_t>(T + 4);
-        probs_ = b.take<float>(T + 4);
+        if (n_stores_ > 0) slot_shared_ = b.take<float>(qwada::kernels::kChainRows * (2 * (uint64_t) g.n_ff + 1));
+        out_ids_ = b.take<int32_t>(S + 4);
+        probs_ = b.take<float>(S + 4);
         dprob_ = b.take<float>(kMtpChainMax);
         dummy_inj_ = b.take<float>(HC);
     };
@@ -240,34 +244,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     real.base = (uint8_t*) arena_;
     carve(real);
     vram_ += count.used;
-    if (n_stores_ > 0) {
-        if (cudaMalloc((void**) &rkeep_, kKeepRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
-        vram_ += kKeepRows * HC * N * sizeof(float);
-        tok_bytes_ = (T * 4 + 15) / 16 * 16;
-        step_bytes_ = R2 * 4 * 4;
-        pos_bytes_ = (R2 * NH * 4 + 15) / 16 * 16;
-        first_.resize((size_t) n_stores_);
-        for (First& f : first_) {
-            auto pair = [](size_t bytes, auto*& h, auto*& d) { return mapped(bytes, (void**) &h, (void**) &d); };
-            if (!pair(tok_bytes_, f.host.tok, f.dev.tok) || !pair(step_bytes_, f.host.step, f.dev.step) ||
-                !pair(pos_bytes_, f.host.pos, f.dev.pos) || !pair(16, f.host.row, f.dev.row) || !pair(16, f.host.out, f.dev.out) ||
-                cudaMalloc((void**) &f.head, N * sizeof(float)) != cudaSuccess) {
-                err = "mtp: the first drafts' staging does not fit";
-                return false;
-            }
-            vram_ += N * sizeof(float);
-        }
-        pend_R_.assign((size_t) n_stores_ + 1, nullptr);
-        pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
-        pend_cell0_.assign((size_t) n_stores_ + 1, 0);
-        for (float*& r : pend_R_) {
-            if (cudaMalloc((void**) &r, (size_t) kPendRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
-            vram_ += (uint64_t) kPendRows * HC * N * sizeof(float);
-        }
-    }
+    if (n_stores_ > 0 && !init_slots(err)) return false;
     {
-        std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
-        for (uint64_t t = 0; t < T; ++t)
+        std::vector<int32_t> id((size_t) (S * (uint64_t) cap_));
+        for (uint64_t t = 0; t < S; ++t)
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
         cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
     }

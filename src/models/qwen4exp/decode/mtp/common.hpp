@@ -78,5 +78,9 @@ constexpr int64_t kDraftCtxPickRows = 64;
 double ms_since(Clock::time_point t);
 qwada::kernels::QsaShapes shapes_of(const ModelGeometry& g);
 bool read_file(const FileRange& r, std::vector<uint8_t>& out);
+/// Ends the capture on `cs` and makes `exec` of it; `ok` false discards it.
+bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err);
+/// The per-layer rows the window needs if it takes `tok` after `prev`, which then ends with `tok`.
+void prefetch_ple_rows(SessionState& ss, int32_t* prev, int32_t tok);
 
 }

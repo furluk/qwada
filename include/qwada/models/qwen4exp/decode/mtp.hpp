@@ -25,9 +25,12 @@
 #include "qwada/models/qwen4exp/decode/session.hpp"
 #include "qwada/kernels/sampler.hpp"
 #include "qwada/models/qwen4exp/kernels/draft_step_end.hpp"
+#include "qwada/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -164,23 +167,30 @@ public:
     bool snapshot_main(std::string& err) {
         return n_stores_ == 0 || (use_main(err) && (st_.kv_mode != 2 || ring_to_host(err)));
     }
-    /// `draft` for sequence `id` from the window rows `R_rows` (device, row 0 of the sequence's segment).
-    /// Copies a verify window's rows (all slots) out of the buffer the draft graphs also use, so each slot's
-    /// `draft_seq` / `defer_rows` reads its own rows intact; null on failure.
-    const float* keep_rows(const float* R_rows, int rows, std::string& err);
-    bool draft_seq(int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
-                   std::string& err, float* probs, int* n_drafts);
-    /// The first draft only of several sequences: every `launch_first` (with its own k < main_store()) queues one
-    /// sequence's round behind the others', `collect_first` waits for it.  `R_rows` as `draft_seq`'s.
-    bool launch_first(int k, int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, std::string& err);
-    bool collect_first(int k, int32_t& draft, float& prob, std::string& err);
-    const float* first_head(int k) const { return first_[(size_t) k].head; }
-    /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
-    bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
-    /// The same, later: the rows are kept and their cells are computed by the next `draft_seq` (or `flush`) of the
-    /// sequence, in one pass.  The copy runs on the drafter's stream: `idle` before the rows' buffer is reused.
-    bool defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
-    bool flush(int id, std::string& err);
+    /// One sequence of a batch window: the K/V of its `rows` cells from `pos` on, whose residuals start at the window's
+    /// row `row0` and whose next tokens are `tokens`, then up to `limit` drafts after the last of them.  A chain ends where
+    /// the cumulative rule fails with `th`.  `ple`: the session whose per-layer rows are prefetched for the drafts, or null.
+    struct SlotRound {
+        int id = 0, row0 = 0, rows = 0;
+        int64_t pos = 0;
+        const int32_t* tokens = nullptr;
+        int limit = 0;
+        float th = 0.0f;
+        SessionState* ple = nullptr;
+        int32_t* drafts = nullptr;
+        float* probs = nullptr;
+        int n = 0;     ///< out: the drafts made
+        int row = -1;  ///< out: the sequence's row in the draft graph, -1 without drafts
+        int32_t ple_prev[2] = {0, 0};
+    };
+    /// Queues one round for all sequences of a window (at most kSlotRows rows in all); collect_slots waits for its drafts.
+    /// `window_rows` (device) may be reused after `idle`.
+    bool launch_slots(SlotRound* seqs, int n, const float* window_rows, std::string& err);
+    bool collect_slots(SlotRound* seqs, int n, std::string& err);
+    /// The head input of the last draft in graph row `row`, until the next round.
+    const float* slot_head(int row) const { return sample_ + (size_t) row * (size_t) g_->n_embd; }
+    /// Captures every batch graph now rather than at its first use.  After `prewarm`.
+    bool prewarm_slots(std::string& err);
     /// Diagnostic (gate spec_log): the top-k tokens and softmax probabilities of the last draft's step j, from the
     /// draft head's logits kept per step.  Returns the count written (0 when the diagnostic is off).
     int diag_top(int j, int k, int32_t* ids, float* probs) const;
@@ -210,6 +220,9 @@ public:
 private:
     /// reuse_row: the full layer's row 0 from the catch-up's row *row_ (full, T == 1)
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err, bool reuse_row = false);
+    bool record_embed(int T, uint8_t* xq, cudaStream_t cs, std::string& err);
+    int pick_cols() const { return n_stores_ > 1 ? n_stores_ : 1; }   // rows one pick scores
+    bool record_pick(int row, const uint8_t* xq, const qwada::kernels::DraftStepEnd* end, cudaStream_t cs, int n = 1);
     void record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t cs);
     void end_branches();
     bool capture_prefill(int T, std::string& err);
@@ -224,6 +237,7 @@ private:
     /// The round and `steps - 1` chain steps in one graph, step j an IF node on draft j-1's
     /// probability passing the cumulative rule; false (with the per-step path from then on) where it cannot be built
     bool capture_cond(int T, int steps);
+    bool capture_chain(cudaGraphExec_t& exec, int steps, const std::function<bool(int, std::string&)>& record);
     cudaGraphExec_t cond_exec_[2][9] = {};   ///< [tier_]
     int cond_steps_[2][9] = {};
     bool cond_off_ = false;
@@ -318,8 +332,26 @@ private:
     /// own window.  Waits for the drafter's stream; a no-op without a ring or stores.
     bool ring_to_host(std::string& err);
     int64_t dirty_lo_ = 0, dirty_hi_ = 0;   // empty when hi <= lo
-    static constexpr int kKeepRows = 16;
-    float* rkeep_ = nullptr;    ///< a window's rows, kept while the slots draft one after another
+    // batch rounds (slots.cpp)
+    static constexpr int kSlotRows = qwada::kernels::kBatchMaxT;
+    struct SlotInputs;
+    SlotInputs *slot_host_ = nullptr, *slot_mapped_ = nullptr, *slot_in_ = nullptr;   ///< host, its mapping, the device copy
+    uint64_t *slot_out_ = nullptr, *slot_out_dev_ = nullptr;   ///< [step][row] token and probability, as h_out_
+    float* slot_hist_ = nullptr;      ///< [row][step] probabilities
+    float* slot_shared_ = nullptr;    ///< the shared expert's scratch
+    int32_t* slot_pages_ = nullptr;   ///< every store's page table
+    qwada::kernels::QsaSegSlot* slot_kv_ = nullptr;   ///< every store's K/V as the segment kernels read it
+    int slot_steps_ = 0;              ///< the last round's longest chain
+    cudaGraphExec_t slot_rows_exec_[kSlotRows / 4 + 1] = {};
+    cudaGraphExec_t slot_chain_exec_[2][qwada::kernels::kChainRows + 1] = {};   ///< [tier_][sequences]
+    int slot_steps() const { return std::max(1, std::min(max_t_ - 1, max_drafts_)); }
+    bool init_slots(std::string& err);
+    void slot_read(const char* name, int first, int T, bool apply, const float* write, const float* write_inj, float* inject,
+                   float* out, uint8_t* xq, bool route, cudaStream_t cs);
+    bool record_slot_front(int T, int rec, std::string& err);
+    bool record_slot_step(int S, int j, int steps, std::string& err);
+    bool capture_slot_rows(int T, std::string& err);
+    bool capture_slot_chain(int S, std::string& err);
     // the window rows live on another GPU than the drafter (a layer split's last stage): `relay_src_` is where
     // they are, `own_R_` takes the rows a round reads and `relay_` the blocks of a prompt's rows
     const float* relay_src_ = nullptr;
@@ -328,23 +360,10 @@ private:
     static constexpr int kRelayRows = 256;
     bool draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
                     int* n_drafts);   ///< `draft` with the rows already in the window buffer
-    // a round's host inputs, and where its draft arrives
-    struct RoundInputs { int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *row = nullptr; uint64_t* out = nullptr; };
-    void prepare_round(int T, const int32_t* tokens, int64_t p, int a);
-    void write_round(const RoundInputs& in, int T, const int32_t* tokens, int64_t p, int a, int steps) const;
-    struct First {
-        RoundInputs host, dev;   ///< mapped
-        float* head = nullptr;
-        SessionState* ple = nullptr;
-        int32_t ple_prev[2] = {0, 0};
-    };
-    std::vector<First> first_;   ///< by k
-    size_t tok_bytes_ = 0, step_bytes_ = 0, pos_bytes_ = 0;   ///< of a round's inputs
-    static constexpr int kPendRows = 32;
-    std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
-    std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
-    std::vector<int64_t> pend_cell0_;              ///< the first one's cell
     void note_cells(int64_t lo, int64_t hi);
+    void note_store(int id, int64_t lo, int64_t hi);
+    void prepare_round(int T, const int32_t* tokens, int64_t p, int a);
+    void write_round(int T, const int32_t* tokens, int64_t p, int a, int steps) const;
     bool prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,

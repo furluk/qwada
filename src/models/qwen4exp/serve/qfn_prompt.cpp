@@ -100,8 +100,8 @@ Flow QfnRequest::read_to(int64_t to) {
     runtime_.hybrid_rows = 0;
     const int64_t rows = to - at;
     const int64_t limit = runtime_.probe_hybrid < 0 ? qwada::prefill::hybrid_limit() : runtime_.probe_hybrid;
-    if (rows >= 6144 && rows <= limit && !win && !in_slot && !split_c && !resumed_chunk &&
-        !runtime_.multi_gpu && !runtime_.peer.valid() && runtime_.o.batch <= 0 && !runtime_.o.no_pool &&
+    if (rows >= 6144 && rows <= limit && !win && !split_c && !resumed_chunk &&
+        !runtime_.multi_gpu && !runtime_.peer.valid() && !runtime_.batch_on() && !runtime_.o.no_pool &&
         runtime_.pf_parts.size() == 1 && rows <= runtime_.read_cap()) {
         const auto& part = runtime_.pf_parts.front();
         const int64_t capacity = serve_loans::one_card_chunks(rows, runtime_.read_cap(), true,

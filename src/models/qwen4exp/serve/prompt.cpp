@@ -249,7 +249,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     for (PfPart& p : runtime_.pf_parts) {
         if (p.first < 0) continue;
         uint64_t loan_bytes = 0;
-        if (runtime_.pf_parts.size() == 1 && !runtime_.multi_gpu && runtime_.o.batch <= 0 &&
+        if (runtime_.pf_parts.size() == 1 && !runtime_.multi_gpu && !beside &&
             !runtime_.peer.valid() && p.lent.empty()) {
             const bool resident = !runtime_.experts_out();
             const bool try_spare = resident || (qwada::core::exp_flag("prefill_partial_spare", 1) == 1 &&

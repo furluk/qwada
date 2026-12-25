@@ -47,6 +47,11 @@ void QfnRuntime::report_kv_stream(const qwada::core::SessionState& s, const char
 // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
 // so it keeps the conversation it holds
 bool QfnRuntime::batch_step() {
+    auto failed = [](const char* why) {
+        qwada::log::error("qwada batch", "window failed: %s", why);
+        std::printf("ERR %s\n", why);
+        return false;
+    };
     constexpr int MR = qwada::kernels::kVerifyMaxT;
     const int MB = std::min(MR, ver.max_t());   // the row budget is this verifier capacity; MR only sizes the arrays
     int S = 0, R = 0;
@@ -262,8 +267,7 @@ bool QfnRuntime::batch_step() {
     }
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(rows, lens, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
-        std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
-        return false;
+        return failed(drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
     }
     const Clock::time_point w1 = Clock::now();
     // per segment: the drafts the picks confirm, then how far the request goes (stop token, limits) within them
@@ -294,8 +298,7 @@ bool QfnRuntime::batch_step() {
         sl.guard->mask_bias({}, grammar_bias);
         int32_t gtok = 0;
         if (!ver.resample_row(r0s[sg] + miss, p0s[sg], grammar_bias, gtok, err)) {
-            std::printf("ERR %s\n", err.c_str());
-            return false;
+            return failed(err.c_str());
         }
         outb[r0s[sg] + miss] = gtok;
         if (!sl.guard->take(gtok))
@@ -311,8 +314,7 @@ bool QfnRuntime::batch_step() {
     // the commit runs beside the drafts when nothing reads the committed state meanwhile
     const bool overlap = real && !bdigest;
     if (!(overlap ? ver.commit_slots_begin(n_keep, err) : ver.commit_slots(n_keep, err))) {
-        std::printf("ERR %s\n", err.c_str());
-        return false;
+        return failed(err.c_str());
     }
     const Clock::time_point w2 = Clock::now();
     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -383,8 +385,7 @@ bool QfnRuntime::batch_step() {
     if (real) {
         if (dflash2) {
             if (!draft_blocks(rows, r0s, n_keep, p0s, fin_of, S)) {
-                std::printf("ERR %s\n", err.c_str());
-                return false;
+                return failed(err.c_str());
             }
         } else {
             // the next windows' drafts, one slot at a time on the slot's own draft K/V.  The rows beyond one per
@@ -398,7 +399,7 @@ bool QfnRuntime::batch_step() {
                 return s1.acc + 0.05 * (double) s1.since_draft > s2.acc + 0.05 * (double) s2.since_draft;
             });
             const float* Rw = mtp.keep_rows(ver.final_R_all(), R, err);
-            if (Rw == nullptr) { std::printf("ERR %s\n", err.c_str()); return false; }
+            if (Rw == nullptr) return failed(err.c_str());
             const int64_t HCN = (int64_t) g.hc * g.n_embd;
             for (int ci = 0; ci < nc; ++ci) {
                 const int sg = cont[ci];
@@ -413,21 +414,19 @@ bool QfnRuntime::batch_step() {
                     int nd = 0;
                     if (!mtp.draft_seq(b, Rw + (size_t) r0s[sg] * HCN, Tw, outb + r0s[sg], p0s[sg], a, sl.dr, err, sl.dprob,
                                        &nd)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
+                        return failed(err.c_str());
                     }
                     sl.n_dr = nd;
                     sl.since_draft = 0;
                 } else {
                     ++sl.since_draft;
                     if (!mtp.defer_rows(b, Rw + (size_t) r0s[sg] * HCN, outb + r0s[sg], n_keep[sg], p0s[sg], err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
+                        return failed(err.c_str());
                     }
                 }
             }
             mtp.set_ple_session(rsp);
-            if (!mtp.idle(err)) { std::printf("ERR %s\n", err.c_str()); return false; }   // (the kept rows are copied)
+            if (!mtp.idle(err)) { return failed(err.c_str()); }   // (the kept rows are copied)
         }
         bt_draft += msd(w3, Clock::now());
         bt_draft_last = msd(w3, Clock::now());
@@ -441,8 +440,7 @@ bool QfnRuntime::batch_step() {
     if (overlap) {
         const Clock::time_point c0 = Clock::now();
         if (!ver.commit_slots_end(err)) {
-            std::printf("ERR %s\n", err.c_str());
-            return false;
+            return failed(err.c_str());
         }
         bt_commit += msd(c0, Clock::now());
     }

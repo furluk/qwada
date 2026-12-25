@@ -50,8 +50,21 @@ struct DFlash2::State {
         const void *qkv, *out;
         const void *gate_up, *down;
     };
+    // Scratch of one draft at a time.
+    struct Work {
+        uint16_t *context, *context_kv;
+        uint16_t *residual, *normalized, *convolved, *delta, *qkv_rows, *q, *k, *v, *attn;
+        uint16_t *gate_up, *activated = nullptr, *out, *selector_rows;
+        float *x_f32, *attn_partial, *logits;
+        uint8_t *x_q8, *candidate_scratch;
+        unsigned* candidate_counters;
+        int32_t *candidate_ids, *selected;
+        float* selected_conf;
+    };
     // What the drafter knows of one conversation, with the inputs and results of its draft graphs.
     struct Conversation {
+        cudaStream_t stream = nullptr;   // the slots draft at the same time, each on its own stream and scratch
+        Work work{};
         std::array<uint16_t*, dflash2::taps> k{}, v{};   // context rings; DMTP's last layer keeps the whole prefix
         int64_t start = 0, end = -1;
         int64_t *pos_dev = nullptr, *host_pos = nullptr;
@@ -65,17 +78,6 @@ struct DFlash2::State {
         std::vector<uint8_t> noted;   // by token: it has a context row
         int tier = 0, tier_recent = 0;
         cudaGraphExec_t graphs[2][dflash2::B] = {};
-    };
-    // Scratch of one draft at a time.  The slots draft in their own, beside a prompt read in the main one.
-    struct Work {
-        uint16_t *context, *context_kv;
-        uint16_t *residual, *normalized, *convolved, *delta, *qkv_rows, *q, *k, *v, *attn;
-        uint16_t *gate_up, *activated = nullptr, *out, *selector_rows;
-        float *x_f32, *attn_partial, *logits;
-        uint8_t *x_q8, *candidate_scratch;
-        unsigned* candidate_counters;
-        int32_t *candidate_ids, *selected;
-        float* selected_conf;
     };
     ~State();
     template <class T>
@@ -101,21 +103,19 @@ struct DFlash2::State {
     static void discard_graphs(Conversation& c);
     void project(const uint16_t* x, const void* weight, uint16_t* y, int rows, int out, int in,
                  uint8_t* x_q8, cudaStream_t stream);
-    void append(Work& w, Conversation& c, const uint16_t* features, int64_t pos, int rows, cudaStream_t stream);
+    void append(Conversation& c, const uint16_t* features, int64_t pos, int rows, cudaStream_t stream);
     void stage_params(Conversation& c, int32_t anchor, int64_t pos);
-    void record_block_forward(Work& w, Conversation& c, int count);
-    void record_dmtp(Work& w, Conversation& c, int count);
-    void record_selector(Work& w, Conversation& c, const uint16_t* rows, const int32_t* first_id, int count);
-    void capture(Work& w, Conversation& c, int count);
-    void launch(Work& w, Conversation& c, int32_t anchor, int64_t pos, int count);
+    void record_block_forward(Conversation& c, int count);
+    void record_dmtp(Conversation& c, int count);
+    void record_selector(Conversation& c, const uint16_t* rows, const int32_t* first_id, int count);
+    void capture(Conversation& c, int count);
+    void launch(Conversation& c, int32_t anchor, int64_t pos, int count);
     Conversation& main() { return conversations.back(); }
     Conversation& at(int slot) { return slot < 0 ? main() : conversations.at((size_t) slot); }
 
     const NativeHead* head = nullptr;
     std::vector<void*> allocations;
-    cudaStream_t stream = nullptr;
     std::vector<Conversation> conversations;   // one per slot, then the request path's
-    Work work{}, slot_work{};
     bool cache_context = true;
     uint64_t context_key = 0;
     std::array<Layer, dflash2::taps> layers{};

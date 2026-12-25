@@ -507,7 +507,8 @@ bool QfnRuntime::draft_blocks(const int* rows, const int* r0s, const int* n_keep
         sl.n_dr = count;
         blocks[n++] = {b, sl.x, sl.p, count, sl.dr, sl.dprob};
     }
-    return n > 0 ? dflash2->propose_slots(blocks, n, err) : dflash2->wait(err);
+    // the slots that draft nothing still read the window's rows
+    return (n == 0 || dflash2->propose_slots(blocks, n, err)) && dflash2->wait(err);
 }
 
 int QfnRuntime::init_batch() {

@@ -143,7 +143,7 @@ Flow Runtime::dispatch() {
         std::fflush(stdout);
         return Flow::next;
     }
-    if (line.rfind("ERR_GENT ", 0) == 0) {
+    if (line.rfind("ERR_LINE ", 0) == 0) {
         std::printf("ERR %s\n", line.c_str() + 9);
         std::fflush(stdout);
         return Flow::next;

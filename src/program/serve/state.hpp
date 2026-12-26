@@ -209,9 +209,11 @@ public:
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
     qwada::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
-    std::mutex gent_mu{};
-    std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
-    uint64_t gent_seq{};
+    // what the reader thread put in place of a prompt ("@<seq>"): GENT's tokens, or a list that continues an earlier one
+    struct TakenIds { std::vector<int32_t> ids; bool text; };
+    std::mutex taken_mu{};
+    std::map<uint64_t, TakenIds> taken_ids{};   // waiting for their request line, by sequence
+    uint64_t taken_seq{};
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};

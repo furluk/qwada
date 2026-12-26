@@ -3,6 +3,7 @@
 #include "qwada/log.hpp"
 
 #include <charconv>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -11,14 +12,15 @@ namespace qwada::program::cli {
 
 bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
     out.clear();
-    std::string text(s);
-    for (char& c : text) if (c == ',') c = ' ';
-    std::istringstream input(text);
-    std::string token;
-    while (input >> token) {
+    const auto gap = [](char c) { return c == ',' || c == ' ' || (c >= '\t' && c <= '\r'); };
+    const char* const end = s + std::strlen(s);
+    for (const char* p = s;;) {
+        while (p != end && gap(*p)) ++p;
+        if (p == end) break;
         int32_t id = 0;
-        const auto parsed = std::from_chars(token.data(), token.data() + token.size(), id);
-        if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size() || id < 0) {
+        const auto parsed = std::from_chars(p, end, id);
+        p = parsed.ptr;
+        if (parsed.ec != std::errc{} || (p != end && !gap(*p)) || id < 0) {
             err = "invalid token id: expected an integer in [0, 2147483647]";
             out.clear();
             return false;

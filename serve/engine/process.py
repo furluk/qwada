@@ -14,6 +14,8 @@ Protocol (one line each):
     `BREAD <ms> <slot>:<reused>:<held> ...`; each one's BGEN follows.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
+  * where a line holds `<ids>` it may say `^<to>:<from>:<keep>:<ids>` (INFO id_pages=N): the first `keep` ids of page
+    `from`, then these; the engine keeps the whole list as page `to` (serve/engine/pages.py).
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
@@ -37,6 +39,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
+from serve.engine.pages import TokenPages, plain_ids
 from serve.engine.slots import AdmissionQueue, ControlQueue, joint_group
 from serve.prompt import PromptText
 from serve.util.console import tagged
@@ -371,6 +374,7 @@ class ProcessEngine:
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
         self.wlock = threading.Lock()                   # serializes stdin writes
+        self.pages = TokenPages(int(self.info["id_pages"])) if self.info.get("id_pages") else None
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
         if self.info.get("cache_watch") == 1:
@@ -715,10 +719,16 @@ class ProcessEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
-    def _send(self, text: str):
+    pages = None            # what the engine keeps of the lists it was sent (INFO id_pages)
+
+    def _ids_text(self, ids) -> str:
+        return self.pages.encode(ids) if self.pages is not None else plain_ids(ids)
+
+    def _send(self, *parts):
+        """Write one line: text as it is, lists as token ids."""
         try:
             with self.wlock:
-                self.proc.stdin.write(text + "\n")
+                self.proc.stdin.write("".join(p if isinstance(p, str) else self._ids_text(p) for p in parts) + "\n")
                 self.proc.stdin.flush()
         except (OSError, AttributeError, ValueError):      # the pipe is gone or closed (a closed file object raises
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -994,7 +1004,7 @@ class ProcessEngine:
         if not group:
             return None
         members = [(slot, prompt)] + [(t.slot, t.prompt) for t in group]
-        self._send("BREAD " + " ".join(f"{b}:{','.join(str(int(t)) for t in p)}" for b, p in members))
+        self._send("BREAD", *(x for b, p in members for x in (f" {b}:", p)))
         end = time.monotonic() + self.JOINT_WAIT_S
         while True:     # (an ERR or RESUME before the answer is one prompt's: its BGEN meets it again)
             try:
@@ -1101,7 +1111,7 @@ class ProcessEngine:
                             f"SGEN {solo_slot} {left}{gen_keys()}"
                     else:
                         head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} ", prompt)
                     run0, yield_sent = len(out), False
                     if solo_slot is not None:
                         self.slot_held[solo_slot] = []          # the run overwrites what the slot held
@@ -1192,7 +1202,7 @@ class ProcessEngine:
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()
                     head = f"BGENI {slot} {left}{gen_keys()} {embeddings}" if embeddings else f"BGEN {slot} {left}{gen_keys()}"
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} ", prompt)
                     self.slot_held[slot] = []               # admission overwrites the slot
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -1379,7 +1389,7 @@ class ProcessEngine:
                 self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
                                       f"{len(body.encode('utf-8'))}{plain}\n{body}")
             else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                self.proc.stdin.write(f"{head} {self._ids_text(ids)}\n")
             self.proc.stdin.flush()
         # The engine being gone is not the request's fault: close() shuts both pipes, and writing to a closed file
         # object raises ValueError ("I/O operation on closed file"), which callers read as the engine's own refusal.

@@ -1,5 +1,6 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "state.hpp"
+#include "token_pages.hpp"
 #include "qwada/core/device.hpp"
 
 namespace qwada::program::serve {
@@ -127,7 +128,7 @@ int Runtime::init_protocol() {
         }
     }
 
-    gent_seq = 0;
+    taken_seq = 0;
     stop_req.store(false);
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running
 
@@ -140,22 +141,26 @@ int Runtime::init_protocol() {
         // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
         // std::exit) would hang in exit(), and the server would wait for it forever
         std::string l, buf;
-        char chunk[4096];
+        std::vector<char> chunk(1 << 16);
+        size_t scanned = 0;   // the start of `buf` that holds no line end
+        TokenPages pages;
         // the next bytes of stdin, waited for in slices so that the runtime's end stops this thread before its state
         // goes; -2 when it has
         auto read_some = [&]() -> std::ptrdiff_t {
             while (!qwada::platform::pipe_wait_readable(0, 100))
                 if (reader_stop_.load()) return -2;
-            return (std::ptrdiff_t) qwada::platform::pipe_read(0, chunk, sizeof chunk);
+            return (std::ptrdiff_t) qwada::platform::pipe_read(0, chunk.data(), chunk.size());
         };
         auto getline_fd = [&](std::string& out) -> bool {
             for (;;) {
-                const size_t nlpos = buf.find('\n');
+                const size_t nlpos = buf.find('\n', scanned);
                 if (nlpos != std::string::npos) {
                     out.assign(buf, 0, nlpos);
                     buf.erase(0, nlpos + 1);
+                    scanned = 0;
                     return true;
                 }
+                scanned = buf.size();
                 const std::ptrdiff_t n = read_some();
                 if (n == -2) return false;
                 if (n < 0 && errno == EINTR) continue;
@@ -163,9 +168,10 @@ int Runtime::init_protocol() {
                     if (buf.empty()) return false;
                     out.swap(buf);
                     buf.clear();
+                    scanned = 0;
                     return true;
                 }
-                buf.append(chunk, (size_t) n);
+                buf.append(chunk.data(), (size_t) n);
             }
         };
         // exactly n raw bytes: what the line reader already holds, then the pipe
@@ -174,11 +180,19 @@ int Runtime::init_protocol() {
                 const std::ptrdiff_t got = read_some();
                 if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) return false;
-                buf.append(chunk, (size_t) got);
+                buf.append(chunk.data(), (size_t) got);
             }
             out.assign(buf, 0, n);
             buf.erase(0, n);
             return true;
+        };
+        // keeps a prompt's tokens for the main loop; what its request line holds instead
+        auto keep_ids = [&](std::vector<int32_t>&& ids, bool text) {
+            std::lock_guard<std::mutex> lk(taken_mu);
+            const uint64_t seq = ++taken_seq;
+            taken_ids[seq] = {std::move(ids), text};
+            while (taken_ids.size() > 2 * (size_t) TokenPages::kPages) taken_ids.erase(taken_ids.begin());   // never claimed
+            return "@" + std::to_string(seq);
         };
         // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] + nbytes of UTF-8: tokenize here and hand
         // the main loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends
@@ -200,12 +214,12 @@ int Runtime::init_protocol() {
                 else if (nbytes < 0) nbytes = std::atoll(tk[i].c_str());
             }
             if (tk.size() < lead || nbytes < 0 || nbytes > (1LL << 31)) {
-                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
+                line_out = "ERR_LINE bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
                 return true;
             }
             std::string payload;
-            if (!read_exact((size_t) nbytes, payload)) { line_out = "ERR_GENT the prompt text was cut short"; return false; }
-            if (!text_tokenizer_note.empty()) { line_out = "ERR_GENT " + text_tokenizer_note; return true; }
+            if (!read_exact((size_t) nbytes, payload)) { line_out = "ERR_LINE the prompt text was cut short"; return false; }
+            if (!text_tokenizer_note.empty()) { line_out = "ERR_LINE " + text_tokenizer_note; return true; }
             std::vector<qwada::program::Tokenizer::Span> spans;
             for (size_t p = 0; p < plain_text.size();) {
                 char* e1 = nullptr;
@@ -219,13 +233,27 @@ int Runtime::init_protocol() {
             }
             std::vector<int32_t> tids;
             std::string terr;
-            if (!text_tokenizer.encode(payload, true, spans, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
-            std::lock_guard<std::mutex> lk(gent_mu);
-            const uint64_t seq = ++gent_seq;
-            gent_ids[seq] = std::move(tids);
-            while (gent_ids.size() > 8) gent_ids.erase(gent_ids.begin());   // a request that never claimed its ids
-            line_out = head + " @" + std::to_string(seq);
+            if (!text_tokenizer.encode(payload, true, spans, tids, terr)) { line_out = "ERR_LINE tokenizer: " + terr; return true; }
+            line_out = head + " " + keep_ids(std::move(tids), true);
             return true;
+        };
+        // The token pages a request line names (GEN and its forms: the last field; BREAD: after each slot's colon),
+        // each replaced by "@<seq>".
+        auto take_pages = [&](std::string& l) {
+            const bool joint = l.rfind("BREAD ", 0) == 0;
+            if (!joint && l.rfind("GEN", 0) != 0 && l.rfind("SGEN", 0) != 0 && l.rfind("BGEN", 0) != 0) return;
+            const auto next = [&](size_t from) {
+                if (joint) return l.find(":^", from);
+                const size_t last = l.rfind(' ');
+                return last >= from && l.compare(last, 2, " ^") == 0 ? last : std::string::npos;
+            };
+            for (size_t at = next(0); at != std::string::npos; at = next(at + 1)) {
+                const size_t end = std::min(l.find(' ', at + 1), l.size());
+                std::vector<int32_t> ids;
+                std::string perr;
+                if (!pages.take(l.substr(at + 1, end - at - 1).c_str(), ids, perr)) { l = "ERR_LINE " + perr; return; }
+                l.replace(at + 1, end - at - 1, keep_ids(std::move(ids), false));
+            }
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
@@ -241,6 +269,7 @@ int Runtime::init_protocol() {
                     break;
                 }
             }
+            take_pages(l);
             std::lock_guard<std::mutex> lk(in_mu);
             in_lines.push_back(l);
             in_cv.notify_one();
@@ -322,6 +351,7 @@ int Runtime::announce() {
         std::printf("INFO eos_ids=%s\n", ends.c_str());
     }
     if (text_tokenizer_note.empty()) std::printf("INFO text_prompt=1\n");
+    std::printf("INFO id_pages=%d\n", TokenPages::kPages);
     // a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on a flag nobody
     // will raise - end the engine with where it was, so the server starts it again instead of the GPU spinning
     // forever.  Before it does, it reports what every part was doing (stall_report), so one occurrence says where

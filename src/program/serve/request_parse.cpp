@@ -109,14 +109,15 @@ Flow Request::parse() {
     if (endp != nullptr) {
         while (*endp == ' ') ++endp;
         if (*endp == '@') {
-            std::lock_guard<std::mutex> lk(runtime_.gent_mu);
-            const auto it = runtime_.gent_ids.find(std::strtoull(endp + 1, nullptr, 10));
-            if (it != runtime_.gent_ids.end()) {
-                ids.assign(it->second.begin(), it->second.end());
-                runtime_.gent_ids.erase(it);
-                ids_ok = from_text = true;
+            std::lock_guard<std::mutex> lk(runtime_.taken_mu);
+            const auto it = runtime_.taken_ids.find(std::strtoull(endp + 1, nullptr, 10));
+            if (it != runtime_.taken_ids.end()) {
+                ids.assign(it->second.ids.begin(), it->second.ids.end());
+                from_text = it->second.text;
+                runtime_.taken_ids.erase(it);
+                ids_ok = true;
             } else {
-                pe = "the tokenized prompt is gone";
+                pe = "the prompt's tokens are gone";
             }
         } else {
             ids_ok = cli::parse_i64_list(endp, ids, pe);

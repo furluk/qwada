@@ -446,8 +446,8 @@ class JointReads(unittest.TestCase):
                           max_context=4096, sent=[])
         e.alive = lambda: True
 
-        def send(text):
-            e.sent.append(text)
+        def send(*parts):
+            e.sent.append("".join(p if isinstance(p, str) else e._ids_text(p) for p in parts))
             for x in (*lines, answer):
                 e.lines.put(x)
         e._send = send

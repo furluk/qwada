@@ -34,19 +34,11 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
         if (k == 0 && (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)))
             return false;
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-        qwada::core::ConversationCheckpoint ck;
-        ck.ids = ids;
-        if (!qwada::core::conversation_checkpoint_save(ck, from, g, e) ||
-            !qwada::core::conversation_checkpoint_restore(ck, to, g, e))
-            return false;
-        for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-            qwada::core::ConversationKv img;
-            if (!qwada::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+        if (!qwada::core::conversation_state_copy(from, to, ids, g, e)) return false;
+        for (int64_t j = 0; j < from.qsa_alloc; ++j)
+            if (!qwada::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j], g,
+                                                    upto, true, e))
                 return false;
-            if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-            if (!qwada::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
-                return false;
-        }
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
     }
     return !batch_spec || move_draft(main_store(), b, upto, e);
@@ -98,11 +90,7 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         } else if (held) {
             if (!qwada::core::conversation_checkpoint_restore(slot_held.ck[k], to, g, e)) return false;
         } else {
-            qwada::core::ConversationCheckpoint ck;
-            ck.ids = bs[(size_t) b].ids;
-            if (!qwada::core::conversation_checkpoint_save(ck, from, g, e) ||
-                !qwada::core::conversation_checkpoint_restore(ck, to, g, e))
-                return false;
+            if (!qwada::core::conversation_state_copy(from, to, bs[(size_t) b].ids, g, e)) return false;
         }
         for (int64_t j = 0; j < from.qsa_alloc; ++j) {
             // the slot's cells straight into the request's session (a held slot's from its RAM copy)

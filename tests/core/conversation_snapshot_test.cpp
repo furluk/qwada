@@ -165,6 +165,45 @@ void full_session(int fmt, int mode, int experts) {
         cuda_check(cudaMemset(ss.gdn_state,13,sizes.gdn));
         cuda_check(cudaDeviceSynchronize());
     }
+    for (const size_t upto : {size_t(0),size_t(3),size_t(65)}) {   // the state copied into another session on the device
+        const std::vector<int32_t> at(ids.begin(),ids.begin()+(std::ptrdiff_t) upto);
+        Fixture other(fmt,mode);
+        SessionState to=ss;
+        to.qsa_states=&other.state;
+        other.alloc(to.gdn_state,sizes.gdn); other.alloc(to.ple_hist,sizes.ple);
+        other.alloc(other.state.idx_tail,sizes.tail); other.alloc(other.state.idx_dead,sizes.dead);
+        other.alloc(other.state.idx_block_pos,sizes.block_pos);
+        const auto scrub=[&] {
+            other.fill(99);
+            for (const auto& [p,n] : std::vector<std::pair<void*,size_t>>{
+                     {to.gdn_state,sizes.gdn},{to.ple_hist,sizes.ple},{other.state.idx_tail,sizes.tail},
+                     {other.state.idx_dead,sizes.dead},{other.state.idx_block_pos,sizes.block_pos}})
+                cuda_check(cudaMemset(p,99,n));
+            to.ple_prev[0]=to.ple_prev[1]=7;
+            cuda_check(cudaDeviceSynchronize());
+        };
+        const auto rows=[&] {
+            std::vector<uint8_t> r(sizes.dead*(96/4));
+            cuda_check(cudaMemcpy(r.data(),other.state.idx_pooled,r.size(),cudaMemcpyDefault));
+            return r;
+        };
+        ConversationCheckpoint want,got;
+        want.ids=got.ids=at;
+        scrub();
+        check(conversation_checkpoint_save(want,ss,g,err) && conversation_checkpoint_restore(want,to,g,err),
+              "state through a checkpoint");
+        const auto want_rows=rows();
+        const int32_t prev[2]={to.ple_prev[0],to.ple_prev[1]};
+        scrub();
+        check(conversation_state_copy(ss,to,at,g,err),"state copied on the device");
+        check(conversation_checkpoint_save(got,to,g,err),"read back the copied state");
+        check(got.state_a==want.state_a && got.state_b==want.state_b && got.state_c==want.state_c &&
+              got.state_d==want.state_d && got.state_e==want.state_e && rows()==want_rows &&
+              to.ple_prev[0]==prev[0] && to.ple_prev[1]==prev[1],"device state copy equals the checkpoint's way");
+        SessionState carve=to;
+        carve.gdn_alloc-=1;
+        check(!conversation_state_copy(ss,carve,at,g,err),"a session of another carve is refused");
+    }
     checkpoint.used = 17;
     checkpoints.push_back(std::move(checkpoint));
     const ConversationView view{ids,images,checkpoints,true};

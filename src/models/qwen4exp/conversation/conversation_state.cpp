@@ -305,6 +305,28 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     return sync(error);
 }
 
+bool conversation_state_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
+                             const ModelGeometry& g, std::string& error) {
+    ConversationStateSizes z, zt;
+    if (!checkpoint_targets(from, g, ids.size(), z, error) || !checkpoint_targets(to, g, ids.size(), zt, error))
+        return false;
+    if (z.gdn != zt.gdn || owned_qsa(from) != owned_qsa(to) || !from.ple_hist != !to.ple_hist)
+        return fail(error, "the two sessions hold different running state");
+    if (!copy(to.gdn_state, from.gdn_state, z.gdn, error) ||
+        !copy(to.ple_hist, from.ple_hist, from.ple_hist ? z.ple : 0, error)) return false;
+    const size_t row = ids.size() / qwada::kernels::qsa_real_shapes().idx_block;
+    for (size_t j = 0; j < owned_qsa(from); ++j) {
+        const auto& a = owned(from, j);
+        const auto& b = owned(to, j);
+        if (!copy(b.idx_tail, a.idx_tail, z.tail, error) || !copy(b.idx_dead, a.idx_dead, z.dead, error) ||
+            !copy(b.idx_block_pos, a.idx_block_pos, z.block_pos, error)) return false;
+        if (!ids.empty() && !copy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, z.dead, error)) return false;
+    }
+    to.ple_prev[0] = ids.size() >= 2 ? ids[ids.size() - 2] : -1;
+    to.ple_prev[1] = ids.empty() ? -1 : ids.back();
+    return sync(error);
+}
+
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
                                  const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error, bool metadata_only) {
     bytes = 0;

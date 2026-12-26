@@ -89,6 +89,10 @@ private:
 };
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
+// The running state after `ids` of `from` into `to` (the same carve) without a host copy: what a checkpoint of `from`
+// and its restore into `to` leave there. The caller has synchronized the device.
+bool conversation_state_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
+                             const ModelGeometry& g, std::string& error);
 
 class DFlash2;
 struct ConversationView {

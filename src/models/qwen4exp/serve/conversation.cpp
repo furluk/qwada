@@ -50,15 +50,19 @@ uint64_t conversation_identity(const Options& o, const qwada::core::ModelGeometr
     return qwada::core::conversation_store_hash_file(o.model, h);
 }
 
-// finishes the in-flight host copy; a failed one drops its checkpoint
+// finishes the in-flight host copy, before anything reads a checkpoint; a failed one drops its checkpoint wherever it is held
 void QfnRuntime::ckd_finish() {
     const void* dst = ckd.pending();
     if (dst == nullptr) return;
     std::string ce;
     if (ckd.finish(ce)) return;
     qwada::log::error("qwada serve", "%s", ce.c_str());
-    checks.erase(std::remove_if(checks.begin(), checks.end(),
-                                [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; }), checks.end());
+    auto drop = [&](std::vector<ConvCheckpoint>& held) {
+        std::erase_if(held, [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; });
+    };
+    drop(checks);
+    if (solo_out != nullptr) drop(solo_out->checks);
+    for (BSlot& sl : bs) drop(sl.checks);
 }
 
 
@@ -546,6 +550,7 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
 // driver: into the RAM tier when the RAM a capture must leave admits it, else nothing is copied when the disk tier
 // holds it.  False when it stays in VRAM (`e` empty) or its cells could not be given back (`e` set).
 bool QfnRuntime::park_one(int b, std::string& e) {
+    ckd_finish();
     const auto t0 = Clock::now();
     qwada::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;

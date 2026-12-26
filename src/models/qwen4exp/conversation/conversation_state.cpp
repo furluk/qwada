@@ -260,6 +260,7 @@ bool ConversationCheckpointDeferral::save(ConversationCheckpoint& c, const Sessi
     int dev = 0;
     cudaGetDevice(&dev);
     dst_ = c.state_a.edit();
+    held_ = c.state_a;
     status_ = cudaSuccess;
     worker_ = std::thread([this, dev, n = z.gdn] {
         cudaSetDevice(dev);
@@ -276,6 +277,7 @@ bool ConversationCheckpointDeferral::save(ConversationCheckpoint& c, const Sessi
 bool ConversationCheckpointDeferral::finish(std::string& error) {
     if (worker_.joinable()) worker_.join();
     dst_ = nullptr;
+    held_ = {};
     if (status_ == cudaSuccess) return true;
     error = std::string("conversation checkpoint deferred copy: ") + cudaGetErrorString((cudaError_t) status_);
     status_ = cudaSuccess;

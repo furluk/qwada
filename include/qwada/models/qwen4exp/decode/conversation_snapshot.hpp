@@ -59,7 +59,8 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& checkpoint, con
 /// Saves a checkpoint's GDN recurrences off the caller's critical path: the device state is copied into a spare
 /// device buffer at device bandwidth, and a helper thread moves it through a page-locked buffer to the checkpoint's
 /// host bytes while the caller carries on.  The checkpoint's `gdn` bytes are valid only once finish() has returned
-/// true; nothing may read, move-from or free them before then.  The caller synchronizes the device before save(), as
+/// true; nothing may read or write them before then.  Copies of the checkpoint share them, and the deferral holds
+/// them until then.  The caller synchronizes the device before save(), as
 /// for a plain save.
 class ConversationCheckpointDeferral {
 public:
@@ -85,6 +86,7 @@ private:
     size_t cap_ = 0;
     std::thread worker_;
     const void* dst_ = nullptr;
+    CheckpointBytes held_;
     int status_ = 0;
 };
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,

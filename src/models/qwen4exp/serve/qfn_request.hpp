@@ -12,6 +12,10 @@ public:
     explicit QfnRequest(QfnRuntime& runtime) : Request(runtime), runtime_(runtime) {}
 
     static constexpr bool kSpeculates = true;
+    /// One prompt of a joint read: tokens [from, ids.size() - 1) go into the slot.
+    struct JointPart { int slot; std::vector<int64_t> ids; int64_t from; };
+    /// Reads the parts as one chunk in the borrowed slots.  `ran` false: nothing was read or written.
+    bool read_joint(const std::vector<JointPart>& parts, bool& ran, std::string& e);
     // ---- the window loop's calls; defined in the one file that instantiates it
     Flow decode_begin();
     void seed_tiers();

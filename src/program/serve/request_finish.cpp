@@ -17,6 +17,51 @@ void Request::report_expert_counts(const DoneCounts& dc) const {
                       100.0 * (double) dc.hits / (double) dc.lookups, (long long) dc.hits, (long long) dc.lookups, off);
 }
 
+// the slot holds the conversation this request ran in it
+void Request::keep_in_slot() {
+    slot_state_back(slot_b);
+    BSlot& sb = runtime_.bs[(size_t) slot_b];
+    sb = BSlot{};
+    sb.ids = runtime_.live;
+    sb.disk_prefix = runtime_.disk_prefix;
+    sb.cvec = runtime_.cvec_cached;
+    sb.imgs = runtime_.live_imgs;
+    sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
+    sb.idle_busy = runtime_.busy_now();
+    if (sb.cached) sb.checks = std::move(runtime_.checks);
+    if (sb.cached && !slot_draft_keep(slot_b)) {
+        runtime_.err.clear();
+        sb.cached = false;
+    }
+}
+
+// the solo session and its bookkeeping again
+bool Request::leave_slot() {
+    if (!in_slot) {
+        runtime_.solo_idle_busy = runtime_.busy_now();
+        return true;
+    }
+    if (!slot_leave()) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return false;
+    }
+    runtime_.solo_out = nullptr;
+    runtime_.live = std::move(solo_book.live);
+    runtime_.live_imgs = std::move(solo_book.live_imgs);
+    runtime_.live_ok = solo_book.live_ok;
+    runtime_.cvec_cached = solo_book.cvec;
+    runtime_.checks = std::move(solo_book.checks);
+    runtime_.disk_prefix = solo_book.disk_prefix;
+    if (solo_moved) {   // its cells went to this request (hold_slot)
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.live_ok = false;
+        runtime_.checks.clear();
+    }
+    runtime_.solo_draft_back(!solo_moved);
+    return true;
+}
+
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
@@ -129,45 +174,10 @@ Flow Request::complete() {
         runtime_.admit_slot = -1;
     }
     if (solo_req) {   // the conversation stays in the slot it ran in
-        slot_state_back(slot_b);
-        if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
-            BSlot& sb = runtime_.bs[(size_t) slot_b];
-            sb = BSlot{};
-            sb.ids = runtime_.live;
-            sb.disk_prefix = runtime_.disk_prefix;
-            sb.cvec = runtime_.cvec_cached;
-            sb.imgs = runtime_.live_imgs;
-            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
-            sb.idle_busy = runtime_.busy_now();
-            if (sb.cached) sb.checks = std::move(runtime_.checks);
-            if (sb.cached && !slot_draft_keep(slot_b)) {
-                runtime_.err.clear();
-                sb.cached = false;
-            }
-        }
+        if (yielded_at < 0) keep_in_slot();   // (a read that gave way was parked in the slot already)
+        else slot_state_back(slot_b);
     }
-    if (in_slot) {   // the solo session and its bookkeeping again
-        if (!slot_leave()) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
-            return Flow::error;
-        }
-        runtime_.solo_out = nullptr;
-        runtime_.live = std::move(solo_book.live);
-        runtime_.live_imgs = std::move(solo_book.live_imgs);
-        runtime_.live_ok = solo_book.live_ok;
-        runtime_.cvec_cached = solo_book.cvec;
-        runtime_.checks = std::move(solo_book.checks);
-        runtime_.disk_prefix = solo_book.disk_prefix;
-        if (solo_moved) {   // its cells went to this request (hold_slot)
-            runtime_.live.clear();
-            runtime_.live_imgs.clear();
-            runtime_.live_ok = false;
-            runtime_.checks.clear();
-        }
-        runtime_.solo_draft_back(!solo_moved);
-    } else {
-        runtime_.solo_idle_busy = runtime_.busy_now();
-    }
+    if (!leave_slot()) return Flow::error;
     if (cancelled)
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
     else

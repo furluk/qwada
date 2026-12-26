@@ -10,6 +10,10 @@ public:
     explicit Request(Runtime& runtime) : runtime_(runtime) {}
     virtual ~Request() = default;
     Flow execute();
+    /// Restores what the prompt continues into its slot and ends there, nothing read (a joint read follows).
+    Flow hold();
+    const std::vector<int64_t>& prompt() const { return ids; }
+    int64_t resumed() const { return resume; }
 
 protected:
     Runtime& runtime_;
@@ -122,6 +126,8 @@ protected:
     Flow read_prompt();
     virtual Flow decode() = 0;
     Flow complete();
+    void keep_in_slot();
+    bool leave_slot();
     template <class B> Flow decode_loop(B& b);
     virtual bool parse_begin() { return true; }
     virtual float default_relax() const { return 0.0f; }

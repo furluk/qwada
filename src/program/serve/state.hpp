@@ -86,6 +86,14 @@ inline int vram_floor_mib() { return qwada::platform::gpu_memory_pages() ? kVram
 // pages GPU memory reports one below the card's own): the card's free memory is then checked instead.
 inline int vram_floor_mib(int reserve_mib) { return reserve_mib <= 0 ? 0 : vram_floor_mib(); }
 
+/// One prompt of a joint read (BREAD): the slot it is read into, its tokens, how many of them the slot held already and
+/// how many it holds after (0: not read).
+struct JointRead {
+    int slot = -1;
+    std::string ids;
+    int64_t resume = 0, upto = 0;
+};
+
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {
 public:
@@ -125,6 +133,12 @@ public:
     virtual void sleep_command(bool down, std::string& e) = 0;
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
+    /// The most unread tokens a joint read of several slots' prompts may hold (0: the model has none).
+    virtual int64_t joint_rows() const { return 0; }
+    virtual Flow read_joint(std::vector<JointRead>&) { return Flow::next; }
+    Flow joint_command();
+    int joint_due = 0;                          ///< prompts a joint read left in their slots, whose BGEN is still to come
+    static constexpr int kJointDueMs = 20;      ///< no window runs meanwhile, for at most this long per BGEN
     virtual void solo_draft_back(bool) {}
     virtual bool capture_admit(uint64_t need, uint64_t floor) = 0;
     virtual bool park_current(size_t held, int64_t kept) = 0;

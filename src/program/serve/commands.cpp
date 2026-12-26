@@ -43,8 +43,10 @@ bool Runtime::capture_interrupted() {
 }
 
 Flow Runtime::dispatch() {
+    bool got = false;
+    if (joint_due > 0 && !(got = next_line_within(line, kJointDueMs) == 1)) joint_due = 0;
     if (batch_on() || windows_in_flight()) {
-        if (!try_next_line(line)) {
+        if (!got && !try_next_line(line)) {
             const BusyClock busy(busy_s, busy_on, busy_from);
             if (!next_batch_window()) return Flow::error;
             capture_due = true;
@@ -52,8 +54,8 @@ Flow Runtime::dispatch() {
         }
         if (line.rfind("BSTOP ", 0) != 0 && !drain_windows()) return Flow::error;
     } else {
-        bool got = false, parking = true;
-        if (capture_due && o.conversation_cache_dynamic) {
+        bool parking = true;
+        if (!got && capture_due && o.conversation_cache_dynamic) {
             capture_due = false;
             got = try_next_line(line);
             if (!got) capture_idle();
@@ -174,6 +176,7 @@ Flow Runtime::dispatch() {
         }
         admit_slot = (int) b;
         admit_max_new = mn;
+        if (joint_due > 0) --joint_due;
         line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
     }
     between_requests(line);
@@ -185,7 +188,7 @@ Flow Runtime::dispatch() {
     } busy_scope;
     const BusyClock busy(busy_s, busy_on, busy_from);
     capture_due = true;
-    return run_request();
+    return line.rfind("BREAD ", 0) == 0 ? joint_command() : run_request();
 }
 
 }  // namespace qwada::program::serve

@@ -171,6 +171,8 @@ public:
     void sleep_command(bool down, std::string& e) override;
     void between_requests(const std::string& line) override;
     Flow run_request() override;
+    int64_t joint_rows() const override;
+    Flow read_joint(std::vector<qwada::program::serve::JointRead>& reads) override;
     bool slot0_solo() const override { return slot0_is_solo; }
     bool pipelined() const override { return piped; }
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot]; }

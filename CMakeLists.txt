@@ -168,6 +168,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/prompt_windows.cpp
+  src/models/qwen4exp/serve/prompt_joint.cpp
   src/models/qwen4exp/serve/qfn_decode.cpp
   src/models/qwen4exp/serve/slots.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
@@ -455,6 +456,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/runtime.cpp
             src/program/serve/request.cpp
             src/program/serve/request_finish.cpp
+            src/program/serve/joint.cpp
             src/program/serve/request_image.cpp
             src/program/serve/request_parse.cpp
             src/program/serve/request_prefill.cpp

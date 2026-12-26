@@ -149,7 +149,7 @@ struct Options : CommonOptions {
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
-    int64_t short_read = 64;
+    int64_t short_read = 32;
     /// --read-beside: a prompt read too short to pay for the side thread runs beside the slots' decode windows
     /// anyway, whenever a slot is decoding, instead of holding them back.  A read with no slot decoding takes the
     /// same path as without the flag, so one stream behaves as it always did.

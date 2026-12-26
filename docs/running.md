@@ -143,6 +143,8 @@ QwAda refuses settings that would leave the machine without memory, and never sh
   with a negative reserve. Other programs can still consume this space.
 - When elastic KV grows into the expert cache, it reuses matching physical GPU pages from the cache tail.
   As KV shrinks, those pages can back expert slots again. The engine returns unused pages to the driver after each resize.
+  When every expert slot is already backed, a shorter conversation leaves its slot's unused cells in VRAM until the engine
+  has been idle for a second or another conversation needs the room.
 - If allocating or mapping KV pages runs out of memory, the engine can release more expert slots and retry once.
   If there is still too little room, it declines the prompt or ends the reply. A DMTP prefix that exceeds its share
   falls back to native MTP. Changing expert placement can change rounding and the generated tokens.

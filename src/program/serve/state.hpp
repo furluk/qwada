@@ -144,6 +144,8 @@ public:
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     virtual void ckd_finish() {}
+    /// An idle engine: the K/V cells its sessions back beyond their conversations go back to the driver.
+    virtual bool release_spare_cells(std::string&) { return true; }
     /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM (to the disk tier
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.

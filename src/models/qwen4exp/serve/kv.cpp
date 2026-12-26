@@ -483,15 +483,31 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     return true;
 }
 
+bool QfnRuntime::keep_spare_cells(const qwada::core::SessionState& s, int64_t cells) {
+    if (kv_floor <= 0 || !xcache.segmented() || xcache.mapped_bytes() < xcache.full_bytes() ||
+        (dflash2 && dflash2->uses_mtp())) return false;
+    cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
+    kv_spare = kv_spare || qwada::core::session_kv_mapped_bytes(s) > qwada::core::session_kv_bytes_for(s, cells);
+    return true;
+}
+
+bool QfnRuntime::release_spare_cells(std::string& e) {
+    if (!kv_spare) return true;
+    kv_spare = false;
+    int64_t given = 0;
+    return kv_give_back((int64_t) live.size(), nullptr, -1, nullptr, given, e, kKvGrowCells);
+}
+
 // the elastic KV's spare cells back to the expert cache: every session keeps what it holds (the solo session
 // `ss_keep` cells, a decoding slot its next window too), idle ones first; `skip` and slot `skip_slot` are left
-// alone, and it stops once `enough` (if set) is true
-bool QfnRuntime::kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e) {
+// alone, and it stops once `enough` (if set) is true; a session that holds something keeps `pad` cells more
+bool QfnRuntime::kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e, int64_t pad) {
     std::vector<qwada::core::SessionState*> sess;
     std::vector<qwada::program::KvHold> holds;
     std::vector<int> stores;   // where each session's draft state is
     auto add = [&](qwada::core::SessionState& s, int64_t keep, bool active, int store) {
         if (&s == skip) return;
+        if (keep > 0) keep += pad;
         for (size_t i = 0; i < sess.size(); ++i)
             if (sess[i] == &s) {
                 holds[i].keep = std::max(holds[i].keep, keep);

@@ -250,6 +250,7 @@ private:
     // is declared after `checks` so it is destroyed, and its copy finished, before the checkpoints are.
     qwada::core::ConversationCheckpointDeferral ckd{};
     qwada::core::ConversationKvDeferral kvd{};   // a parked conversation's cells, copied beside the next request
+    bool kv_spare{};   ///< a session backs more cells than it needs; no expert waits for them
     std::vector<qwada::core::SessionState> rviews{};
     qwada::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
@@ -413,7 +414,6 @@ private:
     int pcie_num_of(double f);
     qwada::core::Verifier& stage_verb(int st);
     void ckd_finish() override;
-    bool capture_admit(uint64_t need, uint64_t floor) override;
     void ckd_state_finish();   ///< the running state only; the parked cells' copy goes on
     void kvd_finish();
     /// Before cells below `cells` of `s` are written: what is still being copied out of them has left.
@@ -421,6 +421,7 @@ private:
         constexpr int64_t kPast = 64;   // the page and the pooled spare row past the last cell
         if (kvd.holds(s)) kvd.wait(cells + kPast);
     }
+    bool capture_admit(uint64_t need, uint64_t floor) override;
     bool park_current(size_t held, int64_t kept) override;
     void capture_idle() override;
     bool stream_to_disk(const qwada::core::ConversationView& view, const qwada::core::SessionState& session,
@@ -458,8 +459,11 @@ private:
     bool kv_fit(qwada::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1, int store = -1);
     int64_t kv_base(const qwada::core::SessionState& s) const { return s.lazy() ? 0 : kv_floor; }   ///< the cells an empty session backs
     bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store = -1);
+    /// Whether `s` may go on backing more than `cells`: nothing in VRAM waits for them.
+    bool keep_spare_cells(const qwada::core::SessionState& s, int64_t cells);
+    bool release_spare_cells(std::string& e) override;
     uint64_t row_hash(int t);
-    bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);
+    bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e, int64_t pad = 0);
     std::vector<std::pair<double, int>> idle_list(const qwada::core::SessionState* s, bool any);
     int64_t park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e);
     bool park_one(int b, std::string& e);

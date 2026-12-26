@@ -15,12 +15,15 @@ bool QfnRequest::slot_draft_in(int slot) {
     return true;
 }
 void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(runtime_.rsp); }
-bool QfnRequest::release_room() { return runtime_.kv_release(*runtime_.rsp, n + runtime_.kKvGrowCells, runtime_.err); }
+bool QfnRequest::release_room() {
+    const int64_t cells = n + runtime_.kKvGrowCells;
+    return runtime_.keep_spare_cells(*runtime_.rsp, cells) || runtime_.kv_release(*runtime_.rsp, cells, runtime_.err);
+}
 bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
+    runtime_.kv_hold(*runtime_.rsp, (int64_t) c.ids.size());
     if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size()) return false;
     for (size_t i = 0; i < runtime_.stages.size(); ++i) {
         const qwada::core::OnDevice on(runtime_.stages[i]->dev);
-    runtime_.kv_hold(*runtime_.rsp, (int64_t) c.ids.size());
         if (!checkpoint_restore(c.stage_parts[i], runtime_.stages[i]->ss, runtime_.g)) return false;
     }
     return true;
@@ -107,12 +110,22 @@ Flow QfnRequest::make_room() {
     runtime_.peer_due_off = runtime_.peer_due_lent_n = 0;
     defer_peer.emplace(runtime_.peer_defer);
     runtime_.peer_defer = !in_slot;
+    const int64_t solo_cells = in_slot ? (int64_t) solo_book.live.size() : (int64_t) runtime_.live.size();
+    if (runtime_.kv_spare && (int64_t) qwada::core::session_kv_grow_bytes(*runtime_.rsp, kv_need + runtime_.kKvGrowCells) >
+                                 runtime_.kv_room()) {   // spare cells go before any expert
+        runtime_.kv_spare = false;
+        int64_t given = 0;
+        if (!runtime_.kv_give_back(solo_cells, runtime_.rsp, in_slot ? slot_b : -1, nullptr, given, runtime_.err,
+                                    runtime_.kKvGrowCells)) {
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+    }
     kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true, kv_need + runtime_.kKvWindowCells);
     if (!kv_ok && runtime_.kv_short) {   // the other sessions' spare cells first
         int64_t given = 0;
         std::string ge;
-        if (!runtime_.kv_give_back(in_slot ? (int64_t) solo_book.live.size() : (int64_t) runtime_.live.size(), runtime_.rsp,
-                          in_slot ? slot_b : -1, nullptr, given, ge)) {
+        if (!runtime_.kv_give_back(solo_cells, runtime_.rsp, in_slot ? slot_b : -1, nullptr, given, ge)) {
             runtime_.err = ge;
             runtime_.kv_short = false;
         } else if (given > 0) {
@@ -187,6 +200,7 @@ Flow QfnRequest::restore_image() {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
+        runtime_.kv_hold(*runtime_.rsp, std::max<int64_t>(in_tokens, incoming ? (int64_t) incoming->live.ids.size() : 0));
         // a snapshot that cannot be restored is dropped and the prompt read from the start
         qwada::core::ConversationKvStream target;
         bool restored = true;
@@ -200,7 +214,6 @@ Flow QfnRequest::restore_image() {
                     runtime_.capture_admit(runtime_.disk.load_bytes(match, true), runtime_.conversation_floor()) &&
                     qwada::core::conversation_stream_target(target, *runtime_.rsp, runtime_.g,
                                                             runtime_.mtp_kv, in_tokens, runtime_.err) &&
-        runtime_.kv_hold(*runtime_.rsp, std::max<int64_t>(in_tokens, incoming ? (int64_t) incoming->live.ids.size() : 0));
                     runtime_.disk.load(match, *incoming, runtime_.err, &target) &&
                     incoming->cvec == want_cvec && starts_with(incoming->live.ids, incoming->live.imgs);
             } catch (const std::bad_alloc&) {

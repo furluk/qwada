@@ -74,6 +74,7 @@ Flow Runtime::dispatch() {
             while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
             if (got) break;
             parking = parking && park_idle_engine(pe);
+            if (pe.empty()) (void) release_spare_cells(pe);
             report_cache();
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
@@ -110,8 +111,8 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("PROBE", 0) == 0) {   // between requests, not a request (qwada-probe's commands)
         std::string perr;
-        if (batch_on()) perr = "PROBE: not while batch slots are decoding";
         ckd_finish();
+        if (batch_on()) perr = "PROBE: not while batch slots are decoding";
         else probe_command(line, perr);
         if (!perr.empty()) std::printf("ERR %s\n", perr.c_str());
         std::fflush(stdout);
@@ -119,8 +120,8 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;
-        if (batch_on()) verr = "VRAM: not while batch slots are decoding";
         ckd_finish();
+        if (batch_on()) verr = "VRAM: not while batch slots are decoding";
         else vram_command(line, verr, false);
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
@@ -132,8 +133,8 @@ Flow Runtime::dispatch() {
     if (line == "SLEEP" || line == "WAKE") {
         std::string verr;
         const bool down = line == "SLEEP";
-        if (batch_on()) {
         ckd_finish();
+        if (batch_on()) {
             verr = line + ": not while batch slots are decoding";
         } else {
             sleep_command(down, verr);

@@ -82,7 +82,12 @@ class PromptText:
 
     def byte_spans(self) -> list[tuple[int, int]]:
         """The plain spans as byte offsets into the UTF-8 text."""
-        return [(len(self.body[:a].encode("utf-8")), len(self.body[:b].encode("utf-8"))) for a, b in self.plain]
+        out, at, size = [], 0, 0        # `size`: the bytes of body[:at]
+        for a, b in sorted(self.plain):
+            start = size + len(self.body[at:a].encode("utf-8"))
+            at, size = b, start + len(self.body[a:b].encode("utf-8"))
+            out.append((start, size))
+        return out
 
     def set_counted(self, n: int, max_new: int) -> None:
         self.n, self.max_new = n, max_new

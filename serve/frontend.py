@@ -13,6 +13,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import jinja2
@@ -183,7 +184,26 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
+@lru_cache(maxsize=16)
+def _any_of(texts: tuple[str, ...]) -> re.Pattern:
+    return re.compile("|".join(map(re.escape, texts)))
+
+
+@lru_cache(maxsize=16)
+def _any_char(chars: tuple[str, ...]) -> re.Pattern:
+    """Any one of `chars`, written as ranges: a search over ranges is much faster than one over single characters."""
+    runs: list[list[int]] = []
+    for c in sorted(map(ord, chars)):
+        if runs and c == runs[-1][1] + 1:
+            runs[-1][1] = c
+        else:
+            runs.append([c, c])
+    return re.compile("[" + "".join(f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in runs) + "]")
+
+
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
+    if _any_of(tuple(tags)).search(text) is None:
+        return text
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
@@ -207,7 +227,7 @@ def _is_source(item: dict, key: str) -> bool:
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        return _any_of(tuple(tags)).search(v) is not None
     if isinstance(v, dict):
         return any(_has_tag(x, tags) for k, x in v.items() if not _is_source(v, k))
     if isinstance(v, list):
@@ -279,15 +299,11 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     return out, _mark_deep(tools, tags), True
 
 
-_THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
-
-
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The prompt with marks restored to tag text, and those tags' (start, end) spans to encode as plain text."""
     marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
     out, spans, pos, n = [], [], 0, 0
-    for m in mark_re.finditer(prompt):
+    for m in _any_char(tuple(marks)).finditer(prompt):
         out.append(prompt[pos:m.start()])
         n += m.start() - pos
         tag = marks[m.group(0)]

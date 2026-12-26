@@ -36,7 +36,7 @@
     "conversation-cache-slots": 4,
     "resident-experts": true,
     "expert-mirror": "full",
-    "prefill-cpu-share": 0.45,
+    "prefill-cpu-share": 0.6,
     "pool-workers": 16,
     "pool-affinity": "auto",
     "adapt-every": 1,

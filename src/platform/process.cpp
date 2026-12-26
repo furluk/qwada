@@ -199,12 +199,34 @@ bool pipe_wait_readable(int fd, int timeout_ms) {
 #if defined(_WIN32)
     const HANDLE h = (HANDLE) _get_osfhandle(fd);
     if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE) return true;
-    for (int waited = 0;; waited += 10) {
+    const auto ready = [h] {   // data, or the writer is gone
         DWORD avail = 0;
-        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail > 0) return true;   // data, or the writer is gone
-        if (waited >= timeout_ms) return false;
-        Sleep(10);
+        return !PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail > 0;
+    };
+    if (ready() || timeout_ms == 0) return ready();
+    // A read of no bytes returns once there is data. A timer cancels it at the timeout, and again until this thread is
+    // out of it: a cancel just before the read starts finds nothing to cancel.
+    HANDLE self = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, THREAD_TERMINATE, FALSE, 0))
+        return true;
+    const PTP_TIMER timer = CreateThreadpoolTimer(
+        [](PTP_CALLBACK_INSTANCE, void* thread, PTP_TIMER) { (void) CancelSynchronousIo((HANDLE) thread); }, self, nullptr);
+    if (timer == nullptr) {
+        CloseHandle(self);
+        return true;
     }
+    ULARGE_INTEGER due;
+    due.QuadPart = (ULONGLONG) (-(LONGLONG) timeout_ms * 10000);   // relative, in 100 ns
+    FILETIME at{due.LowPart, due.HighPart};
+    SetThreadpoolTimer(timer, &at, 10, 0);
+    char none = 0;
+    DWORD got = 0;
+    while (ReadFile(h, &none, 0, &got, nullptr) && !ready()) {}   // a write of no bytes ends the read too
+    SetThreadpoolTimer(timer, nullptr, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    CloseThreadpoolTimer(timer);
+    CloseHandle(self);
+    return ready();
 #else
     pollfd p{fd, POLLIN, 0};
     const int r = ::poll(&p, 1, timeout_ms);

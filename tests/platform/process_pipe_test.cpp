@@ -5,13 +5,16 @@
 #include "qwada/platform/process.hpp"
 #include "qwada/platform/system.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -70,8 +73,33 @@ int main(int argc, char** argv) {
         std::string got = read_line(pc.out_fd);
         check(got.size() == 200000 && got[0] == 'X', "and answered in full");
         check(child_wait(pc.child, 0) == -1, "the child is still running while its input is open");
+        using Clock = std::chrono::steady_clock;
+        const auto ms = [](Clock::time_point since) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+        };
+        auto t0 = Clock::now();
+        check(!pipe_wait_readable(pc.out_fd, 0) && !pipe_wait_readable(pc.out_fd, 50) && ms(t0) >= 40,
+              "a silent pipe is waited on until the timeout");
+        std::vector<double> took;
+        bool all = true;
+        for (int i = 0; i < 21; ++i) {   // the request leaves while this thread waits for the reply
+            std::thread later([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(3 + i % 5));
+                t0 = Clock::now();
+                (void) pipe_write_all(pc.in_fd, "late\n", 5);
+            });
+            all = pipe_wait_readable(pc.out_fd, 20000) && all;
+            const auto woke = Clock::now();
+            later.join();
+            took.push_back(std::chrono::duration<double, std::milli>(woke - t0).count());
+            all = read_line(pc.out_fd) == "LATE" && all;
+        }
+        std::sort(took.begin(), took.end());
+        std::printf("process_pipe a reply wakes the waiting thread after %.2f ms (median)\n", took[took.size() / 2]);
+        check(all && took.back() < 10000, "a reply ends the wait");
         close_fd(pc.in_fd);
         pc.in_fd = -1;
+        check(pipe_wait_readable(pc.out_fd, 20000), "the end of the output ends the wait");
         char c;
         check(pipe_read(pc.out_fd, &c, 1) == 0, "the end of its output is seen once it ends");
         check(child_wait(pc.child, 10000) == 7, "its exit code is reported");

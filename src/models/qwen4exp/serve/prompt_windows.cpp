@@ -11,11 +11,50 @@ namespace qwada::models::qwen4exp::serve {
 // the misses on the CPU.  Each part below is decided on its own, so a long first message is read batched
 // and its header still goes through the windows.  Picture rows need the batched path.
 bool QfnRequest::windows_ok(int64_t a, int64_t b) {
-    if ((in_slot && !solo_req) || b - a > runtime_.o.short_read) return false;   // (the verifier is bound to this request's state)
+    if ((in_slot && !solo_req && !shares_windows()) || b - a > runtime_.o.short_read) return false;   // (the verifier is bound to this request's state)
     if (runtime_.sp.embd_rows != nullptr)
         for (int64_t i = a; i < b; ++i)
             if (runtime_.sp.embd_rows[i] != nullptr) return false;
     return true;
+}
+
+// Beside decoding slots, a request's short parts are rows of their windows: neither waits for the other.
+bool QfnRequest::shares_windows() const {
+    return runtime_.batch_on() && runtime_.batch_spec && runtime_.stages.empty() && !runtime_.piped && runtime_.admit_slot >= 0 &&
+           (in_slot || (runtime_.slot0_solo() && runtime_.admit_slot == 0));
+}
+
+// tokens [a, b) in the slots' windows; the last one runs alone when the slots end meanwhile
+bool QfnRequest::read_shared(int64_t a, int64_t b, std::string& e) {
+    qwada::core::progress_at("reading the prompt beside the slots, from token", a);
+    const int slot = runtime_.admit_slot;
+    qwada::core::SessionState &own = *runtime_.rsp, &s = *runtime_.bslot_ss[0][(size_t) slot];
+    auto tokens_seen = [](const qwada::core::SessionState& from, qwada::core::SessionState& to) {
+        std::copy_n(from.ple_prev, 2, to.ple_prev);
+        to.ple_token = from.ple_token;
+    };
+    if (!runtime_.move_draft(runtime_.main_store(), slot, a, e)) return false;
+    if (&own != &s) tokens_seen(own, s);
+    qwada::kernels::SamplerParams greedy;   // its picks are discarded
+    greedy.greedy = true;
+    runtime_.ver.set_slot_sampling(slot, greedy);
+    runtime_.guest = {slot, a, b};
+    bool ok = true;
+    while (ok && runtime_.guest.at < b) {
+        if (runtime_.halted()) { e = "cancelled"; ok = false; break; }
+        if (!runtime_.batch_step()) { batch_fatal = true; e = "a batch window failed"; ok = false; break; }
+        runtime_.pp_reached = runtime_.guest.at;
+    }
+    const int64_t at_ = runtime_.guest.at;
+    runtime_.guest = {};
+    if (batch_fatal) return false;
+    if (&own != &s) tokens_seen(s, own);
+    std::string de;
+    if (!runtime_.move_draft(slot, runtime_.main_store(), at_, de) || (runtime_.mtp_on && !runtime_.mtp.use_main(de))) {
+        if (ok) e = de;
+        return false;
+    }
+    return ok;
 }
 
 // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
@@ -28,7 +67,9 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
         ~NoHeadSampling() { v.set_head_sampling(true); }
     } no_head_sampling(runtime_.ver);
     std::vector<int32_t> win((size_t) runtime_.S), outw((size_t) runtime_.S), nxt((size_t) runtime_.S);
-    for (int64_t q = a; q < b;) {
+    const bool shared = shares_windows();
+    if (shared && !read_shared(a, b, e)) return false;
+    for (int64_t q = shared ? b : a; q < b;) {
         if (runtime_.halted()) { e = "cancelled"; return false; }
         const int T = (int) std::min<int64_t>(runtime_.S, b - q);
         for (int t = 0; t < T; ++t) {

@@ -23,6 +23,12 @@ Reply tokens can differ from a separate read, as with any change of chunk size. 
 reduction order. It also decides which experts run on the CPU, whose sums round differently from the GPU's. A prompt that is read alone
 takes the same path as before.
 
+## Short messages beside decoding slots
+
+A part of up to `short-read` new tokens is read as rows of the decoding slots' windows, with the decode kernels, in any slot. The state it
+leaves is bitwise that of a read in windows of its own, whatever else the window holds, while every expert is computed on the GPU. When no slot is decoding, a
+request that enters a slot other than 0 reads such a part with the prompt kernels, which round differently.
+
 ## Check
 
 Flash-Next, greedy, fixed expert placement. The same prompts were read separately, jointly, and separately in two parts. The two-part

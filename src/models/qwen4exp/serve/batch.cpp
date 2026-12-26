@@ -98,7 +98,15 @@ bool QfnRuntime::batch_step() {
             lens[S] = 1;
             ++S;
         }
-    if (S == 0) return true;
+    // the guest's rows come first out of the budget: they are certain, a draft is not
+    const int read = guest.slot >= 0 ? (int) std::min<int64_t>({guest.end - guest.at, kSeqRows, MB - S}) : 0;
+    const int slot_rows = MB - read, N = S + (read > 0 ? 1 : 0);
+    if (N == 0) return true;
+    if (read > 0) {
+        rows[S] = guest.slot;
+        pos[S] = guest.at;
+        lens[S] = read;
+    }
     bool scripted = false;
     for (int sg = 0; sg < S; ++sg) scripted = scripted || !bs[(size_t) rows[sg]].script.empty();
     const bool real = batch_spec && !scripted;
@@ -144,13 +152,13 @@ bool QfnRuntime::batch_step() {
         }
         int sum = 0;
         for (int sg = 0; sg < S; ++sg) sum += Tw[sg];
-        if (sum > MB && !dflash2) {
+        if (sum > slot_rows && !dflash2) {
             // every slot keeps one row, and none takes more than an equal share of the window unless the others
             // want less: the slots wanting least are served in full, the rest split what is left
             int ord[MR];
             for (int sg = 0; sg < S; ++sg) ord[sg] = sg;
             sort_small(ord, S, [&](int x1, int x2) { return Tw[x1] < Tw[x2]; });
-            int left_rows = MB;
+            int left_rows = slot_rows;
             for (int i = 0; i < S; ++i) {
                 const int share = std::max(1, (left_rows + (S - i) - 1) / (S - i));
                 Tw[ord[i]] = std::min(Tw[ord[i]], share);
@@ -167,8 +175,8 @@ bool QfnRuntime::batch_step() {
             --Tw[pick];
             --sum;
         };
-        while (sum > MB) drop();
-        if (dflash2) {
+        while (sum > slot_rows) drop();
+        if (dflash2 && S > 0) {
             float chance[MR];
             int n = 0;
             for (int sg = 0; sg < S; ++sg) n = std::copy_n(val[sg], Tw[sg] - 1, chance + n) - chance;
@@ -181,8 +189,8 @@ bool QfnRuntime::batch_step() {
             const int32_t* src = sl.from_sfx ? sl.sbuf : sl.dr;
             drafts[sg].assign(src, src + (Tw[sg] - 1));
         }
-    } else {   // the rows beyond one per slot go to the scripted slots, as many drafts as the script and the context allow
-        int extra = MB - S;
+    } else if (S > 0) {   // the rows beyond one per slot go to the scripted slots, as many drafts as the script and the context allow
+        int extra = slot_rows - S;
         const int first = (int) (bs[(size_t) rows[0]].rng() % (uint64_t) S);
         for (int i = 0; i < S && extra > 0; ++i) {
             const int sg = (first + i) % S;
@@ -206,6 +214,11 @@ bool QfnRuntime::batch_step() {
         tok[R] = bs[(size_t) rows[sg]].x;
         for (size_t j = 0; j < drafts[sg].size(); ++j) tok[R + 1 + (int) j] = drafts[sg][j];
         R += lens[sg];
+    }
+    if (read > 0) {
+        r0s[S] = R;
+        std::copy_n(cur.begin() + guest.at, read, tok + R);
+        R += read;
     }
     // the penalty histories, one per row: a slot's row j follows the tokens its state holds, the fed-back token and
     // the drafts before it, as a solo window's row does (penalty_rows); a slot without penalties never reads its rows
@@ -278,7 +291,7 @@ bool QfnRuntime::batch_step() {
         bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
     }
     const Clock::time_point w0 = Clock::now();
-    if (!ver.run_slot_segs(rows, lens, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+    if (!ver.run_slot_segs(rows, lens, N, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
         return failed(drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
     }
     const Clock::time_point w1 = Clock::now();
@@ -298,6 +311,13 @@ bool QfnRuntime::batch_step() {
             if (fin_of[sg] != nullptr) { k = e + 1; break; }
         }
         n_keep[sg] = k;
+    }
+    if (read > 0) {   // every row is kept, and what follows it is the prompt's next token, not its pick
+        n_keep[S] = read;
+        std::copy_n(cur.begin() + guest.at + 1, read, outb + r0s[S]);
+        fin_of[S] = "read";   // drafts nothing
+        p0s[S] = guest.at;
+        guest.at += read;
     }
     // grammar: a slot with a guard scans its kept picks; the first one the grammar refuses is drawn again
     // under the mask (the solo rule) and the segment ends at that row, which stays committed
@@ -395,7 +415,7 @@ bool QfnRuntime::batch_step() {
     bt_emit += msd(w2, w3);
     if (real) {
         if (dflash2) {
-            if (!draft_blocks(rows, r0s, n_keep, p0s, outb, fin_of, S, R)) {
+            if (!draft_blocks(rows, r0s, n_keep, p0s, outb, fin_of, N, R)) {
                 return failed(err.c_str());
             }
         } else {
@@ -403,20 +423,20 @@ bool QfnRuntime::batch_step() {
             qwada::core::MtpDrafter::SlotRound seqs[MR];
             int nc = 0;
             for (int sg = 0; sg < S; ++sg) nc += fin_of[sg] == nullptr ? 1 : 0;
-            for (int sg = 0; sg < S; ++sg) {
+            for (int sg = 0; sg < N; ++sg) {
                 BSlot& sl = bs[(size_t) rows[sg]];
                 const int limit = fin_of[sg] == nullptr && nc < MB ? S_mtp - 1 : 0;
                 seqs[sg] = {rows[sg], r0s[sg], n_keep[sg], p0s[sg], outb + r0s[sg], limit, sl.cum.th(),
                             bslot_ss[0][(size_t) rows[sg]].get(), sl.dr, sl.dprob};
             }
-            if (!mtp.launch_slots(seqs, S, ver.final_R_all(), err) || !mtp.collect_slots(seqs, S, err) || !mtp.idle(err))
+            if (!mtp.launch_slots(seqs, N, ver.final_R_all(), err) || !mtp.collect_slots(seqs, N, err) || !mtp.idle(err))
                 return failed(err.c_str());
-            for (int sg = 0; sg < S; ++sg) bs[(size_t) rows[sg]].n_dr = seqs[sg].n;
+            for (int sg = 0; sg < N; ++sg) bs[(size_t) rows[sg]].n_dr = seqs[sg].n;
         }
         bt_draft += msd(w3, Clock::now());
         bt_draft_last = msd(w3, Clock::now());
         // whole windows: what a row costs, and the tokens all slots together make in a millisecond
-        if (bt_windows > 3) {
+        if (bt_windows > 3 && read == 0) {
             int kept = 0;
             for (int sg = 0; sg < S; ++sg) kept += n_keep[sg];
             window_rows.observe(R, kept, msd(w0, Clock::now()));

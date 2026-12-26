@@ -196,6 +196,8 @@ private:
     bool reserve_prompt(const PfPart& p, int64_t chunk, bool resident_only, uint64_t& loan_bytes, std::string& e);
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
+    bool shares_windows() const;
+    bool read_shared(int64_t a, int64_t b, std::string& e);
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);

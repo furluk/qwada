@@ -468,6 +468,11 @@ private:
                       const int32_t* picks, const char* const* fin_of, int n_segs, int n_rows);
     bool slot_digest(int b, int64_t upto, uint64_t* part);
     bool batch_step();
+    /// A joining request's prompt tokens cur[at, end), read as rows of the slots' windows on idle slot `slot`'s state.
+    struct Guest {
+        int slot = -1;
+        int64_t at = 0, end = 0;
+    } guest{};
     void report_kv_stream(const qwada::core::SessionState& s, const char* what);
     qwada::core::Verifier& stage_verifier(int k);
     bool pipe_inflight();

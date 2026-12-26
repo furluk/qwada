@@ -86,7 +86,8 @@ Flow QfnRequest::read_to(int64_t to) {
     runtime_.err.clear();
     const bool win = windows_ok(at, to);
     int64_t rto = to;
-    if (win && to == n - 1 && to != turn_at && to != root_at && ppl == nullptr && gguard == nullptr) {
+    const bool shared = win && shares_windows();
+    if (win && !(shared && in_slot) && to == n - 1 && to != turn_at && to != root_at && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }
@@ -124,7 +125,8 @@ Flow QfnRequest::read_to(int64_t to) {
         if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) return false;
         return true;
     };
-    if (win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+    const bool serial = win && !(shared && rto > at);
+    if (serial && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     runtime_.ov_post_done = false;
     runtime_.ov_post = [&, to]() -> bool {
         if ((to == turn_at || to == root_at) && !runtime_.checkpoint_at(to, nullptr, false, source_at(to))) return false;
@@ -151,7 +153,7 @@ Flow QfnRequest::read_to(int64_t to) {
     }
     runtime_.pp_part_ckpt = -1;
     runtime_.pp_defer = false;
-    if (sp_ok && win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+    if (sp_ok && serial && !shared && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
         if (yielded_at < 0 && (batch_fatal || !(runtime_.stop_req.load() || runtime_.stdin_lost.load() || runtime_.ram_stop.load()))) {
             qwada::log::error("qwada serve", "%s", runtime_.err.c_str());

@@ -48,8 +48,8 @@ class Envelope(unittest.TestCase):
         self.svc.api_key = KEY
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     # ---------------------------------------------------------------- the three calls, the same three bodies
     def body(self, path, payload=None, *, method="POST", ctype="application/json", key=KEY, raw=None):

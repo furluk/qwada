@@ -30,8 +30,9 @@ void log_two_pass_counts(cudaStream_t cs);
 
 struct Prefill::Run {
     struct Chunk;
-    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release)
-        : owner(owner), release(release), tokens(tokens), n(n), pos0(pos0), err(err) {}
+    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release,
+        const std::vector<Part>* joint)
+        : owner(owner), release(release), joint(joint), tokens(tokens), n(n), pos0(pos0), err(err) {}
     // a PLE upload that no layer waited for (a run that ended early) is done before the buffers change hands
     ~Run() { if (m.ple_s) cudaStreamSynchronize(m.ple_s); }
     bool execute();
@@ -47,6 +48,7 @@ struct Prefill::Run {
 
     Prefill& owner;
     const RingRelease& release;
+    const std::vector<Part>* const joint;   // the prompts `tokens` holds one after another, or null for one
     core::DFlash2* const draft = owner.dflash2_ && owner.dflash2_->active() ? owner.dflash2_ : nullptr;
     const int64_t* tokens;
     int64_t n, pos0;
@@ -83,7 +85,19 @@ struct Prefill::Run {
 
 struct Prefill::Run::Chunk {
     struct Experts;
-    Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
+    // The rows [at, at + n) of the chunk are positions [p0, p0 + n) of one session.
+    struct Segment { core::SessionState* ss; int64_t at, n, p0; int store; };
+    Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {
+        if (!run.joint) {
+            segments.push_back({&run.ss, 0, T, p0, -1});
+            return;
+        }
+        int64_t at = 0;
+        for (const Part& p : *run.joint) {
+            segments.push_back({p.ss, at, p.n, p.pos0, p.store});
+            at += p.n;
+        }
+    }
     bool execute();
     bool inputs();
     bool ple_land();
@@ -96,6 +110,7 @@ struct Prefill::Run::Chunk {
     bool layer(int64_t l);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
+    bool qsa_select(const Segment& r);
     bool moe(Experts& experts, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd);
@@ -136,8 +151,9 @@ struct Prefill::Run::Chunk {
     decltype(Run::owner)& owner = run.owner;
     int64_t c0;
     const int64_t T, p0;
+    std::vector<Segment> segments;
     const bool tile_hc = HcPair::supports(T) && core::exp_flag("qwen4_hc_tiles", 1) == 1;
-    const int64_t draft_offset = run.draft && run.draft->uses_mtp()
+    const int64_t draft_offset = run.joint || (run.draft && run.draft->uses_mtp())
         ? 0 : std::clamp(n - core::DFlash2::window - c0, int64_t{0}, T);
     bool ple_pending = ple_on;
     int ple_up = -1;   // the host buffer whose upload holds this chunk's rows

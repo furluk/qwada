@@ -20,11 +20,16 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                           *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-    float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
-    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const auto state_of = [&](const core::SessionState& s) {
+        return s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_floats;
+    };
+    const uint64_t conv_at = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    float* state = state_of(*segments.front().ss);
+    float* conv = state + conv_at;
     // Consume the BF16 rows before the wide FP16 projections.
     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+    static_assert(kJointRows < 4095);   // joint reads stay below the tiled and fused scans
     bool tile = gdn_tile_rows(T);
 #ifdef QWADA_GDN_CUTLASS
     const bool fused = gdn_cutlass_rows(T) &&
@@ -61,6 +66,14 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
             gdn_project_scan(m.gemm, m.mixed_h, m.gemm.scratch(), state, conv, m.qkv, (const float*) wc->data,
                              m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.hbuf, m.y, T);
         }
+    } else if (segments.size() > 1) {
+        // Every convolution first: a short segment's recurrence scratch can exceed its own qkv rows.
+        for (const Segment& r : segments)
+            gdn_conv(state_of(*r.ss) + conv_at, m.qkv + r.at * C, (const float*) wc->data, m.hbuf + r.at * C, r.n, m.cs);
+        // A segment's half rows end before the next one's convolution rows begin.
+        for (const Segment& r : segments)
+            gdn_recurrence(state_of(*r.ss), m.hbuf + r.at * C, m.gate + r.at * HV, m.beta + r.at * HV, m.z + r.at * ZV,
+                           (const float*) wnm->data, EPS, m.qkv, m.y, m.y_h + r.at * ZV, r.n, m.cs);
     } else {
         gdn_scan(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data,
                  EPS, m.hbuf, m.y, T, m.cs);

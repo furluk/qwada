@@ -57,6 +57,15 @@ int Prefill::Run::Chunk::finish() {
         owner.hand_buf_ ^= 1;
         return 0;   // the last stage reports the chunk (on_chunk)
     }
+    if (run.joint) {
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        for (size_t i = 0; owner.on_part && i < segments.size(); ++i)
+            if (!owner.on_part(i, m.R + segments[i].at * D, err)) return -1;
+        return 0;
+    }
     if (owner.on_chunk || owner.on_stage_chunk) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());

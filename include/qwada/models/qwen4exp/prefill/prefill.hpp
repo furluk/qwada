@@ -132,6 +132,18 @@ public:
     /// staging ranges before the draft pass. The copy stream drains before return.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release = {});
 
+    /// One prompt of a joint read: positions [pos0, pos0 + n) of session `ss` (its `ple_prev` as for `run`), and the
+    /// block drafter's store its context goes to.
+    struct Part { core::SessionState* ss; const int64_t* tokens; int64_t n, pos0; int store; };
+    /// The most tokens a joint read holds, all its parts together.
+    static constexpr int64_t kJointRows = 2048;
+    /// Reads several prompts as one chunk (at most chunk() and kJointRows tokens): the parts share the projections, the
+    /// routing and each expert's copy, while the recurrences, the attention and the n-gram block run on each part's own
+    /// session.  Text only, on one card, without KV streaming.
+    bool run_joint(const std::vector<Part>& parts, std::string& err);
+    /// Called after a joint read for each part with its final residual rows, as on_chunk for a run's chunk.
+    std::function<bool(size_t part, const float* R_rows, std::string& err)> on_part;
+
     /// For the next `run` (which must start at `run_pos0`): once its first chunk's n-gram rows have landed, the rows of
     /// `tokens[from, to)` (the prompt's later parts) are read into the row cache on a thread, so the runs that read
     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
@@ -231,7 +243,8 @@ private:
     struct Run;
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
-    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release = {});
+    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release = {},
+                  const std::vector<Part>* joint = nullptr);
     bool drain_pipeline(std::string& err);
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;

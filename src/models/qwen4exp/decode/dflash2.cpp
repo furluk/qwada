@@ -749,10 +749,12 @@ void DFlash2::tap_verify(int64_t layer, const float* rows, int count, void* s, c
     if (state_->flash_next) capture_mean(residual, state_->verify_features, count, slot, (cudaStream_t) s);
     else capture(rows, state_->verify_features, count, slot, (cudaStream_t) s);
 }
-bool DFlash2::commit_prefill(const uint16_t* features, int64_t pos, int rows, void* s, std::string& err) {
+bool DFlash2::commit_prefill(const uint16_t* features, int64_t pos, int rows, void* s, std::string& err, int slot,
+                             int64_t first) {
     if (!features && rows > window) { err = "DFlash2 feature buffer too small"; return false; }
     try {
-        state_->append(state_->main(), features ? features : state_->prefill_features, pos, rows,
+        state_->append(slot < 0 ? state_->main() : state_->at(slot),
+                       (features ? features : state_->prefill_features) + (size_t) first * taps * state_->shape.width, pos, rows,
                        (cudaStream_t) s);
         return true;
     } catch (const std::exception& e) {

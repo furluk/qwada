@@ -81,7 +81,9 @@ bool Prefill::Run::Chunk::inputs() {
         return false;   // gathered during the previous chunk: the upload runs beside layer 0
     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
     // ---- the QSA step records of every position in the chunk
-    for (int64_t t = 0; t < T; ++t) qwada::kernels::qsa_step_fill(m.steps_host.data() + t * qwada::kernels::kStepCount, p0 + t, s);
+    for (const Segment& r : segments)
+        for (int64_t t = 0; t < r.n; ++t)
+            qwada::kernels::qsa_step_fill(m.steps_host.data() + (r.at + t) * qwada::kernels::kStepCount, r.p0 + t, s);
     cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * qwada::kernels::kStepCount * 4,
                     cudaMemcpyHostToDevice, m.cs);
     for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;

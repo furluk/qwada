@@ -53,7 +53,9 @@ public:
     bool tap_prefill(uint16_t* features, int64_t layer, const uint16_t* rows, int count, void* stream, std::string& err,
                      const float* residual = nullptr);
     void tap_verify(int64_t layer, const float* rows, int count, void* stream, const float* residual = nullptr);
-    bool commit_prefill(const uint16_t* features, int64_t pos, int rows, void* stream, std::string& err);
+    /// `slot`: the store the context goes to (-1: the main one); `first`: its first row among the tapped features.
+    bool commit_prefill(const uint16_t* features, int64_t pos, int rows, void* stream, std::string& err, int slot = -1,
+                        int64_t first = 0);
     bool commit_verify(int64_t pos, int rows, std::string& err);
     /// `conf` (or null): each draft's softmax share among its selector candidates; with DMTP, conf[0] is the caller's
     /// (the MTP draft's) and is kept.

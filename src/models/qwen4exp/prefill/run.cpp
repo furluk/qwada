@@ -12,9 +12,10 @@
 namespace qwada::prefill {
 using namespace detail;
 
-bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release) {
+bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release,
+                       const std::vector<Part>* joint) {
     err.clear();
-    Run run(*this, tokens, n, pos0, err, release);
+    Run run(*this, tokens, n, pos0, err, release, joint);
     const bool ok = run.execute();
     if (!ok && release) cudaStreamSynchronize(run.m.copy);
     if (!ok && dflash2_) cudaStreamSynchronize(run.cs);
@@ -46,8 +47,16 @@ bool Prefill::Run::execute() {
 bool Prefill::Run::finish() {
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
-    ss.ple_prev[0] = prev[0];
-    ss.ple_prev[1] = prev[1];
+    if (joint) {
+        for (const Part& p : *joint)
+            for (int64_t t = std::max<int64_t>(0, p.n - 2); t < p.n; ++t) {
+                p.ss->ple_prev[0] = p.ss->ple_prev[1];
+                p.ss->ple_prev[1] = (int32_t) p.tokens[t];
+            }
+    } else {
+        ss.ple_prev[0] = prev[0];
+        ss.ple_prev[1] = prev[1];
+    }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -150,8 +159,13 @@ bool Prefill::Run::Chunk::execute() {
                nullptr, m.mixed_bf, nullptr, T, m.cs);
         if (!run.draft->tap_prefill(m.dmtp_features, LE, m.mixed_bf, (int) T, m.cs, err)) return false;
     }
-    return !run.draft || T == draft_offset ||
-           run.draft->commit_prefill(m.dmtp_features, p0 + draft_offset, (int) (T - draft_offset), m.cs, err);
+    if (!run.draft) return true;
+    if (!run.joint)
+        return T == draft_offset ||
+               run.draft->commit_prefill(m.dmtp_features, p0 + draft_offset, (int) (T - draft_offset), m.cs, err);
+    for (const Segment& r : segments)
+        if (!run.draft->commit_prefill(m.dmtp_features, r.p0, (int) r.n, m.cs, err, r.store, r.at)) return false;
+    return true;
 }
 
 }  // namespace qwada::prefill

@@ -69,4 +69,22 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     return true;
 }
 
+bool Prefill::run_joint(const std::vector<Part>& parts, std::string& err) {
+    std::vector<int64_t> tokens;
+    for (const Part& p : parts) {
+        const core::QsaState& st = p.ss->qsa_states[p.ss->qsa_primary()];
+        if (p.n <= 0 || st.kv_mode == 1 || p.pos0 + p.n > impl_->ss->qsa_states[impl_->ss->qsa_primary()].max_cells) {
+            err = "prefill: a part cannot be read jointly";
+            return false;
+        }
+        tokens.insert(tokens.end(), p.tokens, p.tokens + p.n);
+    }
+    const int64_t n = (int64_t) tokens.size();
+    if (n == 0 || n > std::min(chunk(), kJointRows) || next_ || hand_in_ || embd_rows) {
+        err = "prefill: a joint read needs one text chunk on one card";
+        return false;
+    }
+    return run_impl(tokens.data(), n, 0, err, {}, &parts);
+}
+
 }  // namespace qwada::prefill

@@ -27,14 +27,20 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         return false;
     }
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
-    int32_t pv[2] = {at(c0), at(c0 + 1)};
-    for (int64_t t = 0; t < T; ++t) {
-        const int32_t tok = (int32_t) tokens[c0 + t];
-        qwada::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
-                                    m.ple_rows[buf].data() + t * qwada::kernels::PLE_N_HEADS);
-        pv[0] = pv[1];
-        pv[1] = tok;
-    }
+    auto* row = m.ple_rows[buf].data();
+    auto name_rows = [&](const int64_t* toks, int64_t count, int32_t before, int32_t last) {
+        int32_t pv[2] = {before, last};
+        for (int64_t t = 0; t < count; ++t, row += qwada::kernels::PLE_N_HEADS) {
+            const int32_t tok = (int32_t) toks[t];
+            qwada::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, row);
+            pv[0] = pv[1];
+            pv[1] = tok;
+        }
+    };
+    if (joint)
+        for (const Part& p : *joint) name_rows(p.tokens, p.n, p.ss->ple_prev[0], p.ss->ple_prev[1]);
+    else
+        name_rows(tokens + c0, T, at(c0), at(c0 + 1));
     const auto* rows = m.ple_rows[buf].data();
     if (ple_batch)
         return ss.ple.table->gather_packed_rows(rows, (size_t) T, reinterpret_cast<uint8_t*>(m.ple_emb_host[buf]), e);
@@ -122,8 +128,8 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
         const int64_t HD = qwada::kernels::ple_hc_dim();
         const uint64_t per_token = ple_row_bytes();
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.batch_bytes / per_token));
-        for (int64_t s0 = 0; s0 < T; s0 += SB) {
-            const int64_t nb = std::min(SB, T - s0);
+        for (const Segment& r : segments) for (int64_t s0 = r.at; s0 < r.at + r.n; s0 += SB) {
+            const int64_t nb = std::min(SB, r.at + r.n - s0);
             uint8_t* q = m.region;
             auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
             float* key = carve_f((size_t) nb * HD);
@@ -149,22 +155,22 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
                 m.gemm.native(m.mixed_h, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
             m.gemm.bf16(bf16, pw.value_bf16, val, nb, N, N);
             try {
-                qwada::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
+                qwada::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, r.ss->ple.hist, pw, qn, gated,
                                                           gate, (int) nb, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);
     } else if (l == 1 && ple_on) {
         const auto tp = Clock::now();
-        for (int64_t t = 0; t < T; ++t) {
+        for (const Segment& r : segments) for (int64_t t = r.at; t < r.at + r.n; ++t) {
             qwada::kernels::PleOut po;
             po.normalized = m.ple_norm;
             po.result = m.R + t * D;
             try {
-                qwada::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
+                qwada::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, r.ss->ple.hist, ss.ple.w, po,
                                            ss.ple.scratch, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-            qwada::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+            qwada::kernels::ple_history_advance(r.ss->ple.hist, m.ple_norm, m.cs);
         }
         owner.stats_.ms_ple += ms_since(tp);
     }

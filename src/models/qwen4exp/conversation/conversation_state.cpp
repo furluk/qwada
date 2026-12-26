@@ -265,9 +265,15 @@ bool ConversationCheckpointDeferral::save(ConversationCheckpoint& c, const Sessi
     worker_ = std::thread([this, dev, n = z.gdn] {
         cudaSetDevice(dev);
         auto s = static_cast<cudaStream_t>(stream_);
-        void* to = pinned_ != nullptr ? pinned_ : const_cast<void*>(dst_);
-        int st = cudaMemcpyAsync(to, spare_, n, cudaMemcpyDeviceToHost, s);
-        if (st == cudaSuccess) st = cudaStreamSynchronize(s);
+        auto* to = static_cast<uint8_t*>(pinned_ != nullptr ? pinned_ : const_cast<void*>(dst_));
+        // in pieces: the copy engine takes the other threads' small read-backs between them
+        constexpr size_t piece = size_t(4) << 20;
+        int st = cudaSuccess;
+        for (size_t at = 0; at < n && st == cudaSuccess; at += piece) {
+            st = cudaMemcpyAsync(to + at, static_cast<const uint8_t*>(spare_) + at, std::min(piece, n - at),
+                                 cudaMemcpyDeviceToHost, s);
+            if (st == cudaSuccess) st = cudaStreamSynchronize(s);
+        }
         if (st == cudaSuccess && pinned_ != nullptr) std::memcpy(const_cast<void*>(dst_), pinned_, n);
         status_ = st;
     });

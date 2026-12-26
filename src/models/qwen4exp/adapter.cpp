@@ -92,9 +92,3 @@ public:
 std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(); }
 
 }  // namespace qwada::models::qwen4exp
-
-namespace qwada::models::qwen4exp::tokenizer {
-std::vector<model::ModelAdapter::PreTokenizer> pretokenizers() {
-    return {{"qwen35", pretok_qwen35}, {"qwen4", pretok_qwen35, true}};
-}
-}  // namespace qwada::models::qwen4exp::tokenizer

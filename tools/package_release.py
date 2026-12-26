@@ -37,6 +37,10 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")
         out.append((root / rel, rel, True))
+    rel = f"bin/qwada-tokenizer{'.dll' if windows else '.so'}"
+    if not (root / rel).is_file():
+        sys.exit(f"package_release: {root / rel} is missing; build first")
+    out.append((root / rel, rel, True))
     for rel in FILES:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")

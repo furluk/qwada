@@ -34,6 +34,14 @@ Each slot keeps two checkpoints (end of the system prompt, last turn), so reques
 A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
 while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
 
+### Prompts that wait together
+
+When the expert cache holds less than half of the experts, prompts that wait at the same time are read as one chunk of up to 2,048
+new tokens. They share each expert's copy from RAM, so all of them finish sooner than one after another. A request that arrives
+alone starts at once and is not held back for others. Text prompts join in arrival order, each with at most four times the shortest
+one's new tokens. A prompt with fewer than 65 new tokens does not start a joint read. Each prompt keeps its own KV and state;
+[rounding can differ](precision/joint-reads.md) as with any other chunk size.
+
 ## The console log
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.

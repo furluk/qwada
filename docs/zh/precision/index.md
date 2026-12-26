@@ -10,4 +10,5 @@ Qwen4 精度页面包含该模型在 Adamant 中初次适配时的测量结果�
 
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md)：各阶段、prefill、实测成本、起草与有损标志。
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) 介绍模型包格式、输出头和起草机制与 Flash-Next 的区别。
+- [合并读取的提示词](joint-reads.md)：同时等待的提示词在一个块中共用什么，以及舍入的影响。
 - [质量如何测量](quality.md)：门槛、BF16 参考基准、贪心一致性与复现命令。

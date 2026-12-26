@@ -45,10 +45,40 @@ class AdmissionQueue:
 
 
 class Turn:
-    __slots__ = ("arrival", "plen", "gave_way")
+    """A place in the queue. `prompt`: the token ids of a request that still needs a slot and may be read together with
+    others; `slot` and `read` ((reused tokens, ms), or None) are set when that happened while it waited."""
+    __slots__ = ("arrival", "plen", "gave_way", "prompt", "wants_slot", "slot", "read")
 
-    def __init__(self, arrival: int, plen: int, gave_way: bool):
+    def __init__(self, arrival: int, plen: int, gave_way: bool, prompt: list[int] | None = None, wants_slot: bool = False):
         self.arrival, self.plen, self.gave_way = arrival, plen, gave_way
+        self.prompt, self.wants_slot, self.slot, self.read = prompt, wants_slot, None, None
+
+
+JOINT_MIN = 65          # with fewer unread tokens the next prompt reads alone: together they would end no sooner
+JOINT_SPREAD = 4        # a prompt joins others only up to this many times the shortest one's unread tokens
+
+
+def joint_group(first: int, waiting: list[Turn], rows: int, place) -> list[Turn]:
+    """The waiting requests to read together with one that has `first` unread tokens, at most `rows` tokens in all.
+    `place(prompt)` takes a slot for a prompt and returns (slot, unread tokens, a call that gives it back), or None.
+    None goes past an earlier one that does not fit, so the slots are taken in arrival order."""
+    group: list[Turn] = []
+    total = least = first
+    if first < JOINT_MIN or first > rows:
+        return group
+    for t in waiting:
+        if not t.wants_slot or t.slot is not None:
+            continue
+        got = place(t.prompt) if t.prompt is not None else None
+        if got is None:
+            break
+        slot, unread, back = got
+        if total + unread > rows or unread > JOINT_SPREAD * least:
+            back()
+            break
+        total, least, t.slot = total + unread, min(least, max(unread, JOINT_MIN)), slot
+        group.append(t)
+    return group
 
 
 class ControlQueue:
@@ -64,8 +94,9 @@ class ControlQueue:
         """A new request's place in the order, for every `join` it makes."""
         return next(self._arrivals)
 
-    def join(self, arrival: int, plen: int, gave_way: bool = False) -> Turn:
-        t = Turn(arrival, plen, gave_way)
+    def join(self, arrival: int, plen: int, gave_way: bool = False, prompt: list[int] | None = None,
+             wants_slot: bool = False) -> Turn:
+        t = Turn(arrival, plen, gave_way, prompt, wants_slot)
         self.turns.append(t)
         self.turns.sort(key=lambda w: w.arrival)
         return t

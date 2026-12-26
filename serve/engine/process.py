@@ -10,6 +10,8 @@ Protocol (one line each):
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> ...`;
     `BSTOP <slot>`; `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`).
+  * `BREAD <slot>:<ids> <slot>:<ids> ...` reads several prompts together, each but its last token into its slot ->
+    `BREAD <ms> <slot>:<reused>:<held> ...`; each one's BGEN follows.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
@@ -35,7 +37,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
-from serve.engine.slots import AdmissionQueue, ControlQueue
+from serve.engine.slots import AdmissionQueue, ControlQueue, joint_group
 from serve.prompt import PromptText
 from serve.util.console import tagged
 from serve.engine.progress import (engine_crashed, engine_exit_words, narrate_start, server_line, start_errors,
@@ -107,7 +109,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
-                  "BT ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "CACHE ")
+                  "BT ", "BDONE ", "BREAD ", "YIELDED ", "VRAM ", "ENC ", "CACHE ")
 
 
 def log_unparsed(line: str, log) -> None:
@@ -923,11 +925,12 @@ class ProcessEngine:
         """Requests waiting for the control lines."""
         return len(self.turns)
 
-    def _take_control(self, cancel, plen: int, arrival: int, gave_way: bool = False):
-        """Wait for the control lines in arrival order, yielding None heartbeats; False when cancelled. `gave_way`: the
-        caller holds them and passes them on, once in the queue, to a shorter waiting prompt."""
+    def _take_control(self, cancel, plen: int, arrival: int, gave_way: bool = False, prompt=None, wants_slot=False):
+        """Wait for the control lines in arrival order, yielding None heartbeats; the turn, or None when cancelled.
+        `gave_way`: the caller holds them and passes them on, once in the queue, to a shorter waiting prompt.
+        `prompt`, `wants_slot`: see `Turn`; a slot the turn was given is the caller's."""
         with self.slot_cv:
-            turn = self.turns.join(arrival, plen, gave_way)
+            turn = self.turns.join(arrival, plen, gave_way, prompt, wants_slot)
             self.slot_cv.notify_all()
         if gave_way:
             self.ctl.release()
@@ -950,15 +953,66 @@ class ProcessEngine:
                     with self.slot_cv:
                         self.slot_cv.wait_for(lambda: self.alive() and self.turns.next() is turn, timeout=0.5)
                 if cancel.is_set():
-                    return False
+                    return None
                 if time.monotonic() - beat >= 10.0:     # heartbeat every 10 s
                     beat = time.monotonic()
                     yield None
         finally:
             with self.slot_cv:
                 self.turns.leave(turn, took)
+                if not took and turn.slot is not None and turn.slot < len(self.slot_busy):
+                    self.slot_busy[turn.slot] = False
                 self.slot_cv.notify_all()
-        return True
+        return turn
+
+    JOINT_WAIT_S = 300.0    # an engine that answers a joint read no sooner has stopped
+
+    def _read_joint(self, slot: int, prompt: list[int]):
+        """Read this prompt (going to `slot`) together with those waiting behind it, when the engine can and they fit.
+        Each of them gets its slot and its figures in its turn; returns this one's (reused tokens, ms), or None when
+        its BGEN reads it as usual. The caller holds the control lines."""
+        rows = int((self.info or {}).get("joint_rows") or 0)
+        if rows <= 0:
+            return None
+
+        def unread(p, b):
+            return len(p) - 1 - (len(self.slot_held[b]) if self._resumes(b, p) else 0)
+
+        def place(p):
+            b = self.pick_slot(p) if len(p) < self.max_context - SLOT_MARGIN else None
+            if b is None:
+                return None
+            self.slot_busy[b] = True
+
+            def back():
+                self.slot_busy[b] = False
+            return b, unread(p, b), back
+        with self.slot_cv:
+            group = [] if len(self.admission) else joint_group(unread(prompt, slot), self.turns.turns, rows, place)
+        if not group:
+            return None
+        members = [(slot, prompt)] + [(t.slot, t.prompt) for t in group]
+        self._send("BREAD " + " ".join(f"{b}:{','.join(str(int(t)) for t in p)}" for b, p in members))
+        end = time.monotonic() + self.JOINT_WAIT_S
+        while True:     # (an ERR or RESUME before the answer is one prompt's: its BGEN meets it again)
+            try:
+                line = self.lines.get(timeout=1.0)
+            except queue.Empty:
+                if time.monotonic() > end:
+                    raise self._silent("no answer to a joint prompt read") from None
+                continue
+            if line is None:
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+            if line.startswith("BREAD "):
+                break
+        f = line.split()
+        got = {int(b): (int(reused), int(held)) for b, reused, held in (x.split(":") for x in f[2:])}
+        with self.slot_cv:
+            for b, p in members:
+                self.slot_held[b] = list(p[:got[b][1]]) if b in got else []
+            for t in group:
+                t.read = (got[t.slot][0], float(f[1])) if t.slot in got else None
+        return (got[slot][0], float(f[1])) if slot in got else None
 
     SOLO_AGAIN_MAX = 2      # times a request alone in a slot returns to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
@@ -995,11 +1049,12 @@ class ProcessEngine:
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
             return keys + (f" gprompt={len(ids)}" if out and " grammar=" in keys else "")
         arrival = self.turns.arrive()
-        ok = yield from self._take_control(cancel, len(prompt), arrival)
-        if not ok:
+        turn = yield from self._take_control(cancel, len(prompt), arrival, prompt=None if embeddings else prompt,
+                                             wants_slot=True)
+        if turn is None:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
-        slot, gen0, reserved = None, None, None
+        slot, gen0, reserved = turn.slot, None, None    # (a slot: another request's turn read this prompt too)
         solo_slot, run0 = None, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
@@ -1007,13 +1062,22 @@ class ProcessEngine:
         carry = [0, 0]            # draft counts (accepted, offered) of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
+
+        def note_joint(read):          # (reused tokens, ms) of a joint read: this request's first run finds it all held
+            if read is not None:
+                if not first:
+                    first.append(read[0])
+                self.read_ms += read[1]
         try:
+            note_joint(turn.read)
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt), arrival)
-                    if not ok:
+                    turn = yield from self._take_control(cancel, len(prompt), arrival,
+                                                         prompt=None if embeddings else prompt, wants_slot=True)
+                    if turn is None:
                         return
-                    holding, born = True, self.gen
+                    holding, born, slot = True, self.gen, turn.slot
+                    note_joint(turn.read)
                 solo_slot = None
                 with self.slot_cv:
                     # With slot 0 as the solo session, a solo run on another slot's state is only possible when the
@@ -1109,8 +1173,7 @@ class ProcessEngine:
                                 self.admission.leave(ticket)
                                 self.slot_cv.notify_all()
                     if not holding:                         # waited for the slot: take the control lines again
-                        ok = yield from self._take_control(cancel, len(prompt), arrival)
-                        if not ok:
+                        if (yield from self._take_control(cancel, len(prompt), arrival)) is None:
                             return
                         holding, born = True, self.gen
                     if self._yielded is not None:           # gave way: waiting requests go first
@@ -1118,10 +1181,11 @@ class ProcessEngine:
                         self._yielded = None
                         yields += 1
                         holding = False
-                        ok = yield from self._take_control(cancel, len(prompt), arrival, gave_way=True)
-                        if not ok:
+                        if (yield from self._take_control(cancel, len(prompt), arrival, gave_way=True)) is None:
                             return
                         holding, born = True, self.gen
+                    elif not embeddings and turn.slot is None:
+                        note_joint(self._read_joint(slot, prompt))
                     left = max(1, min(left, self.max_context - len(prompt) - SLOT_MARGIN))   # the slot's room
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()

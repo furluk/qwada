@@ -12,4 +12,5 @@ Each model has one page for what it computes in and what each rounding costs. Th
 
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md): stages, prefill, the measured costs, drafting and the lossy flags.
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) covers how the pack's formats, heads, and drafting differ from Flash-Next.
+- [Prompts read together](joint-reads.md): what waiting prompts share in one chunk, and its rounding.
 - [How quality is measured](quality.md): the gate, the BF16 reference, greedy identity and reproduction commands.

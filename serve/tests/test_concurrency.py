@@ -1,6 +1,7 @@
 """Requests served at once: the mock engine's batch slots, first-come admission, cancel and stop strings per slot."""
 import json
 import socket
+import queue
 import threading
 import time
 import unittest
@@ -10,7 +11,7 @@ from pathlib import Path
 from serve.config import build_parser, model_settings
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
-from serve.engine.slots import AdmissionQueue, ControlQueue
+from serve.engine.slots import AdmissionQueue, ControlQueue, joint_group
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
@@ -402,6 +403,89 @@ class ControlLines(unittest.TestCase):
 
     def test_a_cancelled_waiter_leaves_the_queue(self):
         self.assertEqual(self.wait_all(self.engine(), 5, cancelled=(0, 2)), [1, 3, 4])
+
+
+class JointReads(unittest.TestCase):
+    """Waiting prompts read together with the one whose turn it is."""
+
+    def group(self, first, lens, rows=2048, slots=8):
+        q, free, back = ControlQueue(), list(range(slots)), []
+        turns = [q.join(q.arrive(), n, prompt=[0] * n, wants_slot=True) for n in lens]
+
+        def place(p):
+            if not free:
+                return None
+            b = free.pop(0)
+            return b, len(p), lambda: back.append(b)
+        return [turns.index(t) for t in joint_group(first, q.turns, rows, place)], back
+
+    def test_takes_the_waiting_prompts_in_order_up_to_the_limit(self):
+        self.assertEqual(self.group(400, [400, 300, 900, 40]), ([0, 1, 2, 3], []))
+        self.assertEqual(self.group(400, [400, 300, 900, 500, 40]), ([0, 1, 2], [3]))
+
+    def test_a_much_longer_prompt_waits_for_its_own_read(self):
+        self.assertEqual(self.group(100, [100, 401, 100]), ([0], [1]))
+
+    def test_a_short_or_too_long_prompt_reads_alone(self):
+        self.assertEqual(self.group(64, [100]), ([], []))
+        self.assertEqual(self.group(3000, [100]), ([], []))
+
+    def test_nobody_takes_a_slot_past_a_request_that_needs_one(self):
+        self.assertEqual(self.group(100, [100, 100, 100], slots=2), ([0, 1], []))
+        q = ControlQueue()
+        q.join(q.arrive(), 100, wants_slot=True)                    # an image request
+        q.join(q.arrive(), 100, prompt=[0] * 100, wants_slot=True)
+        self.assertEqual(joint_group(100, q.turns, 2048, lambda p: self.fail("placed")), [])
+
+    def engine(self, answer, lines=()):
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.batch = 4
+        e.__dict__.update(slot_cv=threading.Condition(), turns=ControlQueue(), ctl=threading.Lock(), lines=queue.Queue(),
+                          admission=AdmissionQueue(), slot_busy=[True, False, False, False], slot_order=[0, 1, 2, 3],
+                          slot_held=[[] for _ in range(4)], slot_used=[0.0] * 4, info={"joint_rows": 2048},
+                          max_context=4096, sent=[])
+        e.alive = lambda: True
+
+        def send(text):
+            e.sent.append(text)
+            for x in (*lines, answer):
+                e.lines.put(x)
+        e._send = send
+        return e
+
+    def test_each_request_gets_its_slot_and_figures(self):
+        e = self.engine("BREAD 500.0 0:0:79 2:10:59", lines=("RESUME 0", "ERR a prompt that was refused"))
+        e.slot_held[2] = [7] * 10
+        t1 = e.turns.join(e.turns.arrive(), 60, prompt=[7] * 60, wants_slot=True)
+        t2 = e.turns.join(e.turns.arrive(), 50, prompt=[8] * 50, wants_slot=True)
+        self.assertEqual(e._read_joint(0, [1] * 80), (0, 500.0))
+        self.assertEqual((t1.slot, t1.read), (2, (10, 500.0)))      # the slot that held its start
+        self.assertEqual((t2.slot, t2.read), (1, None))             # not in the answer: its own BGEN reads it
+        self.assertEqual([len(h) for h in e.slot_held], [79, 0, 59, 0])
+        self.assertEqual(e.sent[0].split(":")[0], "BREAD 0")
+        self.assertEqual(e.slot_busy, [True, True, True, False])
+
+    def test_an_engine_without_joint_reads_gets_no_command(self):
+        e = self.engine("")
+        e.info = {}
+        e.turns.join(e.turns.arrive(), 50, prompt=[8] * 50, wants_slot=True)
+        self.assertIsNone(e._read_joint(0, [1] * 80))
+        self.assertEqual(e.sent, [])
+
+    def test_a_request_cancelled_while_waiting_gives_its_slot_back(self):
+        e, cancel = self.engine(""), threading.Event()
+        e.ctl.acquire()
+        turn = e._take_control(cancel, 50, e.turns.arrive(), prompt=[8] * 50, wants_slot=True)
+        th = threading.Thread(target=lambda: self.assertRaises(StopIteration, next, turn))
+        th.start()
+        end = time.time() + 5
+        while not e.waiting and time.time() < end:
+            time.sleep(0.005)
+        with e.slot_cv:
+            e.turns.turns[0].slot, e.slot_busy[1] = 1, True
+        cancel.set()
+        th.join(10)
+        self.assertEqual((e.waiting, e.slot_busy[1]), (0, False))
 
 
 class ParallelOption(unittest.TestCase):

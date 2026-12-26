@@ -27,6 +27,14 @@ class DeathNote(unittest.TestCase):
         self.assertIn("killed by SIGKILL", got)
         self.assertIn("qwada serve: error: GPU watchdog fired", got)
 
+    def test_a_windows_crash_status_is_named(self):
+        got = note("qwada serve: error: first\nqwada serve: ready\n", 0xC0000005)
+        self.assertIn("crashed (exit code 0xC0000005: access violation)", got)
+        self.assertIn("qwada serve: error: first", got)
+        got = note("qwada serve: ready\n", 0xC00000FD)
+        self.assertIn("stack overflow", got)
+        self.assertIn("last log line: qwada serve: ready", got)
+
     def test_exit_code_and_last_error_line(self):
         got = note("qwada serve: error: first\nqwada serve: error: second\n", 3)
         self.assertIn("exited (code 3)", got)

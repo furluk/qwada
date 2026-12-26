@@ -462,6 +462,8 @@ class ProcessEngine:
                 status = f"the engine was killed by {signal.Signals(-rc).name}"
             except ValueError:
                 status = f"the engine was killed by signal {-rc}"
+        elif engine_crashed(rc):                         # a Windows status that names the crash
+            status = f"the engine crashed ({engine_exit_words(rc)})"
         else:
             status = f"the engine exited (code {rc})"
         if rc is not None and rc >= 0 and self.last_err:  # its last stdout words

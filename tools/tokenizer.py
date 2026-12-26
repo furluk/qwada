@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
+import threading
+from array import array
+from collections import OrderedDict
 
 import regex
 
@@ -73,6 +76,10 @@ class Tokenizer:
             self.ranks[(parts[0], parts[1])] = i
         self._res = [regex.compile(p) for p in PRE_PATTERNS.get(pre, [QWEN35_PATTERN])]
         self.ignore_merges = pre in IGNORE_MERGES
+        self.native = None                  # text -> ids of ordinary text, in place of _encode_pieces (same ids)
+        self._stretches: OrderedDict[str, array] = OrderedDict()    # least recently used first
+        self._stretch_chars = 0
+        self._stretch_lock = threading.Lock()
 
         # Literals matched directly instead of through BPE (GGUF token types):
         #   * type 4 (USER_DEFINED: `<think>`, `<tool_call>`, ...) always matches, with or without parse_special;
@@ -192,7 +199,26 @@ class Tokenizer:
             pieces = nxt
         return pieces
 
-    def _encode_plain(self, text: str) -> list[int]:
+    STRETCH_CHARS_MAX = 8_000_000   # text remembered with its ids; bounds that memory
+
+    def _encode_plain(self, text: str) -> array:
+        """The ids of a stretch between two special tokens. They depend on the stretch alone, so the unchanged messages
+        of a resent conversation are looked up. The caller does not change the result."""
+        with self._stretch_lock:
+            ids = self._stretches.get(text)
+            if ids is not None:
+                self._stretches.move_to_end(text)
+                return ids
+        ids = self.native(text) if self.native is not None else array("i", self._encode_pieces(text))
+        with self._stretch_lock:
+            if text not in self._stretches and len(text) <= self.STRETCH_CHARS_MAX:
+                self._stretches[text] = ids
+                self._stretch_chars += len(text)
+                while self._stretch_chars > self.STRETCH_CHARS_MAX:
+                    self._stretch_chars -= len(self._stretches.popitem(last=False)[0])
+        return ids
+
+    def _encode_pieces(self, text: str) -> list[int]:
         out: list[int] = []
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again. Same ids as running _bpe each time. Idea from Strata f346dc6 (MIT).
@@ -219,18 +245,23 @@ class Tokenizer:
         """Encode `text`, emitting literal `pat` matches as single tokens and BPE-ing the rest. The split is on raw
         text; matches inside `plain` spans are left to the text around them."""
         if pat is None:
-            return self._encode_plain(text)
+            return self._encode_plain(text).tolist()
         out: list[int] = []
         pos = 0
+        spans = sorted(plain)
+        k, inside = 0, 0            # the spans that start at or before the match, and how far they reach
         for m in pat.finditer(text):
-            if plain and any(a <= m.start() < b for a, b in plain):
+            while k < len(spans) and spans[k][0] <= m.start():
+                inside = max(inside, spans[k][1])
+                k += 1
+            if m.start() < inside:
                 continue
             if m.start() > pos:
-                out.extend(self._encode_plain(text[pos:m.start()]))
+                out.extend(self._encode_plain(text[pos:m.start()]).tolist())
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            out.extend(self._encode_plain(text[pos:]).tolist())
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:

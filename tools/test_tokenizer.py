@@ -5,6 +5,7 @@
 """
 import json
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -129,6 +130,32 @@ class PieceMemo(unittest.TestCase):
         a = memo.encode("hello world")
         a.append(-1)
         self.assertEqual(memo.encode("hello world")[-1] == -1, False)
+
+    def test_stretches(self):
+        memo, plain = make(*self.data), make(*self.data, cap=0)
+        plain.STRETCH_CHARS_MAX = 0             # nothing is remembered
+        memo.STRETCH_CHARS_MAX = 4000
+        rng = random.Random(3)
+        for _ in range(300):
+            text = "".join(rng.choice(CORPUS + ["<think>", "<|im_end|>", "<tool_call>", "x"]) for _ in range(rng.randrange(8)))
+            cuts = sorted(rng.randrange(len(text) + 1) for _ in range(2 * rng.randrange(4)))
+            spans = list(zip(cuts[::2], cuts[1::2]))
+            rng.shuffle(spans)
+            for special in (False, True):
+                self.assertEqual(memo.encode(text, special, spans), plain.encode(text, special, spans))
+            self.assertEqual(memo._stretch_chars, sum(map(len, memo._stretches)))
+            self.assertLessEqual(memo._stretch_chars, 4000)
+        self.assertGreater(len(memo._stretches), 0)
+        self.assertEqual(len(plain._stretches), 0)
+
+    def test_stretch_looked_up(self):
+        memo = make(*self.data)
+        calls = []
+        pieces = memo._encode_pieces
+        memo._encode_pieces = lambda text: calls.append(text) or pieces(text)
+        first = memo.encode("<|im_start|>hello<|im_end|>", parse_special=True)
+        self.assertEqual(memo.encode("<|im_start|>hello<|im_end|>world", parse_special=True)[:len(first)], first)
+        self.assertEqual(calls, ["hello", "world"])
 
 
 class Extract(unittest.TestCase):

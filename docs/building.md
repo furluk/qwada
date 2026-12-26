@@ -27,7 +27,7 @@ Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 
 The test that runs the built engine with every flag needs `bin/qwada`. Two tokenizer tests read the pack's vocabulary and skip without a pack; the same checks run on a synthetic vocabulary in the same file.
 
-The engine tokenizes request text itself (`GENT`). `tokenizer_test` checks the C++ tokenizer on a synthetic vocabulary; `tokenizer_parity` compares its ids with `tools/tokenizer.py` over a corpus (with python3 and the `regex` package; `-DQWADA_TOKENIZER_BIG` adds `--big FILE...` to the corpus). `tokenizer_bench DIR FILE...` times a cold and a warm encode.
+The engine tokenizes request text itself (`GENT`). With `--parallel` the server needs the token ids to choose a slot, so it calls the same C++ tokenizer through `bin/qwada-tokenizer` (`.so` or `.dll`, built with `qwada`); without that file it tokenizes in Python, with the same ids. `tokenizer_test` checks the C++ tokenizer on a synthetic vocabulary; `tokenizer_parity` compares its ids with `tools/tokenizer.py` over a corpus (with python3 and the `regex` package; `-DQWADA_TOKENIZER_BIG` adds `--big FILE...` to the corpus). `tokenizer_bench DIR FILE...` times a cold and a warm encode.
 
 `qwada-bench` reads its pre-tokenized prompts from `data/bench` (token ids for Qwen3.8-Flash-Next's tokenizer and template: the three decode prompts and a prefill filler), or from the model's own folder in it (`data/bench/Qwen4-35B-A3B`); run it from the repository root or pass `--fixtures DIR`. `qwada-bench --help` says how the files are made.
 

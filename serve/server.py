@@ -41,6 +41,7 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, expose
                             lan_addresses, origins_of)
 from serve.router import Router  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.util import native_tokenizer  # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.console import LEGEND, tagged  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
@@ -195,6 +196,10 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         types = json.loads(files["token_type.json"])
         pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
         tok = ST.Tokenizer(tokens, merges, types, pre=pre)
+        if not a.mock_engine:
+            tok.native, why = native_tokenizer.beside_engine(cfg["engine_bin"], files, pre)
+            if why:
+                print(tagged("tokenizer", f"in Python, slower ({why})"), flush=True)
     has_grammar = False
     if not a.mock_engine:
         vision = None

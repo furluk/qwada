@@ -25,7 +25,7 @@
 
 用全部标志运行已构建引擎的那个测试需要 `bin/qwada`。两个分词器测试读取 pack 的词表，没有 pack 时跳过；同样的检查会在同一文件里用合成词表运行。
 
-引擎自己完成请求文本的分词（`GENT`）。`tokenizer_test` 在合成词表上检查 C++ 分词器；`tokenizer_parity` 在一个语料库上把它产生的 id 与 `tools/tokenizer.py` 比较（需要 python3 和 `regex` 包；`-DQWADA_TOKENIZER_BIG` 给语料库加上 `--big FILE...`）。`tokenizer_bench DIR FILE...` 对一次冷编码和一次热编码计时。
+引擎自己完成请求文本的分词（`GENT`）。使用 `--parallel` 时，服务器需要 token id 来选择槽位，因此通过 `bin/qwada-tokenizer`（`.so` 或 `.dll`，随 `qwada` 一起构建）调用同一个 C++ 分词器；没有这个文件时它用 Python 分词，得到的 id 相同。`tokenizer_test` 在合成词表上检查 C++ 分词器；`tokenizer_parity` 在一个语料库上把它产生的 id 与 `tools/tokenizer.py` 比较（需要 python3 和 `regex` 包；`-DQWADA_TOKENIZER_BIG` 给语料库加上 `--big FILE...`）。`tokenizer_bench DIR FILE...` 对一次冷编码和一次热编码计时。
 
 `qwada-bench` 从 `data/bench` 读取预分词的提示词（Qwen3.8-Flash-Next 的分词器与模板下的 token id：三个 decode 提示词和一个 prefill 填充文本），或从其中该模型自己的文件夹读取（`data/bench/Qwen4-35B-A3B`）；请在仓库根目录运行它，或传 `--fixtures DIR`。`qwada-bench --help` 会说明这些文件的制作方法。
 

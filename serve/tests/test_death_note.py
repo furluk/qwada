@@ -1,6 +1,7 @@
 """What the server says of a dead engine is what it knows (exit code or signal, the last error line), never a guess."""
 from __future__ import annotations
 
+import os
 import signal
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ def note(log: str, rc, last_err: str = "") -> str:
 
 
 class DeathNote(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "signals")
     def test_signal_and_last_error_line(self):
         got = note("qwada load: ready\nqwada serve: error: GPU watchdog fired\nqwada serve: bye\n", -int(signal.SIGKILL))
         self.assertIn("killed by SIGKILL", got)
@@ -34,6 +36,7 @@ class DeathNote(unittest.TestCase):
     def test_protocol_error_is_named(self):
         self.assertIn("after it reported: bad request", note("qwada serve: ok\n", 1, "bad request"))
 
+    @unittest.skipIf(os.name == "nt", "signals")
     def test_no_error_line_says_so_and_does_not_guess(self):
         got = note("qwada serve: ready\n", -int(signal.SIGKILL))
         self.assertIn("killed by SIGKILL", got)

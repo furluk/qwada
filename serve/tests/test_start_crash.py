@@ -34,11 +34,25 @@ class StatusWords(unittest.TestCase):
             self.assertFalse(engine_crashed(-int(signal.SIGTERM)))
 
 
+real_popen = process.lifeline.popen
+
+
+def run_script(cmd, **kw):
+    """Starts the stand-in engine, a script, with this Python: Windows runs no script by its first line."""
+    return real_popen([sys.executable, *cmd], **kw)
+
+
+# an end by the system: a bad memory access
+if os.name == "nt":
+    CRASH, CRASH_WORDS = "import ctypes\nctypes.windll.kernel32.ExitProcess(0xC0000005)\n", "exit code 0xC0000005"
+else:
+    CRASH, CRASH_WORDS = "import os, signal\nos.kill(os.getpid(), signal.SIGSEGV)\n", "killed by signal 11 (SIGSEGV"
+
+
 class StartCrash(unittest.TestCase):
     def engine_for(self, code: str, tmp: str, made: list):
         script = Path(tmp) / "fake_engine.py"
-        script.write_text("#!/usr/bin/env python3\n" + code, encoding="utf-8")
-        script.chmod(0o755)
+        script.write_text(code, encoding="utf-8")
 
         class Hooked(process.ProcessEngine):
             def __init__(self, *a, **kw):
@@ -47,26 +61,25 @@ class StartCrash(unittest.TestCase):
 
         return Hooked(str(script), [], cwd=tmp, log=None)
 
-    def test_a_crashed_start_names_the_signal_and_is_not_retried(self):
+    def test_a_crashed_start_names_the_crash_and_is_not_retried(self):
         with tempfile.TemporaryDirectory() as tmp:
             spawns, sleeps, made = [], [], []
-            real_popen = process.lifeline.popen
 
             def fake_popen(cmd, **kw):
                 spawns.append(cmd)
-                return real_popen(cmd, **kw)
+                return run_script(cmd, **kw)
 
             with mock.patch.object(process.lifeline, "popen", fake_popen), \
                     mock.patch.object(process.time, "sleep", sleeps.append):
                 with self.assertRaises(EngineStartError) as first:
-                    self.engine_for("import os, signal\nos.kill(os.getpid(), signal.SIGSEGV)\n", tmp, made)
-            self.assertIn("killed by signal 11 (SIGSEGV", str(first.exception))
+                    self.engine_for(CRASH, tmp, made)
+            self.assertIn(CRASH_WORDS, str(first.exception))
             eng = made[0]
             with mock.patch.object(process.lifeline, "popen", fake_popen), \
                     mock.patch.object(process.time, "sleep", sleeps.append):
                 with self.assertRaises(EngineStartError) as again:
                     eng.restart(tries=3)
-            self.assertIn("killed by signal 11", str(again.exception))
+            self.assertIn(CRASH_WORDS, str(again.exception))
             self.assertEqual(len(spawns), 2)             # the start, and exactly one restart try
             # the patch records every sleeping thread; only the restart waits answer here
             self.assertEqual([s for s in sleeps if s == process.ProcessEngine.RESTART_RETRY_S], [])   # the crash was not retried
@@ -74,10 +87,11 @@ class StartCrash(unittest.TestCase):
     def test_a_plain_exit_is_still_retried(self):
         with tempfile.TemporaryDirectory() as tmp:
             sleeps, made = [], []
-            with self.assertRaises(EngineStartError):
+            with mock.patch.object(process.lifeline, "popen", run_script), self.assertRaises(EngineStartError):
                 self.engine_for("import sys\nsys.exit(1)\n", tmp, made)
             eng = made[0]
-            with mock.patch.object(process.time, "sleep", sleeps.append):
+            with mock.patch.object(process.lifeline, "popen", run_script), \
+                    mock.patch.object(process.time, "sleep", sleeps.append):
                 with self.assertRaises(EngineStartError):
                     eng.restart(tries=3)
             self.assertEqual([s for s in sleeps if s == process.ProcessEngine.RESTART_RETRY_S],

@@ -1648,6 +1648,7 @@ class StartFailureLog(unittest.TestCase):
         svc.engine, svc.vision, svc.before_load, svc.min_free_vram_mib = eng, None, None, 0
         svc.vram_reserve = None
         svc.stopping = threading.Event()
+        svc.request_ctx = threading.local()
         out = io.StringIO()
         with mock.patch.object(Service, "loaded", lambda self: False), \
                 mock.patch.object(Service, "_vision_down", lambda self: False), \

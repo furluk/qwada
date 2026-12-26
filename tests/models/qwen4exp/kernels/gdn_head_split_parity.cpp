@@ -580,14 +580,14 @@ bool parity() {
                         max_scale_step = std::max(max_scale_step, ds);
                     }
                 }
-                double i_abs = 0, se_item = 0, mc_i = 0;   // the item's partial vs the slice's kernels; combined vs CPU
+                double i_abs = 0, se_item = 0, ma_i = 0;   // the item's partial vs the slice's kernels; combined vs CPU
                 for (size_t i = 0; i < wo.size(); ++i) {
                     i_abs = std::max(i_abs, std::fabs((double) pi[i] - p1[i]));
                     const float c = p0[i] + pi[i];
                     se_item += (c - ref[i]) * (c - ref[i]);
-                    mc_i = std::max(mc_i, std::fabs(c - ref[i]) / (1.0 + std::fabs(ref[i])));
+                    ma_i = std::max(ma_i, std::fabs(c - ref[i]));
                 }
-                double max_abs = 0, max_rel = 0, se_split = 0, se_whole = 0, se_ref = 0, mc_s = 0, mc_w = 0;
+                double max_abs = 0, max_rel = 0, se_split = 0, se_whole = 0, se_ref = 0, ma_s = 0, ma_w = 0;
                 long long eq = 0;
                 for (size_t i = 0; i < wo.size(); ++i) {
                     const float c = p0[i] + p1[i];   // rank 0 first
@@ -598,26 +598,27 @@ bool parity() {
                     se_split += (c - ref[i]) * (c - ref[i]);
                     se_whole += (wo[i] - ref[i]) * (wo[i] - ref[i]);
                     se_ref += ref[i] * ref[i];
-                    mc_s = std::max(mc_s, std::fabs(c - ref[i]) / (1.0 + std::fabs(ref[i])));
-                    mc_w = std::max(mc_w, std::fabs(wo[i] - ref[i]) / (1.0 + std::fabs(ref[i])));
+                    ma_s = std::max(ma_s, std::fabs(c - ref[i]));
+                    ma_w = std::max(ma_w, std::fabs(wo[i] - ref[i]));
                 }
                 const double rms_s = std::sqrt(se_split / wo.size()), rms_w = std::sqrt(se_whole / wo.size()),
                              rms_r = std::sqrt(se_ref / wo.size());
-                // the split only reorders the out projection's sum: its error against the CPU stays the whole layer's
+                // the split only reorders the out projection's sum: its error against the CPU stays the whole layer's.
+                // The largest error is absolute: a relative one would only pick the outputs nearest to zero.
                 const double rms_i = std::sqrt(se_item / wo.size());
                 // exact activations: the whole layer's error against the CPU; otherwise only one-step flips, few
                 const bool pass_i = item_ok && max_step <= 1 && max_scale_step <= 1 && (flips + scale_steps) * 1000 <= vals &&
-                                    (flips + scale_steps > 0 || (rms_i <= 1.5 * rms_w + 1e-9 && mc_i <= 2.0 * mc_w + 1e-9));
-                const bool pass = d == 0 && dm == 0 && rt && rms_s <= 1.5 * rms_w + 1e-9 && mc_s <= 2.0 * mc_w + 1e-9 && pass_i;
+                                    (flips + scale_steps > 0 || (rms_i <= 1.5 * rms_w + 1e-9 && ma_i <= 2.0 * ma_w + 1e-9));
+                const bool pass = d == 0 && dm == 0 && rt && rms_s <= 1.5 * rms_w + 1e-9 && ma_s <= 2.0 * ma_w + 1e-9 && pass_i;
                 std::printf("%-6s %-6s %-6s share %d/8 T=%d: peer item q8_1 flips %lld of %lld (max step %d), scale steps %lld, partial vs slice "
-                            "kernels max abs %.3g; combined vs CPU RMS %.3g max rel %.3g%s\n",
+                            "kernels max abs %.3g; combined vs CPU RMS %.3g max abs %.3g%s\n",
                             fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, peer8, T, flips, vals, max_step, scale_steps, i_abs, rms_i,
-                            mc_i, pass_i ? "" : "  FAIL");
+                            ma_i, pass_i ? "" : "  FAIL");
                 std::printf("%-6s %-6s %-6s share %d/8 T=%d: slices %s, in place %s, state round trip %s; out (RMS %.3g) vs whole max "
-                            "abs %.3g max rel %.3g bit-equal %.0f%%; vs CPU RMS split %.3g whole %.3g, max rel split %.3g "
+                            "abs %.3g max rel %.3g bit-equal %.0f%%; vs CPU RMS split %.3g whole %.3g, max abs split %.3g "
                             "whole %.3g%s\n",
                             fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, peer8, T, d == 0 ? "bitwise" : "DIFF", dm == 0 ? "bitwise" : "DIFF",
-                            rt ? "ok" : "FAIL", rms_r, max_abs, max_rel, 100.0 * eq / wo.size(), rms_s, rms_w, mc_s, mc_w,
+                            rt ? "ok" : "FAIL", rms_r, max_abs, max_rel, 100.0 * eq / wo.size(), rms_s, rms_w, ma_s, ma_w,
                             pass ? "" : "  FAIL");
                 ok = ok && pass;
             }

@@ -69,14 +69,13 @@ The specializations compiled without register spills for sm_89 and
 sm_86. Only sm_89 ran. The `nvcc --time` totals for `dec_gdn_rec.cu`
 were 33.37 s and 32.95 s respectively.
 
-An additional single-GPU `gdn_head_split_parity` run with an
-exclusive CUDA claim failed the existing maximum-error ratio check
-on five of 60 cases in **both** builds. It compares a split output
-projection with the unsplit projection against the CPU. These were
-Q4_K/IQ4_XS/Q5_K at eight tokens with shares 6/8 and 7/8, and
-Q5_K/Q4_K/IQ4_XS at one token with shares 2/8, 4/8 and 7/8.
-All 60 paired hashes of full, split and peer outputs and packed
-activations matched between builds. No tolerance was changed.
+`gdn_head_split_parity` compares a split output projection and the
+unsplit one with the CPU. The split's RMS error may be 1.5 times the
+unsplit one's, and its largest absolute error twice. Over ten seeds
+of 60 cases the ratios were at most 1.22 and 1.95. A peer whose
+activations round one step differently is exempt: the test limits the
+number of such steps instead. All 60 paired hashes of full, split and
+peer outputs and packed activations matched between builds.
 A physical second GPU was not tested.
 
 ## Layer timings

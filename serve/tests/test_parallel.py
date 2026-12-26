@@ -10,6 +10,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from array import array
 from pathlib import Path
 from unittest import mock
 
@@ -511,10 +512,10 @@ class ParallelService(unittest.TestCase):
         self.assertTrue(held, "a finished slot request keeps what its slot holds")
         # the held tokens are the prompt and every token fed: all of the reply but its last token
         reply = list(b"ok, done.") + [257]
-        mine = [h for h in held if h[-len(reply) + 1:] == reply[:-1] and bytes(x for x in h if x < 256).find(b"conversation A") >= 0]
+        mine = [h for h in held if h[-len(reply) + 1:].tolist() == reply[:-1] and bytes(x for x in h if x < 256).find(b"conversation A") >= 0]
         self.assertEqual(len(mine), 1, held)
         slot = self.engine.slot_held.index(mine[0])
-        self.assertEqual(self.engine.pick_slot(mine[0] + [10, 11]), slot)
+        self.assertEqual(self.engine.pick_slot(mine[0] + array("i", [10, 11])), slot)
         self.assertEqual(first["choices"][0]["message"]["content"], "ok, done.")
 
     def test_a_failed_window_names_its_error(self):

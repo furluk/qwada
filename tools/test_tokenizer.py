@@ -211,7 +211,7 @@ class Qwen4PreTokenizer(unittest.TestCase):
                                                      pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
         ours = T.Tokenizer(self.tokens, self.merges, self.types, pre="qwen4")
         for s in self.TEXTS:
-            self.assertEqual(ours.encode(s), ref.encode(s).ids, s[:30])
+            self.assertEqual(ours.encode(s).tolist(), ref.encode(s).ids, s[:30])
 
     def test_a_pack_names_qwen4(self):
         md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": self.tokens, "tokenizer.ggml.merges": self.merges,

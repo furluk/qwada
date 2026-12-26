@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+from array import array
 
 
 IM_END = "<|im_end|>"
@@ -18,7 +19,7 @@ class ByteTokenizer:
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
     def encode(self, text, parse_special=False, plain=()):
-        out, i = [], 0
+        out, i = array("i"), 0
         while i < len(text):
             for k, s in enumerate(self.SPECIALS):
                 if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(

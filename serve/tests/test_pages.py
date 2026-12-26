@@ -5,6 +5,7 @@ import io
 import random
 import threading
 import unittest
+from array import array
 from types import SimpleNamespace
 
 from serve.engine.pages import TokenPages, plain_ids, shared_start
@@ -70,15 +71,22 @@ class Pages(unittest.TestCase):
             t = talks[k][:r.randrange(1, len(talks[k]) + 1)] if r.random() < .3 else talks[k]
             talks[k] = t = t + [r.randrange(50) for _ in range(r.choice((0, 1, 40, 1500)))]
             self.assertEqual(e.take(p.encode(t)), t)
-            self.assertEqual(e.pages, p.pages)
+            self.assertEqual(e.pages, [page.tolist() for page in p.pages])
             if len(t) > 9000:
                 talks[k] = t[:2000]
 
+    def test_a_list_and_an_array_give_the_same_text(self):
+        a, b, ids = TokenPages(2), TokenPages(2), list(range(3000))
+        for more in ([], [1, 2], [3] * 40):
+            ids = ids + more
+            self.assertEqual(a.encode(ids), b.encode(array("i", ids)))
+
     def test_a_list_changed_by_its_owner_leaves_the_page_alone(self):
-        p, e, ids = TokenPages(2), Engine(2), [3] * 2000
-        e.take(p.encode(ids))
-        ids[5] = 4
-        self.assertEqual(e.take(p.encode(ids)), ids)
+        for ids in ([3] * 2000, array("i", [3] * 2000)):
+            p, e = TokenPages(2), Engine(2)
+            e.take(p.encode(ids))
+            ids[5] = 4
+            self.assertEqual(e.take(p.encode(ids)), list(ids))
 
     def test_the_engine_line(self):
         eng = ProcessEngine.__new__(ProcessEngine)

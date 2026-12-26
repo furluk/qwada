@@ -7,6 +7,7 @@ import ctypes
 import subprocess
 import threading
 import time
+from array import array
 from pathlib import Path
 from typing import Iterator
 
@@ -768,7 +769,7 @@ class Service:
             return prompt, []
         return unmark_think_literals(prompt, self.literals)
 
-    def encode_prompt(self, messages, tools, kwargs) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs) -> array:
         """The rendered, tokenized prompt (see render_text)."""
         prompt, plain = self.render_text(messages, tools, kwargs)
         if not plain:
@@ -877,7 +878,7 @@ class Service:
                     out.append(t)
             if k != len(counts):
                 _refuse_images("the prompt and its images do not match")
-            ids = out
+            ids = array("i", out)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # starting, not an oversized prompt
@@ -1093,7 +1094,7 @@ class Service:
                             max_new = ids.max_new       # settled by the engine at PT (a clipped cap)
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, sampling, cancel)
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
+                        seg, wrap, leaving = array("i"), False, False   # this pass's tokens; budget reached; consumer left
                         looped = False                  # the wrap is for a repeated token, not the budget
                         ended_thinking = False          # the turn ended inside the thinking
                         opens = False                   # the thinking is over: write the forced call's opening

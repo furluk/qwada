@@ -241,12 +241,12 @@ class Tokenizer:
             out.extend(got)
         return out
 
-    def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
+    def _encode_matching(self, text: str, pat, plain=()) -> array:
         """Encode `text`, emitting literal `pat` matches as single tokens and BPE-ing the rest. The split is on raw
         text; matches inside `plain` spans are left to the text around them."""
         if pat is None:
-            return self._encode_plain(text).tolist()
-        out: list[int] = []
+            return self._encode_plain(text)[:]
+        out = array("i")
         pos = 0
         spans = sorted(plain)
         k, inside = 0, 0            # the spans that start at or before the match, and how far they reach
@@ -257,15 +257,16 @@ class Tokenizer:
             if m.start() < inside:
                 continue
             if m.start() > pos:
-                out.extend(self._encode_plain(text[pos:m.start()]).tolist())
+                out.extend(self._encode_plain(text[pos:m.start()]))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]).tolist())
+            out.extend(self._encode_plain(text[pos:]))
         return out
 
-    def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
-        """Tokenize `text`. `parse_special` governs only type-3 CONTROL literals; type-4 USER_DEFINED ones always match.
+    def encode(self, text: str, parse_special: bool = False, plain=()) -> array:
+        """Tokenize `text` to an array('i') of ids. `parse_special` governs only type-3 CONTROL literals; type-4
+        USER_DEFINED ones always match.
         `plain`: (start, end) spans that stay ordinary text even where they spell a literal."""
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 

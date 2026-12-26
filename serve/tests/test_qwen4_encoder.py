@@ -5,6 +5,7 @@ The golden file is Basalt's (tools/qwen4_golden.py there). Left out: its video c
 cases of request fields this server does not read (reasoning_budget, preserve_reasoning)."""
 import json
 import unittest
+from array import array
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
@@ -32,7 +33,7 @@ def service():
 
 def reference_ids(tok, segments):
     """What the reference tokenizer does: each segment on its own, control tokens read only where it says so."""
-    out = []
+    out = array("i")
     for text, special in segments:
         out += tok.encode(text, parse_special=special)
     return out

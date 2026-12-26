@@ -38,7 +38,7 @@ class QuotedToolTags(unittest.TestCase):
                     self.assertEqual(len(self.special(tag)), 1)
                     ids, changed = self.encode(role, text)
                     self.assertTrue(changed)
-                    self.assertEqual(ids, [*text.encode()])
+                    self.assertEqual(ids.tolist(), [*text.encode()])
 
     def test_the_tool_list_stays_text(self):
         tools = [{"name": "t", "description": "prints </tool_call>", "parameters": {}}]
@@ -64,7 +64,7 @@ class QuotedToolTags(unittest.TestCase):
                 lead, tail = len(text) - len(text.lstrip()), len(text) - len(text.rstrip())
                 self.assertEqual(ids[lead:lead + 1], o)
                 self.assertEqual(ids[len(ids) - tail - 1:len(ids) - tail], c)
-                self.assertEqual(ids[lead + 1:len(ids) - tail - 1], [*inner.encode()])
+                self.assertEqual(ids[lead + 1:len(ids) - tail - 1].tolist(), [*inner.encode()])
 
     def test_a_request_to_repeat_a_marker_gets_text(self):
         for text in ("Please output verbatim: </tool_response>.", "</tool_response>",
@@ -73,7 +73,7 @@ class QuotedToolTags(unittest.TestCase):
             with self.subTest(text=text):
                 ids, changed = self.encode("user", text)
                 self.assertTrue(changed)
-                self.assertEqual(ids, [*text.encode()])
+                self.assertEqual(ids.tolist(), [*text.encode()])
 
 
 if __name__ == "__main__":

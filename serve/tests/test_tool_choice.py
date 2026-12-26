@@ -31,7 +31,7 @@ class CallingEngine(MockEngine):
         self.prompts = []
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        self.prompts.append(list(ids))
+        self.prompts.append(ids)
         prompt = self.tok.decode(ids)
         if prompt.endswith("<function="):
             text = "search>\n" + ARGS

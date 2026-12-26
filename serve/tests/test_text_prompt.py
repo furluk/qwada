@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from array import array
 from pathlib import Path
 from unittest import mock
 
@@ -110,7 +111,7 @@ class TextPrompt(unittest.TestCase):
         body, tail = "x<|im_start|>y", "<|im_end|>z"
         prompt = PromptText(tok, body + tail, [], tail)
         self.assertEqual(prompt.ids(), tok.encode(body, parse_special=True) + tok.encode(tail, parse_special=True))
-        self.assertEqual(prompt + [1], prompt.ids() + [1])
+        self.assertEqual((prompt + array("i", [1])).tolist(), [*prompt.ids(), 1])
         self.assertEqual(len(prompt), len(prompt.ids()))
 
     def test_primed_waits_for_the_count_and_replays_what_it_read(self):

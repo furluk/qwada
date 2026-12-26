@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+from array import array
 
 OVERTAKE_MAX = 4        # times a waiting request may be passed by later ones before it must go next
 
@@ -49,7 +50,7 @@ class Turn:
     others; `slot` and `read` ((reused tokens, ms), or None) are set when that happened while it waited."""
     __slots__ = ("arrival", "plen", "gave_way", "prompt", "wants_slot", "slot", "read")
 
-    def __init__(self, arrival: int, plen: int, gave_way: bool, prompt: list[int] | None = None, wants_slot: bool = False):
+    def __init__(self, arrival: int, plen: int, gave_way: bool, prompt: array | None = None, wants_slot: bool = False):
         self.arrival, self.plen, self.gave_way = arrival, plen, gave_way
         self.prompt, self.wants_slot, self.slot, self.read = prompt, wants_slot, None, None
 
@@ -94,7 +95,7 @@ class ControlQueue:
         """A new request's place in the order, for every `join` it makes."""
         return next(self._arrivals)
 
-    def join(self, arrival: int, plen: int, gave_way: bool = False, prompt: list[int] | None = None,
+    def join(self, arrival: int, plen: int, gave_way: bool = False, prompt: array | None = None,
              wants_slot: bool = False) -> Turn:
         t = Turn(arrival, plen, gave_way, prompt, wants_slot)
         self.turns.append(t)

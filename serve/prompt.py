@@ -7,6 +7,7 @@ reply segment, engines that take ids, batch slots), and `+` gives the id list th
 from __future__ import annotations
 
 import re
+from array import array
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 
@@ -60,9 +61,9 @@ class PromptText:
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line
         self.max_new: int | None = None   # the answer cap the engine settled on
-        self._ids: list[int] | None = None
+        self._ids: array | None = None
 
-    def ids(self) -> list[int]:
+    def ids(self) -> array:
         if self._ids is None:
             ids = self.tok.encode(self.body, parse_special=True, plain=self.plain) if self.plain \
                 else self.tok.encode(self.body, parse_special=True)
@@ -78,7 +79,7 @@ class PromptText:
         return max(1, len(self.text) // 4)     # not yet counted: a display estimate
 
     def __add__(self, other):
-        return self.ids() + list(other)
+        return self.ids() + other
 
     def byte_spans(self) -> list[tuple[int, int]]:
         """The plain spans as byte offsets into the UTF-8 text."""
@@ -92,7 +93,7 @@ class PromptText:
     def set_counted(self, n: int, max_new: int) -> None:
         self.n, self.max_new = n, max_new
 
-    def resolve(self, max_new: int, ctx: int) -> tuple[list[int], int]:
+    def resolve(self, max_new: int, ctx: int) -> tuple[array, int]:
         """(ids, max_new) for an engine that takes ids: the answer cap the engine would have settled on."""
         ids = self.ids()
         room = ctx - CTX_SLACK - len(ids)

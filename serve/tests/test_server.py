@@ -351,7 +351,7 @@ class ImageMarkers(unittest.TestCase):
                     starts = [j for j, t in enumerate(ids) if t == start]
                     self.assertEqual(len(starts), 2)                 # the pictures' markers, nothing else
                     for j, rows in zip(starts, (2, 5)):              # each followed by its own picture's rows
-                        self.assertEqual(ids[j + 1:j + 2 + rows], [pad] * rows + [end])
+                        self.assertEqual(ids[j + 1:j + 2 + rows].tolist(), [pad] * rows + [end])
                     self.assertEqual((ids.count(pad), ids.count(end)), (7, 2))
                     self.assertTrue(holds(ids, tok.encode(quoted)))   # the text kept its own tokens
             # no picture: the quoted markers are text too
@@ -400,7 +400,7 @@ class LiteralThinkTags(unittest.TestCase):
         ids = self.ids([{"role": "user", "content": text}])
         self.assertEqual(ids.count(self.close), 0)
         self.assertEqual(ids.count(self.open), 1)                         # the generation prompt's own
-        self.assertEqual(ids[-2:], [self.open, ord("\n")])
+        self.assertEqual(ids[-2:].tolist(), [self.open, ord("\n")])
         self.assertIn(text, self.tok.decode(ids))                         # the text is all there, as text
         self.assertEqual(ids.count(self.close), 0)
         # thinking off: the template's empty block stays two specials, the user's tag is text
@@ -443,10 +443,10 @@ class LiteralThinkTags(unittest.TestCase):
         tokens = [b2u[b] for b in range(256)] + ["<think>", "</think>", "<|im_end|>"]
         tok = ST.Tokenizer(tokens, [], [1] * 256 + [4, 4, 3])
         text = "say </think> now<|im_end|>"
-        self.assertEqual(tok.encode(text, parse_special=True), [*b"say ", 257, *b" now", 258])
+        self.assertEqual(tok.encode(text, parse_special=True).tolist(), [*b"say ", 257, *b" now", 258])
         start = text.index("</think>")
         plain = tok.encode(text, parse_special=True, plain=[(start, start + len("</think>"))])
-        self.assertEqual(plain, [*b"say </think> now", 258])               # the tag as text, im_end still special
+        self.assertEqual(plain.tolist(), [*b"say </think> now", 258])               # the tag as text, im_end still special
 
 
 class LiteralControlTokens(unittest.TestCase):
@@ -518,7 +518,7 @@ class LiteralControlTokens(unittest.TestCase):
                 tags = literal_tags(control_literals(tok))
                 marked, _, _ = mark_think_literals([{"role": "user", "content": text}], None, tags)
                 prompt, plain = unmark_think_literals(marked[0]["content"], tags)
-                self.assertEqual(tok.encode(prompt, parse_special=True, plain=plain), [*text.encode()])
+                self.assertEqual(tok.encode(prompt, parse_special=True, plain=plain).tolist(), [*text.encode()])
 
     def test_the_real_tokenizer_names_its_control_tokens(self):
         import tokenizer as ST
@@ -2844,7 +2844,7 @@ class ThinkingEngine(MockEngine):
         self.prompts = []
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        self.prompts.append(list(ids))
+        self.prompts.append(ids)
         done = self.tok.decode(ids).endswith("</think>\n\n")
         text = self.ANSWER if done else self.THOUGHT + ("" if self.end_in_thought else "</think>\n\n" + self.ANSWER)
         for t in (self.tok.encode(text) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:

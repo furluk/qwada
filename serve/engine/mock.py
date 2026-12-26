@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from array import array
 from typing import Iterator, Protocol
 
 from serve.engine.slots import AdmissionQueue
@@ -11,7 +12,7 @@ from serve.util.text import IM_END
 
 class Engine(Protocol):
     max_context: int
-    def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
+    def generate(self, ids: array, max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
 
 
 class MockEngine:

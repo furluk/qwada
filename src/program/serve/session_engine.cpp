@@ -229,7 +229,7 @@ public:
         image.live.ids = ids;
         image.live.imgs = imgs;
         image.live.state_a.resize(session().running_bytes());
-        qwada::model::Result r = session().save_running(image.live.state_a.data(), positions);
+        qwada::model::Result r = session().save_running(image.live.state_a.edit(), positions);
         if (r.ok()) r = session().save_cells(image.kv, positions);
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
@@ -288,7 +288,7 @@ public:
         c.ids.assign(prompt.begin(), prompt.begin() + to);
         c.imgs = imgs_below(req_imgs, to);
         c.state_a.resize(session().running_bytes());
-        if (const qwada::model::Result r = session().save_running(c.state_a.data(), to); !r.ok()) {
+        if (const qwada::model::Result r = session().save_running(c.state_a.edit(), to); !r.ok()) {
             err = r.message;
             return false;
         }

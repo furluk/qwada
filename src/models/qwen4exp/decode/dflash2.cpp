@@ -612,7 +612,10 @@ bool transfer_context(State& s, Conversation& own, Checkpoint& c, int64_t end) {
     const int64_t start = std::max<int64_t>(0, end - (s.dmtp ? W : W - 1));
     const size_t stride = s.dmtp ? dmtp_stride : s.shape.kv_width() * sizeof(uint16_t);
     if (cudaStreamSynchronize(own.stream) != cudaSuccess) return false;
-    auto* host = c.draft.data() + sizeof(ContextHeader);
+    auto* host = [&] {   // a const checkpoint is read into the context, any other one is written from it
+        if constexpr (std::is_const_v<Checkpoint>) return c.draft.data();
+        else return c.draft.edit();
+    }() + sizeof(ContextHeader);
     for (int i = 0; i < taps - (s.dmtp ? 1 : 0); ++i) {
         for (auto* base : {own.k[i], own.v[i]}) {
             for (int64_t at = start; at < end;) {
@@ -670,7 +673,7 @@ void DFlash2::save_context(ConversationCheckpoint& checkpoint, int slot) const {
     try {
         checkpoint.draft.resize(payload_bytes(*state_, end));
         if (uses_mtp()) checkpoint.draft_pages.reserve((size_t) (end / DmtpContext::page));
-        std::memcpy(checkpoint.draft.data(), &h, sizeof h);
+        std::memcpy(checkpoint.draft.edit(), &h, sizeof h);
         if (transfer_context(*state_, state_->at(slot), checkpoint, end)) return;
     } catch (const std::bad_alloc&) {}
     checkpoint.draft = {};

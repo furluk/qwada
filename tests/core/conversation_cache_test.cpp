@@ -15,7 +15,7 @@ void check(bool value, const char* description) {
 SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
     SavedConversation s;
     s.live.ids = ids;
-    s.live.state_a.resize(64, 7);
+    s.live.state_a.assign(64, 7);
     s.cvec = cvec;
     return s;
 }
@@ -446,8 +446,8 @@ int main() {
             CheckpointBytes a;
             a.resize(big);
             first = a.data();
-            a[0] = 9;
-            a[big - 1] = 4;
+            a.edit()[0] = 9;
+            a.edit()[big - 1] = 4;
         }
         CheckpointBytes b;
         b.resize(big);
@@ -458,9 +458,21 @@ int main() {
         }
         check(CheckpointBytes::allocator_type::release_pooled() >= big, "the kept blocks are freed");
         check(CheckpointBytes::allocator_type::release_pooled() == 0, "none is kept after that");
-        check(b[0] == 9 && b[big - 1] == 4, "a reused buffer is not zeroed");
-        CheckpointBytes small(100, 3), copy = small;
-        check(copy.size() == 100 && copy[99] == 3, "small buffers still copy and fill");
+        check(b.data()[0] == 9 && b.data()[big - 1] == 4, "a reused buffer is not zeroed");
+        // copies share the bytes until one of them is written or resized
+        CheckpointBytes small;
+        small.assign(100, 3);
+        CheckpointBytes copy = small, shorter = small;
+        check(copy.size() == 100 && copy.data() == small.data() && copy == small, "a copy shares the bytes");
+        copy.edit()[99] = 5;
+        check(copy.data() != small.data() && copy.data()[99] == 5 && copy.data()[0] == 3 && small.data()[99] == 3 &&
+              !(copy == small), "a written copy has bytes of its own");
+        shorter.resize(40);
+        check(shorter.size() == 40 && small.size() == 100 && shorter.data()[39] == 3, "a resized copy leaves the others");
+        const uint8_t* own = copy.data();
+        check(copy.edit() == own, "a sole holder writes in place");
+        copy = {};
+        check(copy.empty() && copy.data() == nullptr && copy == CheckpointBytes{}, "an emptied one holds nothing");
     }
     {
         // reserved blocks are handed out, come back, and stay through a release
@@ -469,7 +481,7 @@ int main() {
         check(CheckpointBytes::allocator_type::reserve(big, 6), "six blocks reserved");
         std::vector<CheckpointBytes> held(6);
         for (auto& h : held) h.resize(big);
-        check(held[0].data() != held[5].data() && held[5][big - 1] == 0, "each takes a reserved block, written once");
+        check(held[0].data() != held[5].data() && held[5].data()[big - 1] == 0, "each takes a reserved block, written once");
         held.clear();
         check(CheckpointBytes::allocator_type::release_pooled() == 0, "a release keeps the reserved blocks");
         CheckpointBytes again;

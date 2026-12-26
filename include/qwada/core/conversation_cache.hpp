@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -110,7 +111,41 @@ private:
         return *p;
     }
 };
-using CheckpointBytes = std::vector<uint8_t, PooledAlloc<uint8_t>>;
+
+/// One part of a checkpoint's running state.  Copies share the bytes: a slot, a parked conversation and the session
+/// hold the same checkpoint.  Reading never copies; edit() and the size changes give the holder bytes of its own first.
+class CheckpointBytes {
+    using Block = std::vector<uint8_t, PooledAlloc<uint8_t>>;
+
+public:
+    using allocator_type = Block::allocator_type;
+
+    size_t size() const { return b_ ? b_->size() : 0; }
+    size_t capacity() const { return b_ ? b_->capacity() : 0; }
+    bool empty() const { return size() == 0; }
+    const uint8_t* data() const { return b_ ? b_->data() : nullptr; }
+    const uint8_t* begin() const { return data(); }
+    const uint8_t* end() const { return data() + size(); }
+    bool operator==(const CheckpointBytes& o) const {
+        return b_ == o.b_ || (size() == o.size() && std::equal(begin(), end(), o.begin()));
+    }
+
+    uint8_t* edit() { return own().data(); }
+    void resize(size_t n) { if (n != size()) own().resize(n); }   // new bytes are not written
+    void assign(size_t n, uint8_t v) {
+        b_ = std::make_shared<Block>();
+        b_->assign(n, v);
+    }
+
+private:
+    Block& own() {
+        if (!b_) b_ = std::make_shared<Block>();
+        else if (b_.use_count() != 1) b_ = std::make_shared<Block>(*b_);
+        else std::atomic_thread_fence(std::memory_order_acquire);   // the last other holder may be another thread's
+        return *b_;
+    }
+    std::shared_ptr<Block> b_;
+};
 
 struct ConversationImageKey {
     int64_t start = 0;

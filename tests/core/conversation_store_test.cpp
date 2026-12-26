@@ -46,7 +46,7 @@ ConversationStore::Inventory inventory_of(const ConversationStore& store) {
 
 void fill(CheckpointBytes& b, size_t n) {
     b.resize(n);
-    for (auto& x : b) x = (uint8_t) rng();
+    for (size_t i = 0; i < n; ++i) b.edit()[i] = (uint8_t) rng();
 }
 void fill(ConversationBuffer& b, size_t n) {
     b.resize(n);

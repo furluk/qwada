@@ -938,7 +938,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             if (s.kind < kGdn || s.kind > kDraft || s.index != index) continue;
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
-            parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) { std::memcpy(d.data() + o, p, n); }});
+            parts.push_back({file, &s, s.bytes, [to = d.edit()](uint64_t o, const uint8_t* p, uint64_t n) { std::memcpy(to + o, p, n); }});
         }
     };
     if (cut.live < 0) {

@@ -168,13 +168,13 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     const size_t layers = owned_qsa(ss);
     c.state_a.resize(z.gdn); c.state_b.resize(ss.ple_hist ? z.ple : 0);
     c.state_c.resize(layers * z.tail); c.state_d.resize(layers * z.dead); c.state_e.resize(layers * z.block_pos);
-    if (!copy(c.state_a.data(), ss.gdn_state, c.state_a.size(), error) ||
-        !copy(c.state_b.data(), ss.ple_hist, c.state_b.size(), error)) return false;
+    if (!copy(c.state_a.edit(), ss.gdn_state, c.state_a.size(), error) ||
+        !copy(c.state_b.edit(), ss.ple_hist, c.state_b.size(), error)) return false;
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
-        if (!copy(c.state_c.data() + j * z.tail, st.idx_tail, z.tail, error) ||
-            !copy(c.state_d.data() + j * z.dead, st.idx_dead, z.dead, error) ||
-            !copy(c.state_e.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
+        if (!copy(c.state_c.edit() + j * z.tail, st.idx_tail, z.tail, error) ||
+            !copy(c.state_d.edit() + j * z.dead, st.idx_dead, z.dead, error) ||
+            !copy(c.state_e.edit() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
     }
     return true;
 }
@@ -193,15 +193,15 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const Sessio
         q1 > part.qsa_ord0 + part.qsa_alloc || (q1 > q0 && !part.qsa_states))
         return fail(error, "a layer range's running state outside the checkpoint or the session");
     const size_t row = g.n_gdn_layers() > 0 ? z.gdn / (size_t) g.n_gdn_layers() : 0;
-    if (g1 > g0 && !copy(c.state_a.data() + (size_t) g0 * row,
+    if (g1 > g0 && !copy(c.state_a.edit() + (size_t) g0 * row,
                          reinterpret_cast<const uint8_t*>(part.gdn_state) + (size_t) (g0 - part.gdn_ord0) * row,
                          (size_t) (g1 - g0) * row, error))
         return false;
     for (int64_t q = q0; q < q1; ++q) {
         const QsaState& st = part.qsa_states[q];
-        if (!copy(c.state_c.data() + (size_t) q * z.tail, st.idx_tail, z.tail, error) ||
-            !copy(c.state_d.data() + (size_t) q * z.dead, st.idx_dead, z.dead, error) ||
-            !copy(c.state_e.data() + (size_t) q * z.block_pos, st.idx_block_pos, z.block_pos, error))
+        if (!copy(c.state_c.edit() + (size_t) q * z.tail, st.idx_tail, z.tail, error) ||
+            !copy(c.state_d.edit() + (size_t) q * z.dead, st.idx_dead, z.dead, error) ||
+            !copy(c.state_e.edit() + (size_t) q * z.block_pos, st.idx_block_pos, z.block_pos, error))
             return false;
     }
     return true;
@@ -250,16 +250,16 @@ bool ConversationCheckpointDeferral::save(ConversationCheckpoint& c, const Sessi
     c.state_a.resize(z.gdn); c.state_b.resize(ss.ple_hist ? z.ple : 0);
     c.state_c.resize(layers * z.tail); c.state_d.resize(layers * z.dead); c.state_e.resize(layers * z.block_pos);
     if (!copy(spare_, ss.gdn_state, z.gdn, error) ||
-        !copy(c.state_b.data(), ss.ple_hist, c.state_b.size(), error)) return false;
+        !copy(c.state_b.edit(), ss.ple_hist, c.state_b.size(), error)) return false;
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
-        if (!copy(c.state_c.data() + j * z.tail, st.idx_tail, z.tail, error) ||
-            !copy(c.state_d.data() + j * z.dead, st.idx_dead, z.dead, error) ||
-            !copy(c.state_e.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
+        if (!copy(c.state_c.edit() + j * z.tail, st.idx_tail, z.tail, error) ||
+            !copy(c.state_d.edit() + j * z.dead, st.idx_dead, z.dead, error) ||
+            !copy(c.state_e.edit() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
     }
     int dev = 0;
     cudaGetDevice(&dev);
-    dst_ = c.state_a.data();
+    dst_ = c.state_a.edit();
     status_ = cudaSuccess;
     worker_ = std::thread([this, dev, n = z.gdn] {
         cudaSetDevice(dev);

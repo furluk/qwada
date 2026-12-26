@@ -75,7 +75,12 @@ Flow Request::restore() {
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
         runtime_.cvec_cached = s0.cvec;
         runtime_.disk_prefix = s0.disk_prefix;
-        for (ConvCheckpoint& c : s0.checks) runtime_.checks.push_back(std::move(c));
+        for (ConvCheckpoint& c : s0.checks) {   // the solo session may hold the same ones still
+            const bool held = std::any_of(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& k) {
+                return k.ids == c.ids && k.imgs == c.imgs;
+            });
+            if (!held) runtime_.checks.push_back(std::move(c));
+        }
         s0.checks.clear();
         s0.cached = false;
         if (!slot_draft_in(0)) {

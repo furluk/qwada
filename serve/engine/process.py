@@ -1028,6 +1028,7 @@ class ProcessEngine:
 
     SOLO_AGAIN_MAX = 2      # times a request alone in a slot returns to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
+    SOLO_AGAIN_AFTER_S = 0.25  # ... once it has been alone this long: a request arriving during the move holds it up
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1)."""
@@ -1239,7 +1240,7 @@ class ProcessEngine:
                     return
                 notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
                 gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
-                going_solo = False
+                going_solo, alone_from = False, None
                 while True:
                     try:
                         line = self.slot_q[slot].get(timeout=10.0)
@@ -1262,10 +1263,14 @@ class ProcessEngine:
                                     stop_sent = True
                                 continue
                             yield t
-                        if not going_solo and not stop_sent and not cancel.is_set() and \
-                                self._may_go_solo(int(max_new) - len(out), solo_again, embeddings):
-                            self._send(f"BSTOP {slot}")         # alone now: continue solo
-                            going_solo = True
+                        if not going_solo and not stop_sent and not cancel.is_set():
+                            if not self._may_go_solo(int(max_new) - len(out), solo_again, embeddings):
+                                alone_from = None
+                            elif alone_from is None:
+                                alone_from = time.monotonic()
+                            elif time.monotonic() - alone_from >= self.SOLO_AGAIN_AFTER_S:
+                                self._send(f"BSTOP {slot}")     # continue solo
+                                going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()

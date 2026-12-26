@@ -238,6 +238,7 @@ class ParallelService(unittest.TestCase):
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("qwada", extra)
+        self.engine.SOLO_AGAIN_AFTER_S = 0.0     # the fake replies are over in a fraction of a second
         tok = ByteTokenizer()
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
@@ -482,6 +483,17 @@ class ParallelService(unittest.TestCase):
         self.assertFalse(any(self.engine.slot_busy))
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 2)
+
+    def test_it_stays_in_its_slot_until_it_has_been_alone_for_a_while(self):
+        self.start(2, slot_cache=True)
+        self.engine.SOLO_AGAIN_AFTER_S = 10.0
+        long = threading.Thread(target=lambda: self.chat("LONGREPLY please", max_tokens=200))
+        long.start()
+        time.sleep(0.05)
+        self.chat("short", max_tokens=200)
+        long.join(30)
+        kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
+        self.assertEqual(kinds, ["GEN", "BGEN", "BGEN"], kinds)
 
     def test_next_turn_goes_back_to_its_slot(self):
         self.start(2)

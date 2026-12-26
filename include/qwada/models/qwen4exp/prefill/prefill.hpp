@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qwada::core { class PeerExperts; }
@@ -173,8 +174,9 @@ public:
     /// The share, 0 to 1 (default 0.6), of the streamed experts the CPU computes; 0 leaves them all to the GPU. Fixed
     /// for the run, so the output does not depend on timing.
     void set_cpu_share(double share);
-    /// Preserve CPU eligibility when the RAM mirror also covers the cache's GPU-only prefix.
-    void set_cpu_excluded_slots(int64_t count);
+    /// The (residency index, slot) entries the caller lends this path's buffers, marked not resident meanwhile; null:
+    /// none.  Read at the start of each run: the CPU share counts them as in the cache.
+    void set_lent(const std::vector<std::pair<int32_t, int32_t>>* lent) { lent_ = lent; }
 
     /// Called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
@@ -233,6 +235,7 @@ private:
     bool drain_pipeline(std::string& err);
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
+    const std::vector<std::pair<int32_t, int32_t>>* lent_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     Prefill* next_ = nullptr;

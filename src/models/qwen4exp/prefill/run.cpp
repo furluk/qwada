@@ -27,6 +27,7 @@ bool Prefill::Run::execute() {
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     owner.rows_in_place_ = false;
+    cached_experts(m.cache ? m.host_res : nullptr, (size_t) (g.n_layers * g.n_expert), owner.lent_, m.in_cache);
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // The PLE rows of a chunk are read from the model file on the host (an SSD read per missed row): the chunk
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows

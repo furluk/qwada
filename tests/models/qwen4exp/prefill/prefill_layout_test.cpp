@@ -301,6 +301,21 @@ int main(int argc, char** argv) {
                     std::printf("  FAIL streamed prefix layout=%s rows=%d\n", mode.c_str(), rows);
                 }
             }
+            {   // the cache's experts: the live table after swaps, and the lent ones it marks not resident
+                std::vector<uint8_t> held;
+                const std::vector<int32_t> residency = {-1, 4, -1, 0, -1};
+                const std::vector<std::pair<int32_t, int32_t>> lent = {{2, 7}};
+                P::cached_experts(residency.data(), residency.size(), &lent, held);
+                bool ok = held == std::vector<uint8_t>{0, 1, 1, 1, 0};
+                P::cached_experts(residency.data(), residency.size(), nullptr, held);
+                ok = ok && held == std::vector<uint8_t>{0, 1, 0, 1, 0};
+                P::cached_experts(nullptr, residency.size(), nullptr, held);
+                ++cases;
+                if (!ok || held != std::vector<uint8_t>(residency.size(), 0)) {
+                    ++fails;
+                    std::printf("  FAIL cached experts layout=%s\n", mode.c_str());
+                }
+            }
             const auto predictions = [](int64_t capacity) {
                 return qwada::prefill::detail::prediction_slots(capacity, (int) Prefill::ring_slots_for(capacity));
             };

@@ -39,8 +39,7 @@ int QfnRuntime::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fai
     }
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
-    if (src.complement_ready() && src.resident_lent_slots() == xcache.full_slots())
-        sp.set_cpu_excluded_slots(lend_first >= 0 ? lend_first : xcache.full_slots());
+    if (!pf_parts.empty()) sp.set_lent(&pf_parts.front().lent);
     sp.set_dflash2(dflash2);
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;

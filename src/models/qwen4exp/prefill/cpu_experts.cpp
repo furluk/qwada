@@ -54,22 +54,16 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_prepare() {
 void Prefill::Run::Chunk::Experts::Group::cpu_select() {
     if (cpu_maybe) {
         // Experts outside the VRAM cache with a host copy and few rows go to the CPU, fewest rows first, up to the
-        // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
-        // the residency of this read: the slots a read lends, and which lent experts keep a RAM copy, follow its
-        // loan (its chunk, the K/V mode's staging), and the CPU rounds an expert differently from the GPU.
+        // share at which the CPU and the GPU's streaming end together.  The experts whose slots this read borrowed
+        // count as in the cache: which ones those are, and which of them keep a RAM copy, follows the loan (its
+        // chunk, the K/V mode's staging), and the CPU rounds an expert differently from the GPU.
         std::vector<std::pair<int32_t, int32_t>> cand;   // (rows, expert)
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
+            if (c == 0 || m.in_cache[(size_t) (l * m.g->n_expert + e)] || (!on_peer.empty() && on_peer[(size_t) e]) ||
                 (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
                 continue;
             ++n_stream;
-            // A promotion into a GPU-only slot loses its host copy in compact mode. A permanent
-            // copy must not move that expert to the CPU and change how its rows are rounded.
-            if (m.cpu_excluded_slots && m.host_res) {
-                const int32_t slot = m.host_res[(size_t) l * m.g->n_expert + e];
-                if (slot >= 0 && slot < m.cpu_excluded_slots) continue;
-            }
             int fd = -1;
             uint64_t fo = 0;
             if (c <= qwada::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))

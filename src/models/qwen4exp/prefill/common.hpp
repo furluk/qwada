@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace qwada::prefill::detail {
 
@@ -85,6 +87,15 @@ inline int prediction_slots(int64_t capacity, int ring) {
     // A short tail in a streamed layout can use half the extra slots for predictions.
     if (capacity >= stream_all_min()) return (ring - STAGE) / 2;
     return std::min(ring - STAGE, ahead_slots((size_t) capacity));
+}
+// The experts the cache holds now by the live residency table (it follows the adaptive swaps), with the lent ones, which
+// that table marks not resident while a read has their slots.
+inline void cached_experts(const int32_t* residency, size_t n, const std::vector<std::pair<int32_t, int32_t>>* lent,
+                           std::vector<uint8_t>& out) {
+    out.assign(n, 0);
+    for (size_t i = 0; residency != nullptr && i < n; ++i) out[i] = residency[i] >= 0;
+    if (lent != nullptr)
+        for (const auto& [i, slot] : *lent) out[(size_t) i] = 1;
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }

@@ -141,10 +141,12 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 // Bind a checked, backed prefix for the store's direct restore, after parking the outgoing session.
 bool conversation_stream_target(ConversationKvStream& stream, const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, int64_t upto, std::string& error);
+// With `defer`, the image's live GDN bytes are valid only once defer->finish() has returned true.
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
                                 const ModelGeometry& g, const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
-                                ConversationKvStream* stream = nullptr, const std::function<bool()>& yield = {});
+                                ConversationKvStream* stream = nullptr, const std::function<bool()>& yield = {},
+                                ConversationCheckpointDeferral* defer = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error,
                                     const ConversationKvStream* stream = nullptr);

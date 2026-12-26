@@ -121,6 +121,14 @@ int main() {
         check(cache.parked_tokens() == 0, "clear drops the parked token count");
         check(cache.best(std::vector<int64_t>{1, 2, 3, 4}, {}, true).tokens == 0, "a cleared conversation no longer matches");
         check(cache.put(image({1, 2, 3})) && cache.size() == 1, "the cache parks again after a clear");
+        auto lost = image({9, 8, 7});
+        const void* state = lost.live.state_a.data();
+        check(cache.put(std::move(lost)), "park one whose state is still being copied");
+        const size_t both = cache.bytes();
+        cache.drop_state(state);
+        check(cache.size() == 1 && cache.bytes() < both, "a failed copy drops its conversation");
+        cache.drop_state(state);
+        check(cache.size() == 1, "the others stay");
         check(cache.take_spilled().empty(), "without spilling, a clear hands nothing to the tier below");
     }
     {   // with spilling on, a clear hands the parked conversations to the tier below

@@ -413,7 +413,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse, size_t* reused_bytes, ConversationKvStream* stream,
-                                const std::function<bool()>& yield) {
+                                const std::function<bool()>& yield, ConversationCheckpointDeferral* defer) {
     if (stream && !reuse.kv.empty()) return fail(error, "stream cannot borrow retained K/V");
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
@@ -434,7 +434,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         stream->copy = stream_copy;
         stream->layers.resize(captured.kv.size());
     }
-    if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+    if (!(defer ? defer->save(captured.live, ss, g, error)
+                : conversation_checkpoint_save(captured.live, ss, g, error))) return false;
     if (view.drafter) view.drafter->save_context(captured.live, view.draft_slot);
     const int64_t upto = (int64_t) view.ids.size();
     for (size_t j = 0; j < layers; ++j) {

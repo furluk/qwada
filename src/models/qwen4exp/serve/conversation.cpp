@@ -50,7 +50,8 @@ uint64_t conversation_identity(const Options& o, const qwada::core::ModelGeometr
     return qwada::core::conversation_store_hash_file(o.model, h);
 }
 
-// finishes the in-flight host copy, before anything reads a checkpoint; a failed one drops its checkpoint wherever it is held
+// finishes the in-flight host copy, before anything reads a checkpoint or a parked conversation; a failed one drops
+// its checkpoint wherever it is held
 void QfnRuntime::ckd_finish() {
     const void* dst = ckd.pending();
     if (dst == nullptr) return;
@@ -61,6 +62,7 @@ void QfnRuntime::ckd_finish() {
         std::erase_if(held, [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; });
     };
     drop(checks);
+    if (conversations) conversations->drop_state(dst);
     if (solo_out != nullptr) drop(solo_out->checks);
     for (BSlot& sl : bs) drop(sl.checks);
 }
@@ -260,8 +262,9 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         qwada::core::SavedConversation image;
         size_t reused_bytes = 0;
         if (draft0 != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
-        if (!qwada::core::conversation_snapshot_save(image, view, *rsp, g, draft0, err,
-                std::move(reuse), &reused_bytes)) return false;
+        // the running state's host copy goes on beside the prompt read
+        if (!qwada::core::conversation_snapshot_save(image, view, *rsp, g, draft0, err, std::move(reuse),
+                &reused_bytes, nullptr, {}, n_st == 0 && !to_disk ? &ckd : nullptr)) return false;
         for (size_t k = 0; k < n_st; ++k) {   // the later stages
             auto& st = stages[k];
             const qwada::core::OnDevice on(st->dev);

@@ -444,6 +444,15 @@ public:
         return out;
     }
 
+    /// Drops the entry whose running state is held at `state` (its copy failed).
+    void drop_state(const void* state) {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (entries_[i].live.state_a.data() == state) {
+                (void) take(i);
+                return;
+            }
+    }
+
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     // The idle slots' conversations are outside the budget: they stay.

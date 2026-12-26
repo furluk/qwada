@@ -66,6 +66,7 @@ void Runtime::trim_conversations() {
     const auto avail = qwada::core::conversation_available_memory();
     if (!avail) return;
     const uint64_t floor = conversation_floor();
+    ckd_finish();
     const size_t freed = conversations->trim_to_floor(*avail, floor);
     if (!freed) return;
     // Above the guard, hand owned images to the writer without copying them.
@@ -83,6 +84,7 @@ void Runtime::shed_if_low() {
     if (drop == shed_drop) return;
     shed_drop = drop;
     if (conversations) {
+        ckd_finish();
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
         size_t to_disk = 0;

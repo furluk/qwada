@@ -318,7 +318,6 @@ Flow Request::restore() {
                      std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count(),
                      runtime_.conversations->size(), runtime_.conversations->bytes());
     }
-    runtime_.ckd_finish();
     if (want_cvec != runtime_.cvec_cached) {
         runtime_.live_ok = false;
         runtime_.checks.clear();

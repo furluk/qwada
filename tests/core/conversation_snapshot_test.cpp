@@ -213,6 +213,20 @@ void full_session(int fmt, int mode, int experts) {
     fill(177);
     check(conversation_snapshot_save(b,view,ss,g,draft.state,err),"capture complete B");
     check(a.live.state_d!=b.live.state_d,"different opening-state spare keys in regression fixture");
+    {   // a capture that defers its running state equals the plain one, though the session is overwritten meanwhile
+        ConversationCheckpointDeferral deferral;
+        check(deferral.reserve(sizes.gdn,err),"reserve the capture's deferred buffer");
+        SavedConversation deferred;
+        check(conversation_snapshot_save(deferred,view,ss,g,&draft.state,err,{},nullptr,nullptr,{},&deferral) &&
+              deferral.pending()==deferred.live.state_a.data(),"capture B with its running state deferred");
+        fill(91);
+        check(deferral.finish(err),"finish the capture's deferred copy");
+        check(deferred.live.state_a==b.live.state_a && deferred.live.state_b==b.live.state_b &&
+              deferred.live.state_c==b.live.state_c && deferred.live.state_d==b.live.state_d &&
+              deferred.live.state_e==b.live.state_e && equal(deferred.kv[0],b.kv[0]) && equal(deferred.kv[1],b.kv[1]) &&
+              deferred.bytes()==b.bytes(),"deferred capture equals the plain one");
+        fill(177);
+    }
     auto bad=a; bad.kv.back().k.pop_back();
     check(conversation_snapshot_restore(bad,ss,g,draft.state,err)==ConversationRestore::invalid,
           "reject invalid late draft before any main-layer write");

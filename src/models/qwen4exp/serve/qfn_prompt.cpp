@@ -142,6 +142,7 @@ Flow QfnRequest::read_to(int64_t to) {
     };
     runtime_.pp_part_ckpt = (to == turn_at || to == root_at) ? to : -1;
     runtime_.pp_defer = !in_slot && !runtime_.batch_on();
+    runtime_.kv_hold(*runtime_.rsp, to);
     bool split_ran = true;
     bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)

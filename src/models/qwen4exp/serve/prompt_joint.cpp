@@ -28,6 +28,7 @@ bool QfnRequest::read_joint(const std::vector<JointPart>& parts, bool& ran, std:
         for (const JointPart& p : parts) {
             qwada::core::SessionState* s = &runtime_.ss;
             if (p.slot > 0) runtime_.make_view(*(s = &runtime_.rviews[(size_t) p.slot]), p.slot);
+            runtime_.kv_hold(*s, (int64_t) p.ids.size());
             views.push_back({s, p.ids.data() + p.from, (int64_t) p.ids.size() - 1 - p.from, p.from, p.slot > 0 ? p.slot : -1});
         }
         runtime_.sp.on_part = [&](size_t i, const float* R_rows, std::string& pe) -> bool {

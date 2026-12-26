@@ -466,6 +466,7 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     const int64_t gap = std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes());
     // The last segment also backs any padding after the final expert.
     qwada::core::vmm::Transfer pages(xcache.segment_bytes(), gap ? gap + xcache.segment_bytes() - 1 : 0);
+    if (kvd.holds(s)) kvd_finish();
     if (!qwada::core::session_kv_unmap(s, cells, e, &pages)) { e = "elastic KV: " + e; return false; }
     // the arenas give back whole extents, so a cut inside one frees nothing
     grant_prefix(prefix, store);

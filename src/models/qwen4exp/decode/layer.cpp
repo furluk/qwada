@@ -692,11 +692,11 @@ void qsa_state_release(QsaState& st) {
     st.kv_arena = nullptr;
 }
 
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, bool keep_cells) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // elastic: only the backed pages (the rest has no memory; mapping more zeroes it)
-    const int64_t pages = st.kv_arena != nullptr ? std::min(st.n_slots, st.kv_arena->cells() / s.page_size) : st.n_slots;
+    const int64_t pages = keep_cells ? 0 : st.kv_arena != nullptr ? std::min(st.n_slots, st.kv_arena->cells() / s.page_size) : st.n_slots;
     const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
@@ -722,7 +722,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     // elastic: the pooled rows of the backed pages and the spare rows past them (mapping more zeroes the rest)
     const int64_t pooled_rows =
-        st.kv_arena == nullptr ? st.idx_pooled_rows
+        keep_cells ? 1 : st.kv_arena == nullptr ? st.idx_pooled_rows
         : st.kv_arena->cells() > 0 ? std::min(st.idx_pooled_rows, st.kv_arena->cells() / s.idx_block + 2) : 0;
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) pooled_rows * s.idx_dim * 4, cs);
 }

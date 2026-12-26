@@ -53,11 +53,25 @@ uint64_t conversation_identity(const Options& o, const qwada::core::ModelGeometr
 // finishes the in-flight host copy, before anything reads a checkpoint or a parked conversation; a failed one drops
 // its checkpoint wherever it is held
 void QfnRuntime::ckd_finish() {
+    kvd_finish();
+    ckd_state_finish();
+}
+
+void QfnRuntime::kvd_finish() {
+    const void* image = kvd.pending();
+    std::string e;
+    if (image == nullptr || kvd.finish(e)) return;
+    qwada::log::error("qwada serve", "%s", e.c_str());
+    if (conversations) conversations->drop_state(image);
+}
+
+void QfnRuntime::ckd_state_finish() {
     const void* dst = ckd.pending();
     if (dst == nullptr) return;
     std::string ce;
     if (ckd.finish(ce)) return;
     qwada::log::error("qwada serve", "%s", ce.c_str());
+    kvd_finish();   // it may write into the conversation dropped here
     auto drop = [&](std::vector<ConvCheckpoint>& held) {
         std::erase_if(held, [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; });
     };
@@ -262,9 +276,12 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         qwada::core::SavedConversation image;
         size_t reused_bytes = 0;
         if (draft0 != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
-        // the running state's host copy goes on beside the prompt read
+        // the host copies of the running state and the cells go on beside the prompt read
+        std::vector<qwada::core::ConversationKvPiece> cells;
+        qwada::core::ConversationDeferredCapture defer;
+        if (n_st == 0 && !to_disk) defer = {&ckd, kvd.ready() ? &cells : nullptr};
         if (!qwada::core::conversation_snapshot_save(image, view, *rsp, g, draft0, err, std::move(reuse),
-                &reused_bytes, nullptr, {}, n_st == 0 && !to_disk ? &ckd : nullptr)) return false;
+                &reused_bytes, nullptr, {}, defer)) return false;
         for (size_t k = 0; k < n_st; ++k) {   // the later stages
             auto& st = stages[k];
             const qwada::core::OnDevice on(st->dev);
@@ -282,8 +299,10 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         }
         const size_t snapshot_bytes = image.bytes();
         image.disk_prefix = disk_prefix;
+        const void* state = image.live.state_a.data();
         const bool stored = to_disk ? disk.put(std::move(image), kDiskQueueCap, nullptr, &disk_prefix)
                                     : conversations->put(std::move(image), held);
+        if (stored && !cells.empty()) kvd.start(std::move(cells), *rsp, state);
         qwada::log::info("qwada serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s",
                      stored ? "parked" : "skipped", live.size(),
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -309,7 +328,7 @@ bool QfnRuntime::gpu_sync_ok() {
 // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
 bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source) {
     ckpt_why.clear();
-    ckd_finish();
+    ckd_state_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
     for (ConvCheckpoint& c : checks)
         if ((int64_t) c.ids.size() == L) {   // a turn end or the root outranks a stride that landed on it
@@ -354,7 +373,7 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
         for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
         const size_t victim = qwada::program::conv_cache::eviction_victim(stamps.data(), stamps.size(),
                                                                            o.prompt_cache);
-        if (checks[victim].state_a.data() == ckd.pending()) ckd_finish();
+        if (checks[victim].state_a.data() == ckd.pending()) ckd_state_finish();
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
     }
     return true;
@@ -657,6 +676,8 @@ int QfnRuntime::init_conversations() {
         std::string ce;
         if (!ckd.reserve(conv_state_sizes(g, ss).gdn, ce))
             qwada::log::warn("qwada serve", "deferred checkpoint copy off: %s", ce.c_str());
+        else if (stages.empty() && !kvd.reserve(ce))
+            qwada::log::warn("qwada serve", "deferred K/V copy off: %s", ce.c_str());
     }
 
     cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with

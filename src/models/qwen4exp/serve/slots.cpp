@@ -34,6 +34,7 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
         if (k == 0 && (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)))
             return false;
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
+        kv_hold(to, upto);
         if (!qwada::core::conversation_state_copy(from, to, ids, g, e)) return false;
         for (int64_t j = 0; j < from.qsa_alloc; ++j)
             if (!qwada::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j], g,
@@ -84,6 +85,7 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         if (from.gdn_state == to.gdn_state) continue;   // the same state (slot 0, or the request's own slot)
         const qwada::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
         if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+        kv_hold(to, upto);
         if (at != nullptr) {
             if (!qwada::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
                 return false;

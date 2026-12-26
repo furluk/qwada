@@ -4,6 +4,7 @@
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
@@ -151,7 +152,8 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
-                          int64_t unchanged_tokens, size_t* reused_bytes, ConversationKvStream::Layer* ranges) {
+                          int64_t unchanged_tokens, size_t* reused_bytes, ConversationKvStream::Layer* ranges,
+                          std::vector<ConversationKvPiece>* pieces) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
@@ -182,7 +184,21 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below
-        if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+        if (sizes[i] > keep && pieces) {
+            if (!src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            const int64_t unit_cells = i == 4 ? qwada::kernels::qsa_real_shapes().idx_block : l.page_size;
+            const size_t unit = i == 4 ? (size_t) g.idx_key_dim * 4 : sizes[i] / size_t(l.cells / l.page_size);
+            const size_t units = std::max<size_t>(1, std::min(size_t(ConversationKvDeferral::kBlockCells / unit_cells),
+                                                             ConversationKvDeferral::kHalfBytes / unit));
+            const size_t block = units * unit;
+            (void) dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                for (size_t m; n; p += m, at += m, n -= m) {
+                    m = std::min(n, block - at % block);
+                    pieces->push_back({int64_t(at / unit) * unit_cells, p, static_cast<const uint8_t*>(src[i]) + at, m});
+                }
+                return true;
+            });
+        } else if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
             })) return false;
         if (reused_bytes) *reused_bytes += keep;

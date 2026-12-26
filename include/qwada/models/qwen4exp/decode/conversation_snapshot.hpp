@@ -4,21 +4,33 @@
 #include "qwada/models/qwen4exp/decode/layer.hpp"
 #include "qwada/models/qwen4exp/decode/session.hpp"
 
+#include <array>
+#include <atomic>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace qwada::core {
 
 // Caller synchronizes the device before saving, and after restoring all layers.
 // include_index is false for the draft layer (its attention has no indexer).
 size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index);
+/// Bytes of a session's K/V on their way to an image; `cell` is the lowest cell they belong to.
+struct ConversationKvPiece {
+    int64_t cell = 0;
+    uint8_t* dst = nullptr;
+    const uint8_t* src = nullptr;
+    size_t bytes = 0;
+};
+// With `pieces`, the image's buffers are sized and the copies into them listed instead of made.
 // A nonzero unchanged_tokens is valid only for storage retained from an image
 // actually restored into this session, bounded by every subsequent rewrite.
 // Equal token IDs alone do not establish that its K/V bytes are unchanged.
 bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
                           int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr,
-                          ConversationKvStream::Layer* ranges = nullptr);
+                          ConversationKvStream::Layer* ranges = nullptr,
+                          std::vector<ConversationKvPiece>* pieces = nullptr);
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
@@ -89,6 +101,46 @@ private:
     CheckpointBytes held_;
     int status_ = 0;
 };
+/// Copies a parked conversation's K/V to its image beside the request that takes over its session. The lowest cells go
+/// first, as the request writes them: before it writes cells below N it calls wait(N), and before the cells are
+/// unmapped or anything reads, moves out or frees the image, finish().
+class ConversationKvDeferral {
+public:
+    static constexpr int64_t kBlockCells = 1024;                  ///< cells a piece spans at most
+    static constexpr size_t kHalfBytes = size_t(4) << 20;         ///< a piece fits one half of the page-locked buffer
+    ConversationKvDeferral() = default;
+    ~ConversationKvDeferral();
+    ConversationKvDeferral(const ConversationKvDeferral&) = delete;
+    ConversationKvDeferral& operator=(const ConversationKvDeferral&) = delete;
+    bool reserve(std::string& error);
+    bool ready() const { return ready_; }
+    /// `image` names the image the pieces belong to until finish().
+    void start(std::vector<ConversationKvPiece> pieces, const SessionState& session, const void* image);
+    const void* pending() const { return image_; }
+    /// A copy out of this session's cells is under way.
+    bool holds(const SessionState& session) const { return image_ != nullptr && owner_ == session.qsa_states; }
+    void wait(int64_t cells);
+    /// False if the copy failed (the image is then unusable).
+    bool finish(std::string& error);
+
+private:
+    void copy(int dev);
+    std::vector<ConversationKvPiece> pieces_;
+    std::atomic<int64_t> safe_{0};   // the cells below it are copied
+    std::thread worker_;
+    const void* owner_ = nullptr;
+    const void* image_ = nullptr;
+    void* stream_ = nullptr;
+    void* pinned_ = nullptr;
+    std::array<void*, 2> events_{};
+    bool ready_ = false;
+    int status_ = 0;
+};
+/// What a capture leaves to finish later: the running state's copy, and the session's own K/V as pieces to start.
+struct ConversationDeferredCapture {
+    ConversationCheckpointDeferral* state = nullptr;
+    std::vector<ConversationKvPiece>* kv = nullptr;
+};
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
 // The running state after `ids` of `from` into `to` (the same carve) without a host copy: what a checkpoint of `from`
@@ -141,12 +193,12 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 // Bind a checked, backed prefix for the store's direct restore, after parking the outgoing session.
 bool conversation_stream_target(ConversationKvStream& stream, const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, int64_t upto, std::string& error);
-// With `defer`, the image's live GDN bytes are valid only once defer->finish() has returned true.
+// With `defer`, the image is complete only once what it leaves has finished.
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
                                 const ModelGeometry& g, const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
                                 ConversationKvStream* stream = nullptr, const std::function<bool()>& yield = {},
-                                ConversationCheckpointDeferral* defer = nullptr);
+                                const ConversationDeferredCapture& defer = {});
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error,
                                     const ConversationKvStream* stream = nullptr);

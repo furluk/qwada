@@ -249,6 +249,7 @@ private:
     // A turn-boundary checkpoint's GDN bytes reach the host after the first token (see the deferral class); this
     // is declared after `checks` so it is destroyed, and its copy finished, before the checkpoints are.
     qwada::core::ConversationCheckpointDeferral ckd{};
+    qwada::core::ConversationKvDeferral kvd{};   // a parked conversation's cells, copied beside the next request
     std::vector<qwada::core::SessionState> rviews{};
     qwada::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
@@ -413,6 +414,13 @@ private:
     qwada::core::Verifier& stage_verb(int st);
     void ckd_finish() override;
     bool capture_admit(uint64_t need, uint64_t floor) override;
+    void ckd_state_finish();   ///< the running state only; the parked cells' copy goes on
+    void kvd_finish();
+    /// Before cells below `cells` of `s` are written: what is still being copied out of them has left.
+    void kv_hold(const qwada::core::SessionState& s, int64_t cells) {
+        constexpr int64_t kPast = 64;   // the page and the pooled spare row past the last cell
+        if (kvd.holds(s)) kvd.wait(cells + kPast);
+    }
     bool park_current(size_t held, int64_t kept) override;
     void capture_idle() override;
     bool stream_to_disk(const qwada::core::ConversationView& view, const qwada::core::SessionState& session,

@@ -107,6 +107,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/slots.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp
+  src/models/qwen4exp/conversation/kv_deferral.cpp
  
  
   src/core/staged_copy.cpp)

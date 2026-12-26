@@ -308,7 +308,8 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// `keep_cells`: the K/V and the pooled rows past the first stay as they are, as after a rewind.
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, bool keep_cells = false);
 /// A prompt-time stage's QSA state: the K/V of every cell in VRAM with the identity page table, and the indexer; none
 /// of the decode state (rope tables, per-token staging).  `qsa_prompt_state_carve` lays its pointers out over `base`
 /// (DEVICE memory, `qsa_prompt_state_bytes` long) and writes nothing; `qsa_prompt_state_clear` zeroes it and writes the

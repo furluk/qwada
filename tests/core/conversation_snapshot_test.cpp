@@ -217,7 +217,7 @@ void full_session(int fmt, int mode, int experts) {
         ConversationCheckpointDeferral deferral;
         check(deferral.reserve(sizes.gdn,err),"reserve the capture's deferred buffer");
         SavedConversation deferred;
-        check(conversation_snapshot_save(deferred,view,ss,g,&draft.state,err,{},nullptr,nullptr,{},&deferral) &&
+        check(conversation_snapshot_save(deferred,view,ss,g,&draft.state,err,{},nullptr,nullptr,{},{&deferral}) &&
               deferral.pending()==deferred.live.state_a.data(),"capture B with its running state deferred");
         fill(91);
         check(deferral.finish(err),"finish the capture's deferred copy");
@@ -225,6 +225,22 @@ void full_session(int fmt, int mode, int experts) {
               deferred.live.state_c==b.live.state_c && deferred.live.state_d==b.live.state_d &&
               deferred.live.state_e==b.live.state_e && equal(deferred.kv[0],b.kv[0]) && equal(deferred.kv[1],b.kv[1]) &&
               deferred.bytes()==b.bytes(),"deferred capture equals the plain one");
+        fill(177);
+        ConversationKvDeferral cells;
+        check(cells.reserve(err) && cells.ready() && !cells.holds(ss),"reserve the K/V copy's buffer");
+        SavedConversation later;
+        std::vector<ConversationKvPiece> pieces;
+        check(conversation_snapshot_save(later,view,ss,g,&draft.state,err,{},nullptr,nullptr,{},{&deferral,&pieces}) &&
+              pieces.empty()==(ss.qsa_states[0].kv_mode!=0),"capture B with its cells left as pieces");
+        const size_t estimate=later.bytes();
+        cells.start(std::move(pieces),ss,later.live.state_a.data());
+        SavedConversation moved=std::move(later);   // the buffers stay where they are
+        check(cells.holds(ss) && cells.pending()==moved.live.state_a.data(),"the copy names its session and image");
+        cells.wait((int64_t) ids.size());
+        fill(58);
+        check(cells.finish(err) && !cells.holds(ss) && deferral.finish(err),"finish the K/V copy");
+        check(moved.live.state_a==b.live.state_a && equal(moved.kv[0],b.kv[0]) && equal(moved.kv[1],b.kv[1]) &&
+              estimate==b.bytes(),"cells copied later equal the plain capture");
         fill(177);
     }
     auto bad=a; bad.kv.back().k.pop_back();

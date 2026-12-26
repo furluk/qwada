@@ -413,7 +413,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse, size_t* reused_bytes, ConversationKvStream* stream,
-                                const std::function<bool()>& yield, ConversationCheckpointDeferral* defer) {
+                                const std::function<bool()>& yield, const ConversationDeferredCapture& defer) {
     if (stream && !reuse.kv.empty()) return fail(error, "stream cannot borrow retained K/V");
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
@@ -434,14 +434,15 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         stream->copy = stream_copy;
         stream->layers.resize(captured.kv.size());
     }
-    if (!(defer ? defer->save(captured.live, ss, g, error)
-                : conversation_checkpoint_save(captured.live, ss, g, error))) return false;
+    if (!(defer.state ? defer.state->save(captured.live, ss, g, error)
+                      : conversation_checkpoint_save(captured.live, ss, g, error))) return false;
     if (view.drafter) view.drafter->save_context(captured.live, view.draft_slot);
     const int64_t upto = (int64_t) view.ids.size();
     for (size_t j = 0; j < layers; ++j) {
         if (yield && yield()) return false;
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
-                                  unchanged, reused_bytes, stream ? &stream->layers[j] : nullptr)) return false;
+                                  unchanged, reused_bytes, stream ? &stream->layers[j] : nullptr,
+                                  owned(ss, j).kv_mode == 0 ? defer.kv : nullptr)) return false;
     }
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.

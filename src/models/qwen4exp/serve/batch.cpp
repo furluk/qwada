@@ -291,6 +291,7 @@ bool QfnRuntime::batch_step() {
         bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
     }
     const Clock::time_point w0 = Clock::now();
+    for (int sg = 0; sg < N; ++sg) kv_hold(*bslot_ss[0][(size_t) rows[sg]], pos[sg] + lens[sg]);
     if (!ver.run_slot_segs(rows, lens, N, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
         return failed(drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
     }

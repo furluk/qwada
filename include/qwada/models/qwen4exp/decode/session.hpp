@@ -122,7 +122,7 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom 
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err, vmm::Transfer* pages = nullptr);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream, bool keep_cells = false);
 
 /// A prompt-time stage's session for layers [layer_lo, layer_hi): only what the prompt path reads and writes - the GDN
 /// recurrences, the QSA layers' K/V and indexers (qsa_prompt_state_carve), the PLE history and the PLE run's device

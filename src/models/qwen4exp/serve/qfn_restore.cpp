@@ -20,6 +20,7 @@ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
     if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size()) return false;
     for (size_t i = 0; i < runtime_.stages.size(); ++i) {
         const qwada::core::OnDevice on(runtime_.stages[i]->dev);
+    runtime_.kv_hold(*runtime_.rsp, (int64_t) c.ids.size());
         if (!checkpoint_restore(c.stage_parts[i], runtime_.stages[i]->ss, runtime_.g)) return false;
     }
     return true;
@@ -199,6 +200,7 @@ Flow QfnRequest::restore_image() {
                     runtime_.capture_admit(runtime_.disk.load_bytes(match, true), runtime_.conversation_floor()) &&
                     qwada::core::conversation_stream_target(target, *runtime_.rsp, runtime_.g,
                                                             runtime_.mtp_kv, in_tokens, runtime_.err) &&
+        runtime_.kv_hold(*runtime_.rsp, std::max<int64_t>(in_tokens, incoming ? (int64_t) incoming->live.ids.size() : 0));
                     runtime_.disk.load(match, *incoming, runtime_.err, &target) &&
                     incoming->cvec == want_cvec && starts_with(incoming->live.ids, incoming->live.imgs);
             } catch (const std::bad_alloc&) {
@@ -268,7 +270,8 @@ void QfnRequest::retain_image() {
 }
 
 bool QfnRequest::session_reset() {
-        qwada::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs);
+        runtime_.kv_hold(*runtime_.rsp, 0);
+        qwada::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs, runtime_.kvd.holds(*runtime_.rsp));
         cudaStreamSynchronize(runtime_.main_stream);
         for (auto& st : runtime_.stages) {
             const qwada::core::OnDevice on(st->dev);

@@ -209,7 +209,7 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err, vmm::Tra
     return KvArena::unmap_all(session_arenas(s), cells, err, pages);
 }
 
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream, bool keep_cells) {
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
@@ -224,7 +224,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     if (!s.lazy() || s.gdn_arena->cells() > 0)
         cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream, keep_cells);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls

@@ -29,6 +29,21 @@ A part of up to `short-read` new tokens is read as rows of the decoding slots' w
 leaves is bitwise that of a read in windows of its own, whatever else the window holds, while every expert is computed on the GPU. When no slot is decoding, a
 request that enters a slot other than 0 reads such a part with the prompt kernels, which round differently.
 
+## Replies in progress while a longer prompt is read
+
+A longer prompt stops between two layers for windows of the decoding slots. The state the read leaves is bitwise the same with and without
+them. If the last decoding slot finishes meanwhile, the prompt's final tokens are read with the prompt kernels, as a short message is when
+no slot is decoding. Where the prompt has borrowed expert places in VRAM, these windows compute the experts on the CPU, whose sums round
+differently from the GPU's. A reply in progress can therefore continue with other tokens than without the prompt.
+
+The replies were fed back to an idle engine, greedy, which chose each next token from all the tokens before it (up to 60 per reply in
+progress, 12 per reply to a joining message of 30 to 700 tokens):
+
+| Tokens chosen again | Replies in progress, waiting | with windows between layers | Joining replies, waiting | with windows between layers |
+|---|---:|---:|---:|---:|
+| Flash-Next | 97.6 % | 97.7 % | 98.4 % | 98.4 % |
+| Qwen4 | 98.7 % | 98.7 % | 92.6 % | 92.3 % |
+
 ## Check
 
 Flash-Next, greedy, fixed expert placement. The same prompts were read separately, jointly, and separately in two parts. The two-part

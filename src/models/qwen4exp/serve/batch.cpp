@@ -349,6 +349,7 @@ bool QfnRuntime::batch_step() {
         return failed(err.c_str());
     }
     const Clock::time_point w2 = Clock::now();
+    const bool in_read = (bool) sp.between_layers;   // slower than the windows whose drafts are chosen by these times
     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
     bt_run += msd(w0, w1);
     bt_commit += msd(w1, w2);
@@ -378,7 +379,7 @@ bool QfnRuntime::batch_step() {
             sl.drafts_offered += Tw - 1;
             sl.drafts_accepted += a;
             if (sl.sfx) for (int e = 0; e < k; ++e) sl.sfx->append(outb[r0s[sg] + e]);
-            if (!dflash2 && sl.windows > 0 && fin_of[sg] == nullptr) {
+            if (!dflash2 && sl.windows > 0 && fin_of[sg] == nullptr && !in_read) {
                 bpolicy->observe(sl.from_sfx, Tw, a, sl.smatch, (msd(w0, w2) + bt_draft_last) * (double) Tw / (double) R);
                 if (!sl.from_sfx && sl.sk > 0) bpolicy->observe_declined(sl.sbuf, sl.sk, outb + r0s[sg], k, sl.smatch);
             }
@@ -436,7 +437,7 @@ bool QfnRuntime::batch_step() {
         bt_draft += msd(w3, Clock::now());
         bt_draft_last = msd(w3, Clock::now());
         // whole windows: what a row costs, and the tokens all slots together make in a millisecond
-        if (bt_windows > 3 && read == 0) {
+        if (bt_windows > 3 && read == 0 && !in_read) {
             int kept = 0;
             for (int sg = 0; sg < S; ++sg) kept += n_keep[sg];
             window_rows.observe(R, kept, msd(w0, Clock::now()));
@@ -450,6 +451,7 @@ bool QfnRuntime::batch_step() {
         bt_commit += msd(c0, Clock::now());
     }
     qwada::core::progress().busy.store(was_busy);
+    window_ms += (msd(w0, Clock::now()) - window_ms) * (window_ms > 0 ? 0.25 : 1);
     if (!batch_on() && bt_windows > 0) {
         const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());
         const double L = (double) g.n_layers;

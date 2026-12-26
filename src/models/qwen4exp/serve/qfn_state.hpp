@@ -218,6 +218,7 @@ private:
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the loan limit
     // above, and so does the rest of one that gave way to a shorter request (in its chunk).
     static constexpr int64_t kReadAlone = 16384;
+    static constexpr double kReadPerWindow = 4;
     bool any_loan{};
     static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
     int64_t split_chunk_max{};
@@ -473,6 +474,7 @@ private:
         int slot = -1;
         int64_t at = 0, end = 0;
     } guest{};
+    double window_ms = 0;   // a batch window, drafts included (smoothed)
     void report_kv_stream(const qwada::core::SessionState& s, const char* what);
     qwada::core::Verifier& stage_verifier(int k);
     bool pipe_inflight();

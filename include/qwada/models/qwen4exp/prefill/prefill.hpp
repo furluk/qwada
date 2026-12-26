@@ -200,6 +200,11 @@ public:
     /// with the GPU.  Not called under a layer split.
     std::function<void(int64_t layers_done, int64_t n_layers, int64_t T, int64_t pos0)> on_layer;
 
+    /// Called on the host between a chunk's layers, outside graph capture, with the share of its layers done; the GPU
+    /// is at most two layers behind.  `idle`: called over and over while the chunk waits for its n-gram rows.  The CPU
+    /// pool is idle and may be used until it returns; false ends the run.
+    std::function<bool(double done, bool idle, std::string& err)> between_layers;
+
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a

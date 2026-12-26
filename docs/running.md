@@ -34,8 +34,9 @@ Each slot keeps two checkpoints (end of the system prompt, last turn), so reques
 A part of up to 32 new tokens (`short-read`), such as a chat message, is read as extra rows of the slots' own windows, so the replies in
 progress do not stop for it ([rounding](precision/joint-reads.md#short-messages-beside-decoding-slots)).
 
-Otherwise a prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
-while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
+Otherwise a prompt of up to 16,384 tokens takes the GPU, and stops between two layers for one window of the slots at a time. The replies go on
+more slowly while it is read, and its first token comes later than on an idle engine. A longer prompt is read beside the slots, on its own thread,
+while they keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
 
 ### Prompts that wait together
 

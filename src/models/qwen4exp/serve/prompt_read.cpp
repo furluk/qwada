@@ -4,6 +4,28 @@
 
 namespace qwada::models::qwen4exp::serve {
 
+// Beside decoding slots, a read that takes the GPU alone stops for their windows between two layers: one after
+// kReadPerWindow times a window's length of reading, none shortly before the read ends, and any number while the read
+// waits for its n-gram rows.
+std::function<bool(double, bool, std::string&)> QfnRequest::windows_between_layers() {
+    return [this, from = Clock::now(), last = Clock::now()](double done, bool idle, std::string& e) mutable -> bool {
+        if (!runtime_.batch_on()) return true;
+        const Clock::time_point now = Clock::now();
+        auto ms = [&](Clock::time_point since) { return std::chrono::duration<double, std::milli>(now - since).count(); };
+        const double pace = runtime_.kReadPerWindow * runtime_.window_ms;
+        // `from` leaves the windows' own time out
+        if (!idle && (ms(last) < pace || ms(from) * (1 - done) < done * pace / 2)) return true;
+        runtime_.ov_active = true;
+        const bool ok = runtime_.batch_step();
+        runtime_.ov_active = false;
+        if (!ok) { batch_fatal = true; e = "a batch window failed"; return false; }
+        if (runtime_.mtp_on && !runtime_.mtp.use_main(e)) return false;
+        last = Clock::now();
+        from += last - now;
+        return true;
+    };
+}
+
 bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
     // (a layer split reads its stages as a pipeline over one run's chunks: in pieces only beside slots)
     // A short read takes the GPU alone (the CPU pool is free for its experts then) unless --read-beside is on and
@@ -13,6 +35,11 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         (b0 - a0 <= runtime_.kReadAlone && resumed_chunk <= 0 && !beside_small)) {
         // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
         const bool lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
+        struct Between {
+            qwada::prefill::Prefill& sp;
+            ~Between() { sp.between_layers = nullptr; }
+        } between{runtime_.sp};
+        if (runtime_.batch_on() && runtime_.stages.empty() && !runtime_.piped) runtime_.sp.between_layers = windows_between_layers();
         if (lend_pool) { runtime_.sp.set_cpu_pool(&runtime_.pool); runtime_.sp.set_cpu_share(runtime_.o.prefill_cpu_share); }
         if (b0 == n - 1 && !runtime_.multi_gpu && !runtime_.peer.valid() &&
             runtime_.pf_parts.size() == 1 && !runtime_.pf_parts.front().lent.empty() &&

@@ -42,9 +42,16 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     else
         name_rows(tokens + c0, T, at(c0), at(c0 + 1));
     const auto* rows = m.ple_rows[buf].data();
-    if (ple_batch)
-        return ss.ple.table->gather_packed_rows(rows, (size_t) T, reinterpret_cast<uint8_t*>(m.ple_emb_host[buf]), e);
-    return ss.ple.table->gather_rows(rows, (size_t) T, m.ple_emb_host[buf], e);
+    // the windows run between the layers read rows of the same table: they get in between two slices
+    const int64_t slice = owner.between_layers ? 128 : T;
+    for (int64_t t = 0; t < T; t += slice) {
+        const auto count = (size_t) std::min(slice, T - t);
+        const auto* from = rows + t * qwada::kernels::PLE_N_HEADS;
+        if (!(ple_batch ? ss.ple.table->gather_packed_rows(from, count, reinterpret_cast<uint8_t*>(m.ple_emb_host[buf]) + ss.ple.table->packed_bytes((size_t) t), e)
+                        : ss.ple.table->gather_rows(from, count, m.ple_emb_host[buf] + t * N, e)))
+            return false;
+    }
+    return true;
 }
 
 // the chunk's rows onto the device on their own stream once the previous chunk's layer 1 has read the buffer (the
@@ -53,6 +60,8 @@ bool Prefill::Run::Chunk::ple_land() {
     if (!ple_pending) return true;
     ple_pending = false;
     const auto tp = Clock::now();
+    while (owner.between_layers && ple_next.wait_for(std::chrono::microseconds(200)) != std::future_status::ready)
+        if (!owner.between_layers(0, true, err)) return false;
     if (!ple_next.get()) {
         err = ple_next_err;
         return false;

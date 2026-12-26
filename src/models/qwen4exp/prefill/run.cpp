@@ -98,7 +98,24 @@ bool Prefill::Run::Chunk::can_graph_layers() {
 
 bool Prefill::Run::Chunk::layers() {
     bool graph = can_graph_layers();
+    struct Behind {   // the layers the GPU has yet to finish
+        cudaEvent_t at[2] = {};
+        int64_t n = 0;
+        ~Behind() { for (cudaEvent_t e : at) if (e) cudaEventDestroy(e); }
+        cudaError_t step(cudaStream_t s) {   // waits for the end of the step before the last one
+            cudaEvent_t& e = at[n++ % 2];
+            cudaError_t st = e ? cudaEventSynchronize(e) : cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+            return st == cudaSuccess ? cudaEventRecord(e, s) : st;
+        }
+    } behind;
     for (int64_t l = LB; l < LE;) {
+        if (owner.between_layers && l > LB) {
+            if (const cudaError_t st = behind.step(cs); st != cudaSuccess) {
+                err = std::string("prefill: ") + cudaGetErrorString(st);
+                return false;
+            }
+            if (!owner.between_layers((double) (l - LB) / (double) (LE - LB), false, err)) return false;
+        }
         // Leave the PLE upload outside capture. Record the next pair while the GPU runs the last.
         if (!graph || l < 2) {
             if (!layer(l++)) return false;

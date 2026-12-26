@@ -51,3 +51,13 @@ together.
 
 The second prompt in line waits for the others' tokens as well, so its own first token comes later. The mean over the four is 7–9 %
 lower. Qwen4 with every expert in VRAM has no copies to share: the total did not change and the mean rose, so it reads prompts one by one.
+
+Long contexts can push Qwen4's experts out of VRAM. With 220,000 tokens in each of 4 slots, 47 to 63 % of them stay. Joint reads were
+then forced on for four follow-ups at once, mean of three rounds:
+
+| New tokens per prompt | Mean first token, separate | joint | Last first token, separate | joint |
+|---:|---:|---:|---:|---:|
+| 120 | 510 ms | 669 ms | 811 ms | 868 ms |
+| 470 | 730 ms | 762 ms | 1,142 ms | 945 ms |
+
+The mean does not improve, so the rule goes by the cache's size at start-up.

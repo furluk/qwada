@@ -36,7 +36,7 @@ while the slots keep decoding. A short request that arrives meanwhile goes first
 
 ### Prompts that wait together
 
-When the expert cache holds less than half of the experts, prompts that wait at the same time are read as one chunk of up to 2,048
+When the expert cache holds less than half of the experts at start-up, prompts that wait at the same time are read as one chunk of up to 2,048
 new tokens. They share each expert's copy from RAM, so all of them finish sooner than one after another. A request that arrives
 alone starts at once and is not held back for others. Text prompts join in arrival order, each with at most four times the shortest
 one's new tokens. A prompt with fewer than 65 new tokens does not start a joint read. Each prompt keeps its own KV and state;

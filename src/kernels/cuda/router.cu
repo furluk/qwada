@@ -182,7 +182,15 @@ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_
     const cudaStream_t st = (cudaStream_t) stream;
     router_logits_kernel<<<dim3(a.n_expert, (n_tokens + kMaxTok - 1) / kMaxTok), kLogitThreads, 0, st>>>(
         x, gate, a.n_embd, a.n_expert, n_tokens, logits);
-    router_select_kernel<<<n_tokens, a.n_expert, 0, st>>>(logits, bias, a.n_expert, a.k, a.weight_scale, ids, weights);
+    router_select(logits, bias, n_tokens, a, ids, weights, stream);
+}
+
+void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
+                   void* stream) {
+    if (n_tokens <= 0) return;
+    if (a.n_expert <= 0 || a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
+        throw std::invalid_argument("router: unsupported geometry");
+    router_select_kernel<<<n_tokens, a.n_expert, 0, (cudaStream_t) stream>>>(logits, bias, a.n_expert, a.k, a.weight_scale, ids, weights);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("router: ") + cudaGetErrorString(e));
 }

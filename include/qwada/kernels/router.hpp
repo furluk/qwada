@@ -19,4 +19,8 @@ struct RouterArgs {
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream);
 
+/// The choice router_bf16 makes from its logits.
+void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
+                   void* stream);
+
 }  // namespace qwada::kernels

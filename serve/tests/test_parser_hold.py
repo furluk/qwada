@@ -1,4 +1,4 @@
-"""Partial-tag parity for the fast `_hold`: random inputs against the plain endswith reference,
+"""Partial-tag parity for the fast `hold_back`: random inputs against the plain endswith reference,
 including overlapping prefixes and arbitrary chunk boundaries."""
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ import itertools
 import random
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.frontend import OutputParser  # noqa: E402
+from serve.frontend import OutputParser, hold_back  # noqa: E402
 
 
 def reference_hold(text, tags):
@@ -17,27 +18,26 @@ def reference_hold(text, tags):
 
 
 class ReferenceParser(OutputParser):
-    def _hold(self, text, tags):
-        return reference_hold(text, tags)
+    def feed(self, *args, **kwargs):
+        with mock.patch("serve.frontend.hold_back", reference_hold):
+            return super().feed(*args, **kwargs)
 
 
 class HoldTests(unittest.TestCase):
     def test_overlapping_and_empty_tags(self):
-        parser = OutputParser()
         tags = ("", "a", "aaa", "abab", "baab", "<tool_call>", "</think>")
         for size in range(8):
             for chars in itertools.product("ab<", repeat=size):
                 text = "".join(chars)
-                self.assertEqual(parser._hold(text, tags), reference_hold(text, tags), text)
+                self.assertEqual(hold_back(text, tags), reference_hold(text, tags), text)
 
     def test_every_real_tag_split(self):
         tags = ("<tool_call>", "</think>", "</parameter", "</tool_call")
-        parser = OutputParser()
         for tag in tags:
             for n in range(len(tag) + 1):
                 for prefix in ("", "prose\n", "<", "<<<", "🙂日本語"):
                     text = prefix + tag[:n]
-                    self.assertEqual(parser._hold(text, tags), reference_hold(text, tags), text)
+                    self.assertEqual(hold_back(text, tags), reference_hold(text, tags), text)
 
     def test_streamed_events_match_reference(self):
         texts = ["Reasoning.\n</think>\nAnswer café 🙂\n",

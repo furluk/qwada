@@ -742,11 +742,20 @@ class Service:
                 "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
 
+    def _template_args(self, kwargs: dict) -> dict:
+        """`kwargs` with the request's effort as the model's template names it."""
+        if kwargs.get("reasoning_effort") in (None, ""):
+            return kwargs
+        return dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
+
+    def _may_think(self, kwargs: dict, force) -> bool:
+        """Whether the reply may hold thinking; not when it starts inside a forced call."""
+        return kwargs.get("enable_thinking", True) is not False or (self.dialect.always_thinks and not force)
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
         (same prefix, cache kept) and follows as a short system turn right before it."""
-        if kwargs.get("reasoning_effort") not in (None, ""):
-            kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
+        kwargs = self._template_args(kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -763,6 +772,9 @@ class Service:
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
         and control-token text inside messages are text; only the template's own are special."""
+        segmented = getattr(self.template, "render_spans", None)
+        if segmented is not None:                      # an encoder that knows its message text itself
+            return segmented(messages, tools=tools, **self._template_args(kwargs))
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals, self.dialect.strict_literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
@@ -813,7 +825,7 @@ class Service:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens)
         prompt.max_new = max_new
-        return prompt, kwargs.get("enable_thinking", True) is not False, max_new
+        return prompt, self._may_think(kwargs, force), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -896,7 +908,7 @@ class Service:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        return ids, self._may_think(kwargs, force), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
@@ -1223,9 +1235,9 @@ class Service:
                             else:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         else:
-                            # the thinking closed itself: the call opens after the blank line the template puts
+                            # the thinking closed itself: the call opens after the newlines the template puts
                             # before a call
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = "\n" * (self.dialect.call_newlines - (len(tail) - len(tail.rstrip("\n")))) + force
                             force = None
                             extra = self.tok.encode(text, parse_special=True)
                             if max_new - n - len(extra) < 1:

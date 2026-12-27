@@ -726,6 +726,7 @@ def make_handler(target: Service | Router):
             messages, tools, kw = openai_to_messages(req)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             check_format(req.get("response_format"))
+            kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
             self.svc.require_grammar(req.get("response_format"))
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
             include_usage = checked_stream_options(req)       # and a stream_options that is not an object
@@ -868,6 +869,7 @@ def make_handler(target: Service | Router):
                 self.svc.require_grammar(responses_api.text_format(req))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+            kw.update(self.svc.dialect.format_kwargs(responses_api.text_format(req)))
             req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
                                                responses_api.text_format(req))
             noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool
@@ -908,6 +910,7 @@ def make_handler(target: Service | Router):
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
             stop_strings(req)                                 # same 400 as the request itself
+            kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))
             self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
@@ -919,6 +922,7 @@ def make_handler(target: Service | Router):
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
             max_new = self.svc.output_limit(req, "max_tokens")
             response_format = anthropic_format(req)            # structured outputs
+            kw.update(self.svc.dialect.format_kwargs(response_format))
             try:
                 self.svc.require_grammar(response_format)
             except ValueError as e:

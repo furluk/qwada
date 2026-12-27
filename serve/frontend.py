@@ -853,6 +853,25 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     return ToolCall(name=name, arguments=args)
 
 
+def hold_back(text: str, tags: tuple[str, ...]) -> int:
+    """Length of the longest suffix of `text` that is a proper prefix of one of `tags`."""
+    best = 0
+    size = len(text)
+    for tag in tags:
+        if len(tag) <= 1:
+            continue
+        # Only a suffix beginning with the tag's first character can match.
+        # Ordinary token deltas contain no '<': one C-level search replaces
+        # checking every possible prefix. Earliest candidate is the longest.
+        start = text.find(tag[0], max(0, size - len(tag) + 1))
+        while start >= 0 and size - start > best:
+            if tag.startswith(text[start:]):
+                best = size - start
+                break
+            start = text.find(tag[0], start + 1)
+    return best
+
+
 class OutputParser:
     """Incremental parser of model text: feed deltas, get events; a split tag is held until complete."""
 
@@ -983,7 +1002,7 @@ class OutputParser:
                     self.ss = "between"
                     continue
                 # an undecided </parameter> is held from its start
-                safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
+                safe = rest.find(PARAM_END) if end == -2 else len(rest) - hold_back(rest, (PARAM_END,))
                 if safe > 0 and rest[safe - 1] == "\n":   # maybe the newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -1062,24 +1081,6 @@ class OutputParser:
         opens = context[-2:-1] in ("", " ", "\t", "\n", "(", "[", "{", ":")
         return opens and after[0] not in "\r\n"
 
-    def _hold(self, text: str, tags: tuple[str, ...]) -> int:
-        """Length of the longest suffix of `text` that is a proper prefix of one of `tags`."""
-        best = 0
-        size = len(text)
-        for tag in tags:
-            if len(tag) <= 1:
-                continue
-            # Only a suffix beginning with the tag's first character can match.
-            # Ordinary token deltas contain no '<': one C-level search replaces
-            # checking every possible prefix. Earliest candidate is the longest.
-            start = text.find(tag[0], max(0, size - len(tag) + 1))
-            while start >= 0 and size - start > best:
-                if tag.startswith(text[start:]):
-                    best = size - start
-                    break
-                start = text.find(tag[0], start + 1)
-        return best
-
     def feed(self, delta: str, *, final: bool = False) -> list[Event]:
         self.buf += delta
         out: list[Event] = []
@@ -1087,7 +1088,7 @@ class OutputParser:
             if self.state == "reasoning":
                 i = self.buf.find(THINK_END)
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END,))
+                    keep = hold_back(self.buf, (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1119,7 +1120,7 @@ class OutputParser:
                 i = self.buf.find(CALL_START)
                 if i < 0:
                     # hold a partial tag and the newlines before it: a following tool call drops them
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START,))
+                    j = len(self.buf) - hold_back(self.buf, (CALL_START,))
                     while self.trim_newlines and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:

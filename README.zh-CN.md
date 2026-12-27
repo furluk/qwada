@@ -2,8 +2,8 @@
 
 [English](README.md)
 
-QwAda 是一个在单台工作站上运行 Qwen 混合专家模型的本地推理引擎。
-它支持 **Qwen4-35B-A3B** 和 **Qwen3.8-Flash-Next**，并针对 Ada Lovelace GPU 优化了推理。
+QwAda 是一个在单台工作站上运行混合专家模型的本地推理引擎。
+它支持 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next** 和 **Mistral 5 Nano**，并针对 Ada Lovelace GPU 优化了推理。
 
 我从 Adamant 创建了这个分支，希望提升自己那台较老工作站上的推理性能。Adamant 源自 Basalt，Basalt 则源自 Strata。
 [Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
@@ -172,15 +172,15 @@ bin\qwada.exe serve --config qwada_config.json
 
 ## 模型
 
-| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
-|---|---|---|
-| 测试模型包 | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` |
-| 上下文长度 | 默认为 8,192 个 token，可用 `--max-context` 设置 | 相同 |
-| 草稿生成 | 默认启用模型包内置的 MTP 草稿模型，`--spec` 默认为 8 | 相同 |
-| 图像输入 | 支持 | 支持 |
-| 视频输入 | 尚未实现 | 尚未实现 |
-| 指南 | [指南](docs/zh/models/qwen38-flash-next.md) | [指南](docs/zh/models/qwen4-35b-a3b.md) |
-| 精度 | [精度](docs/zh/precision/qwen38-flash-next.md) | [精度](docs/zh/precision/qwen4-35b-a3b.md) |
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
+|---|---|---|---|
+| 模型包 | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` | `Mistral-5-Nano-Preview-MXFP4.basalt`，可直接[下载](docs/zh/models/mistral5-nano.md) |
+| 上下文长度 | 默认为 8,192 个 token，可用 `--max-context` 设置 | 相同 | 相同 |
+| 草稿生成 | 默认启用模型包内置的 MTP 草稿模型，`--spec` 默认为 8 | 相同 | 相同，但 `--spec` 默认为 4 |
+| 图像输入 | 支持 | 支持 | 尚未实现 |
+| 视频输入 | 尚未实现 | 尚未实现 | 尚未实现 |
+| 指南 | [指南](docs/zh/models/qwen38-flash-next.md) | [指南](docs/zh/models/qwen4-35b-a3b.md) | [指南](docs/zh/models/mistral5-nano.md) |
+| 精度 | [精度](docs/zh/precision/qwen38-flash-next.md) | [精度](docs/zh/precision/qwen4-35b-a3b.md) | [精度](docs/zh/precision/mistral5-nano.md) |
 
 所有模型对比：[模型](docs/zh/models/index.md)。
 
@@ -194,7 +194,7 @@ bin\qwada.exe serve --config qwada_config.json
 - **运行：**[运行](docs/zh/running.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
   [采样](docs/zh/configuration/sampling.md)、[图像来源](docs/zh/configuration/image-sources.md)、
   [诊断](docs/zh/configuration/diagnostics.md)、[qwada-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
-- **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、
+- **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、[Mistral 5 Nano](docs/zh/models/mistral5-nano.md)、
   [`.basalt` 文件](docs/zh/model-file.md)、[文件格式变更](docs/zh/basalt-file-changelog.md)。
 - **质量：**[精度](docs/zh/precision/index.md)、[方法](docs/zh/precision/quality.md)。
 - **构建与开发：**[构建与测试](docs/zh/building.md)、[新增模型](docs/zh/adding-a-model.md)、[社区实测](docs/zh/community.md)、
@@ -204,7 +204,8 @@ bin\qwada.exe serve --config qwada_config.json
 
 衷心感谢 Qwen、Strata、Adamant、Basalt 和 Unsloth 的开发者。感谢你们出色的工作，也感谢你们以允许他人继续开发和使用的许可分享成果，让 QwAda 这样的项目成为可能。
 
-- 两个模型均由 Qwen 团队发布。[Qwen3.8-Flash-Next（Qwen Community License 1.0）](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B（Apache 2.0）](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
+- 两个 Qwen 模型均由 Qwen 团队发布。[Qwen3.8-Flash-Next（Qwen Community License 1.0）](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B（Apache 2.0）](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
+- Mistral AI 发布了 NemoChonk Nano 95B-A7B Preview，采用附带商业条款的修改版 MIT 许可证；Basalt 发布了该模型包，以及本移植所改编的引擎代码。[检查点](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [模型包](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)
 - Unsloth 发布了测试模型包所用的 UD-IQ4_XS GGUF。[Unsloth 的 Hugging Face 页面](https://huggingface.co/unsloth)
 - [ggml 和 llama.cpp](https://github.com/ggml-org/llama.cpp)：被提取到 `src/` 中的量化格式与 kernel（MIT，见 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)）。
 

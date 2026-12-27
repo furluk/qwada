@@ -16,7 +16,7 @@ constexpr int64_t kBack = 8192;    // positions given back beside a window
 constexpr size_t kMove = 8;        // granules that change sides beside a window
 constexpr int64_t kIdle = 1024;    // windows without a slot until its conversation counts as idle
 constexpr int64_t kIdleLeast = 16384;   // positions from which an idle one's rows are worth moving
-constexpr int64_t kReadAll = 8192;   // rows of a read from which all of the slot's rows are worth bringing back
+constexpr int64_t kReadBack = 8;     // rows of a read for each granule in RAM from which all of them are worth bringing back
 constexpr int64_t kSlack = kMaxDrafts + 1;   // the drafts' cells lie past the window's
 
 // a prompt's first window always fits too: it may run beside another's read
@@ -148,7 +148,7 @@ bool Windows::make_room(size_t need, std::string& err) {
 
 bool Windows::bring(int slot, int64_t pos, int64_t rows, std::string& err) {
     if (!cells_.has_ram()) return true;
-    const size_t first = rows >= kReadAll ? 0 : to_ram_before(slot), most = std::min(spare(), cells_.ram_of(slot));
+    const size_t first = rows >= kReadBack * (int64_t) cells_.ram_of(slot) ? 0 : to_ram_before(slot), most = std::min(spare(), cells_.ram_of(slot));
     std::vector<size_t> in;
     for (size_t i = cells_.rows_of(slot); i-- > first && in.size() < most;)
         if (cells_.in_ram(slot, i)) in.push_back(i);

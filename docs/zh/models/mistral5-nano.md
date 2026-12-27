@@ -45,7 +45,7 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
   索引键始终留在显存。
 - **各占多少：** `--kv-resident N` 改为保留 N 个位置。`--kv-ram-mib` 限制锁页内存；不设置时，为每个槽位的完整上下文留出空间，
   1,048,576 个位置为 5.1 GiB。
-- **长读取：** 读取 8,192 个或更多 token 之前，会先在空间允许的范围内把该对话的行移回显存。
+- **长读取：** 如果新读取的 token 数不少于在内存中等待的行所对应 token 数的五十分之一，会先在空间允许的范围内把该对话的行移回显存。
 
 ## 提示词
 

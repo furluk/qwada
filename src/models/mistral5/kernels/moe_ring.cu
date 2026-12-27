@@ -78,6 +78,12 @@ __global__ void __launch_bounds__(kThreads) moe_merge_kernel(const int32_t* __re
     for (int c = threadIdx.x; c < width; c += kThreads) o[c] = __ldcv(host_rows + (size_t) p * width + c);
 }
 
+__global__ void scatter_kernel(const float* __restrict__ rows, const int32_t* __restrict__ pair, int width, float* __restrict__ out) {
+    const float4* from = reinterpret_cast<const float4*>(rows + (size_t) blockIdx.x * width);
+    float4* to = reinterpret_cast<float4*>(out + (size_t) pair[blockIdx.x] * width);
+    for (int i = threadIdx.x; i < width / 4; i += blockDim.x) to[i] = from[i];
+}
+
 }  // namespace
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
@@ -95,6 +101,13 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
     launch(moe_merge_kernel, dim3((unsigned) (rows * k)), dim3(kThreads), 0, (cudaStream_t) stream, ids, tab, host_rows, out,
            width, bell, seq, wait);
     check("moe_merge");
+}
+
+void moe_scatter(const float* rows, const int32_t* pair, int n, int width, float* out, void* stream) {
+    if (n <= 0) return;
+    if (width % 4) throw std::runtime_error("mistral5 moe_scatter: a multiple of 4 values");
+    scatter_kernel<<<(unsigned) n, 64, 0, (cudaStream_t) stream>>>(rows, pair, width, out);
+    check("moe_scatter");
 }
 
 }  // namespace qwada::models::mistral5

@@ -7,6 +7,7 @@
 #include "qwada/prefill/moe_mxfp4.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 
@@ -79,12 +80,15 @@ void PromptPath::sdsa(const SdsaWeights& s, const SdsaCache& cache, const Chunk&
     product(s.out, w.hi, c.rows, upd_);
 }
 
-// The routed experts of the inputs xr_ into routed_. The pass's last chunk frees the layer's staging for the layer two after it.
-void PromptPath::moe(const MoeWeights& mw, int rows, bool last, bool follows) {
+PromptPath::MoeBuf PromptPath::moe_buf() const {
     MoeBuf w;
-    Bump a{scratch_, 0};
+    Bump a{moe_scratch_, 0};
     lay(w, a, R_);
-    const int64_t pairs = (int64_t) rows * g_.n_used;
+    return w;
+}
+
+// The router's choices for the inputs xr_ and the experts' inputs, the pairs listed by expert.
+void PromptPath::moe_route(const MoeWeights& mw, const MoeBuf& w, int rows) {
     split(xr_, (int64_t) rows * g_.n_embd, w.hi, w.lo);
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = g_.n_embd, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale;
@@ -92,19 +96,120 @@ void PromptPath::moe(const MoeWeights& mw, int rows, bool last, bool follows) {
     bk::router_select(w.rlog, mw.bias, rows, ra, w.ids, w.rw, st_);
     product(mw.lat_down, w.hi, w.lo, rows, w.lat, g_.n_latent);
     mx::quantize_act(w.lat, rows, g_.n_latent, w.act, st_);
-    mx::group(w.ids, pairs, g_.n_used, g_.n_expert, w.group, w.pair, w.tok, st_);
+    mx::group(w.ids, (int64_t) rows * g_.n_used, g_.n_used, g_.n_expert, w.group, w.pair, w.tok, st_);
+}
+
+void PromptPath::moe_experts(const MoeBuf& w, const unsigned long long* blobs, int64_t pairs) {
+    mx::experts({g_.n_latent, g_.n_ff_exp, g_.clamp}, blobs, g_.n_expert, pairs, w.group, w.pair, w.tok, w.act, w.hidden, w.rows, st_);
+}
+
+// The pairs' rows summed, normed and projected back into routed_.
+void PromptPath::moe_sum(const MoeWeights& mw, const MoeBuf& w, int rows) {
+    latent_combine(w.rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, w.latn, st_);
+    split(w.latn, (int64_t) rows * g_.n_latent, w.hi, w.lo);
+    product(mw.lat_up, w.hi, w.lo, rows, routed_, g_.n_embd);
+}
+
+// The routed experts of the inputs xr_ into routed_, every one on the card. The pass's last chunk frees the layer's staging for
+// the layer two after it.
+void PromptPath::moe_ahead(const MoeWeights& mw, int rows, bool last, bool follows) {
+    const MoeBuf w = moe_buf();
+    moe_route(mw, w, rows);
     const int half = mw.layer & 1;
     if (stage_n_ > 0) cudaStreamWaitEvent(st_, copied_[half], 0);
-    mx::experts({g_.n_latent, g_.n_ff_exp, g_.clamp}, blobs_ + (size_t) mw.layer * g_.n_expert, g_.n_expert, pairs, w.group, w.pair,
-                w.tok, w.act, w.hidden, w.rows, st_);
+    moe_experts(w, blobs_ + (size_t) mw.layer * g_.n_expert, (int64_t) rows * g_.n_used);
     if (stage_n_ > 0 && last) {
         cudaEventRecord(done_[half], st_);
         if (mw.layer + 2 < g_.n_moe) issue(mw.layer + 2);
         else if (follows && g_.n_moe % 2 == 0) issue(half), ahead_ = true;   // the next pass's first layers
     }
-    latent_combine(w.rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, w.latn, st_);
-    split(w.latn, (int64_t) rows * g_.n_latent, w.hi, w.lo);
-    product(mw.lat_up, w.hi, w.lo, rows, routed_, g_.n_embd);
+    moe_sum(mw, w, rows);
+}
+
+// The same once the layer's choices (chose_) are on the host, the mixer and the MLP launched: the card's own experts, then the
+// chosen ones it lacks. Those of the fewest rows go to the CPU, as many as it computes while the others are copied in.
+void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
+    using Clock = std::chrono::steady_clock;
+    constexpr double kCpuRows = 6;   // rows of an expert the CPU computes in the time its weights take to read
+    Experts& ex = m_.experts();
+    const MoeBuf w = moe_buf();
+    const int E = g_.n_expert, pairs = rows * g_.n_used;
+    if (cudaEventSynchronize(chose_) != cudaSuccess) throw std::runtime_error("the prompt's routing failed");
+    if (float ms = 0; timed_copies_ > 0 && cudaEventElapsedTime(&ms, copy_from_, copy_to_) == cudaSuccess)
+        copy_ms_ += 0.3 * ((double) ms / timed_copies_ - copy_ms_);
+    timed_copies_ = 0;
+
+    std::vector<int> count((size_t) E, 0), missing;
+    for (int p = 0; p < pairs; ++p) ++count[(size_t) ids_h_[p]];
+    unsigned long long* own = blobs_h_;
+    for (int e = 0; e < E; ++e) {
+        own[e] = (unsigned long long) ex.copy(mw.layer, e);
+        if (!own[e] && count[(size_t) e] > 0) missing.push_back(e);
+    }
+    std::stable_sort(missing.begin(), missing.end(), [&](int a, int b) { return count[(size_t) a] < count[(size_t) b]; });
+    std::vector<Experts::Share> shares;
+    std::vector<int> share_of((size_t) E, -1);
+    int cpu_pairs = 0;
+    double work = 0;
+    while (ex.has_cpu() && shares.size() < missing.size()) {
+        const int e = missing[shares.size()], n = count[(size_t) e];
+        const double more = std::max(1.0, n / kCpuRows);
+        if (cpu_pairs + n > kCpuPairs || (work + more) * cpu_ms_ > (double) (missing.size() - shares.size() - 1) * copy_ms_) break;
+        share_of[(size_t) e] = (int) shares.size();
+        shares.push_back({e, cpu_pairs, 0});
+        cpu_pairs += n;
+        work += more;
+    }
+    missing.erase(missing.begin(), missing.begin() + (std::ptrdiff_t) shares.size());
+    std::sort(missing.begin(), missing.end());
+
+    const auto run = [&](const unsigned long long* blobs) {
+        cudaMemcpyAsync(round_blobs_, blobs, (size_t) E * 8, cudaMemcpyHostToDevice, st_);
+        moe_experts(w, round_blobs_, pairs);
+    };
+    const size_t blob = (size_t) ex.blob_bytes();
+    if (!missing.empty()) cudaEventRecord(copy_from_, copy_);
+    const auto copy_in = [&](size_t from, size_t to) {
+        for (size_t i = from, n; i < to; i += n) {   // neighbours in RAM in one copy
+            for (n = 1; i + n < to && missing[i + n] == missing[i] + (int) n;) ++n;
+            cudaMemcpyAsync(staging_ + (i - from) * blob, ex.host(mw.layer, missing[i]), n * blob, cudaMemcpyHostToDevice, copy_);
+        }
+    };
+    const size_t first = std::min(missing.size(), (size_t) stage_n_);
+    copy_in(0, first);
+    if (first > 0) cudaEventRecord(copy_to_, copy_), cudaEventRecord(copied_[0], copy_), timed_copies_ = (int) first;
+    run(own);
+    int round = 1;
+    for (size_t from = 0; from < missing.size(); ++round) {
+        const size_t to = std::min(missing.size(), from + (size_t) stage_n_);
+        if (round >= kRounds) throw std::runtime_error("the prompt path's staging is too small");
+        if (from > 0) {   // over the round before
+            cudaEventRecord(done_[0], st_);
+            cudaStreamWaitEvent(copy_, done_[0], 0);
+            copy_in(from, to);
+            cudaEventRecord(copied_[0], copy_);
+        }
+        unsigned long long* blobs = blobs_h_ + (size_t) round * E;
+        std::fill(blobs, blobs + E, 0ull);
+        for (size_t i = from; i < to; ++i) blobs[missing[i]] = (unsigned long long) (staging_ + (i - from) * blob);
+        cudaStreamWaitEvent(st_, copied_[0], 0);
+        run(blobs);
+        from = to;
+    }
+    if (!shares.empty()) {
+        std::vector<int32_t> row((size_t) cpu_pairs);
+        for (int p = 0; p < pairs; ++p)
+            if (const int s = share_of[(size_t) ids_h_[p]]; s >= 0) {
+                const int at = shares[(size_t) s].first + shares[(size_t) s].n++;
+                row[(size_t) at] = p / g_.n_used;
+                cpu_pair_[at] = p;
+            }
+        const auto t0 = Clock::now();
+        ex.compute(mw.layer, shares, row.data(), rows, lat_h_, cpu_rows_);
+        cpu_ms_ += 0.3 * (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / work - cpu_ms_);
+        moe_scatter(cpu_rows_, cpu_pair_, cpu_pairs, g_.n_latent, w.rows, st_);
+    }
+    moe_sum(mw, w, rows);
 }
 
 // The MLP of the inputs xr_ into upd_.
@@ -133,7 +238,15 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, const PromptState& st, b
     const bool experts = b.moe.layer >= 0;
     if (experts) {
         step(nullptr, nullptr, {{b.moe.read, b.moe.norm, xr_, nullptr}, mix});
-        moe(b.moe, c.rows, last, follows);
+        if (chosen_) {
+            const MoeBuf w = moe_buf();
+            moe_route(b.moe, w, c.rows);
+            cudaMemcpyAsync(ids_h_, w.ids, (size_t) c.rows * g_.n_used * 4, cudaMemcpyDeviceToHost, st_);
+            cudaMemcpyAsync(lat_h_, w.lat, (size_t) c.rows * g_.n_latent * 4, cudaMemcpyDeviceToHost, st_);
+            cudaEventRecord(chose_, st_);
+        } else {
+            moe_ahead(b.moe, c.rows, last, follows);
+        }
     } else {
         step(nullptr, nullptr, {mix});
     }
@@ -142,6 +255,7 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, const PromptState& st, b
     if (!experts) return step(&b.attn, nullptr, {});
     step(&b.attn, nullptr, {{b.ffn.read, b.ffn_norm, xr_, nullptr}});
     mlp(b.moe.sh_up, b.moe.sh_down, c.rows);
+    if (chosen_) moe_chosen(b.moe, c.rows);
     step(&b.ffn, routed_, {});
 }
 

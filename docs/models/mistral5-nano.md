@@ -39,12 +39,13 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 
 ## Prompts
 
-- **From 192 new tokens** a prompt is read on the GPU alone, in chunks of up to 4,096 tokens and passes of up to eight chunks. Each
-  pass copies the experts without a VRAM copy over PCIe once, about 32 GiB, so every read of up to about 8,000 tokens takes the time of
-  that copy.
-- **Shorter ones** run as decode windows, with the CPU's experts.
-- **VRAM:** a long read borrows 2.5 to 5 GiB from the experts' VRAM copies and fills them again before the reply. With too few copies to
-  borrow from (`--expert-cache`), every prompt runs as decode windows.
+- **Up to 32 new tokens** run as decode windows, with the CPU's experts.
+- **From 33 to 4,096** they are read in one chunk. Each layer copies in only the experts the prompt chose, and the CPU computes the ones
+  few tokens chose in the meantime.
+- **Longer ones** are read on the GPU alone, in chunks of up to 4,096 tokens and passes of up to eight chunks. Each pass copies every
+  expert without a VRAM copy over PCIe once, about 32 GiB, so the time of that copy is the least such a read takes.
+- **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 5 GiB for a long one, and fills them again before the reply.
+  With too few copies to borrow from (`--expert-cache`), every prompt runs as decode windows.
 
 ## Chat format
 

@@ -25,18 +25,33 @@ constexpr const char* kArea = "qwada mistral5";
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, ran_[0], ran_[1]})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, ran_[0], ran_[1], chose_, copy_from_, copy_to_})
         if (e) cudaEventDestroy(e);
-    if (io_h_) cudaFreeHost(io_h_);
+    if (pinned_) cudaFreeHost(pinned_);
     if (copy_) cudaStreamDestroy(copy_);
 }
 
 bool PromptPath::init(cudaStream_t stream, std::string& err) {
     st_ = stream;
     bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess;
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1]})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1], &chose_})
         ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
-    ok = ok && cudaHostAlloc((void**) &io_h_, (size_t) kMaxPass * (2 * kMaxChunk + 1) * 4, cudaHostAllocDefault) == cudaSuccess;
+    for (cudaEvent_t* e : {&copy_from_, &copy_to_}) ok = ok && cudaEventCreate(e) == cudaSuccess;
+    const auto lay_host = [&](Bump& b) {
+        b.take(io_h_, (uint64_t) kMaxPass * (2 * kMaxChunk + 1));
+        b.take(ids_h_, (uint64_t) kMaxChunk * g_.n_used);
+        b.take(lat_h_, (uint64_t) kMaxChunk * g_.n_latent);
+        b.take(cpu_pair_, kCpuPairs);
+        b.take(cpu_rows_, (uint64_t) kCpuPairs * g_.n_latent);
+        b.take(blobs_h_, (uint64_t) kRounds * g_.n_expert);
+    };
+    Bump host;
+    lay_host(host);
+    ok = ok && cudaHostAlloc(&pinned_, host.at, cudaHostAllocMapped) == cudaSuccess;
+    if (ok) {
+        Bump b{static_cast<uint8_t*>(pinned_), 0};
+        lay_host(b);
+    }
     cublasHandle_t h = nullptr;
     if (!ok || cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
         cudaGetLastError();
@@ -101,7 +116,7 @@ void PromptPath::lay(MlpBuf& b, Bump& a, int64_t R) const {
     a.take(b.h, (uint64_t) (R * wide));
 }
 
-void PromptPath::lay_all(Bump& a, int R, int S) {
+void PromptPath::lay_all(Bump& a, int R, int S, int stage) {
     const uint64_t E = (uint64_t) g_.n_embd;
     for (int s = 0; s < S; ++s) {
         a.take(chunks_[s].streams, (uint64_t) R * kStreams * E);
@@ -125,6 +140,7 @@ void PromptPath::lay_all(Bump& a, int R, int S) {
     a.take(wide_, wide_values_);
     a.bytes(blas_ws_, kBlasWorkspace);
     a.take(blobs_, (uint64_t) g_.n_moe * g_.n_expert);
+    a.take(round_blobs_, (uint64_t) g_.n_expert);
     scratch_bytes_ = 0;
     const auto size = [&](auto buf) {
         Bump n;
@@ -133,7 +149,18 @@ void PromptPath::lay_all(Bump& a, int R, int S) {
     };
     size(GdpBuf{}), size(SdsaBuf{}), size(MoeBuf{}), size(MlpBuf{});
     a.take(scratch_, scratch_bytes_);
+    moe_scratch_ = scratch_;
+    if (chosen_) {
+        Bump n;
+        MoeBuf b;
+        lay(b, n, R);
+        a.take(moe_scratch_, n.at);
+    }
+    a.take(staging_, (uint64_t) stage * (uint64_t) m_.experts().blob_bytes() * (chosen_ ? 1 : 2));
 }
+
+// The experts a layer's staging holds: every one off the card, or about what a read of one chunk copies in at once.
+int PromptPath::stage_of(int rows, int most) const { return chosen_ ? std::min(most, std::max(64, 48 + rows / 24)) : most; }
 
 bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
     room = true;
@@ -144,10 +171,13 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
     int S = (int) std::min<int64_t>(kMaxPass, (rows + R - 1) / R);
     int64_t lent = 0;
     for (;;) {
-        Bump n;
-        lay_all(n, R, S);
+        chosen_ = S == 1;
         // lending slots leaves more experts to stage
-        const auto need = [&](int64_t l) { return (int64_t) n.at + 2 * (int64_t) ex.most_off(l) * blob; };
+        const auto need = [&](int64_t l) {
+            Bump n;
+            lay_all(n, R, S, stage_of(R, ex.most_off(l)));
+            return (int64_t) n.at;
+        };
         for (lent = 0; lent <= most && lent * blob < need(lent);) lent = (need(lent) + blob - 1) / blob;
         if (lent <= most) break;
         if (S > 1) S = (S + 1) / 2;
@@ -160,16 +190,15 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
     }
     Bump a{ex.lend(lent), 0};
     R_ = R, S_ = S;
-    lay_all(a, R, S);
-    staging_ = a.base + a.at;
-    stage_n_ = ex.most_off(lent);
+    stage_n_ = stage_of(R, ex.most_off(lent));
+    lay_all(a, R, S, stage_n_);
     std::vector<unsigned long long> at((size_t) g_.n_moe * g_.n_expert);
     copies_.assign((size_t) g_.n_moe, {});
     for (int l = 0; l < g_.n_moe; ++l) {
         int k = 0, prev = -2;
         for (int e = 0; e < g_.n_expert; ++e) {
             const uint8_t* dev = ex.copy(l, e);
-            if (!dev) {
+            if (!dev && !chosen_) {
                 std::vector<Copy>& c = copies_[(size_t) l];
                 if (prev == e - 1) ++c.back().n;   // neighbours in RAM and in the staging
                 else c.push_back({ex.host(l, e), k, 1});
@@ -188,8 +217,8 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
         err = "cannot write the prompt path's tables";
         return false;
     }
-    log::info(kArea, "prompt path: chunks of %d rows, %d a pass, %.2f GiB lent by %lld experts, %d a layer copied in at most", R, S,
-              (double) (lent * blob) / 1073741824.0, (long long) lent, stage_n_);
+    log::info(kArea, "prompt path: chunks of %d rows, %d a pass, %.2f GiB lent by %lld experts, %s", R, S,
+              (double) (lent * blob) / 1073741824.0, (long long) lent, chosen_ ? "copying the chosen ones in" : "copying every one in");
     return true;
 }
 
@@ -251,7 +280,7 @@ void PromptPath::issue(int layer) {
 }
 
 void PromptPath::start() {
-    if (stage_n_ == 0 || std::exchange(ahead_, false)) return;
+    if (stage_n_ == 0 || chosen_ || std::exchange(ahead_, false)) return;
     for (cudaEvent_t e : done_) cudaEventRecord(e, st_);
     for (int l = 0; l < std::min(2, g_.n_moe); ++l) issue(l);
 }

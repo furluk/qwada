@@ -1,6 +1,7 @@
 // src/models/mistral5/prompt.hpp - long reads: a pass runs up to kMaxPass chunks of up to kMaxChunk rows block by block, the
 // products on the tensor cores, so every chunk of the pass shares a layer's experts. Those without a VRAM copy are copied in
-// two layers ahead. The buffers and that staging lie in slots the experts' VRAM copies lend while prompts are read. The scheme
+// two layers ahead. A read of one chunk waits for each layer's routing instead: the experts it chose and the card lacks are
+// copied in, or computed by the CPU when few rows chose them. The buffers and that staging lie in slots the experts' VRAM copies lend while prompts are read. The scheme
 // is Basalt's.
 //
 // The dense products take their MXFP8 weights widened to BF16 (exact) and the inputs rounded to BF16; the BF16 matrices take
@@ -93,7 +94,7 @@ private:
     void lay(SdsaBuf& b, Bump& a, int64_t R) const;
     void lay(MoeBuf& b, Bump& a, int64_t R) const;
     void lay(MlpBuf& b, Bump& a, int64_t R) const;
-    void lay_all(Bump& a, int R, int S);
+    void lay_all(Bump& a, int R, int S, int stage);
 
     // prompt.cpp: the products and the staging
     const uint16_t* widened(const Mx8& m);
@@ -102,6 +103,7 @@ private:
     void product(const Bf16& m, const uint16_t* hi, const uint16_t* lo, int rows, float* y, int64_t ld_y);
     void product(const Mx8& m, const uint16_t* x, int rows, float* y);
     void issue(int layer);
+    int stage_of(int rows, int most) const;
     void start();
 
     // prompt_blocks.cpp
@@ -109,7 +111,12 @@ private:
     void gdp(const BlockWeights& b, const Chunk& c, const PromptState& st);
     void sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& b, const float* x, int rows, const int32_t* pos, bool keys_only);
     void sdsa(const SdsaWeights& s, const SdsaCache& cache, const Chunk& c);
-    void moe(const MoeWeights& mw, int rows, bool last, bool follows);
+    MoeBuf moe_buf() const;
+    void moe_route(const MoeWeights& mw, const MoeBuf& w, int rows);
+    void moe_experts(const MoeBuf& w, const unsigned long long* blobs, int64_t pairs);
+    void moe_sum(const MoeWeights& mw, const MoeBuf& w, int rows);
+    void moe_ahead(const MoeWeights& mw, int rows, bool last, bool follows);
+    void moe_chosen(const MoeWeights& mw, int rows);
     void mlp(const Mx8& up, const Mx8& down, int rows);
     void finish(Chunk& c, const PromptState& st, bool before);
 
@@ -127,6 +134,18 @@ private:
     uint64_t wide_values_ = 0, wide_used_ = 0;
     std::vector<std::pair<const uint8_t*, const uint16_t*>> wide_at_;
     void* blas_ws_ = nullptr;
+    // a read of one chunk (chosen_): each layer's choices and expert inputs come to the host, and the CPU's rows go back
+    static constexpr int kCpuPairs = 4096, kRounds = 9;
+    bool chosen_ = false;
+    uint8_t* moe_scratch_ = nullptr;         // the experts' scratch, beside the mixer's
+    unsigned long long* round_blobs_ = nullptr;   // [n_expert]
+    void* pinned_ = nullptr;
+    int32_t *ids_h_ = nullptr, *cpu_pair_ = nullptr;   // [kMaxChunk * k], [kCpuPairs]
+    float *lat_h_ = nullptr, *cpu_rows_ = nullptr;     // [kMaxChunk][n_latent], [kCpuPairs][n_latent]
+    unsigned long long* blobs_h_ = nullptr;  // [kRounds][n_expert]
+    cudaEvent_t chose_ = nullptr, copy_from_ = nullptr, copy_to_ = nullptr;
+    int timed_copies_ = 0;                   // the copies between copy_from_ and copy_to_
+    double copy_ms_ = 0.14, cpu_ms_ = 0.17;  // an expert's copy, and the CPU's time for one of few rows, as last measured
     unsigned long long* blobs_ = nullptr;    // [n_moe][n_expert] VRAM addresses
     uint8_t* scratch_ = nullptr;
     uint64_t scratch_bytes_ = 0;

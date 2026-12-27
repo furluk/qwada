@@ -86,6 +86,10 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, const MoeBell* bell, const uint32_t* seq, bool wait, void* stream);
 
+/// Row pair[i] of `out` takes row i of `rows` (`width` floats a row; rows and pair mapped host memory), i < n: the pairs of a
+/// prompt that the CPU computed.
+void moe_scatter(const float* rows, const int32_t* pair, int n, int width, float* out, void* stream);
+
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
 /// The shapes of one DeltaProduct layer.

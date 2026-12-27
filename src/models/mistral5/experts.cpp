@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -53,7 +54,8 @@ struct Experts::Impl {
     float* x_m = nullptr;
     int32_t* ids_m = nullptr;
     float* out_m = nullptr;
-    uint8_t* acts = nullptr;   // [kRows][kNativeActBytes]
+    uint8_t* acts = nullptr;   // [act_rows][kNativeActBytes]
+    int act_rows = 0;
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
 
@@ -269,6 +271,7 @@ bool Experts::place(int draft_layer, std::string& err) {
     if (p.placed) return true;
     const size_t n = (size_t) p.n_layers * p.n_expert, pairs = (size_t) kRows * p.k;
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
+    p.act_rows = kRows;
     p.acts = static_cast<uint8_t*>(platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64));
     if (!p.acts || cudaMalloc(&p.d_tab, n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaMalloc(&p.seq, 64) != cudaSuccess || cudaMemset(p.seq, 0, 64) != cudaSuccess ||
@@ -373,6 +376,32 @@ const uint8_t* Experts::copy(int layer, int e) const {
 }
 
 const uint8_t* Experts::host(int layer, int e) const { return impl_->blob(layer, e); }
+
+bool Experts::has_cpu() const { return impl_->pool != nullptr; }
+
+void Experts::compute(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out) {
+    Impl& p = *impl_;
+    if (shares.empty()) return;
+    if (n_rows > p.act_rows) {
+        void* more = platform::alloc_aligned((size_t) n_rows * cpu::kNativeActBytes, 64);
+        if (!more) throw std::runtime_error("no memory for the CPU experts' rows");
+        platform::free_aligned(std::exchange(p.acts, static_cast<uint8_t*>(more)));
+        p.act_rows = n_rows;
+    }
+    std::vector<uint8_t> quant((size_t) n_rows, 0);
+    std::vector<cpu::ExpertJobMulti> jobs;
+    for (const Share& s : shares)
+        for (int i = 0; i < s.n; ++i) {
+            if (i % cpu::MAXT == 0) jobs.emplace_back().blob = p.blob(layer, s.e);
+            cpu::ExpertJobMulti& j = jobs.back();
+            const int r = rows[s.first + i];
+            uint8_t* act = p.acts + (size_t) r * cpu::kNativeActBytes;
+            if (!std::exchange(quant[(size_t) r], (uint8_t) 1)) cpu::native_quant_act(p.fmt, x + (size_t) r * p.width, act);
+            j.nact[j.nt] = act;
+            j.out[j.nt++] = out + (size_t) (s.first + i) * p.width;
+        }
+    p.pool->run_split_multi_native(p.fmt, jobs.data(), (int) jobs.size(), true);
+}
 
 void Experts::ring(int layer, int rows, const float* x, const int32_t* ids, void* stream) {
     Impl& p = *impl_;

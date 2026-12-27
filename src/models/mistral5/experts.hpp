@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace qwada::models::mistral5 {
 
@@ -49,6 +50,14 @@ public:
     /// Expert e's blob: its VRAM copy (null without one or while it is lent), and its place in RAM.
     const uint8_t* copy(int layer, int e) const;
     const uint8_t* host(int layer, int e) const;
+    /// Pairs [first, first + n) of a list belong to expert e.
+    struct Share {
+        int e = 0, first = 0, n = 0;
+    };
+    /// Whether the CPU can compute experts (it cannot when every one has a VRAM copy).
+    bool has_cpu() const;
+    /// On the CPU, between windows: pair i of `shares` takes row rows[i] of x [n_rows][width] into row i of `out`.
+    void compute(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out);
 
     /// On `stream`: the pairs without a VRAM copy go to the CPU (x: the rows' latent inputs), and come back into their rows
     /// of `out` in merge(). `wait` false (the drafter): nothing was rung and those pairs are zero.

@@ -8,7 +8,7 @@ namespace qwada::models::mistral5 {
 
 namespace {
 constexpr int kReportRows = 512;   // rows read as windows between two progress reports
-constexpr int kPassFrom = 192;     // rows from which a pass, which copies in every expert off the card, beats windows
+constexpr int kPassFrom = 33;      // rows from which a pass beats windows
 }  // namespace
 
 // The rows in passes, spread evenly.

@@ -243,6 +243,26 @@ void residual() {
     }
     check(el.rel() < 1e-6 && ec.rel() < 1e-6, "latent_combine " + sci(el.rel()) + ", mtp_concat " + sci(ec.rel()));
     bench("latent_combine", [&](int n) { latent_combine(de.p, dw.p, n, K, L, dnl.p, 1e-5f, lo.p, stream); });
+
+    const int kPairs = 4096, kAll = 3 * kPairs;
+    float* hr = nullptr;
+    int32_t* hp = nullptr;
+    ck(cudaHostAlloc(&hr, (size_t) kPairs * L * 4, cudaHostAllocMapped), "host rows");
+    ck(cudaHostAlloc(&hp, (size_t) kPairs * 4, cudaHostAllocMapped), "host pairs");
+    const auto from = normals((size_t) kPairs * L, 1.f, 10);
+    std::memcpy(hr, from.data(), from.size() * 4);
+    std::vector<int32_t> order((size_t) kAll);
+    for (int i = 0; i < kAll; ++i) order[(size_t) i] = i;
+    std::shuffle(order.begin(), order.end(), std::mt19937(11));
+    std::memcpy(hp, order.data(), (size_t) kPairs * 4);
+    auto want = normals((size_t) kAll * L, 1.f, 12);
+    Dev<float> to(want);
+    for (int i = 0; i < kPairs; ++i) std::memcpy(want.data() + (size_t) order[(size_t) i] * L, from.data() + (size_t) i * L, L * 4);
+    moe_scatter(hr, hp, kPairs, L, to.p, stream);
+    ck(cudaStreamSynchronize(stream), "sync");
+    check(same(to.host(), want), "moe_scatter: the pairs' rows, the others untouched");
+    if (timed) std::printf("    %d pairs: moe_scatter %.1f us\n", kPairs, median_us([&] { moe_scatter(hr, hp, kPairs, L, to.p, stream); }));
+    cudaFreeHost(hr), cudaFreeHost(hp);
 }
 
 // ---- the DeltaProduct

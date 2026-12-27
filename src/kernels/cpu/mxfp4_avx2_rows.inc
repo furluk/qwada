@@ -32,6 +32,8 @@ alignas(32) constexpr uint8_t kValuesU8[32] = {
 // Low 128-bit lane extracts low nibbles (shift 0), high 128-bit lane extracts high nibbles (shift 4).
 alignas(32) constexpr int32_t kNibbleShift[8] = {0, 0, 0, 0, 4, 4, 4, 4};
 
+// The rows are streamed from DRAM: ask for the bytes this far ahead of the reads.
+constexpr size_t kPrefetchAhead = 2048;
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
 constexpr int kMaxHalfBlks = kMaxT * kMaxN / (2 * QK_MXFP4);
@@ -274,9 +276,12 @@ void rows_all(const uint8_t* w0, size_t row_bytes, int n, const void* const* act
     prep_tokens<NT>(y, npairs, tb);
     float res[2][kMaxT];
     int r = r0;
+    const uint8_t *pf = w0 + (size_t) r0 * row_bytes, *end = w0 + (size_t) r1 * row_bytes;
     for (; r + 2 <= r1; r += 2) {
         const block_mxfp4* rA = (const block_mxfp4*) (w0 + (size_t) r * row_bytes);
         const block_mxfp4* rB = (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes);
+        const size_t ahead = std::min((size_t) (end - (const uint8_t*) rA), 2 * row_bytes + kPrefetchAhead);
+        for (const uint8_t* lim = (const uint8_t*) rA + ahead; pf < lim; pf += 64) _mm_prefetch((const char*) pf, _MM_HINT_T0);
         rows_dot_2<NT>(rA, rB, npairs, tb, res);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t];

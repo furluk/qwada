@@ -136,7 +136,7 @@ void QfnRequest::report_request(const DoneCounts& dc) {
         qwada::log::info("qwada serve", "expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                              "%.1f MB read", (long long) req_hits, (long long) runtime_.src.ram_reads(),
                      (long long) runtime_.src.file_reads(), (double) runtime_.src.file_read_bytes() / 1e6);
-    runtime_.report_kv_stream(runtime_.ss, "KV streaming");
+    runtime_.report_kv_stream(solo_req ? *runtime_.bslot_ss[0][(size_t) slot_b] : runtime_.ss, "KV streaming");
     if (sfx_windows > 0)
         qwada::log::info("qwada serve", "suffix drafts: %lld windows, %lld of %lld drafts accepted",
                      (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);

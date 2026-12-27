@@ -174,6 +174,11 @@ struct Experts::Impl {
                 return false;
             }
         }
+        // The profile's order holds inside a layer: every layer's first, then every layer's second...
+        std::vector<int> depth((size_t) n_layers + 1, 0);
+        std::vector<std::pair<int, size_t>> turn;
+        for (size_t i = 0; i < ranked.size(); ++i) turn.emplace_back(depth[(size_t) ranked[i].first]++, i);
+        std::stable_sort(turn.begin(), turn.end());
         std::vector<uint8_t> seen((size_t) n_layers * n_expert, 0);
         const auto add = [&](int l, int e) {
             if (l < 0 || l >= n_layers || e < 0 || e >= n_expert || seen[(size_t) l * n_expert + e]) return;
@@ -182,7 +187,7 @@ struct Experts::Impl {
         };
         if (draft_layer >= 0)
             for (int e = 0; e < n_expert; ++e) add(draft_layer, e);
-        for (const auto& [l, e] : ranked) add(l, e);
+        for (const auto& [d, i] : turn) add(ranked[i].first, ranked[i].second);
         for (int e = 0; e < n_expert; ++e)
             for (int l = 0; l < n_layers; ++l) add(l, e);
         return true;

@@ -883,35 +883,28 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     while (at < to) {
-        const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
-        qwada::model::Result r;
-        if (image) {
-            const Block& b = blocks_[next_block_++];
-            r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at);
-            at += b.n_rows;
-        } else {
-            const int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
-            qwada::model::PrefillRequest pr;
-            pr.tokens = ids32.data() + at;
-            pr.n_tokens = (int) (end - at);
-            pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
-            pr.rows_after = to - end;
-            pr.more = end < n - 1;
-            const int64_t base = at;
-            pr.progress = [this, base](int k) { progress_line("PP", base + k); qwada::core::progress_beat(); };
-            pr.live = [this, base](int k) {
-                qwada::core::progress_beat();
-                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
-                if (ms - live_ms_ < 500.0 && ms >= live_ms_) return;
-                live_ms_ = ms;
-                progress_line("PL", base + k);
-            };
-            pr.stop = [this] { return runtime_.halted(); };
-            pr.between = [this, from = Clock::now(), last = Clock::now()](double done) mutable { return rt_.windows_beside(done, from, last); };
-            r = rt_.session().prefill_chunk(pr);
-            at = end;
-        }
+        const Block* image = next_block_ < blocks_.size() && blocks_[next_block_].at == at ? &blocks_[next_block_++] : nullptr;
+        const int64_t end = image ? at + image->n_rows : next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+        const int64_t base = at;
+        qwada::model::PrefillRequest pr;
+        pr.tokens = image ? nullptr : ids32.data() + at;
+        pr.n_tokens = (int) (end - at);
+        pr.pos = at;
+        pr.total_tokens = (int) (n - 1 - at);
+        pr.rows_after = to - end;
+        pr.more = end < n - 1;
+        pr.progress = [this, base](int k) { progress_line("PP", base + k); qwada::core::progress_beat(); };
+        pr.live = [this, base](int k) {
+            qwada::core::progress_beat();
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+            if (ms - live_ms_ < 500.0 && ms >= live_ms_) return;
+            live_ms_ = ms;
+            progress_line("PL", base + k);
+        };
+        pr.stop = [this] { return runtime_.halted(); };
+        pr.between = [this, from = Clock::now(), last = Clock::now()](double done) mutable { return rt_.windows_beside(done, from, last); };
+        const qwada::model::Result r = image ? rt_.session().prefill_embeddings(pr, image->rows.data()) : rt_.session().prefill_chunk(pr);
+        at = end;
         if (!r.ok()) {
             qwada::log::error("qwada serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
@@ -928,7 +921,8 @@ Flow SessionRequest::read_to(int64_t to) {
     return Flow::proceed;
 }
 
-// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
+// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`. The slots'
+// windows run between the encoder's layers.
 void SessionRuntime::enc_command(const std::string& cmd) {
     std::istringstream in(cmd);
     std::string word;
@@ -937,6 +931,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     while (in >> word) words.push_back(word);
     std::vector<std::string> replies;
     std::string fail;
+    std::function<bool(double)> between;
+    if (batch_on()) between = [this, from = Clock::now(), last = Clock::now()](double done) mutable { return windows_beside(done, from, last); };
     for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
         std::ifstream f(words[i], std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -944,7 +940,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         int rows_n = 0;
         const auto te = Clock::now();
         const qwada::model::Result er = bytes.empty() ? qwada::model::Result{qwada::model::Status::Error, "cannot read the image " + words[i]}
-                                                       : session().encode_image(bytes.data(), bytes.size(), rows, rows_n);
+                                                       : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, between);
         if (!er.ok()) { fail = er.message; break; }
         const int32_t nx = 0, ny = 0, width = (int32_t) (rows.size() / (size_t) rows_n);
         const int32_t hdr[5] = {kEmbeddingsMagic, rows_n, nx, ny, width};

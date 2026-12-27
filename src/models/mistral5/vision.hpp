@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -55,8 +56,10 @@ public:
     bool open(const uint8_t* data, size_t bytes, Picture& out, std::string& err) const;
     /// The device memory a run of the plan takes.
     uint64_t region_bytes(const ImagePlan& p) const;
-    /// The picture's cells in raster order, [rows * cols][text width], computed in `region`.
-    bool run(const Picture& pic, uint8_t* region, std::vector<float>& cells, std::string& err) const;
+    /// The picture's cells in raster order, [rows * cols][text width], computed in `region`. `step` (or empty) is called
+    /// between layers, the ones before finished, with the share done; false, with its reason, stops the run.
+    bool run(const Picture& pic, uint8_t* region, const std::function<bool(double, std::string&)>& step, std::vector<float>& cells,
+             std::string& err) const;
 
 private:
     struct Impl;

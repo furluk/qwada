@@ -192,16 +192,17 @@ public:
     /// Facts for the engine's INFO lines once the session is prepared: `key=value` words.
     virtual std::string info_words() const { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block). Rows with no
-    /// vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows) {
-        (void) data; (void) bytes; (void) rows; (void) n_rows;
+    /// vision support leave the default. `between` as PrefillRequest's, or empty.
+    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                const std::function<bool(double)>& between) {
+        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) between;
         return {Status::NotImplemented, "this model takes no images"};
     }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
-    /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings.
-    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos) {
-        (void) rows; (void) n_rows; (void) pos;
+    /// As prefill_chunk, but the request has no tokens: its rows' embeddings are `rows` (from encode_image).
+    virtual Result prefill_embeddings(const PrefillRequest& r, const float* rows) {
+        (void) r; (void) rows;
         return {Status::NotImplemented, "this model takes no images"};
     }
 };

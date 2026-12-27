@@ -143,7 +143,11 @@ bool adapter_prompt(qwada::model::ModelSession& sess, const std::vector<int32_t>
         }
         if (r.ok() && i < images.size()) {
             const auto tp = Clock::now();
-            r = sess.prefill_embeddings(images[i].rows.data(), images[i].n_rows, pos);
+            qwada::model::PrefillRequest pr;
+            pr.n_tokens = images[i].n_rows;
+            pr.pos = pos;
+            pr.more = true;
+            r = sess.prefill_embeddings(pr, images[i].rows.data());
             qwada::log::info("qwada generate", "image prefill %d rows in %.0f ms", images[i].n_rows,
                          std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
             pos += images[i].n_rows;
@@ -202,7 +206,7 @@ int adapter_generate(qwada::model::LoadedModel& loaded, const std::vector<int64_
         std::ifstream f(images[i], std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         const auto te = Clock::now();
-        const qwada::model::Result er = sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows);
+        const qwada::model::Result er = sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, {});
         if (!er.ok()) {
             qwada::log::error("qwada generate", "%s: %s", images[i].c_str(), er.message.c_str());
             return 1;

@@ -38,7 +38,7 @@ bool Windows::room(int slot, int64_t positions, bool& ok, std::string& err) {
     ok = std::min(positions + kSlack, m_.context()) <= cells_.backed(slot);
     if (ok) return want_[(size_t) slot] = std::max(want_[(size_t) slot], positions), true;
     if (prompt_ && !prompt_->end(err)) return false;
-    if (prompt_ && prompt_->open()) return true;   // nothing may move beside a pass
+    if (still()) return true;
     const int64_t to = stepped(positions);
     const size_t need = cells_.granules(to) - cells_.granules_of(slot);
     if (need > spare() && !make_room(need, err)) return false;
@@ -83,8 +83,8 @@ size_t Windows::spare() const {
 bool Windows::change(uint64_t takes, uint64_t gives, const std::function<bool(core::vmm::Transfer&)>& f, std::string& err) {
     Experts& ex = m_.experts();
     if (prompt_ && !prompt_->end(err)) return false;
-    if (prompt_ && prompt_->open()) {
-        err = "a prompt read holds the VRAM a slot's cells need";
+    if (still()) {
+        err = "a read holds the VRAM a slot's cells need";
         return false;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
@@ -157,7 +157,7 @@ bool Windows::bring(int slot, int64_t pos, int64_t rows, std::string& err) {
 
 // Beside a window: some of what the slots hold past their conversations goes back, or some rows go where their place is.
 bool Windows::tidy(std::string& err) {
-    if (!cells_.elastic() || prompt_->open()) return true;
+    if (!cells_.elastic() || still()) return true;
     for (int s = 0; s < slots_; ++s) {
         const int64_t most = stepped(want_[(size_t) s]);
         if (cells_.granules_of(s) > cells_.granules(most)) return move_cells(s, std::max(most, cells_.backed(s) - kBack), err);

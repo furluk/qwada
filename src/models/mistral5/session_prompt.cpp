@@ -4,17 +4,20 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <future>
 
 namespace qwada::models::mistral5 {
 
 namespace {
 constexpr int kReportRows = 512;   // rows read as windows between two progress reports
 constexpr int kPassFrom = 33;      // rows from which a pass beats windows
+constexpr int kNoReader = -1;      // the slot of a picture being encoded
 constexpr int kBeside = 1024, kBesideShare = 64;   // positions another slot may take beside a read: these, and one a so many rows
 }  // namespace
 
-bool Session::between(const model::PrefillRequest& r, double share, std::string& err) const {
-    if (!r.between || !m_.experts().has_cpu() || !win_.beside(st_.id) || r.between(share)) return true;
+bool Session::between(const std::function<bool(double)>& windows, int reader, double share, std::string& err) const {
+    if (!windows || !m_.experts().has_cpu() || !win_.beside(reader) || windows(share)) return true;
     err = "a window beside the read failed";
     return false;
 }
@@ -39,7 +42,7 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
         p.follows = i + 1 < passes;
         p.step = [&](double share) {
             if (r.live) r.live(at + (int) (share * p.rows));
-            return between(r, (at + share * p.rows) / r.n_tokens, err) && !(r.stop && r.stop());
+            return between(r.between, st_.id, (at + share * p.rows) / r.n_tokens, err) && !(r.stop && r.stop());
         };
         if (!path.pass(p, st, stopped, err) || !err.empty()) return false;
         if (stopped) return true;
@@ -59,7 +62,7 @@ bool Session::read_windows(const model::PrefillRequest& r, const float* embeddin
         const int n = std::min(kRows, r.n_tokens - t0);
         const Lane lane{&st_, r.tokens + t0, n, r.pos + t0, embeddings ? embeddings + (size_t) t0 * g_.n_embd : nullptr};
         if (!win_.settle(&lane, 1, err) || !win_.forward(&lane, 1, 0, err)) return false;
-        if (t0 + n < r.n_tokens && !between(r, (double) (t0 + n) / r.n_tokens, err)) return false;
+        if (t0 + n < r.n_tokens && !between(r.between, st_.id, (double) (t0 + n) / r.n_tokens, err)) return false;
         if (r.live) r.live(t0);
         if (r.progress && t0 + n - reported >= kReportRows) r.progress(reported = t0 + n);
     }
@@ -68,14 +71,11 @@ bool Session::read_windows(const model::PrefillRequest& r, const float* embeddin
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) { return read(r, nullptr); }
 
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos) {
-    const std::vector<int32_t> tokens((size_t) std::max(n_rows, 0), g_.img_token);
-    model::PrefillRequest r;
-    r.tokens = tokens.data();
-    r.n_tokens = n_rows;
-    r.pos = pos;
-    r.more = true;
-    return read(r, rows);
+model::Result Session::prefill_embeddings(const model::PrefillRequest& r, const float* rows) {
+    const std::vector<int32_t> tokens((size_t) std::max(r.n_tokens, 0), g_.img_token);
+    model::PrefillRequest pads = r;
+    pads.tokens = tokens.data();
+    return read(pads, rows);
 }
 
 // The request's rows, their embeddings the tokens' or the ones given.
@@ -110,12 +110,23 @@ void Session::end_prompt() {
 
 // The picture's rows of the prompt: the encoder's cells, and after each line of them the break's or the end's embedding. The
 // encoder works in slots borrowed from the experts' copies.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows) {
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                    const std::function<bool(double)>& between) {
     const ImageEncoder& enc = m_.encoder();
     if (!enc.loaded()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
     std::string err;
     Picture pic;
-    if (!enc.open(data, bytes, pic, err) || !m_.place_experts(err) || !win_.prompt().end(err)) return fail(err);
+    if (!m_.place_experts(err) || !win_.prompt().end(err)) return fail(err);
+    const auto beside = [&](double share, std::string& e) { return this->between(between, kNoReader, share, e); };
+    {
+        std::string bad;
+        std::future<bool> opened = std::async(std::launch::async, [&] { return enc.open(data, bytes, pic, bad); });
+        bool ok = true;
+        while (opened.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) ok = ok && beside(0, err);
+        if (!opened.get()) return fail(bad);
+        if (!ok) return fail(err);
+    }
+    if (between && !win_.ahead(kNoReader, kBeside, err)) return fail(err);
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the session stream failed");
     Experts& ex = m_.experts();
     ex.turn();
@@ -129,9 +140,14 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         return fail("no VRAM for the image encoder (" + std::to_string(need >> 20) + " MiB)");
     }
     std::vector<float> cells;
-    const bool ok = enc.run(pic, region ? region : static_cast<uint8_t*>(own), cells, err);
+    std::function<bool(double, std::string&)> step;
+    if (between) step = beside;
+    win_.keep_still(true);
+    const bool ok = enc.run(pic, region ? region : static_cast<uint8_t*>(own), step, cells, err);
+    win_.keep_still(false);
     if (own) cudaFree(own);
     std::string back;
+    if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the session stream failed");
     if (region && !ex.restore(back)) return fail(back);
     if (!ok) return fail(err);
     const size_t E = (size_t) g_.n_embd, line = (size_t) pic.plan.cols * E;

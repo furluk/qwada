@@ -604,17 +604,19 @@ bool QfnRuntime::park_one(int b, std::string& e, bool drop) {
     // below the token minimum: cells go back, the conversation is kept in neither tier
     const bool keep = o.conversation_cache_min_tokens <= 0 ||
                       (int64_t) ids.size() >= o.conversation_cache_min_tokens;
-    bool to_ram = keep && !drop && capture_admit(est > moved ? est - moved : 0, floor);
-    if (o.conversation_cache_dynamic && to_ram) {
-        const uint64_t cap = (uint64_t) o.conversation_cache_mib << 20;
-        to_ram = est <= cap && conversations->bytes() <= cap - est;
-    }
+    const bool above_floor = keep && !drop && capture_admit(est > moved ? est - moved : 0, floor);
+    const uint64_t budget = (uint64_t) o.conversation_cache_mib << 20;
+    const bool to_ram = above_floor && (!o.conversation_cache_dynamic || (est <= budget && conversations->bytes() <= budget - est));
     const bool on_disk = keep && !to_ram && disk.enabled() && (int64_t) ids.size() >= disk_min_tokens() &&
                          disk_has(ids, imgs, cks, cvec);
     if (!to_ram && !on_disk && keep && !drop) {   // said once per idle stretch
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
-        if (noted != since)
+        if (noted != since && above_floor)
+            qwada::log::info("qwada serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in the conversation cache "
+                              "(%zu of %llu MiB in use, --conversation-cache-mib)", who.c_str(), est >> 20, conversations->bytes() >> 20,
+                              (unsigned long long) (budget >> 20));
+        else if (noted != since)
             qwada::log::info("qwada serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
                               "the %llu MiB floor", who.c_str(), (est - std::min(est, moved)) >> 20,
                               (unsigned long long) (floor >> 20));

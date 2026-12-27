@@ -120,6 +120,7 @@ struct Probe {
     bool have_layout = false;
     C::NativeFmt fmt;
     std::vector<const uint8_t*> blobs;   // distinct RAM-resident blobs of the layers that share layer 0's format
+    std::vector<const uint8_t*> cols;    // their down rows by columns (null: none)
     std::vector<int> host_k;             // worker counts in the host bandwidth order, best first
 
     template <class... A>
@@ -361,7 +362,9 @@ void step_cpu_expert(Probe& P, int original_workers) {
             for (int it = 0; it < kIters + 2; ++it) {
                 C::ExpertJobMulti jobs[kMaxN];
                 for (int j = 0; j < n; ++j) {
-                    jobs[j].blob = P.blobs[pick++ % P.blobs.size()];
+                    const size_t b = pick++ % P.blobs.size();
+                    jobs[j].blob = P.blobs[b];
+                    jobs[j].down_cols = P.cols[b];
                     jobs[j].nt = 1;
                     jobs[j].nact[0] = act.data();
                     jobs[j].out[0] = outs[(size_t) j].data();
@@ -500,7 +503,10 @@ bool probe_rates(const ProbeEnv& env, std::FILE* out, std::string& err) {
         std::shuffle(all.begin(), all.end(), rng);
         for (const auto& le : all) {
             const uint8_t* b = env.ram_blob(le.first, le.second);
-            if (b != nullptr) P.blobs.push_back(b);
+            if (b != nullptr) {
+                P.blobs.push_back(b);
+                P.cols.push_back(env.down_cols ? env.down_cols(le.first, le.second) : nullptr);
+            }
             if (P.blobs.size() >= 1024) break;
         }
     }

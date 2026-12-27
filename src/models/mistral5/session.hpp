@@ -20,6 +20,7 @@ public:
     int max_window() const override { return m_.window(); }
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
+    model::Result probe_env(program::ProbeEnv& env) override;
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;

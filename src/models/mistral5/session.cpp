@@ -1,6 +1,8 @@
 // src/models/mistral5/session.cpp - a session's slot and its counters (adapted from Basalt).
 #include "models/mistral5/session.hpp"
 
+#include "qwada/program/probe_rates.hpp"
+
 namespace qwada::models::mistral5 {
 
 Session::~Session() {
@@ -39,6 +41,19 @@ Session::ExpertCounts Session::expert_counts() const {
     c.lookups = win_.lookups();
     c.hits = c.lookups - m_.experts().cpu_pairs();
     return c;
+}
+
+model::Result Session::probe_env(program::ProbeEnv& env) {
+    const Experts& ex = m_.experts();
+    if (!ex.pool()) return {model::Status::NotImplemented, "every expert has a VRAM copy: the CPU computes none"};
+    env.pool = ex.pool();
+    env.ram_blob = [&ex](int64_t layer, int64_t e) { return ex.host((int) layer, (int) e); };
+    env.down_cols = [&ex](int64_t layer, int64_t e) { return ex.columns((int) layer, (int) e); };
+    env.fmt.assign((size_t) g_.n_moe, ex.format());
+    env.n_layers = g_.n_moe;
+    env.n_expert = g_.n_expert;
+    env.top_k = g_.n_used;
+    return {};
 }
 
 bool Session::settle(int64_t pos, std::string& err) {

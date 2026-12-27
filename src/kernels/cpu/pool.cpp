@@ -1,7 +1,9 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "qwada/kernels/cpu/pool.hpp"
+
 #include "qwada/core/progress.hpp"
 #include "qwada/kernels/cpu/expert_layout.hpp"
+#include "qwada/kernels/cpu/mxfp4_cols.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +24,8 @@ constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
 thread_local int t_dom = -1;   // the calling thread's L3 share (l3_split)
+constexpr double kColsShare = 0.2;   // of the down rows' bytes, what a product by columns reads
+int cols_row(int r) { return (r + kMxfp4ColsUnit - 1) / kMxfp4ColsUnit * kMxfp4ColsUnit; }
 }  // namespace
 
 int ExpertPool::thread_domain() { return t_dom; }
@@ -468,8 +472,12 @@ void ExpertPool::run_down_task(int e, int r0, int r1, Mark* mk) {
     // would leave the memory bus idle, so it first pulls this part's down rows into the cache
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         const int64_t w0 = mk != nullptr ? now_ns() : 0;
-        prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
-                             (size_t) (r1 - r0) * nfmt_->d_row);
+        if (mjobs_[e].down_cols) {
+            if (cols_row(r0) < cols_row(r1)) mxfp4_cols_prefetch(mjobs_[e].down_cols, (int) nfmt_->n_ff, cols_row(r0));
+        } else {
+            prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
+                                 (size_t) (r1 - r0) * nfmt_->d_row);
+        }
         if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
         if (mk != nullptr) mk->ready += now_ns() - w0;
     }
@@ -609,6 +617,10 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    if (j.down_cols) {
+        mxfp4_cols_rows(j.down_cols, (int) nfmt_->n_ff, (int) nfmt_->n_embd, hq, j.nt, j.out, cols_row(r0), cols_row(r1));
+        return;
+    }
     native_down_rows(*nfmt_, j.blob, hq, j.nt, j.out, r0, r1);
 }
 
@@ -684,7 +696,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
-    gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
+    const double down_bytes = (double) (f.d_row * (size_t) f.n_embd) * (jobs[0].down_cols ? kColsShare : 1.0);
+    gu_share = (double) f.down_off / ((double) f.down_off + down_bytes);
     fused_n_ = nb;
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
@@ -698,6 +711,10 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         // (four of each on Zen 2). Keep the byte split when experts already outnumber threads.
         const int min_down = !avx512 && nb <= threads ? (std::min)(8, 2 * fused_tail_) : 1;
         fused_d_parts_ = D * (std::min)((int) f.n_embd / D, (std::max)(min_down, (int) std::lround((double) fused_d_parts_ / D)));
+    }
+    if (jobs[0].down_cols) {   // a part a unit
+        const int units = (int) f.n_embd / kMxfp4ColsUnit;
+        fused_d_parts_ = (units + dom_n_ - 1) / dom_n_ * dom_n_;
     }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);

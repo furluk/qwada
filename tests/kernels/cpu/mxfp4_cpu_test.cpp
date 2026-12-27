@@ -5,18 +5,24 @@
 // 1. Every scale byte and every E2M1 code against the bit-field formulas in double precision.
 // 2. The multi-token row kernels against ggml's single-token dot, bit for bit, for 1..8 tokens at both row widths of
 //    the expert geometry, and that dot against the plain C reference.
-// 3. A gateless expert (up, squared ReLU, down) at the real geometry against a double-precision one.
-// 4. The time of 1 and 4 tokens through one expert on one thread.
+// 3. A product by columns against the rows', bit for bit.
+// 4. A gateless expert (up, squared ReLU, down) at the real geometry against a double-precision one.
+// 5. The expert pool with the down rows by columns and by rows against one thread, bit for bit.
+// 6. The time of 1 and 4 tokens through one expert on one thread.
 #include "qwada/ggml/ggml.h"
 #include "qwada/kernels/cpu/expert_layout.hpp"
 #include "qwada/kernels/cpu/mxfp4_avx2.hpp"
+#include "qwada/kernels/cpu/mxfp4_cols.hpp"
 #include "qwada/kernels/cpu/native_expert.hpp"
+#include "qwada/kernels/cpu/pool.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace cpu = qwada::kernels::cpu;
@@ -103,6 +109,46 @@ void rows(int n, std::mt19937& rng) {
     if (cpu::cpu_avxvnni_ok()) same(cpu::mxfp4_256_rows_vnni, "AVX-VNNI rows");
 }
 
+// The product by columns against the rows', over inputs of any share of zeros.
+void columns(int n_in, int n_out, std::mt19937& rng) {
+    const size_t rb = ggml_row_size(GGML_TYPE_MXFP4, n_in);
+    auto w = random_blocks((size_t) n_out * n_in, 118, rng);
+    for (size_t i = 0; i < w.size(); i += 17 * 1013) w[i] = (uint8_t) (i % 3);   // the smallest scales
+    const size_t bytes = cpu::mxfp4_cols_bytes(n_in, n_out);
+    std::vector<uint8_t> mem(bytes + 64);
+    uint8_t* cols = mem.data() + (64 - reinterpret_cast<uintptr_t>(mem.data()) % 64) % 64;
+    cpu::mxfp4_cols_pack(w.data(), rb, n_in, n_out, cols);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> u(0.f, 1.f);
+    std::vector<std::vector<uint8_t>> act(kTok, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, n_in)));
+    const void* a[kTok];
+    std::vector<float> x((size_t) n_in), ref((size_t) kTok * n_out), got((size_t) kTok * n_out);
+    float *o[kTok], *g[kTok];
+    for (int t = 0; t < kTok; ++t) {
+        const float keep = t == 0 ? 1.f : t == 1 ? 0.f : t == 2 ? 0.02f : 0.14f;
+        for (float& v : x) v = u(rng) < keep ? nd(rng) : 0.f;
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x.data(), act[t].data(), n_in);
+        a[t] = act[t].data();
+        o[t] = ref.data() + (size_t) t * n_out, g[t] = got.data() + (size_t) t * n_out;
+    }
+    cpu::mxfp4_256_rows(w.data(), rb, n_in, a, kTok, o, 0, n_out);
+    cpu::mxfp4_cols_rows(cols, n_in, n_out, a, kTok, g, 0, 128);
+    cpu::mxfp4_cols_rows(cols, n_in, n_out, a, kTok, g, 128, n_out);
+    int differ = 0;
+    for (size_t i = 0; i < ref.size(); ++i) differ += ref[i] != got[i];
+    std::printf("%d x %d by columns: %d of %zu values differ from the rows'\n", n_out, n_in, differ, ref.size());
+    check(differ == 0, "by columns");
+    const auto time = [&](auto&& f) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) f();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
+    };
+    std::printf("  one input, a seventh nonzero, one thread, warm: rows %.0f us, columns %.0f us; all nonzero: columns %.0f us\n",
+                time([&] { cpu::mxfp4_256_rows(w.data(), rb, n_in, a + 3, 1, o + 3, 0, n_out); }),
+                time([&] { cpu::mxfp4_cols_rows(cols, n_in, n_out, a + 3, 1, g + 3, 0, n_out); }),
+                time([&] { cpu::mxfp4_cols_rows(cols, n_in, n_out, a, 1, g, 0, n_out); }));
+}
+
 void expert(std::mt19937& rng) {
     cpu::NativeFmt f;
     std::string err;
@@ -179,6 +225,66 @@ void expert(std::mt19937& rng) {
     }
 }
 
+// Layers of several experts and token counts through the pool, with one claim list and with one for each L3 cache.
+void pooled(std::mt19937& rng) {
+    constexpr int kExperts = 40, kBlobs = 5;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, kEmbd, kFF, f, err)) return check(false, "the pool's format");
+    cpu::native_fmt_gateless(f, kCap);
+    const size_t cb = cpu::mxfp4_cols_bytes(kFF, kEmbd);
+    std::vector<std::vector<uint8_t>> blob(kBlobs), mem(kBlobs), act(kTok, std::vector<uint8_t>(f.act_bytes));
+    const uint8_t* cols[kBlobs];
+    for (int b = 0; b < kBlobs; ++b) {
+        blob[b] = random_blocks((size_t) kFF * kEmbd, 121, rng);
+        const auto down = random_blocks((size_t) kFF * kEmbd, 118, rng);
+        blob[b].insert(blob[b].end(), down.begin(), down.end());
+        mem[b].resize(cb + 64);
+        uint8_t* c = mem[b].data() + (64 - reinterpret_cast<uintptr_t>(mem[b].data()) % 64) % 64;
+        cpu::mxfp4_cols_pack(blob[b].data() + f.down_off, f.d_row, kFF, kEmbd, c);
+        cols[b] = c;
+    }
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x((size_t) kEmbd), ff((size_t) kFF), want((size_t) kBlobs * kTok * kEmbd), got((size_t) kExperts * kTok * kEmbd);
+    std::vector<uint8_t> h(f.h_bytes);
+    for (int t = 0; t < kTok; ++t) {
+        for (float& v : x) v = nd(rng);
+        cpu::native_quant_act(f, x.data(), act[t].data());
+        for (int b = 0; b < kBlobs; ++b) {
+            const void *a1[1] = {act[t].data()}, *h1[1] = {h.data()};
+            float *f1[1] = {ff.data()}, *o1[1] = {want.data() + ((size_t) b * kTok + t) * kEmbd};
+            cpu::native_gu_rows(f, blob[b].data(), a1, 1, f1, 0, kFF);
+            cpu::native_quant_h(f, ff.data(), h.data());
+            cpu::native_down_rows(f, blob[b].data(), h1, 1, o1, 0, kEmbd);
+        }
+    }
+    const int workers = std::max(1, std::min(15, (int) std::thread::hardware_concurrency() - 1));
+    int differ[2] = {};
+    for (const bool l3 : {false, true}) {
+        cpu::ExpertPool pool(workers, cpu::PoolAffinity::All, l3);
+        for (const int n : {1, 2, 3, 7, 8, 17, kExperts})
+            for (const int active : {1, workers})
+                for (const bool by_cols : {false, true}) {
+                    std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
+                    std::fill(got.begin(), got.end(), -1.2345e30f);
+                    for (int e = 0; e < n; ++e) {
+                        cpu::ExpertJobMulti& j = jobs[(size_t) e];
+                        j.blob = blob[e % kBlobs].data();
+                        if (by_cols) j.down_cols = cols[e % kBlobs];
+                        j.nt = 1 + (e * 3 + n) % kTok;
+                        for (int t = 0; t < j.nt; ++t) j.nact[t] = act[t].data(), j.out[t] = got.data() + ((size_t) e * kTok + t) * kEmbd;
+                    }
+                    pool.set_active_workers(active);
+                    pool.run_split_multi_native(f, jobs.data(), n);
+                    for (int e = 0; e < n; ++e)
+                        differ[by_cols] += std::memcmp(got.data() + (size_t) e * kTok * kEmbd, want.data() + (size_t) (e % kBlobs) * kTok * kEmbd,
+                                                       (size_t) jobs[(size_t) e].nt * kEmbd * sizeof(float)) != 0;
+                }
+    }
+    check(differ[0] == 0, "the pool, down by rows");
+    check(differ[1] == 0, "the pool, down by columns");
+}
+
 }  // namespace
 
 int main() {
@@ -190,7 +296,10 @@ int main() {
     decoder();
     rows(kEmbd, rng);
     rows(kFF, rng);
+    columns(kFF, kEmbd, rng);
+    columns(128, 256, rng);
     expert(rng);
+    pooled(rng);
     std::printf("mxfp4_cpu_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

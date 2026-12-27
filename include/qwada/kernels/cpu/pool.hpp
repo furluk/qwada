@@ -40,6 +40,7 @@ namespace qwada::kernels::cpu {
 /// single-token job's.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
+    const uint8_t* down_cols = nullptr;   ///< its down rows by columns (mxfp4_cols.hpp), read instead of the blob's; all jobs or none
     int nt = 0;
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};

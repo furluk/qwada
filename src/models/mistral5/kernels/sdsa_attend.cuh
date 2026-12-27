@@ -147,19 +147,20 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm
 
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // Block (chunk, row): its partial sums into parts / outs.
-template <KvFmt F>
+// With `ROW`, a block takes all the keys of row r0 + blockIdx.x and writes the finished row into `outs` ([rows][heads][256]).
+template <KvFmt F, bool ROW = false>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                    float* __restrict__ outs, int r0) {
-    const int rs = (int) blockIdx.y;
+    const int rs = ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
-    const int c = (int) blockIdx.x;
+    const int c = ROW ? 0 : (int) blockIdx.x;
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     const int32_t k0 = c * kAttnChunk;
     if (k0 >= nk) return;
-    const int32_t k1 = min(nk, k0 + kAttnChunk);
+    const int32_t k1 = ROW ? nk : min(nk, k0 + kAttnChunk);
     const bool aligned16 = ((((uintptr_t) cache) | rb) & 15u) == 0u;
     __shared__ __align__(16) AttnSmem sm;
     const int tid = (int) threadIdx.x;
@@ -298,6 +299,17 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
         if (has_next) __syncthreads();
     }
 
+    if constexpr (ROW) {
+        const float l0 = sm.l[g], l1 = sm.l[g + 8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+            float* row = outs + ((size_t) r * heads + g) * kSdsaHeadDim + d;
+            if (g < heads) *reinterpret_cast<float2*>(row) = make_float2(o[j][0] / l0, o[j][1] / l0);
+            if (g + 8 < heads) *reinterpret_cast<float2*>(row + 8 * kSdsaHeadDim) = make_float2(o[j][2] / l1, o[j][3] / l1);
+        }
+        return;
+    }
     const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {

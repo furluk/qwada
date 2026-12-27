@@ -51,6 +51,10 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// y = bf16(relu(cap tanh(x / cap))^2) over n values.
+void relu2_bf16(const float* x, uint16_t* y, int64_t n, float cap, void* stream);
+/// Over hi = bf16(x): hi = bf16(x - hi), what the first rounding left.
+void bf16_rest(const float* x, uint16_t* hi, int64_t n, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
@@ -114,6 +118,14 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// ab as gdp_conv_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// Floats of a head's record of a prompt row: its decay, its betas, the inner products of the row's steps.
+constexpr int kGdpRec = 16;
+constexpr int64_t gdp_prompt_ab_cols(const GdpShape& s) { return (int64_t) s.heads * (1 + s.n) + (int64_t) s.heads * kGdpRec; }
+/// gdp_scan over a prompt chunk's rows: the same recurrence, a row's products with the state summed together before its steps
+/// (so the sums round in another order). Rows of `ab` hold gdp_prompt_ab_cols floats at least, a multiple of 4; the records go
+/// behind the betas.
+void gdp_scan_prompt(const float* conv, float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                     const GdpShape& s, float* out, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
 /// apart. With `yq`, also y's q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of y).
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
@@ -175,5 +187,8 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
 /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream);
+/// sdsa_attend for a prompt chunk's rows: a block a row over all its keys in one running softmax, no scratch.
+void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const SdsaCache& c, float* out, void* stream);
 
 }  // namespace qwada::models::mistral5

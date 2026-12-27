@@ -1,6 +1,7 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(model_mistral5_kernels STATIC
   src/models/mistral5/kernels/draft_pick.cu
+  src/models/mistral5/kernels/gdp_prompt.cu
   src/models/mistral5/kernels/moe_ring.cu
   src/models/mistral5/kernels/ops.cu
   src/models/mistral5/kernels/sdsa.cu

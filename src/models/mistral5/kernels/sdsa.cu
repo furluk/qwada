@@ -491,6 +491,15 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(const float* __
     attend_tiles_stage<F>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts, outs, r0);
 }
 
+template <KvFmt F>
+__global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_kernel(const float* __restrict__ q, int64_t ld_q,
+                                                                      const int32_t* __restrict__ pos,
+                                                                      const int32_t* __restrict__ sel, int heads, int top_k,
+                                                                      float scale, const uint8_t* __restrict__ cache,
+                                                                      int64_t cs, float* __restrict__ out) {
+    attend_tiles_stage<F, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, out, 0);
+}
+
 template <bool Q8>
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k,
                                                              int chunks, const Part* __restrict__ parts,
@@ -668,6 +677,16 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream) {
     launch_sdsa_attend<true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, nullptr,
                              static_cast<bk::Q81Fm*>(out_q8), stream);
+}
+
+void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const SdsaCache& c, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
+    const auto kernel = c.fmt == KvFmt::Fp8 ? attend_rows_kernel<KvFmt::Fp8>
+                        : c.fmt == KvFmt::Int8 ? attend_rows_kernel<KvFmt::Int8> : attend_rows_kernel<KvFmt::Bf16>;
+    kernel<<<(unsigned) rows, kAttnThreads, 0, (cudaStream_t) stream>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, kv_stride(c), out);
+    check("sdsa_attend_rows");
 }
 
 }  // namespace qwada::models::mistral5

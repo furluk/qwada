@@ -7,6 +7,8 @@
 
 #include "launch.cuh"
 
+#include <cuda_bf16.h>
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -126,7 +128,34 @@ __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict
     q8_1_put(r, yq, i);
 }
 
+__global__ void relu2_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n, float cap) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
+    y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v * v));
+}
+
+__global__ void bf16_rest_kernel(const float* __restrict__ x, uint16_t* __restrict__ hi, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    hi[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - __bfloat162float(__ushort_as_bfloat16(hi[i]))));
+}
+
+unsigned grid_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
+
 }  // namespace
+
+void relu2_bf16(const float* x, uint16_t* y, int64_t n, float cap, void* stream) {
+    if (n <= 0) return;
+    relu2_bf16_kernel<<<grid_of(n), 256, 0, (cudaStream_t) stream>>>(x, y, n, cap);
+    check("relu2_bf16");
+}
+
+void bf16_rest(const float* x, uint16_t* hi, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_rest_kernel<<<grid_of(n), 256, 0, (cudaStream_t) stream>>>(x, hi, n);
+    check("bf16_rest");
+}
 
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream) {
     if (n <= 0) return;

@@ -8,6 +8,7 @@
 // host thread. --bench: the time of each at 1 and 16 rows.
 #include "../../exclusive_cuda.hpp"
 
+#include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 
@@ -77,6 +78,12 @@ std::vector<float> normals(size_t n, float sd, uint32_t seed) {
     for (float& f : v) f = nd(rng);
     return v;
 }
+float bf16(uint16_t v) {
+    const uint32_t u = (uint32_t) v << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
 double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 struct Err {
     double num = 0, den = 0;
@@ -109,6 +116,29 @@ void bench(const char* what, const std::function<void(int)>& call) {
         std::printf("  %2d rows %7.1f us", rows, t[t.size() / 2]);
     }
     std::printf("\n");
+}
+double median_us(const std::function<void()>& call) {
+    std::vector<double> t;
+    cudaEvent_t a, b;
+    cudaEventCreate(&a), cudaEventCreate(&b);
+    for (int i = 0; i < 9; ++i) {
+        cudaEventRecord(a, stream);
+        call();
+        cudaEventRecord(b, stream);
+        cudaEventSynchronize(b);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        if (i >= 2) t.push_back(ms * 1000.0);
+    }
+    cudaEventDestroy(a), cudaEventDestroy(b);
+    std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end());
+    return t[t.size() / 2];
+}
+template <class T>
+std::vector<T> tile(const std::vector<T>& v, int times) {
+    std::vector<T> o;
+    for (int i = 0; i < times; ++i) o.insert(o.end(), v.begin(), v.end());
+    return o;
 }
 std::vector<uint8_t> q8_1(const Dev<float>& x, int n, int rows) {
     Dev<uint8_t> q((size_t) rows * n / 32 * 36);
@@ -168,6 +198,26 @@ void residual() {
         er.add(yh[i], v * v);
     }
     check(er.rel() < 1e-6 && same(yq.host(), q8_1(y, W, R)), "relu2_q8_1: " + sci(er.rel()) + " and its codes");
+    Dev<uint16_t> yb((size_t) R * W), xh((size_t) R * W), xl((size_t) R * W);
+    relu2_bf16(ds.p, yb.p, (int64_t) R * W, 16.f, stream);
+    qwada::kernels::f32_to_bf16_bulk(ds.p, xh.p, (int64_t) R * W, stream);
+    ck(cudaMemcpyAsync(xl.p, xh.p, (size_t) R * W * 2, cudaMemcpyDeviceToDevice, stream), "copy");
+    bf16_rest(ds.p, xl.p, (int64_t) R * W, stream);
+    const auto bh = yb.host(), hh = xh.host(), xlh = xl.host();
+    double wb = 0, ws = 0;
+    for (size_t i = 0; i < bh.size(); ++i) {
+        if (yh[i] > 1e-30f) wb = std::max(wb, std::fabs((double) bf16(bh[i]) - yh[i]) / yh[i]);
+        else wb = std::max(wb, (double) std::fabs(bf16(bh[i])));
+        if (x[i] != 0) ws = std::max(ws, std::fabs((double) bf16(hh[i]) + bf16(xlh[i]) - x[i]) / std::fabs(x[i]));
+    }
+    check(wb <= 1.0 / 256 && ws <= 1.0 / 65536, "relu2_bf16 " + sci(wb) + ", two BF16 halves " + sci(ws));
+    if (timed) {
+        constexpr int64_t N = (int64_t) 4096 * W;
+        Dev<float> big((size_t) N);
+        Dev<uint16_t> o((size_t) N);
+        std::printf("    %lld values: relu2_bf16 %.1f us", (long long) N, median_us([&] { relu2_bf16(big.p, o.p, N, 16.f, stream); }));
+        std::printf(", bf16_rest %.1f us\n", median_us([&] { bf16_rest(big.p, o.p, N, stream); }));
+    }
 
     const int K = 10, L = 768;
     const auto e = normals((size_t) R * K * L, 1.f, 7), w = normals((size_t) R * K, 1.f, 8), nl = normals(L, 1.f, 9);
@@ -275,6 +325,27 @@ void gdp() {
     Dev<float> whole(cs);
     gdp_conv_commit(in.p, C, 0, whole.p, 1, R, s, stream);
     check(same(o1.host(), oh) && same(state.host(), sh) && same(hist.host(), whole.host()), "DeltaProduct: a row at a time, the window's bits");
+
+    // the prompt's scan of the same rows, over the window's prepared inputs
+    const int64_t lab = gdp_prompt_ab_cols(s);
+    std::vector<float> wide((size_t) R * lab);
+    for (int r = 0; r < R; ++r) std::copy(ah.begin() + (size_t) r * abn, ah.begin() + (size_t) (r + 1) * abn, wide.begin() + (size_t) r * lab);
+    Dev<float> dwide(wide), pconv(ch), pst(st), pout((size_t) R * G);
+    gdp_scan_prompt(pconv.p, dwide.p, lab, pst.p, pst.p, R, s, pout.p, stream);
+    const auto poh = pout.host(), psh = pst.host();
+    Err po, ps;
+    for (size_t i = 0; i < oh.size(); ++i) po.add(poh[i], oh[i]);
+    for (size_t i = 0; i < S.size(); ++i) ps.add(psh[i], S[i]);
+    check(po.rel() < 1e-5 && ps.rel() < 1e-5, "gdp_scan_prompt: outputs " + sci(po.rel()) + ", state " + sci(ps.rel()));
+    dwide.set(wide), pst.set(st);
+    gdp_scan_prompt(pconv.p, dwide.p, lab, pst.p, pst.p, 5, s, pout.p, stream);
+    gdp_scan_prompt(pconv.p + (size_t) 5 * C, dwide.p + 5 * lab, lab, pst.p, pst.p, R - 5, s, pout.p + (size_t) 5 * G, stream);
+    check(same(pout.host(), poh) && same(pst.host(), psh), "gdp_scan_prompt: two chunks, the bits of one");
+    if (timed) {
+        constexpr int T = 4096;
+        Dev<float> c4((size_t) T * C), a4((size_t) T * lab), o4((size_t) T * G);
+        std::printf("    gdp_scan_prompt T=%d %.1f us\n", T, median_us([&] { gdp_scan_prompt(c4.p, a4.p, lab, pst.p, pst.p, T, s, o4.p, stream); }));
+    }
     bench("gdp_conv_prep", [&](int n) { gdp_conv_prep(dp.p, ld, dw.p, dcs.p, n, s, conv.p, in.p, dab.p, abn, dal.p, ddt.p, stream); });
     bench("gdp_scan", [&](int n) { gdp_scan(conv.p, dab.p, abn, dst.p, so.p, n, s, out.p, stream); });
     bench("gdp_gate_norm", [&](int n) { gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, n, s, y.p, yq.p, stream); });
@@ -405,6 +476,15 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     check(es.rel() < 1e-6 && top, std::string("indexer ") + std::to_string(keys) + " keys: scores " + sci(es.rel()) + ", top-k exact");
     check(eo.rel() < 2e-2, std::string("attention ") + name + ": " + sci(eo.rel()) + " (BF16 operands)");
     check(same(qh, q8_1(out, H * kSdsaHeadDim, R)), "attention: the q8_1 form's codes");
+    Dev<float> orow(oh.size());
+    sdsa_attend_rows(dq.p, H * kSdsaHeadDim, dpos.p, sel.p, R, H, K, 1.f / 16, c, orow.p, stream);
+    Err er;
+    const auto roh = orow.host();
+    for (size_t i = 0; i < oh.size(); ++i) er.add(roh[i], oh[i]);
+    sdsa_attend_rows(dq.p + (size_t) 7 * H * kSdsaHeadDim, H * kSdsaHeadDim, dpos.p + 7, sel.p + (size_t) 7 * K, 1, H, K, 1.f / 16, c, orow.p, stream);
+    const auto r7 = orow.host();
+    check(er.rel() < 5e-3 && std::memcmp(r7.data(), roh.data() + (size_t) 7 * H * kSdsaHeadDim, (size_t) H * kSdsaHeadDim * 4) == 0,
+          "sdsa_attend_rows: within " + sci(er.rel()) + " of the window's, a row alone its bits");
     for (int r = 0; r < R; ++r) run(r, 1);
     bool scored = true;
     const auto s1 = scores.host();
@@ -416,6 +496,15 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     dpos.set(pos);
     bench("idx_scores", [&](int n) { idx_scores(qf.p, qw.p, dpos.p, n, IH, K, c, keys, scores.p, keys, stream); });
     bench("idx_topk", [&](int n) { idx_topk(scores.p, keys, dpos.p, n, K, keys, sel.p, tscr.p, stream); });
+    if (timed) {
+        constexpr int T = 2048;
+        Dev<float> qf2(tile(qf.host(), T / R)), qw2(tile(qw.host(), T / R)), q2(tile(q, T / R)), s2((size_t) T * keys), o2((size_t) T * H * kSdsaHeadDim);
+        Dev<int32_t> p2(tile(pos, T / R)), sel2((size_t) T * K);
+        Dev<uint8_t> t2(idx_topk_scratch_bytes(T, K, keys));
+        std::printf("    %d rows of %lld keys: idx_scores %.0f us", T, (long long) keys, median_us([&] { idx_scores(qf2.p, qw2.p, p2.p, T, IH, K, c, keys, s2.p, keys, stream); }));
+        std::printf(", idx_topk %.0f us", median_us([&] { idx_topk(s2.p, keys, p2.p, T, K, keys, sel2.p, t2.p, stream); }));
+        std::printf(", sdsa_attend_rows %.0f us\n", median_us([&] { sdsa_attend_rows(q2.p, H * kSdsaHeadDim, p2.p, sel2.p, T, H, K, 1.f / 16, c, o2.p, stream); }));
+    }
     bench("sdsa_attend_q8_1", [&](int n) {
         sdsa_attend_q8_1(dq.p, H * kSdsaHeadDim, dpos.p, sel.p, n, H, K, 1.f / 16, c, keys, ascr.p, oq.p, stream);
     });

@@ -161,4 +161,54 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle, Transfer* pag
     return v.release((CUmemGenericAllocationHandle) handle) == CUDA_SUCCESS;
 }
 
+bool host_supported() {
+    // CU_DEVICE_ATTRIBUTE_HOST_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, which not every toolkit names
+    constexpr auto kHostVmm = static_cast<CUdevice_attribute>(145);
+    const Fns& v = fns();
+    int supported = 0;
+    CUdevice cu = 0;
+    return v.ok && v.device_get(&cu, current_device()) == CUDA_SUCCESS &&
+           v.attribute(&supported, kHostVmm, cu) == CUDA_SUCCESS && supported != 0;
+}
+
+unsigned long long create(uint64_t bytes, Place place) {
+    const Fns& v = fns();
+    CUmemAllocationProp prop = device_prop(current_device());
+    if (place == Place::host) {
+#if CUDA_VERSION >= 12020
+        prop.location.type = CU_MEM_LOCATION_TYPE_HOST;
+        prop.location.id = 0;
+#else
+        return 0;
+#endif
+    }
+    CUmemGenericAllocationHandle h = 0;
+    return v.ok && v.create(&h, (size_t) bytes, &prop, 0) == CUDA_SUCCESS ? (unsigned long long) h : 0;
+}
+
+void release(unsigned long long handle) {
+    if (fns().ok && handle != 0) fns().release((CUmemGenericAllocationHandle) handle);
+}
+
+bool map_at(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+    return fns().ok && handle != 0 &&
+           fns().map(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) == CUDA_SUCCESS;
+}
+
+bool allow(uint8_t* va, uint64_t bytes, Place place) {
+    CUmemAccessDesc access[2]{};
+    access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access[0].location.id = current_device();
+    access[0].flags = access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+#if CUDA_VERSION >= 12020
+    access[1].location.type = CU_MEM_LOCATION_TYPE_HOST;
+#endif
+    return fns().ok && fns().set_access(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, access,
+                                        place == Place::host ? 2 : 1) == CUDA_SUCCESS;
+}
+
+bool unmap_at(uint8_t* va, uint64_t bytes) {
+    return fns().ok && fns().unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes) == CUDA_SUCCESS;
+}
+
 }  // namespace qwada::core::vmm

@@ -44,4 +44,18 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* oom = nullptr, Transfe
 /// Unmaps what `map` mapped there and transfers or frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle, Transfer* pages = nullptr);
 
+/// The same by single steps, for memory that one owner maps at several places: VRAM of the current device, or pinned RAM.
+enum class Place { device, host };
+/// Whether the current device can map pinned RAM into a reserved range.
+bool host_supported();
+/// A physical allocation of `bytes` (0 on failure); `release` frees it once nothing maps it.
+unsigned long long create(uint64_t bytes, Place place);
+void release(unsigned long long handle);
+/// Maps the whole allocation at `va`, not yet accessible.
+bool map_at(uint8_t* va, uint64_t bytes, unsigned long long handle);
+/// Lets the current device read and write the mappings of a range, and the CPU too when they are RAM.
+bool allow(uint8_t* va, uint64_t bytes, Place place);
+/// Unmaps one mapping and keeps its allocation.
+bool unmap_at(uint8_t* va, uint64_t bytes);
+
 }  // namespace qwada::core::vmm

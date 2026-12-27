@@ -3,11 +3,13 @@
 // virtual memory management (exits 77 without one).
 #include "../exclusive_cuda.hpp"
 #include "../../src/models/qwen4exp/decode/dmtp_context.hpp"
+#include "qwada/core/ram_pool.hpp"
 #include "qwada/models/qwen4exp/decode/kv_arena.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -206,6 +208,36 @@ int main(int argc, char** argv) {
         if (d.cells() >= cells || d.grow_bytes(cells) == 0 || !d.map(cells, err) || d.cells() < cells || heard != 5 * 128 ||
             !all(d.array(0), 3 * 128 * page_bytes[0], 0x5a) ||
             !all(d.array(0) + 3 * 128 * page_bytes[0], 2 * 128 * page_bytes[0], 0)) return fail("grow pool", err);
+    }
+    // RAM that address ranges hold by turns: backed bytes are the same for the CPU and the device and stay through a
+    // growth, unbacked ones swallow writes, what one range gives back another gets, and a full pool changes nothing
+    if (qwada::core::vmm::host_supported()) {
+        using qwada::core::RamPool;
+        RamPool pool;
+        if (!pool.open(3 * qwada::core::vmm::granularity() - 5, err)) return fail("open RAM pool", err);
+        const uint64_t g = pool.granule();
+        RamPool::Range x, y;
+        if (pool.free_bytes() != 3 * g || !x.open(pool, 4 * g, err) || !y.open(pool, 2 * g - 1, err)) return fail("open ranges", err);
+        uint8_t* const px = x.data();
+        if (cudaMemset(px, 0x77, 4 * g) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return fail("write unbacked");
+        if (!x.resize(g + 1, err) || x.backed() != 2 * g || pool.free_bytes() != g || x.need(9 * g) != 4 * g) return fail("back", err);
+        // (a fill takes one piece of RAM at a time)
+        if (cudaMemset(px, 0x31, g) != cudaSuccess || cudaMemset(px + g, 0x31, g) != cudaSuccess ||
+            cudaMemset(px + 2 * g, 0x31, 2 * g) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)
+            return fail("write backed");
+        if (px[0] != 0x31 || px[2 * g - 1] != 0x31) return fail("the CPU reads what the device wrote");
+        if (x.resize(4 * g, err) || x.backed() != 2 * g || pool.free_bytes() != g || px[2 * g - 1] != 0x31) return fail("a full pool");
+        err.clear();
+        if (!x.resize(3 * g, err) || pool.free_bytes() != 0 || y.resize(1, err)) return fail("the last granule", err);
+        err.clear();
+        std::memset(px + 2 * g, 0x42, (size_t) g);
+        if (!all(px, 2 * g, 0x31) || !all(px + 2 * g, g, 0x42)) return fail("the device reads what the CPU wrote");
+        if (!x.resize(g, err) || !y.resize(2 * g, err) || pool.free_bytes() != 0) return fail("move granules", err);
+        std::memset(y.data(), 0x13, (size_t) (2 * g));
+        if (cudaMemset(px + g, 0x55, 3 * g) != cudaSuccess || !all(px, g, 0x31) || !all(y.data(), 2 * g, 0x13) || x.data() != px)
+            return fail("ranges apart");
+        x.close();
+        if (pool.free_bytes() != g) return fail("close range");
     }
     // Session growth can combine existing pools, table data shorter than its mapping and a fresh draft pool.
     {

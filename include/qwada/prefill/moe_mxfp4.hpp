@@ -30,8 +30,9 @@ size_t group_bytes(int64_t pairs, int n_expert);
 void group(const int32_t* ids, int64_t pairs, int k, int n_expert, void* scratch, int32_t* pair, int32_t* tok, void* stream);
 
 /// The experts of one layer over the pairs `group` listed: blobs [n_expert] (device table of device addresses, 16-byte
-/// aligned, read only for an expert with pairs), `lat` the tokens' activations (quantize_act of [tokens][n_embd]), `hidden`
-/// scratch of act_bytes(pairs, n_ff), pair p's result into out + p n_embd.
+/// aligned, read only for an expert with pairs; 0 leaves its pairs out and their rows of `out` as they are), `lat` the tokens'
+/// activations (quantize_act of [tokens][n_embd]), `hidden` scratch of act_bytes(pairs, n_ff), pair p's result into
+/// out + p n_embd.
 void experts(const Shape& s, const unsigned long long* blobs, int n_expert, int64_t pairs, const void* scratch,
              const int32_t* pair, const int32_t* tok, const void* lat, void* hidden, float* out, void* stream);
 

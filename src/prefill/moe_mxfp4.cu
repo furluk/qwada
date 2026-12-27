@@ -167,6 +167,7 @@ __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
     const int wf = warp & 3, n0 = 32 * (warp >> 2), items = a.tb.ts[a.E] * kFBlocks;
     for (int w = blockIdx.x; w < items; w += gridDim.x) {
         const int2 tl = a.tb.tiles[w / kFBlocks];
+        if (!a.blobs[tl.x]) continue;
         const int row0 = w % kFBlocks * kWRows, ent0 = tl.y, n = min(kTile, a.tb.off[tl.x + 1] - ent0);
         const uint8_t* wsrc = reinterpret_cast<const uint8_t*>(a.blobs[tl.x]) + kOff + (size_t) row0 * kRowBytes;
         __syncthreads();

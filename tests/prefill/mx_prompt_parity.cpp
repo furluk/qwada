@@ -6,7 +6,8 @@
 //
 // 1. the grouping against a CPU grouping, skewed choices included;
 // 2. the experts against a double-precision expert with the int8 rounding of both activations done on the CPU, and against
-//    the decode path's kernel on the same rows; a row's bits do not depend on the rows beside it.
+//    the decode path's kernel on the same rows; a row's bits do not depend on the rows beside it, nor on a run that has only
+//    some of the experts' addresses.
 // 3. mxfp8_bf16: every code at scales over the range BF16 holds, exactly.
 // --bench: the time at a prompt chunk's shape.
 #include "qwada/kernels/dequant_bf16.hpp"
@@ -197,6 +198,25 @@ void parity(int rows, int E, int blobs) {
     one.go(dx.p + (size_t) t0 * kEmbd, di.p + (size_t) t0 * kK, T, dt.p, E, alone.p);
     check(std::memcmp(alone.host((size_t) m * kEmbd).data(), y.data() + (size_t) t0 * kK * kEmbd, (size_t) m * kEmbd * 4) == 0,
           s + "the last rows alone have the same bits");
+
+    // two runs, each with the addresses of half the experts
+    std::vector<unsigned long long> half[2] = {tab, tab};
+    for (int e = 0; e < E; ++e) half[e / 3 % 2][(size_t) e] = 0;
+    const Dev<unsigned long long> d0(half[0]), d1(half[1]);
+    const Dev<float> parts((size_t) n * kEmbd);
+    ck(cudaMemset(parts.p, 0x5a, (size_t) n * kEmbd * 4), "memset");
+    r.go(dx.p, di.p, rows, d0.p, E, parts.p);
+    const auto first = parts.host((size_t) n * kEmbd);
+    ok = true;
+    for (int i = 0; i < n; ++i) {
+        const float* row = first.data() + (size_t) i * kEmbd;
+        if (half[0][(size_t) ids[(size_t) i]]) ok = ok && std::memcmp(row, y.data() + (size_t) i * kEmbd, kEmbd * 4) == 0;
+        else
+            for (int c = 0; c < kEmbd * 4; ++c) ok = ok && reinterpret_cast<const uint8_t*>(row)[c] == 0x5a;
+    }
+    mx::experts({kEmbd, kFF, kCap}, d1.p, E, n, r.scratch.p, r.pair.p, r.tok.p, r.lat.p, r.hidden.p, parts.p, stream);
+    check(ok && std::memcmp(parts.host((size_t) n * kEmbd).data(), y.data(), (size_t) n * kEmbd * 4) == 0,
+          s + "in two runs of half the experts: the same bits, the others' rows untouched");
 }
 
 void widen() {

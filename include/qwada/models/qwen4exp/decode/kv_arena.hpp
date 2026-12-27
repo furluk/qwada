@@ -3,8 +3,9 @@
 // Each pool array (K and V codes, their scales) gets an address range sized for the whole context, but only the
 // pages in use are backed by VRAM.  The addresses never move, so the captured graphs and every kernel argument that
 // points into a pool stay valid; mapping more pages or giving the tail back changes only the backing.  The pools'
-// A streamed layer's pools hold at most a fixed number of pages: those arrays stop growing there, and the others (the
-// indexer's keys, the rope tables) follow the conversation.  The pools' layout is page-major ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
+// A streamed layer's pools hold at most `pool_pages` pages: those arrays stop growing there, and the others (the
+// indexer's keys, the rope tables) follow the conversation.  The pools' layout is page-major
+// ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
 #pragma once
 
 #include <algorithm>
@@ -31,8 +32,14 @@ public:
     /// more of it.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
               const std::vector<uint64_t>& tail_bytes = {}, const std::vector<int64_t>& max_pages = {});
-    /// `fn(pages)` runs on every change of the backing, before pages leave and after they arrive, with the pages that
-    /// every array has throughout; the device work it queues on the legacy stream is waited for.
+    /// The arrays `open` gave a page count hold at most `pages` pages from now on (at most that count).  Nothing is
+    /// mapped or given back: the next `map` or `unmap` follows it, and `cells` counts by it at once.
+    void set_pool_pages(int64_t pages);
+    int64_t pool_pages() const { return pool_; }
+    /// The cells every array with a page count has backed, of `cells()`.
+    int64_t pool_cells() const { return std::min(pool_ * page_cells_, cells_); }
+    /// `fn(pages)` runs on every change of the backing, before pages leave and after they arrive, with the pages the
+    /// arrays with a page count have throughout; the device work it queues on the legacy stream is waited for.
     void on_resize(std::function<void(int64_t)> fn) { resized_ = std::move(fn); }
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
@@ -51,7 +58,8 @@ public:
     int64_t cells() const { return cells_; }
     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
-    uint64_t bytes_for(int64_t cells) const;
+    uint64_t bytes_for(int64_t cells) const { return bytes_for(cells, pool_); }
+    uint64_t bytes_for(int64_t cells, int64_t pool_pages) const;   ///< ... with that pool page count
     /// The VRAM `map(cells)` would add (0 when `cells` is covered already).
     uint64_t grow_bytes(int64_t cells) const;
 
@@ -79,11 +87,14 @@ private:
         uint64_t tail_bytes = 0;
         uint64_t reserved = 0;
         int64_t pages = 0;             // the most it holds
+        bool pool = false;             // ... and set_pool_pages may hold it below that
         std::vector<uint8_t> contents;
         std::vector<Extent> extents;   // back to back from offset 0
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
-    uint64_t need(const Array& a, int64_t cells) const;
+    static int64_t most(const Array& a, int64_t pool) { return a.pool ? std::min(a.pages, pool) : a.pages; }
+    uint64_t need(const Array& a, int64_t cells) const { return need(a, cells, pool_); }
+    uint64_t need(const Array& a, int64_t cells, int64_t pool) const;
     struct Fill { Array* array; uint64_t start; };
     bool extend(int64_t cells, std::vector<Fill>& fills, bool* oom, vmm::Transfer* pages);
     bool trim(int64_t cells, std::string& err, vmm::Transfer* pages, bool& synced);
@@ -92,6 +103,7 @@ private:
     std::function<void(int64_t)> resized_;
     std::vector<Array> arrays_;
     int64_t pages_ = 0;
+    int64_t pool_ = 0;
     int64_t page_cells_ = 0;
     int64_t cells_ = 0;
     int64_t extent_cells_ = 0;

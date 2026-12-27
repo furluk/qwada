@@ -24,13 +24,15 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         return false;
     }
     pages_ = pages;
+    pool_ = pages;
     page_cells_ = page_cells;
     for (size_t i = 0; i < page_bytes.size(); ++i) {
         const uint64_t pb = page_bytes[i];
         Array a;
         a.page_bytes = pb;
         a.tail_bytes = i < tail_bytes.size() ? tail_bytes[i] : 0;
-        a.pages = i < max_pages.size() && max_pages[i] > 0 ? std::min(max_pages[i], pages) : pages;
+        a.pool = i < max_pages.size() && max_pages[i] > 0;
+        a.pages = a.pool ? std::min(max_pages[i], pages) : pages;
         a.reserved = (pb * (uint64_t) a.pages + a.tail_bytes + gran_ - 1) / gran_ * gran_;
         a.base = vmm::reserve(a.reserved);
         if (a.base == nullptr) {
@@ -47,6 +49,11 @@ void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
     if (i < arrays_.size()) arrays_[i].contents = std::move(bytes);
 }
 
+void KvArena::set_pool_pages(int64_t pages) {
+    pool_ = std::clamp<int64_t>(pages, 0, pages_);
+    recount();
+}
+
 void KvArena::close() {
     if (!arrays_.empty()) cudaDeviceSynchronize();
     for (Array& a : arrays_) {
@@ -58,8 +65,8 @@ void KvArena::close() {
     pages_ = 0;
 }
 
-uint64_t KvArena::need(const Array& a, int64_t cells) const {
-    const int64_t pages = std::min<int64_t>(a.pages, (std::max<int64_t>(cells, 0) + page_cells_ - 1) / page_cells_);
+uint64_t KvArena::need(const Array& a, int64_t cells, int64_t pool) const {
+    const int64_t pages = std::min<int64_t>(most(a, pool), (std::max<int64_t>(cells, 0) + page_cells_ - 1) / page_cells_);
     if (pages == 0) return 0;
     return std::min(a.reserved, ((uint64_t) pages * a.page_bytes + a.tail_bytes + gran_ - 1) / gran_ * gran_);
 }
@@ -68,14 +75,14 @@ void KvArena::recount() {
     int64_t pages = pages_;
     for (const Array& a : arrays_) {
         const int64_t held = (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes);
-        if (held < a.pages) pages = std::min(pages, held);   // an array with all its pages holds none back
+        if (held < most(a, pool_)) pages = std::min(pages, held);   // an array with all its pages holds none back
     }
     cells_ = pages * page_cells_;
 }
 
 bool KvArena::tell(int64_t cells, std::string& err) {
     if (!resized_) return true;
-    resized_(cells / page_cells_);
+    resized_(std::min(pool_, cells / page_cells_));
     const cudaError_t status = cudaStreamSynchronize(nullptr);
     if (status == cudaSuccess) return true;
     err = std::string("resizing the KV pools failed: ") + cudaGetErrorString(status);
@@ -88,9 +95,9 @@ uint64_t KvArena::mapped_bytes() const {
     return b;
 }
 
-uint64_t KvArena::bytes_for(int64_t cells) const {
+uint64_t KvArena::bytes_for(int64_t cells, int64_t pool_pages) const {
     uint64_t b = 0;
-    for (const Array& a : arrays_) b += need(a, cells);
+    for (const Array& a : arrays_) b += need(a, cells, pool_pages);
     return b;
 }
 

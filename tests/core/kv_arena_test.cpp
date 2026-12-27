@@ -184,6 +184,29 @@ int main(int argc, char** argv) {
             return fail("unmap below the cap", err);
         if (!d.unmap(kGrid, err) || heard.size() != 2) return fail("an unmap of nothing is not heard", err);
     }
+    // the pool's page count moves while the others keep the cells: lowered, only the pool's tail goes back and its
+    // first pages stay as they were; raised, the cells wait for the pool, and a map brings its pages zeroed
+    {
+        constexpr int64_t kGrid = 128 * kPage;
+        qwada::core::KvArena d;
+        if (!d.open(page_bytes, kPages, kPage, err, {}, {kPages, kPages})) return fail("open pool", err);
+        d.set_extent_cells(kGrid);
+        int64_t heard = -1;
+        d.on_resize([&](int64_t pages) { heard = pages; });
+        if (!d.map(8 * kGrid, err) || heard < 8 * 128) return fail("map pool", err);
+        const int64_t cells = d.cells();
+        const uint64_t full = d.mapped_bytes();
+        if (cudaMemset(d.array(0), 0x5a, (size_t) (8 * 128 * page_bytes[0])) != cudaSuccess) return fail("fill pool");
+        d.set_pool_pages(3 * 128);
+        if (d.cells() < cells || d.mapped_bytes() != full || d.grow_bytes(cells) != 0 || d.bytes_for(cells) >= full)
+            return fail("a lower count maps nothing");
+        if (!d.unmap(cells, err) || d.cells() < cells || d.mapped_bytes() != d.bytes_for(cells) || heard != 3 * 128 ||
+            !all(d.array(0), 3 * 128 * page_bytes[0], 0x5a)) return fail("shrink pool", err);
+        d.set_pool_pages(5 * 128);
+        if (d.cells() >= cells || d.grow_bytes(cells) == 0 || !d.map(cells, err) || d.cells() < cells || heard != 5 * 128 ||
+            !all(d.array(0), 3 * 128 * page_bytes[0], 0x5a) ||
+            !all(d.array(0) + 3 * 128 * page_bytes[0], 2 * 128 * page_bytes[0], 0)) return fail("grow pool", err);
+    }
     // Session growth can combine existing pools, table data shorter than its mapping and a fresh draft pool.
     {
         using qwada::core::KvArena;

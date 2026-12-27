@@ -39,6 +39,7 @@
       "parallel": 4,
       "slot-full-context": true,
       "fit-max-tokens": true,
+      "kv": "int8",
       "kv-ram-mib": 8192
     }
   ],

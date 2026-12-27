@@ -42,7 +42,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--kv") o.kv = args.next("--kv");
     else if (a == "--kv-resident") {
         const std::string v = args.next("--kv-resident");
-        o.kv_resident = v == "auto" ? kKvResidentAuto : std::atoll(v.c_str());
+        o.kv_resident = v == "auto" ? qwada::program::kKvResidentAuto : std::atoll(v.c_str());
     }
     else if (a == "--kv-ram-mib") o.kv_ram_mib = std::atoll(args.next("--kv-ram-mib"));
     else if (a == "--no-capture") o.no_capture = true;

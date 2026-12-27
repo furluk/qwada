@@ -354,6 +354,8 @@ int run_session_model(qwada::program::CommonOptions& o, const qwada::model::Mode
             else qwada::log::warn("qwada", "no expert profile for %s", key.c_str());
         }
         lreq.expert_cache = o.expert_cache;
+        lreq.kv_resident = o.kv_resident;
+        lreq.kv_ram_mib = o.kv_ram_mib;
         lreq.resident_budget = o.resident_budget;
         lreq.pool_workers = o.pool_workers;
         lreq.pool_affinity = o.pool_affinity;

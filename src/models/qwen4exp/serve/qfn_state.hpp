@@ -470,7 +470,7 @@ private:
         int64_t pool;     ///< the most cells its pools hold
         bool no_ram = false;   ///< it works and holds all its cells in VRAM because the shared RAM has no room for them
     };
-    bool kv_auto() const { return o.kv_resident == kKvResidentAuto && ss.qsa_states[ss.qsa_primary()].kv_mode == 1; }
+    bool kv_auto() const { return o.kv_resident == qwada::program::kKvResidentAuto && ss.qsa_states[ss.qsa_primary()].kv_mode == 1; }
     std::vector<KvShare> kv_share(qwada::core::SessionState& s, int64_t cells, int64_t draft);
     bool kv_ram_make_room(const std::vector<KvShare>& shares, std::string& e);
     bool kv_ram_settle(qwada::core::SessionState& s, int64_t cells, std::string& e);

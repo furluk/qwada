@@ -45,11 +45,7 @@ std::string profile_key(const qwada::core::Json& meta) {
     const qwada::core::Json* nl = kv->get(arch->s + ".block_count");
     const qwada::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    uint64_t layers = nl->u64();
-    // llama.cpp counts the draft layers in block_count; the key counts the model's
-    const qwada::core::Json* nx = kv->get(arch->s + ".nextn_predict_layers");
-    if (nx != nullptr && nx->type == T::Int && !nx->neg && nx->u64() < layers) layers -= nx->u64();
-    return arch->s + "-" + std::to_string(layers) + "x" + std::to_string(ne->u64());
+    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
 }
 
 int fatal_start_error(const std::string& text) {
@@ -354,6 +350,7 @@ int run_session_model(qwada::program::CommonOptions& o, const qwada::model::Mode
             const std::string prof = qwada::platform::install_root() + "/data/profiles/" + key + ".prof";
             uint64_t bytes = 0;
             if (!key.empty() && qwada::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
+            else qwada::log::warn("qwada", "no expert profile for %s", key.c_str());
         }
         lreq.expert_cache = o.expert_cache;
         lreq.resident_budget = o.resident_budget;

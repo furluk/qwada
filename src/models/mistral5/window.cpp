@@ -1,6 +1,6 @@
-// src/models/mistral5/windows.cpp - the slots' memory, the graphs, the staging of a call's rows and the settling of the windows'
+// src/models/mistral5/window.cpp - the slots' memory, the graphs, the staging of a call's rows and the settling of the windows'
 // kept rows (adapted from Basalt).
-#include "models/mistral5/windows.hpp"
+#include "models/mistral5/window.hpp"
 
 #include "models/mistral5/bump.hpp"
 #include "qwada/kernels/mxfp4_experts.hpp"

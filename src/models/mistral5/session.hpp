@@ -2,7 +2,7 @@
 // calls a server makes on it, alone or together with other conversations. Adapted from Basalt.
 #pragma once
 
-#include "models/mistral5/windows.hpp"
+#include "models/mistral5/window.hpp"
 #include "qwada/kernels/sampler.hpp"
 
 #include <string>

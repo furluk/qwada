@@ -1,5 +1,5 @@
-// src/models/mistral5/windows_blocks.cpp - a window's launches, block by block (adapted from Basalt).
-#include "models/mistral5/windows.hpp"
+// src/models/mistral5/window_blocks.cpp - a window's launches, block by block (adapted from Basalt).
+#include "models/mistral5/window.hpp"
 
 #include "qwada/kernels/bf16_gemv.hpp"
 #include "qwada/kernels/expert_plan.hpp"

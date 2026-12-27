@@ -1,4 +1,4 @@
-// src/models/mistral5/windows.hpp - the decode windows of every slot: all slots' caches and states in one range each, a window
+// src/models/mistral5/window.hpp - the decode windows of every slot: all slots' caches and states in one range each, a window
 // over rows of several conversations replayed from a CUDA graph per shape, and the MTP block's drafts for several of them.
 // Adapted from Basalt.
 //

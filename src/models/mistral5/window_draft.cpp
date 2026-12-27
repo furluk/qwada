@@ -1,6 +1,6 @@
-// src/models/mistral5/windows_draft.cpp - the MTP block: its caches over the conversations' rows (each position's entry reads the
+// src/models/mistral5/window_draft.cpp - the MTP block: its caches over the conversations' rows (each position's entry reads the
 // next token's embedding and the model's final state there) and its chain of drafts after an anchor (adapted from Basalt).
-#include "models/mistral5/windows.hpp"
+#include "models/mistral5/window.hpp"
 
 #include "qwada/kernels/row_norm.hpp"
 

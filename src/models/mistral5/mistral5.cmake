@@ -25,9 +25,9 @@ add_library(model_mistral5 STATIC
   src/models/mistral5/session_state.cpp
   src/models/mistral5/tokenizer/pretok.cpp
   src/models/mistral5/vision.cpp
-  src/models/mistral5/windows.cpp
-  src/models/mistral5/windows_blocks.cpp
-  src/models/mistral5/windows_draft.cpp)
+  src/models/mistral5/window.cpp
+  src/models/mistral5/window_blocks.cpp
+  src/models/mistral5/window_draft.cpp)
 target_include_directories(model_mistral5 PRIVATE ${_gpu_include_directories})
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer core tiers kernels_cpu model_mistral5_kernels prefill_mx vision_core ${_gpu_blas_target}

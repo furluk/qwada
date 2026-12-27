@@ -12,7 +12,7 @@
       "parallel": 4,
       "slot-full-context": true,
       "kv-resident": "auto",
-      "kv-ram-mib": 1584,
+      "kv-ram-mib": 6336,
       "conversation-cache-mib": 4096,
       "conversation-cache-min-free-mib": 3072,
       "fit-max-tokens": true

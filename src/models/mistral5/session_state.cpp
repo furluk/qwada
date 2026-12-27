@@ -36,12 +36,34 @@ model::Result Session::restore_running(const uint8_t* host, int64_t pos) {
         if (n > 0 && cudaMemcpy(p, host, n * 4, cudaMemcpyHostToDevice) != cudaSuccess) return fail("restoring the state failed");
         host += n * 4;
     }
+    take_state(pos);
+    return {};
+}
+
+// The slot's kept states are those before position `pos`.
+void Session::take_state(int64_t pos) {
     st_.win_pos = pos;
     st_.win_rows = 0;
     st_.mtp_next = m_.mtp() && pos > 0 ? pos - 1 : 0;
+    st_.stale = false;
     head_rows_ = 0;
     pending_ = 0;
-    st_.stale = false;
+}
+
+model::Result Session::copy_conversation(model::ModelSession& from, int64_t positions, const uint8_t* running) {
+    auto& src = static_cast<Session&>(from);
+    std::string err;
+    if (positions < 1 || positions > m_.context() || &src == this) return fail("no conversation to copy");
+    if (!running && src.st_.stale) return fail("the conversation has no state to copy");
+    if (!running && !src.settle(positions, err)) return fail(err);
+    st_.stale = true;   // until all of it is in
+    cudaMemcpyAsync(win_.cells(st_.id), win_.cells(src.st_.id), cells_bytes(positions), cudaMemcpyDeviceToDevice, win_.stream());
+    if (running) return restore_running(running, positions);
+    cudaMemcpyAsync(win_.gs(st_.id), win_.gs(src.st_.id), win_.gs_floats() * 4, cudaMemcpyDeviceToDevice, win_.stream());
+    cudaMemcpyAsync(win_.gconv(st_.id), win_.gconv(src.st_.id), win_.gconv_floats() * 4, cudaMemcpyDeviceToDevice, win_.stream());
+    cudaMemcpyAsync(win_.tap(st_.id), win_.tap(src.st_.id), (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, win_.stream());
+    if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("copying the conversation failed");
+    take_state(positions);
     return {};
 }
 

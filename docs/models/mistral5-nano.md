@@ -59,6 +59,9 @@ With `--parallel`, the replies in progress share their decode windows, up to 16 
 further rows while their chance of being accepted is worth the time a row adds, measured as the server runs. A row's result does not
 depend on the rows beside it. Prompts are read one at a time, and replies wait meanwhile.
 
+A request that repeats, continues or edits a conversation held by another slot copies the common part within VRAM and reads the rest.
+An edited one continues from the last checkpoint before the edit (`--prompt-cache`).
+
 ## Chat format
 
 The server writes Mistral's v15 instruct format itself (`serve/models/mistral5.py`); the pack has no chat template.
@@ -71,4 +74,3 @@ The server writes Mistral's v15 instruct format itself (`serve/models/mistral5.p
 ## Not implemented
 
 - Images and a second GPU.
-- With `--parallel`, a request that repeats or edits an earlier conversation reads it again when another slot holds it.

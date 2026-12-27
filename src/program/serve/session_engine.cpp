@@ -269,14 +269,19 @@ public:
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
         return true;
     }
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
+    bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override {
+        const int64_t positions = (int64_t) (at != nullptr ? at->ids : bs[(size_t) b].ids).size();
+        const qwada::model::Result r = session().copy_conversation(*sessions_[(size_t) b], positions, at != nullptr ? at->state_a.data() : nullptr);
+        if (!r.ok()) e = r.message;
+        return r.ok();
+    }
     // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override {
         if (b == 0) return true;
-        e = "this model's slots copy no cells";
+        e = "a request reads its prompt in its own slot";
         return false;
     }
-    bool slots_share_cells() const override { return false; }
+    bool slots_share_cells() const override { return sessions_[0]->copies_conversations(); }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 

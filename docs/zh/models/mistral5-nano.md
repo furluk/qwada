@@ -54,6 +54,8 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 条件是其被接受的概率抵得上多一行所增加的时间，该时间在服务器运行中测量。一行的结果与同一窗口中的其他行无关。
 提示词逐个读取，期间其他回复会等待。
 
+若请求重复、延续或修改了另一个槽位持有的对话，公共部分在显存内复制，只读取其余部分。修改过的对话从修改处之前的最后一个检查点继续（`--prompt-cache`）。
+
 ## Chat 格式
 
 服务器自行生成 Mistral 的 v15 instruct 格式（`serve/models/mistral5.py`）；模型包中没有聊天模板。
@@ -66,4 +68,3 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 ## 尚未实现
 
 - 图像输入和第二块 GPU。
-- 使用 `--parallel` 时，若请求重复或修改了之前的对话，而该对话由另一个槽位持有，则会重新读取。

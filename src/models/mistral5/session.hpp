@@ -43,6 +43,8 @@ public:
     size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) win_.cell_bytes(); }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_conversations() const override { return true; }
+    model::Result copy_conversation(model::ModelSession& from, int64_t positions, const uint8_t* running) override;
     /// Even a short read costs more than the file: it runs as decode windows, or copies in the experts off the card.
     int64_t disk_min_tokens() const override { return 512; }
 
@@ -57,6 +59,7 @@ private:
     static model::Result fail(const std::string& why) { return {model::Status::Error, "mistral5: " + why}; }
     std::string refused(const model::DecodeRequest& r) const;
     bool settle(int64_t pos, std::string& err);
+    void take_state(int64_t pos);
     static bool draw(Windows& win, const Head* heads, int n, std::string& err);
     bool set_draw(const Head& h, std::string& err);
 

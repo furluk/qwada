@@ -94,6 +94,9 @@ public:
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
+    /// A conversation's newest positions that stay in VRAM, and the pinned RAM for the other rows (`all`: every slot's; 0: none).
+    int64_t kv_resident() const;
+    uint64_t kv_ram(uint64_t all) const;
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     int window() const { return window_; }   ///< the rows a decode window may hold
     Experts& experts() const { return experts_; }
@@ -126,6 +129,7 @@ private:
     const float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
+    int64_t kv_resident_ = 0, kv_ram_mib_ = 0;
     int64_t ctx_ = 0;
     int fd_ = -1;
     uint8_t* staging_ = nullptr;   // pinned, while the weights load

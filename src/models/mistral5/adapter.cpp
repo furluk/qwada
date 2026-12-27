@@ -46,6 +46,11 @@ public:
     int max_expert_cards() const override { return 1; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (name == "--kv") o.kv = args.next("--kv");
+        else if (name == "--kv-resident") {
+            const std::string v = args.next("--kv-resident");
+            o.kv_resident = v == "auto" ? program::kKvResidentAuto : std::atoll(v.c_str());
+        }
+        else if (name == "--kv-ram-mib") o.kv_ram_mib = std::atoll(args.next("--kv-ram-mib"));
         else if (name == "--spec") o.spec = std::atoi(args.next("--spec")), o.spec_given = true;
         else if (name == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
         else if (name == "--diag-teacher") o.diag_teacher = true;
@@ -56,6 +61,14 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp8" && o.kv != "int8") {
             log::error("qwada mistral5", "--kv %s: this model takes fp8 or int8", o.kv.c_str());
+            return 2;
+        }
+        if (o.kv_resident < 0 && o.kv_resident != program::kKvResidentAuto) {
+            log::error("qwada mistral5", "--kv-resident must be auto or >= 0");
+            return 2;
+        }
+        if (o.kv_ram_mib < 0 || (o.kv_ram_mib > 0 && o.kv_resident == 0)) {
+            log::error("qwada mistral5", "--kv-ram-mib must be >= 0 and needs --kv-resident");
             return 2;
         }
         if (!o.spec_given) o.spec = kMaxDrafts + 1;

@@ -58,8 +58,9 @@ model::Result Session::copy_conversation(model::ModelSession& from, int64_t posi
     if (!running && !src.settle(positions, err)) return fail(err);
     st_.stale = true;   // until all of it is in
     if (!win_.hold(st_.id, positions, err)) return fail(err);
-    cudaMemcpyAsync(win_.values(st_.id), win_.values(src.st_.id), (size_t) (positions * win_.value_bytes()), cudaMemcpyDeviceToDevice, win_.stream());
-    cudaMemcpyAsync(win_.keys(st_.id), win_.keys(src.st_.id), (size_t) (positions * win_.key_bytes()), cudaMemcpyDeviceToDevice, win_.stream());
+    const auto to = cell_ranges(), cells = src.cell_ranges();
+    for (size_t i = 0; i < to.size(); ++i)
+        if (!win_.copy_cells(to[i].first, cells[i].first, (size_t) (positions * to[i].second), win_.stream())) return fail("copying the cells failed");
     if (running) return restore_running(running, positions);
     cudaMemcpyAsync(win_.gs(st_.id), win_.gs(src.st_.id), win_.gs_floats() * 4, cudaMemcpyDeviceToDevice, win_.stream());
     cudaMemcpyAsync(win_.gconv(st_.id), win_.gconv(src.st_.id), win_.gconv_floats() * 4, cudaMemcpyDeviceToDevice, win_.stream());
@@ -67,6 +68,19 @@ model::Result Session::copy_conversation(model::ModelSession& from, int64_t posi
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("copying the conversation failed");
     take_state(positions);
     return {};
+}
+
+model::Result Session::reserve(int64_t positions) {
+    std::string err;
+    bool ok = false;
+    if (!win_.room(st_.id, std::min(positions, m_.context()), ok, err)) return fail(err);
+    return ok ? model::Result{} : model::Result{model::Status::NoRoom, "no memory for a conversation of " + std::to_string(positions) + " tokens (--kv-ram-mib)"};
+}
+
+model::Result Session::release() {
+    std::string err;
+    st_.stale = true;
+    return win_.release(st_.id, err) ? model::Result{} : fail(err);
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -81,7 +95,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.head_dim = cell;
         k.k.resize_for_overwrite((size_t) (positions * cell));
         if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return cudaMemcpy(p, from + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                return win_.copy_cells(p, from + at, n);
             }))
             return fail("reading the cells back failed");
         kv.push_back(std::move(k));
@@ -102,7 +116,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the session stream failed");
     for (size_t i = 0; i < kv.size(); ++i)
         if (!kv[i].k.visit(0, (size_t) (positions * ranges[i].second), [&](const uint8_t* p, size_t n, size_t at) {
-                return cudaMemcpy(ranges[i].first + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                return win_.copy_cells(ranges[i].first + at, p, n);
             }))
             return fail("writing the cells back failed");
     st_.stale = true;   // until restore_running

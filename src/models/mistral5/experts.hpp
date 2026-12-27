@@ -55,6 +55,8 @@ public:
     uint8_t* claim(int layer, int e, const int32_t* counts);
 
     // ---- the VRAM the slots' cells take from the copies and give back, by granules; nothing is lent, no window is running
+    /// What give_up() can take now (without copies yet, the driver has the VRAM: no limit).
+    uint64_t spare(int64_t least) const;
     /// `bytes` of the copies' VRAM into `pages`, their least used experts losing theirs. False with `err` when that leaves
     /// fewer than `least` slots, and nothing has changed.
     bool give_up(uint64_t bytes, int64_t least, core::vmm::Transfer& pages, std::string& err);

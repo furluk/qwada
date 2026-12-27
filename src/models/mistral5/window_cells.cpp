@@ -1,5 +1,6 @@
-// src/models/mistral5/window_cells.cpp - the VRAM behind the slots' cells: it comes from the experts' copies as the
-// conversations grow, and goes back to them beside the windows once another conversation has the slot.
+// src/models/mistral5/window_cells.cpp - the memory behind the slots' cells. Their VRAM comes from the experts' copies as the
+// conversations grow, and goes back to them beside the windows once another conversation has the slot. With pinned RAM for them,
+// the rows a window seldom picks lie there: those far behind a conversation's end, and all of an idle one's.
 #include "models/mistral5/window.hpp"
 
 #include "qwada/log.hpp"
@@ -12,29 +13,58 @@ namespace {
 constexpr const char* kArea = "qwada mistral5";
 constexpr int64_t kStep = 4096;    // positions the cells grow by, and what every slot keeps
 constexpr int64_t kBack = 8192;    // positions given back beside a window
+constexpr size_t kMove = 8;        // granules that change sides beside a window
+constexpr int64_t kIdle = 1024;    // windows without a slot until its conversation counts as idle
+constexpr int64_t kIdleLeast = 16384;   // positions from which an idle one's rows are worth moving
+constexpr int64_t kReadAll = 8192;   // rows of a read from which all of the slot's rows are worth bringing back
 constexpr int64_t kSlack = kMaxDrafts + 1;   // the drafts' cells lie past the window's
 
-int64_t stepped(int64_t positions) { return (std::max<int64_t>(positions, 1) + kSlack + kStep - 1) / kStep * kStep; }
+// a prompt's first window always fits too: it may run beside another's read
+int64_t stepped(int64_t positions) { return (std::max<int64_t>(positions, 1) + kRows + kSlack + kStep - 1) / kStep * kStep; }
 }  // namespace
 
 bool Windows::hold(int slot, int64_t positions, std::string& err) {
     want_[(size_t) slot] = positions;
     const int64_t had = cells_.backed(slot), copies = m_.experts().slots();
     if (!reach(slot, positions, err)) return false;
+    used_[(size_t) slot] = serial_;
     if (cells_.backed(slot) > had && copies > 0)
         log::info(kArea, "slot %d: VRAM for %lld positions, %lld -> %lld experts' copies", slot, (long long) cells_.backed(slot),
                   (long long) copies, (long long) m_.experts().slots());
     return true;
 }
 
-bool Windows::reach(int slot, int64_t positions, std::string& err) {
+bool Windows::room(int slot, int64_t positions, bool& ok, std::string& err) {
+    ok = std::min(positions + kSlack, m_.context()) <= cells_.backed(slot);
+    if (ok) return want_[(size_t) slot] = std::max(want_[(size_t) slot], positions), true;
+    if (prompt_ && !prompt_->end(err)) return false;
+    if (prompt_ && prompt_->open()) return true;   // nothing may move beside a pass
+    const int64_t to = stepped(positions);
+    const size_t need = cells_.granules(to) - cells_.granules_of(slot);
+    if (need > spare() && !make_room(need, err)) return false;
+    ok = need <= spare();
+    if (!ok) return true;
     want_[(size_t) slot] = std::max(want_[(size_t) slot], positions);
-    return std::min(positions + kSlack, m_.context()) <= cells_.backed(slot) || move_cells(slot, stepped(positions), err);
+    return move_cells(slot, to, err);
+}
+
+bool Windows::reach(int slot, int64_t positions, std::string& err) {
+    bool ok = false;
+    if (!room(slot, positions, ok, err)) return false;
+    if (!ok) err = "no memory for " + std::to_string(positions) + " positions";
+    return ok;
+}
+
+bool Windows::release(int slot, std::string& err) {
+    want_[(size_t) slot] = end_[(size_t) slot] = 0;
+    seen_[(size_t) slot] = 0;
+    return !cells_.elastic() || cells_.granules_of(slot) <= cells_.granules(stepped(0)) || move_cells(slot, stepped(0), err);
 }
 
 bool Windows::ahead(int reader, int64_t rows, std::string& err) {
+    bool ok = true;
     for (int s = 0; s < slots_; ++s)
-        if (s != reader && lately(s) && !reach(s, std::min(end_[(size_t) s] + rows, m_.context()), err)) return false;
+        if (s != reader && lately(s) && !room(s, std::min(end_[(size_t) s] + rows, m_.context()), ok, err)) return false;
     return true;
 }
 
@@ -44,8 +74,13 @@ bool Windows::beside(int reader) const {
     return true;
 }
 
-// The slot's first `positions` backed and no more: the granules change sides with the experts' copies.
-bool Windows::move_cells(int slot, int64_t positions, std::string& err) {
+// What the copies can give, in granules.
+size_t Windows::spare() const {
+    return cells_.elastic() ? (size_t) (m_.experts().spare(prompt_ ? prompt_->least_slots() : 0) / cells_.granule()) : 0;
+}
+
+// `f` with `takes` bytes of the copies' VRAM in its argument; what it leaves there, at most `gives` more, goes back to them.
+bool Windows::change(uint64_t takes, uint64_t gives, const std::function<bool(core::vmm::Transfer&)>& f, std::string& err) {
     Experts& ex = m_.experts();
     if (prompt_ && !prompt_->end(err)) return false;
     if (prompt_ && prompt_->open()) {
@@ -56,22 +91,89 @@ bool Windows::move_cells(int slot, int64_t positions, std::string& err) {
         err = "the stream failed";
         return false;
     }
-    const uint64_t had = cells_.held(slot), need = cells_.bytes(positions);
-    core::vmm::Transfer pages(cells_.granule(), std::max(had, need));
-    if (need > had && !ex.give_up(need - had, prompt_ ? prompt_->least_slots() : 0, pages, err)) return false;
+    core::vmm::Transfer pages(cells_.granule(), std::max(takes, gives));
+    if (takes > 0 && !ex.give_up(takes, prompt_ ? prompt_->least_slots() : 0, pages, err)) return false;
     std::string back;
-    const bool ok = cells_.resize(slot, positions, pages, err);
+    const bool ok = f(pages);
     if (ex.take_back(pages, back)) return ok;
     if (ok) err = back;
     return false;
 }
 
-// Some of what the slots hold past their conversations, unless a read has the copies.
-bool Windows::give_back(std::string& err) {
+// The slot's first `positions` backed and no more.
+bool Windows::move_cells(int slot, int64_t positions, std::string& err) {
+    const size_t had = cells_.granules_of(slot), need = cells_.granules(positions);
+    return change(need > had ? (need - had) * cells_.granule() : 0, cells_.on_card(slot) * cells_.granule(),
+                  [&](core::vmm::Transfer& pages) { return cells_.resize(slot, positions, pages, err); }, err);
+}
+
+bool Windows::rows_out(int slot, const std::vector<size_t>& which, std::string& err) {
+    return which.empty() || change(0, which.size() * cells_.granule(), [&](core::vmm::Transfer& pages) {
+        return cells_.to_ram(slot, which, pages, stream_, err);
+    }, err);
+}
+
+bool Windows::rows_in(int slot, const std::vector<size_t>& which, size_t kept, std::string& err) {
+    return which.empty() || change(which.size() * cells_.granule(), 0, [&](core::vmm::Transfer& pages) {
+        return cells_.to_card(slot, which, kept, pages, stream_, err);
+    }, err);
+}
+
+// The slot's granules of rows whose place is in RAM: its first ones, this many.
+size_t Windows::to_ram_before(int slot) const {
+    if (!cells_.has_ram()) return 0;
+    const size_t all = cells_.rows_of(slot);
+    if ((int64_t) (serial_ - used_[(size_t) slot]) > kIdle) return want_[(size_t) slot] < kIdleLeast ? 0 : all;
+    return std::min(all, cells_.whole_before(std::max<int64_t>(want_[(size_t) slot] - resident_, 0)));
+}
+
+// Tries to leave the copies `need` granules to give: what the slots hold past their conversations, then the rows whose place is
+// in RAM, then the oldest rows of any slot.
+bool Windows::make_room(size_t need, std::string& err) {
+    for (int s = 0; s < slots_; ++s) {
+        const int64_t most = stepped(want_[(size_t) s]);
+        if (cells_.granules_of(s) > cells_.granules(most) && !move_cells(s, most, err)) return false;
+    }
+    for (const bool any : {false, true})
+        for (int s = 0; s < slots_; ++s) {
+            const size_t end = any ? cells_.rows_of(s) : to_ram_before(s), have = spare();
+            if (have >= need || cells_.ram_free() == 0) return true;
+            std::vector<size_t> out;
+            for (size_t i = 0; i < end && out.size() < std::min(need - have + 1, cells_.ram_free()); ++i)
+                if (!cells_.in_ram(s, i)) out.push_back(i);
+            if (!rows_out(s, out, err)) return false;
+        }
+    return true;
+}
+
+bool Windows::bring(int slot, int64_t pos, int64_t rows, std::string& err) {
+    if (!cells_.has_ram()) return true;
+    const size_t first = rows >= kReadAll ? 0 : to_ram_before(slot), most = std::min(spare(), cells_.ram_of(slot));
+    std::vector<size_t> in;
+    for (size_t i = cells_.rows_of(slot); i-- > first && in.size() < most;)
+        if (cells_.in_ram(slot, i)) in.push_back(i);
+    return rows_in(slot, in, cells_.any_before(pos), err);
+}
+
+// Beside a window: some of what the slots hold past their conversations goes back, or some rows go where their place is.
+bool Windows::tidy(std::string& err) {
     if (!cells_.elastic() || prompt_->open()) return true;
     for (int s = 0; s < slots_; ++s) {
         const int64_t most = stepped(want_[(size_t) s]);
-        if (cells_.held(s) > cells_.bytes(most)) return move_cells(s, std::max(most, cells_.backed(s) - kBack), err);
+        if (cells_.granules_of(s) > cells_.granules(most)) return move_cells(s, std::max(most, cells_.backed(s) - kBack), err);
+    }
+    if (!cells_.has_ram()) return true;
+    for (int s = 0; s < slots_; ++s) {
+        const size_t ram = to_ram_before(s), all = cells_.rows_of(s), free = std::min(kMove, cells_.ram_free());
+        std::vector<size_t> out, in;
+        for (size_t i = 0; i < ram && out.size() < free; ++i)
+            if (!cells_.in_ram(s, i)) out.push_back(i);
+        // one in use moves on by a granule every few windows: they go together
+        if (!out.empty() && (out.size() == kMove || ram == all)) return rows_out(s, out, err);
+        if (cells_.ram_of(s) == 0) continue;
+        for (size_t i = all; i-- > ram && in.size() < kMove;)
+            if (cells_.in_ram(s, i)) in.push_back(i);
+        if (!in.empty() && spare() >= in.size()) return rows_in(s, in, all, err);
     }
     return true;
 }

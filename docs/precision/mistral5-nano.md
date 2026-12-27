@@ -22,7 +22,9 @@ q8_1 activations are int8 codes with one scale per 32 values, made once per prod
 
 - **Placement:** the GPU and the CPU sum an expert's product in a different order, so a greedy reply can depend on which experts have a
   copy in VRAM. The copies change while the engine runs, so a repeated greedy request can differ. The engine flag `--diag-tier-frozen`
-  keeps the starting ones.
+  keeps the starting ones, except those a growing conversation takes the VRAM of.
+- **Cells in RAM:** `--kv-resident` moves attention rows byte for byte, and the same kernels read them from either place. It changes a
+  result only as any change of the copies does.
 - **Window width:** at a fixed placement a row's result does not depend on the rows beside it. Windows of 1, 4 and 16 rows gave the same
   greedy tokens over a 128-token reply.
 - **Prompts:** up to 32 new tokens run as decode windows of 16 rows. Longer ones take the prompt path, which rounds differently:

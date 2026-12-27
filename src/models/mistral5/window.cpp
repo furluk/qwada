@@ -5,6 +5,7 @@
 #include "models/mistral5/bump.hpp"
 #include "qwada/kernels/mxfp4_experts.hpp"
 #include "qwada/kernels/sampler.hpp"
+#include "qwada/log.hpp"
 
 #include <algorithm>
 
@@ -102,7 +103,13 @@ bool Windows::init(int slots, std::string& err) {
     for (int i = 0; i < layers + mtp; ++i)
         caches_.push_back({cells_.values() + at[(size_t) i], cells_.keys() + i * key, fmt(i), cells_.value_bytes(), cells_.key_bytes()});
     want_.assign((size_t) slots_, 0), end_ = want_;
-    seen_.assign((size_t) slots_, 0);
+    seen_.assign((size_t) slots_, 0), used_ = seen_;
+    if (const uint64_t ram = m_.kv_ram(cells_.stride() * cells_.value_bytes() * slots_); ram > 0 && cells_.elastic()) {
+        if (!cells_.open_ram(ram, err)) return false;
+        resident_ = m_.kv_resident();
+        log::info("qwada mistral5", "K/V: the newest %lld positions in VRAM, older and idle ones in %llu MiB of pinned RAM",
+                  (long long) resident_, (unsigned long long) (ram >> 20));
+    }
     for (int s = 0; s < slots_; ++s)
         if (!hold(s, 0, err)) return false;
 
@@ -302,9 +309,9 @@ bool Windows::forward(const Lane* lanes, int n, int head, std::string& err) {
         const int id = lanes[i].s->id;
         if (!reach(id, lanes[i].pos + lanes[i].rows, err)) return false;
         end_[(size_t) id] = lanes[i].pos + lanes[i].rows;
-        seen_[(size_t) id] = serial_ + 1;
+        seen_[(size_t) id] = used_[(size_t) id] = serial_ + 1;
     }
-    if (!give_back(err)) return false;
+    if (!tidy(err)) return false;
     m_.experts().ready(stream_);
     RowTable& t = table();
     Shape sh;

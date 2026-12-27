@@ -487,6 +487,15 @@ bool Experts::settle(std::string& err) {
     return true;
 }
 
+uint64_t Experts::spare(int64_t least) const {
+    const Impl& p = *impl_;
+    if (!p.cache.valid()) return UINT64_MAX;
+    const int64_t granule = (int64_t) core::vmm::granularity(), mapped = p.cache.mapped_bytes();
+    if (granule < 1) return 0;
+    const int64_t kept = std::max(std::max(least, p.draft_slots) * (int64_t) p.blob_bytes, p.cache.full_bytes() - p.cache.elastic_bytes());
+    return (uint64_t) std::max<int64_t>(mapped - kept - granule, 0) / granule * granule;
+}
+
 bool Experts::give_up(uint64_t bytes, int64_t least, core::vmm::Transfer& pages, std::string& err) {
     Impl& p = *impl_;
     if (bytes == 0 || !p.cache.valid()) return true;   // before place(): the driver still has it

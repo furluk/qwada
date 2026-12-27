@@ -39,6 +39,8 @@ public:
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos) override;
 
     // session_state.cpp
+    model::Result reserve(int64_t positions) override;
+    model::Result release() override;
     size_t running_bytes() const override;
     model::Result save_running(uint8_t* host, int64_t pos) override;
     model::Result restore_running(const uint8_t* host, int64_t pos) override;

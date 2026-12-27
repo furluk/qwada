@@ -124,11 +124,22 @@ public:
     /// The sparse attention layers' caches of a slot, and the MTP block's last.
     std::vector<SdsaCache> caches(int slot) const;
 
-    // window_cells.cpp: the VRAM behind the slots' cells, taken from the experts' copies as conversations grow
+    // window_cells.cpp: the VRAM behind the slots' cells, taken from the experts' copies as conversations grow, and the rows
+    // that wait in pinned RAM instead (--kv-resident, --kv-ram-mib)
+    /// Whether the slot's conversation can hold `positions` (`ok`), which are backed then. What the slots hold past their
+    /// conversations goes first, then rows go to RAM.
+    bool room(int slot, int64_t positions, bool& ok, std::string& err);
+    /// The slot's conversation is gone, and its cells with it.
+    bool release(int slot, std::string& err);
+    /// Before a read of `rows` rows from position `pos` on in passes: the slot's rows the read uses most come back to VRAM.
+    bool bring(int slot, int64_t pos, int64_t rows, std::string& err);
+    /// Copies to or from cells, on `stream` or at once without one.
+    bool copy_cells(void* to, const void* from, size_t n, cudaStream_t stream = nullptr) const { return cells_.copy(to, from, n, stream); }
     /// The slot's conversation will hold `positions`: they are backed from now on, and what it holds past them goes back
     /// beside the next windows.
     bool hold(int slot, int64_t positions, std::string& err);
-    /// The slots that decode lately, but `reader`, can go on for `rows` positions beside a read, when nothing may move.
+    /// The slots that decode lately, but `reader`, can go on for `rows` positions beside a read, when nothing may move, unless
+    /// there is no room for them.
     bool ahead(int reader, int64_t rows, std::string& err);
     /// Whether they still can, for a window each.
     bool beside(int reader) const;
@@ -171,7 +182,13 @@ private:
     bool lately(int slot) const { return seen_[(size_t) slot] > 0 && serial_ - seen_[(size_t) slot] < (uint64_t) slots_; }
     bool reach(int slot, int64_t positions, std::string& err);
     bool move_cells(int slot, int64_t positions, std::string& err);
-    bool give_back(std::string& err);
+    bool change(uint64_t takes, uint64_t gives, const std::function<bool(core::vmm::Transfer&)>& f, std::string& err);
+    bool rows_out(int slot, const std::vector<size_t>& which, std::string& err);
+    bool rows_in(int slot, const std::vector<size_t>& which, size_t kept, std::string& err);
+    size_t to_ram_before(int slot) const;
+    size_t spare() const;
+    bool make_room(size_t need, std::string& err);
+    bool tidy(std::string& err);
 
     // window_blocks.cpp: launches on cur_
     void window(const Shape& s, int head, const std::function<void()>& cut);
@@ -215,7 +232,8 @@ private:
     DraftTable *dt_ = nullptr, *dt_h_ = nullptr;
     Cells cells_;
     std::vector<int64_t> want_, end_;            // [slot] the positions its conversation holds or will, and those of its last window
-    std::vector<uint64_t> seen_;                 // [slot] that window's number
+    std::vector<uint64_t> seen_, used_;          // [slot] that window's number, and the last one's when the slot was in use
+    int64_t resident_ = 0;                       // the newest positions of a conversation in use that stay in VRAM (0: all)
     // every slot's: the kept DeltaProduct states ([slot][layer][heads][V][K]), a window's after its last row, the
     // convolution histories ([slot][layer][conv - 1][conv_cols]), and by layer the windows' rows' inputs, convolutions and
     // decays ([layer][slots * kRows][...])

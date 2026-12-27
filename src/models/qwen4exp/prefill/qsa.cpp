@@ -27,6 +27,10 @@
 namespace qwada::prefill {
 using namespace detail;
 
+namespace {
+constexpr int64_t kKvShipRows = 512;   // from here a chunk's cells reach the host copy by a transfer beside the layers
+}
+
 // one session's queries: the cells each of them reads (sel_ids)
 bool Prefill::Run::Chunk::qsa_select(const Segment& r) {
     const core::QsaState& st = r.ss->qsa_states[qsa_index];
@@ -159,9 +163,29 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
     for (const Segment& r : segments)
         rope(m.Kc + r.at * 512, r.n, 2, 256, 512, r.p0, qwada::kernels::rope_scaling(), m.cs);
-    // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-    const bool staged = st.kv_mode == 1;
+    // KV streaming: a chunk that ends within the layer's VRAM pool reads its cells there.  Past it, the cells [0, p0)
+    // come in from the host copy to the staging pool.  The chunk's cells go to the host copy, the staging pool, and the
+    // VRAM slots of resident blocks
+    if (!core::qsa_kv_at_home(st, p0 + T) && core::qsa_kv_pool_covers(st, p0 + T) && segments.size() == 1)
+        core::qsa_kv_reload(st, g, p0, m.cs);
+    const bool staged = !core::qsa_kv_at_home(st, p0 + T);
+    if (staged && p0 + T > m.stage_pages * s.page_size) {
+        err = "prefill: the staging buffers do not hold the chunk's K/V";
+        return false;
+    }
+    // a long chunk at home writes its slots, and the link's own engine takes the cells to the host copy from there while
+    // the next layers run; a later stage reads its layers' host copies itself, so there the append writes them
+    bool ship = st.kv_mode == 1 && !staged && T >= kKvShipRows && LB == 0 && LE == g.n_layers && remote_device < 0 && !m.pp;
+    if (ship) {
+        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+        ship = cudaStreamIsCapturing(m.cs, &capturing) == cudaSuccess && capturing == cudaStreamCaptureStatusNone &&
+               (m.kv_out != nullptr || cudaStreamCreateWithFlags(&m.kv_out, cudaStreamNonBlocking) == cudaSuccess) &&
+               (m.kv_ev != nullptr || cudaEventCreateWithFlags(&m.kv_ev, cudaEventDisableTiming) == cudaSuccess);
+    }
+    if (staged && m.kv_out != nullptr) {   // the cells before the chunk have reached the host copy
+        cudaEventRecord(m.kv_ev, m.kv_out);
+        cudaStreamWaitEvent(m.cs, m.kv_ev, 0);
+    }
     if (staged) {
         qwada::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                             core::qsa_kv_format(st),
@@ -175,19 +199,30 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     for (const Segment& r : segments) {
         const core::QsaState& to = state_of(r);
+        core::qsa_kv_wrote(to, r.p0 + r.n);
         const float *keys = m.Kc + r.at * 512, *values = m.Vc + r.at * 512;
         const qwada::kernels::KvHostPools* stage = staged ? &m.stage : nullptr;
+        const qwada::kernels::KvHostPools* host = ship ? nullptr : &to.host;
         if (to.kv_hybrid) {
             kv_append(keys, keys, r.n, r.p0, to.page_table, s.page_size, nullptr, nullptr,
                       to.k_q, to.k_q, to.k_scale, to.k_scale, m.cs, nullptr,   // mode 0: no host mirror
                       stage);
             qwada::kernels::kv_append_q4(to.v_q4, to.v_q4, to.page_table, r.p0, r.n, values, values, s, m.cs, nullptr, stage);
         } else if (to.kv_q4) {
-            qwada::kernels::kv_append_q4(to.k_q4, to.v_q4, to.page_table, r.p0, r.n, keys, values, s, m.cs, &to.host, stage);
+            qwada::kernels::kv_append_q4(to.k_q4, to.v_q4, to.page_table, r.p0, r.n, keys, values, s, m.cs, host, stage);
         } else {
             kv_append(keys, values, r.n, r.p0, to.page_table, s.page_size, to.kv_int8 ? nullptr : to.k_pool,
                       to.kv_int8 ? nullptr : to.v_pool, to.k_q, to.v_q, to.k_scale, to.v_scale, m.cs,
-                      &to.host, stage);
+                      host, stage);
+        }
+    }
+    if (ship) {
+        cudaEventRecord(m.kv_ev, m.cs);
+        cudaStreamWaitEvent(m.kv_out, m.kv_ev, 0);
+        for (const Segment& r : segments) {
+            const core::QsaState& to = state_of(r);
+            qwada::kernels::kv_stage_to_host(core::qsa_attn_pools(to), to.host, core::qsa_kv_format(to),
+                                              (r.p0 + r.n + s.page_size - 1) / s.page_size, s, m.kv_out, r.p0 / s.page_size);
         }
     }
     const auto prepare_q = [&] {

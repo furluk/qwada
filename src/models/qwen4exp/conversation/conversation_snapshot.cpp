@@ -194,7 +194,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             (void) dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 for (size_t m; n; p += m, at += m, n -= m) {
                     m = std::min(n, block - at % block);
-                    pieces->push_back({int64_t(at / unit) * unit_cells, p, static_cast<const uint8_t*>(src[i]) + at, m});
+                    pieces->push_back({int64_t(at / unit) * unit_cells, p, static_cast<const uint8_t*>(src[i]) + at, m,
+                                       st.kv_mode != 0 && i != 4});
                 }
                 return true;
             });
@@ -229,11 +230,11 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 }
 
 namespace {
-// After the authoritative pools are written: the resident copies refill from them before any attention reads.
-bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    // VRAM slots still contain the outgoing conversation. Resolve must refill
-    // them from the restored authoritative pools before any attention reads.
-    if (st.kv_mode == 1) qwada::kernels::kv_stream_reset(st.map, nullptr);
+// After the authoritative pools are written: the slots still hold the outgoing conversation. They take the new one's
+// cells here (from `from`'s slots when it has them all) when they can hold them all, and at the resolves otherwise.
+bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                     const QsaState* from = nullptr) {
+    qsa_kv_reload(st, g, upto, nullptr, from);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = qwada::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
@@ -241,7 +242,8 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
         qwada::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
     }
-    const auto status = cudaGetLastError();
+    auto status = cudaGetLastError();
+    if (status == cudaSuccess && st.kv_mode == 1) status = cudaStreamSynchronize(nullptr);
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
     return false;
@@ -276,14 +278,16 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: the two sessions' K/V layouts differ";
         return false;
     }
-    const auto src = pools(from);
+    // a streamed conversation wholly in VRAM leaves from there: the link is faster than a copy within RAM
+    const bool home = from.kv_mode == 1 && to.kv_mode == 1 && qsa_kv_at_home(from, a.cells);
+    const auto src = pools(from, home);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
         if (!transfer(dst[i], src[i], sizes[i], error)) return false;
     }
-    return settle_resident(to, g, upto, error);
+    return settle_resident(to, g, upto, error, home ? &from : nullptr);
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,

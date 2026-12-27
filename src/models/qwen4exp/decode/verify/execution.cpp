@@ -159,7 +159,12 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    const cudaGraphExec_t window = ar_off_ ? exec_nr_[T] : exec_[T];
+    if (!set_resolves(window, !session_kv_window(ss, pos0 + T), err)) {
+        if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        return false;
+    }
+    const cudaError_t le = cudaGraphLaunch(window, cs_);
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {

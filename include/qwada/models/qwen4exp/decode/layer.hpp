@@ -189,6 +189,15 @@ void layer_set_shared_early(bool enabled);
 
 // ================================ the QSA mixer ================================
 
+/// What the VRAM slots of a streamed state hold, on the host; every copy of the state shares it.  The pool starts with
+/// each block at the slot of its own number, and stays that way until a resolve has to make room.
+struct KvHome {
+    int64_t live = 0;      ///< the pool's pages now
+    int64_t pages = 0;     ///< blocks [0, pages) are in the slots of their own numbers, with every cell written so far
+    int64_t written = 0;   ///< the most cells written since the state was cleared
+    int64_t staged = -1;   ///< the pages the next prompt read stages from the host copy (-1: any)
+};
+
 /// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache, the indexer's pooled keys, the rope
 /// tables, and the per-token step buffer.  None of it is scratch - it survives every token.
 ///
@@ -230,6 +239,7 @@ struct QsaState {
     int64_t n_slots = 0;
     qwada::kernels::KvHostPools host;
     qwada::kernels::KvStreamMap map;
+    KvHome* home = nullptr;          ///< a streamed state's record of what its slots hold (qsa_kv_at_home)
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
@@ -266,7 +276,8 @@ struct QsaState {
 /// builds it once, in the first QSA layer).
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
-/// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
+/// the default; below 0: pools for every cell, which session_kv_set_pool holds down). Set before sizing and
+/// initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
@@ -304,6 +315,19 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 qwada::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
+/// Whether every one of the first `cells` cells is in VRAM at its own place, so a reader needs neither a resolve nor a
+/// staged copy (always so for a state that is not streamed).
+bool qsa_kv_at_home(const QsaState& st, int64_t cells);
+/// Whether the pool could hold them all.
+bool qsa_kv_pool_covers(const QsaState& st, int64_t cells);
+/// Cells below `cells` are written now.
+void qsa_kv_wrote(const QsaState& st, int64_t cells);
+/// A window writes and reads cells below `cells`; false when it needs the resolve, which may move any block.
+bool qsa_kv_window(const QsaState& st, int64_t cells);
+/// The host copy was rewritten behind the slots, its first `cells` cells valid: the pool takes them when it can hold
+/// them all, and starts empty otherwise. On `stream`. `from`: a state at home with the same cells, whose slots are
+/// copied instead of the host copy.
+void qsa_kv_reload(const QsaState& st, const ModelGeometry& g, int64_t cells, void* stream, const QsaState* from = nullptr);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool

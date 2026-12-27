@@ -86,6 +86,8 @@ public:
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
+    /// Whether the laid-out staging pool holds the K/V pages the session's next read stages (KvHome::staged).
+    bool stage_holds() const;
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
@@ -248,6 +250,7 @@ private:
     struct Run;
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
+    bool kv_landed(bool ok, std::string& err);   ///< the run's cells are in the host copy; `ok`, or false when that failed
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release = {},
                   const std::vector<Part>* joint = nullptr);
     bool drain_pipeline(std::string& err);

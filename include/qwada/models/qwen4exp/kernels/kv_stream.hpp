@@ -52,8 +52,9 @@ struct KvStreamMap {
     int32_t* slot_stamp = nullptr;  ///< (n_slots,) the resolve epoch that last used the slot
     int32_t* slot_ref = nullptr;    ///< (n_slots,) clock reference bit
     int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
-    int32_t* miss_block = nullptr;  ///< (n_slots,)
-    int32_t* miss_slot = nullptr;   ///< (n_slots,)
+    int32_t* miss_block = nullptr;  ///< (n_miss,)
+    int32_t* miss_slot = nullptr;   ///< (n_miss,)
+    int64_t n_miss = 0;             ///< at least the blocks one call can name
     int64_t n_blocks = 0;
     int64_t n_slots = 0;            ///< the slots the arrays hold; the resolve uses the first ctl[kKvCtlLive]
 };
@@ -62,8 +63,13 @@ inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] o
 inline constexpr int kKvCtlLive = 10;   ///< ctl index of the live slot count
 /// The fewest slots a streamed map may have: one step of the resolve's clock sweep (one thread per slot).
 inline constexpr int64_t kKvStreamMinSlots = 1024;
-/// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
-inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
+/// More blocks than a window's selections of one layer can name.
+inline constexpr int64_t kKvStreamMaxMisses = 16384;
+/// Bytes of the map's arrays besides the page table (which the state already has): 3 per-slot ints, 2 per miss, ctl.
+inline uint64_t kv_stream_map_bytes(int64_t n_slots) {
+    return (uint64_t) n_slots * 4 * 3 + (uint64_t) (n_slots < kKvStreamMaxMisses ? n_slots : kKvStreamMaxMisses) * 4 * 2 +
+           kKvCtlInts * 4;
+}
 
 /// Every block evicted: page table all -1, slots free, counters zero. The live slot count stays.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
@@ -72,6 +78,14 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 /// leave the page table, so once `stream` has run this their memory may go: the host copy has every cell. A map is
 /// reset and sized once before its first use.
 void kv_stream_resize(const KvStreamMap& m, int64_t live, void* stream);
+
+/// Blocks [b0, b1) sit in the slots of their own numbers from now on. The slots are live and empty and the blocks not
+/// resident (a map just reset, or slots a resize just added); the caller puts the blocks' cells there before a reader
+/// names them.
+void kv_stream_claim(const KvStreamMap& m, int64_t b0, int64_t b1, void* stream);
+/// Whether a captured kernel node runs one of the resolve's kernels (cudaKernelNodeParams::func). A window whose blocks
+/// are all resident already does without them.
+bool kv_stream_resolves(const void* func);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
@@ -93,10 +107,14 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1, int64_t n_slots,
                   const QsaShapes& s, void* stream);
 
-/// Copy the first `n_blocks` blocks of the host copy into a fully resident (identity-layout) pool: the prompt
-/// path's staging of one layer. Not capturable (DMA).
+/// Copy blocks [first, n_blocks) of the host copy into the same places of an identity-layout pool: the prompt path's
+/// staging of one layer, a streamed pool that takes a whole conversation. Not capturable (DMA).
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream);
+                        const QsaShapes& s, void* stream, int64_t first = 0);
+
+/// The reverse: blocks [first, n_blocks) of an identity-layout pool into the same places of the host copy. Not capturable.
+void kv_stage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
+                      const QsaShapes& s, void* stream, int64_t first = 0);
 
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;

@@ -236,6 +236,15 @@ __global__ void resize_kernel(KvStreamMap m, int live) {
     }
 }
 
+__global__ void claim_kernel(KvStreamMap m, long long b0, long long b1) {
+    for (long long b = b0 + (long long) blockIdx.x * blockDim.x + threadIdx.x; b < b1; b += (long long) gridDim.x * blockDim.x) {
+        m.page_table[b] = (int32_t) b;
+        m.slot_block[b] = (int32_t) b;
+        m.slot_stamp[b] = -1;
+        m.slot_ref[b] = 0;
+    }
+}
+
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
@@ -266,6 +275,18 @@ void kv_stream_resize(const KvStreamMap& m, int64_t live, void* stream) {
     check("resize");
 }
 
+void kv_stream_claim(const KvStreamMap& m, int64_t b0, int64_t b1, void* stream) {
+    b1 = std::min(b1, std::min(m.n_slots, m.n_blocks));
+    if (b0 >= b1) return;
+    claim_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(m, b0, b1);
+    check("claim");
+}
+
+bool kv_stream_resolves(const void* func) {
+    return func == (const void*) resolve_kernel || func == (const void*) copy_kernel ||
+           func == (const void*) resolve_seg_kernel || func == (const void*) copy_seg_kernel;
+}
+
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
@@ -280,6 +301,11 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     if (m.n_slots < kKvStreamMinSlots) {
         qwada::log::error("qwada", "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
                              "slot twice", (long long) m.n_slots, RT);
+        std::exit(1);
+    }
+    if (m.n_miss < std::min(m.n_slots, n_q * (cap / s.page_size + 2))) {
+        qwada::log::error("qwada", "kv_stream: a miss list of %lld blocks is too short for %lld queries",
+                          (long long) m.n_miss, (long long) n_q);
         std::exit(1);
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
@@ -335,13 +361,24 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
 }
 
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream) {
-    if (n_blocks <= 0) return;
+                        const QsaShapes& s, void* stream, int64_t first) {
+    if (n_blocks <= first) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
+        if (cudaMemcpyAsync(r.dst[a] + first * r.len[a], r.src[a] + first * r.len[a],
+                            (size_t) ((n_blocks - first) * r.len[a]), cudaMemcpyDefault,
                             (cudaStream_t) stream) != cudaSuccess)
             check("stage");
+}
+
+void kv_stage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
+                      const QsaShapes& s, void* stream, int64_t first) {
+    if (n_blocks <= first) return;
+    const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the pool
+    for (int a = 0; a < r.n; ++a)
+        if (cudaMemcpyAsync((void*) (r.src[a] + first * r.len[a]), r.dst[a] + first * r.len[a],
+                            (size_t) ((n_blocks - first) * r.len[a]), cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+            check("stage to host");
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {

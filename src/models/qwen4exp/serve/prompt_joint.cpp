@@ -8,8 +8,7 @@ using qwada::prefill::Prefill;
 
 int64_t QfnRuntime::joint_rows() const {
     if (!slot0_is_solo || o.batch < 2 || o.prompt_cache <= 0 || o.read_beside || multi_gpu || piped || !stages.empty() ||
-        peer.valid() || !xpeers.empty() || qwada::kernels::cvec().loaded() || ((mtp_on || dflash2) && main_store() <= 0) ||
-        ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
+        peer.valid() || !xpeers.empty() || qwada::kernels::cvec().loaded() || ((mtp_on || dflash2) && main_store() <= 0))
         return 0;
     // What prompts share is the copies of the experts outside the cache.  Where the cache holds most of them a read
     // costs by its tokens, and the earlier prompts would only wait for the later ones.
@@ -86,8 +85,10 @@ Flow QfnRuntime::read_joint(std::vector<qwada::program::serve::JointRead>& reads
             from.push_back(i);
         }
     for (size_t i = parts.size(); i-- > 0;) {   // a later prompt's room may have taken an earlier one's spare cells
-        const int64_t cells = qwada::core::session_kv_cells(parts[i].slot > 0 ? *bslot_ss[0][(size_t) parts[i].slot] : ss);
-        if (cells >= 0 && cells < (int64_t) parts[i].ids.size()) {
+        const qwada::core::SessionState& s = parts[i].slot > 0 ? *bslot_ss[0][(size_t) parts[i].slot] : ss;
+        const int64_t cells = qwada::core::session_kv_cells(s), upto = (int64_t) parts[i].ids.size();
+        // (a streamed conversation longer than its pool is read alone, from the host copy)
+        if ((cells >= 0 && cells < upto) || !qwada::core::session_kv_bring_home(s, g, upto)) {
             total -= (int64_t) parts[i].ids.size() - 1 - parts[i].from;
             parts.erase(parts.begin() + (std::ptrdiff_t) i);
             from.erase(from.begin() + (std::ptrdiff_t) i);

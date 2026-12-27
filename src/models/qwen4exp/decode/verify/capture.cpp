@@ -28,6 +28,42 @@ void Verifier::refresh_ar() {
                      : "are 100% VRAM resident again: the zero-doorbell graph");
 }
 
+void Verifier::keep_resolves(cudaGraphExec_t exec, cudaGraph_t graph) {
+    Resolves r;
+    size_t n = 0;
+    std::vector<cudaGraphNode_t> nodes;
+    if (cudaGraphGetNodes(graph, nullptr, &n) == cudaSuccess && n > 0) {
+        nodes.resize(n);
+        if (cudaGraphGetNodes(graph, nodes.data(), &n) != cudaSuccess) nodes.clear();
+    }
+    for (cudaGraphNode_t node : nodes) {
+        cudaGraphNodeType t;
+        cudaKernelNodeParams p{};
+        if (cudaGraphNodeGetType(node, &t) == cudaSuccess && t == cudaGraphNodeTypeKernel &&
+            cudaGraphKernelNodeGetParams(node, &p) == cudaSuccess && qwada::kernels::kv_stream_resolves((const void*) p.func))
+            r.nodes.push_back(node);
+    }
+    (void) cudaGetLastError();
+    if (r.nodes.empty()) {
+        cudaGraphDestroy(graph);
+        return;
+    }
+    r.graph = graph;
+    resolves_[exec] = std::move(r);
+}
+
+bool Verifier::set_resolves(cudaGraphExec_t exec, bool on, std::string& err) {
+    const auto it = resolves_.find(exec);
+    if (it == resolves_.end() || it->second.on == on) return true;
+    for (cudaGraphNode_t node : it->second.nodes)
+        if (const cudaError_t e = cudaGraphNodeSetEnabled(exec, node, on ? 1u : 0u); e != cudaSuccess) {
+            err = std::string("verify: switching the K/V resolves: ") + cudaGetErrorString(e);
+            return false;
+        }
+    it->second.on = on;
+    return true;
+}
+
 bool Verifier::capture(int T, std::string& err) {
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     if (exec_t != nullptr) return true;
@@ -67,12 +103,13 @@ bool Verifier::capture(int T, std::string& err) {
     }
     prefer_shared_carveout(graph);   // the window's side branches run beside its main chain
     const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec_t, graph, cudaGraphInstantiateFlagUseNodePriority);
-    cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
+        cudaGraphDestroy(graph);
         if (pdl_try) return retry_plain(cudaGetErrorString(ie));
         err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
         return false;
     }
+    keep_resolves(exec_t, graph);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     if (pdl_try)

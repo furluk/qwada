@@ -152,6 +152,14 @@ bool Verifier::dm_stage_places(std::string& err) {
     return true;
 }
 
+// Each segment's slot writes and reads its cells in this window: whether every one of them is at home
+bool Verifier::slots_at_home(const int* slots, const int* lens, int S, const int64_t* pos0) {
+    bool home = true;
+    for (int s = 0; s < S; ++s)
+        if (!session_kv_window(*slots_[(size_t) slots[s]], pos0[s] + (lens != nullptr ? lens[s] : 1))) home = false;
+    return home;
+}
+
 bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
                              PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace qwada::kernels;
@@ -171,10 +179,12 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(batch_head_keep());
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R, 0)], cs_);
+    const cudaGraphExec_t window = exec_bm_[bkey(R, 0)];
+    const bool switched = set_resolves(window, !slots_at_home(rows, lens, S, pos), err);
+    const cudaError_t le = switched ? cudaGraphLaunch(window, cs_) : cudaErrorUnknown;
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
-        err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
+        if (switched) err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
         return false;
     }
     drv_after_launch(nullptr, nullptr);
@@ -346,7 +356,9 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     order_after_commit();
     set_head_keep(batch_head_keep());
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(S, base)], cs_);
+    const cudaGraphExec_t window = exec_bm_[bkey(S, base)];
+    if (!set_resolves(window, !slots_at_home(rows, nullptr, S, pos), err)) return false;
+    cudaError_t le = cudaGraphLaunch(window, cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(commit_bm_[S], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);

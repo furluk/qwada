@@ -97,6 +97,7 @@ Flow QfnRequest::read_to(int64_t to) {
     }
     const SplitPlan split = split_plan(at, to, win ? "a windowed read" : resumed_chunk > 0 ? "a resumed chunked read" : nullptr);
     const int64_t split_c = split.chunk;
+    runtime_.stage_kv(to);
     qwada::prefill::HybridChunk hybrid;
     runtime_.hybrid_rows = 0;
     const int64_t rows = to - at;
@@ -114,7 +115,9 @@ Flow QfnRequest::read_to(int64_t to) {
             else runtime_.hybrid_rows = rows;
         }
     }
-    if (!win && !lend(to - at, runtime_.err, split_c, split.head)) {
+    const bool lent = win || lend(to - at, runtime_.err, split_c, split.head);
+    runtime_.stage_kv(0);
+    if (!lent) {
         std::printf("ERR lending the prompt path its slots failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

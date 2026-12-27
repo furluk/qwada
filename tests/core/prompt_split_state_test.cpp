@@ -250,6 +250,78 @@ void run_lazy(bool streamed) {
     session_release(s);
     cudaFree(b);
 }
+// A streamed session whose pools may hold every cell: at home while they do, through growth, a smaller pool and back, a
+// reload from the host copy and a copy into another session.
+void run_pool() {
+    qsa_set_kv_int8(true);
+    qsa_set_kv_q4(false);
+    qsa_set_kv_hybrid(false);
+    const ModelGeometry g;
+    const int64_t K = 10, floor = 4096, cells = 32768, held = 13001;
+    std::string err;
+    SessionState a, b;
+    void *ab = nullptr, *bb = nullptr;
+    qsa_set_kv_resident(-1);
+    qsa_set_kv_elastic(floor);
+    const uint64_t bytes = session_bytes(g, cells, K);
+    CHECK(cudaMalloc(&ab, bytes) == cudaSuccess && session_init(g, cells, K, ab, a) > 0);
+    CHECK(cudaMalloc(&bb, bytes) == cudaSuccess && session_init(g, cells, K, bb, b) > 0);
+    qsa_set_kv_elastic(0);
+    qsa_set_kv_resident(0);
+    const qwada::kernels::QsaShapes s = qwada::kernels::qsa_real_shapes();
+    const size_t codes = (size_t) held * g.n_head_kv * g.head_dim, scales = codes / qwada::kernels::KV_Q8_GROUP * 2;
+    // the slots' bytes of the held cells against a host copy's, every layer
+    auto same = [&](const SessionState& x, const SessionState& y) {
+        bool ok = true;
+        for (int64_t j = 0; j < x.qsa_alloc; ++j) {
+            const QsaState &p = x.qsa_states[j], &q = y.qsa_states[j];
+            ok = ok && get(p.k_q, codes) == get(q.host.k_q, codes) && get(p.v_q, codes) == get(q.host.v_q, codes) &&
+                 get(p.k_scale, scales) == get(q.host.k_scale, scales) && get(p.v_scale, scales) == get(q.host.v_scale, scales);
+            const std::vector<uint8_t> t = get(p.page_table, (size_t) (held / s.page_size) * 4);
+            for (int64_t i = 0; i < held / s.page_size; ++i) ok = ok && ((const int32_t*) t.data())[i] == (int32_t) i;
+        }
+        return ok;
+    };
+    CHECK(a.qsa_states[0].kv_mode == 1 && session_kv_pool(a) >= cells);
+    session_zero(a, g, nullptr, nullptr);
+    session_zero(b, g, nullptr, nullptr);
+    CHECK(session_kv_window(a, floor) && !session_kv_pool_covers(a, held));
+    CHECK(session_kv_map(a, 2 * floor, err) && session_kv_window(a, 2 * floor));   // grown before anything past it was written
+    CHECK(session_kv_map(a, held, err) && session_kv_window(a, held));
+    for (int64_t j = 0; j < a.qsa_alloc; ++j) {
+        const QsaState& q = a.qsa_states[j];
+        fill(q.host.k_q, codes); fill(q.host.v_q, codes); fill(q.host.k_scale, scales); fill(q.host.v_scale, scales);
+        qsa_kv_reload(q, g, held, nullptr);
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess && session_kv_at_home(a, held) && same(a, a));
+    // a smaller pool gives VRAM back and keeps the cells; what is past it streams, and it comes home when it fits again
+    const uint64_t mapped = session_kv_mapped_bytes(a), less = session_kv_bytes_for(a, held, 2 * floor);
+    session_kv_set_pool(a, 2 * floor);
+    CHECK(session_kv_unmap(a, session_kv_cells(a), err) && session_kv_cells(a) >= held && session_kv_mapped_bytes(a) < mapped &&
+          session_kv_mapped_bytes(a) >= less);
+    CHECK(session_kv_at_home(a, 2 * floor) && !session_kv_at_home(a, held) && !session_kv_bring_home(a, g, held));
+    CHECK(!session_kv_window(a, held) && !session_kv_at_home(a, 1));
+    session_kv_set_pool(a, 4 * floor);
+    CHECK(session_kv_cells(a) < held && session_kv_map(a, held, err) && !session_kv_at_home(a, held) &&
+          session_kv_pool_covers(a, held));
+    CHECK(session_kv_bring_home(a, g, held) && session_kv_at_home(a, held) && same(a, a));
+    // into another session, from the slots and from the host copy
+    CHECK(session_kv_map(b, held, err));
+    for (const bool home : {true, false}) {
+        if (!home) CHECK(!session_kv_window(a, cells));
+        for (int64_t j = 0; j < b.qsa_alloc; ++j) {
+            const QsaState& q = b.qsa_states[j];
+            cudaMemset(q.host.k_q, 0x7f, codes);
+            cudaMemset(q.k_q, 0x7f, codes);
+            CHECK(conversation_kv_copy(a.qsa_states[j], q, g, held, true, err));
+        }
+        CHECK(cudaDeviceSynchronize() == cudaSuccess && session_kv_at_home(b, held) && same(b, a) && same(b, b));
+    }
+    std::printf("prompt_split_state_test: a streamed session's pools: %s\n", g_fail ? "FAILED" : "ok");
+    for (SessionState* x : {&a, &b}) session_release(*x);
+    cudaFree(ab);
+    cudaFree(bb);
+}
 }  // namespace
 
 int main() {
@@ -270,6 +342,7 @@ int main() {
     }
     run_lazy(false);
     run_lazy(true);
+    run_pool();
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }
     std::printf("prompt_split_state_test: ok\n");
     return 0;

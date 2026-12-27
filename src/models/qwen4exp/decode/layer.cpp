@@ -407,7 +407,7 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 }
 // namespace
 namespace {
-// KV streaming: 0 keeps every cell in VRAM.
+// KV streaming: 0 keeps every cell in VRAM, below 0 streams with pools that may hold every cell.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
 // the elastic KV's floor (0: off)
@@ -423,13 +423,13 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
-    if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+    if (g_kv_resident == 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
     } else {
         const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
-        if (r < p.pages) { p.mode = 1; p.slots = r; }
+        if (r < p.pages) { p.mode = 1; p.slots = g_kv_resident < 0 ? p.pages : r; }
     }
     return p;
 }
@@ -452,7 +452,53 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 }
 }  // namespace
 
-void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
+namespace {
+int64_t kv_page_cells() { return qwada::kernels::qsa_real_shapes().page_size; }
+int64_t kv_pages(int64_t cells) { return (cells + kv_page_cells() - 1) / kv_page_cells(); }
+// Nothing resident, then every block the pool can hold in the slot of its own number
+void kv_home_reset(const QsaState& st, void* stream) {
+    qwada::kernels::kv_stream_reset(st.map, stream);
+    qwada::kernels::kv_stream_claim(st.map, 0, st.home->live, stream);
+    st.home->pages = st.home->live;
+    st.home->written = 0;
+}
+}  // namespace
+
+bool qsa_kv_at_home(const QsaState& st, int64_t cells) {
+    return st.kv_mode == 0 || (st.home != nullptr && kv_pages(cells) <= st.home->pages);
+}
+
+bool qsa_kv_pool_covers(const QsaState& st, int64_t cells) {
+    return st.kv_mode == 0 || (st.home != nullptr && kv_pages(cells) <= st.home->live);
+}
+
+void qsa_kv_wrote(const QsaState& st, int64_t cells) {
+    if (st.home != nullptr) st.home->written = std::max(st.home->written, cells);
+}
+
+bool qsa_kv_window(const QsaState& st, int64_t cells) {
+    qsa_kv_wrote(st, cells);
+    if (qsa_kv_at_home(st, cells)) return true;
+    if (st.home != nullptr) st.home->pages = 0;
+    return false;
+}
+
+void qsa_kv_reload(const QsaState& st, const ModelGeometry& g, int64_t cells, void* stream, const QsaState* from) {
+    if (st.kv_mode != 1) return;
+    if (qsa_kv_pool_covers(st, cells)) {
+        kv_home_reset(st, stream);
+        qwada::kernels::KvHostPools src = st.host;
+        if (from != nullptr)
+            src = {from->k_pool, from->v_pool, from->k_q, from->v_q, from->k_scale, from->v_scale, from->k_q4, from->v_q4};
+        qwada::kernels::kv_stage_from_host(qsa_attn_pools(st), src, qsa_kv_format(st), kv_pages(cells), qsa_shapes(g), stream);
+    } else {
+        qwada::kernels::kv_stream_reset(st.map, stream);
+        if (st.home != nullptr) st.home->pages = 0;
+    }
+    if (st.home != nullptr) st.home->written = cells;
+}
+
+void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
@@ -592,8 +638,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.map.slot_block = c.take<int32_t>((uint64_t) p.slots);
         st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
         st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
-        st.map.miss_block = c.take<int32_t>((uint64_t) p.slots);
-        st.map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
+        st.map.n_miss = std::min(p.slots, qwada::kernels::kKvStreamMaxMisses);
+        st.map.miss_block = c.take<int32_t>((uint64_t) st.map.n_miss);
+        st.map.miss_slot = c.take<int32_t>((uint64_t) st.map.n_miss);
         st.map.ctl = c.take<int32_t>((uint64_t) qwada::kernels::kKvCtlInts);
     }
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
@@ -671,11 +718,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
+        st.home = new KvHome();
         qwada::kernels::kv_stream_reset(st.map, nullptr);
-        const auto resize = [map = st.map](int64_t held) {
-            qwada::kernels::kv_stream_resize(map, std::min(held, map.n_slots), nullptr);
+        const auto resize = [map = st.map, home = st.home](int64_t held) {
+            const int64_t live = std::min(held, map.n_slots), was = home->live;
+            qwada::kernels::kv_stream_resize(map, live, nullptr);
+            home->live = live;
+            // new slots join the row while nothing was written past it: their cells are still to come
+            if (home->pages == was && live > was && kv_pages(home->written) <= was) {
+                qwada::kernels::kv_stream_claim(map, was, live, nullptr);
+                home->pages = live;
+            }
+            home->pages = std::min(home->pages, live);
         };
-        resize(st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : p.slots);
+        resize(st.kv_arena != nullptr ? st.kv_arena->pool_cells() / s.page_size : p.slots);
         if (st.kv_arena != nullptr) st.kv_arena->on_resize(resize);
     } else {
         qwada::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
@@ -690,13 +746,15 @@ int64_t qsa_kv_elastic() { return g_kv_elastic; }
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
     st.kv_arena = nullptr;
+    delete st.home;
+    st.home = nullptr;
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, bool keep_cells) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // elastic: only the backed pages (the rest has no memory; mapping more zeroes it)
-    const int64_t pages = keep_cells ? 0 : st.kv_arena != nullptr ? std::min(st.n_slots, st.kv_arena->cells() / s.page_size) : st.n_slots;
+    const int64_t pages = keep_cells ? 0 : st.kv_arena != nullptr ? std::min(st.n_slots, st.kv_arena->pool_cells() / s.page_size) : st.n_slots;
     const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
@@ -714,10 +772,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, bo
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
     }
-    // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
+    // A streamed state starts over with its blocks at their own slots. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) qwada::kernels::kv_stream_reset(st.map, stream);
+    if (st.kv_mode == 1) kv_home_reset(st, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     // elastic: the pooled rows of the backed pages and the spare rows past them (mapping more zeroes the rest)
@@ -1057,6 +1115,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
     qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
     // KV streaming: every block the selection names is made resident before anything reads it
+    (void) qsa_kv_window(st, pos + 1);
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
     if (st.kv_rot) qwada::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
     if (dump == nullptr) {

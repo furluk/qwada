@@ -66,8 +66,10 @@ void ConversationKvDeferral::copy(int dev) {
     auto issue = [&](int h) {
         half[(size_t) h] = {next, next};
         for (size_t used = 0; st == cudaSuccess && next < pieces_.size() && used + pieces_[next].bytes <= kHalfBytes; ++next) {
-            st = cudaMemcpyAsync(at(h) + used, pieces_[next].src, pieces_[next].bytes, cudaMemcpyDeviceToHost, stream);
-            used += pieces_[next].bytes;
+            const ConversationKvPiece& p = pieces_[next];
+            if (p.in_ram) std::memcpy(p.dst, p.src, p.bytes);   // a streamed layer's cells go straight to the image
+            else st = cudaMemcpyAsync(at(h) + used, p.src, p.bytes, cudaMemcpyDeviceToHost, stream);
+            used += p.bytes;
         }
         half[(size_t) h].last = next;
         if (st == cudaSuccess) st = cudaEventRecord(static_cast<cudaEvent_t>(events_[(size_t) h]), stream);
@@ -83,7 +85,7 @@ void ConversationKvDeferral::copy(int dev) {
         safe_.notify_all();
         const uint8_t* from = at(h);
         for (size_t i = done.first; i < done.last; from += pieces_[i].bytes, ++i)
-            std::memcpy(pieces_[i].dst, from, pieces_[i].bytes);
+            if (!pieces_[i].in_ram) std::memcpy(pieces_[i].dst, from, pieces_[i].bytes);
     }
     if (st != cudaSuccess) (void) cudaStreamSynchronize(stream);
     status_ = st;

@@ -52,8 +52,14 @@ bool Prefill::drain_pipeline(std::string& err) {
     return ok;
 }
 
+bool Prefill::kv_landed(bool ok, std::string& err) {
+    if (impl_->kv_out == nullptr || cudaStreamSynchronize(impl_->kv_out) == cudaSuccess) return ok;
+    if (ok) err = std::string("prefill: the K/V's copy to RAM: ") + cudaGetErrorString(cudaGetLastError());
+    return false;
+}
+
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release) {
-    const bool body_ok = run_impl(tokens, n, pos0, err, release);
+    const bool body_ok = kv_landed(run_impl(tokens, n, pos0, err, release), err);
     // the tokens the warm-up reads belong to this request: wait for it once the run that reads them is over
     impl_->warm.pending = false;
     if (impl_->warm.fut.valid() && (!body_ok || pos0 + n >= impl_->warm.to)) impl_->warm.fut.wait();
@@ -72,8 +78,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 bool Prefill::run_joint(const std::vector<Part>& parts, std::string& err) {
     std::vector<int64_t> tokens;
     for (const Part& p : parts) {
-        const core::QsaState& st = p.ss->qsa_states[p.ss->qsa_primary()];
-        if (p.n <= 0 || st.kv_mode == 1 || p.pos0 + p.n > impl_->ss->qsa_states[impl_->ss->qsa_primary()].max_cells) {
+        if (p.n <= 0 || !core::session_kv_at_home(*p.ss, p.pos0 + p.n) || p.pos0 + p.n > impl_->ss->qsa_states[impl_->ss->qsa_primary()].max_cells) {
             err = "prefill: a part cannot be read jointly";
             return false;
         }
@@ -84,7 +89,7 @@ bool Prefill::run_joint(const std::vector<Part>& parts, std::string& err) {
         err = "prefill: a joint read needs one text chunk on one card";
         return false;
     }
-    return run_impl(tokens.data(), n, 0, err, {}, &parts);
+    return kv_landed(run_impl(tokens.data(), n, 0, err, {}, &parts), err);
 }
 
 }  // namespace qwada::prefill

@@ -135,6 +135,8 @@ inline float* group_gu(float* gu, float* dm, int64_t first) {
     return gu == dm ? dm + first * (N - 2 * FF) : gu;
 }
 float* grp_scales(uint8_t* grp_d);
+// The pages of the K/V staging pool a streamed session's next read needs (0: it reads its own slots).
+int64_t stage_pages(const core::SessionState& ss);
 void take_stage(Alloc& o, const core::SessionState& ss, const qwada::kernels::QsaShapes& s,
                 qwada::kernels::KvHostPools& st, bool& ok);
 qwada::kernels::QsaAttnPools pools_of(const qwada::kernels::KvHostPools& h, const int32_t* table);

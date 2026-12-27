@@ -67,7 +67,7 @@ int Prefill::Run::Chunk::finish() {
         return 0;
     }
     if (owner.on_chunk || owner.on_stage_chunk) {
-        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess || (m.kv_out && cudaStreamSynchronize(m.kv_out) != cudaSuccess)) {
             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }

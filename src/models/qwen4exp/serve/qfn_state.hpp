@@ -407,6 +407,11 @@ private:
     int64_t rr{};
 
     int64_t part_slots(const PfPart& p, int64_t c);
+    /// Prompt buffers lent by the cache hold the K/V staging of the read at hand only: set for a read up to `to`, 0 between
+    /// reads.
+    bool stage_by_read = false;
+    int64_t stage_now = 0;   ///< the pages set now
+    void stage_kv(int64_t to);
     uint64_t part_bytes(const PfPart& p, int32_t first);
     int init_prompt_paths();
     bool split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at);

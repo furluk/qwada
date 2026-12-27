@@ -56,12 +56,20 @@ size_t ple_buffer_bytes(size_t T, const core::SessionState& ss) {
     return ple_buffer_bytes(T, ple.table->packed_bytes(1));
 }
 
-// the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
+int64_t stage_pages(const core::SessionState& ss) {
+    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+    if (q0.kv_mode != 1) return 0;
+    return q0.home != nullptr && q0.home->staged >= 0 ? std::min(q0.home->staged, q0.n_pages) : q0.n_pages;
+}
+
+// the staging pool of a streamed session: the pages of one layer (same sequence in init and bytes_needed)
 void take_stage(Alloc& o, const core::SessionState& ss, const qwada::kernels::QsaShapes& s,
                 qwada::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    const int64_t pages = stage_pages(ss);
+    st = {};
+    if (pages <= 0) return;
+    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (q0.kv_q4) {
         st.k_q4 = o.take<uint8_t>(rows * qwada::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
         st.v_q4 = o.take<uint8_t>(rows * qwada::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
@@ -389,6 +397,7 @@ bool Prefill::carve(size_t T, void* alloc, bool resident_only) {
     m.ple_emb = reinterpret_cast<float*>(o.take<uint8_t>(m.ple_device_bytes, ok));
     m.ple_norm = o.take<float>((size_t) qwada::kernels::ple_hc_dim(), ok);
     take_stage(o, ss, s, m.stage, ok);
+    m.stage_pages = stage_pages(ss);
     m.T = (int64_t) T;
     return ok;
 }

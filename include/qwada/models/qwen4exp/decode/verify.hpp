@@ -621,6 +621,18 @@ private:
         cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit = nullptr;
     };
     std::map<SessionState*, SoloGraphs> solo_sets_;   // the solo graphs of the sessions not bound now
+    /// A window graph's resolves of a streamed K/V (kv_stream.hpp), switched off while the window's blocks are all at
+    /// home.  Switching needs the graph it was made from.
+    struct Resolves {
+        cudaGraph_t graph = nullptr;
+        std::vector<cudaGraphNode_t> nodes;
+        bool on = true;
+    };
+    std::map<cudaGraphExec_t, Resolves> resolves_;
+    /// Takes `graph`, which `exec` was instantiated from: kept when it has resolves, else destroyed.
+    void keep_resolves(cudaGraphExec_t exec, cudaGraph_t graph);
+    bool set_resolves(cudaGraphExec_t exec, bool on, std::string& err);
+    bool slots_at_home(const int* slots, const int* lens, int S, const int64_t* pos0);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T token ids followed by the solo head cutoff

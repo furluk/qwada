@@ -5,6 +5,15 @@
 
 namespace qwada::models::qwen4exp::serve {
 
+void QfnRuntime::stage_kv(int64_t to) {
+    if (!stage_by_read) return;
+    const int64_t page = qwada::kernels::qsa_real_shapes().page_size;
+    const qwada::core::SessionState& s = rsp != nullptr ? *rsp : ss;
+    stage_now = qwada::core::session_kv_pool_covers(s, to) ? 0 : (to + page - 1) / page;
+    qwada::core::session_kv_stage(ss, stage_now);
+    qwada::core::session_kv_stage(s, stage_now);
+}
+
 int64_t QfnRuntime::part_slots(const PfPart& p, int64_t c) {
     return serve_loans::cache_slots_for(*p.cache, qwada::prefill::Prefill::bytes_needed(g, *p.ses, c));
 }
@@ -223,6 +232,9 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         else if (beside)
             loan_lim = runtime_.kLendCapDecoding;
     }
+    // the staged K/V of a long conversation takes a part of the loan the chunk was planned for
+    if (runtime_.stage_now > 0 && runtime_.pf_parts[0].first >= 0)
+        loan_lim = std::min<int64_t>(loan_lim, runtime_.pf_parts[0].cache->slots() - runtime_.pf_parts[0].first);
     if (loan_lim != std::numeric_limits<int64_t>::max() && !runtime_.pf_parts.empty() && runtime_.pf_parts[0].first >= 0) {
         const int64_t lc = std::max<int64_t>(256, engine_local::biggest_chunk(cap, [&](int64_t t) {
             return runtime_.part_slots(runtime_.pf_parts[0], t) <= loan_lim;
@@ -264,7 +276,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - slots));
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
-            if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied &&
+            if (want <= p.lent_chunk && p.sp->stage_holds() && p.sp->ring_depth() == ring_now && !ov_copied &&
                 (fixed_chunk <= 0 || want == p.sp->chunk()))
                 continue;   // its loan covers this (a fixed chunk must be the layout's)
             // the slots the new loan takes again are not refilled first (their experts would be
@@ -288,7 +300,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!runtime_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }
-        if (loan_bytes || want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
+        if (loan_bytes || want != p.sp->chunk() || !p.sp->stage_holds() || first != p.first_now || p.sp->ring_depth() != ring_now) {
             if (!p.sp->relayout(want, p.cache->device_slot(first), runtime_.part_bytes(p, first), e, false,
                                 loan_bytes ? prompt_space.get() : nullptr, loan_bytes ? prompt_bytes : 0)) return false;
             p.first_now = loan_bytes ? -1 : first;   // a request's spare allocation ends at refill
@@ -376,6 +388,8 @@ int QfnRuntime::init_prompt() {
         pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
         for (auto& st : stages)
             pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
+        stage_by_read = pf_parts.size() == 1;
+        stage_kv(0);
         // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the
         // 128-slot floor.  The percentage cap is an auto-chunk rule and only the auto scan applies it - an
         // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
@@ -478,6 +492,10 @@ int QfnRuntime::init_prompt() {
                                      "the last %lld of them", p.dev < 0 ? 0 : p.dev,
                              (long long) p.cache->slots(), (long long) o.prefill_chunk,
                              (long long) part_slots(p, o.prefill_chunk));
+        }
+        if (stage_by_read && chunk <= 0) {   // the prompt path's own buffers stage any read
+            stage_by_read = false;
+            qwada::core::session_kv_stage(ss, -1);
         }
     } else if (o.prefill_auto && d_res == nullptr) {
         o.prefill_chunk = 1024;   // no expert cache at all: small buffers of its own

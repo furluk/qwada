@@ -89,7 +89,7 @@ bool Prefill::Run::Chunk::can_graph_layers() {
     // Host grouping waits for the picks. Check every layer before starting a capture.
     int qsa = 0;
     for (int64_t l = 0; l < LE; ++l) {
-        if (core::is_qsa_layer(g, l) && ss.qsa_states[qsa++].kv_mode != 0) return false;
+        if (core::is_qsa_layer(g, l) && !core::qsa_kv_at_home(ss.qsa_states[qsa++], pos0 + n)) return false;
         mmq::Resident table;
         if (!Experts(*this, l).resident_table(table)) return false;
     }

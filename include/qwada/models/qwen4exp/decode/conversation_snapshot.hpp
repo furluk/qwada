@@ -21,6 +21,7 @@ struct ConversationKvPiece {
     uint8_t* dst = nullptr;
     const uint8_t* src = nullptr;
     size_t bytes = 0;
+    bool in_ram = false;   ///< `src` is host memory (a streamed layer's own copy)
 };
 // With `pieces`, the image's buffers are sized and the copies into them listed instead of made.
 // A nonzero unchanged_tokens is valid only for storage retained from an image

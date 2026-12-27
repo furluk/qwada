@@ -62,8 +62,8 @@ bool Verifier::capture_batch(int R, int hbase, std::string& err) {
 bool Verifier::instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority) {
     const cudaError_t ie = priority ? cudaGraphInstantiateWithFlags(&ex, graph, cudaGraphInstantiateFlagUseNodePriority)
                                     : cudaGraphInstantiate(&ex, graph, 0);
-    cudaGraphDestroy(graph);
-    if (ie != cudaSuccess) { ex = nullptr; err = std::string("verify: batch instantiate: ") + cudaGetErrorString(ie); return false; }
+    if (ie != cudaSuccess) { cudaGraphDestroy(graph); ex = nullptr; err = std::string("verify: batch instantiate: ") + cudaGetErrorString(ie); return false; }
+    keep_resolves(ex, graph);
     cudaGraphUpload(ex, cs_);
     cudaStreamSynchronize(cs_);
     return true;

@@ -133,6 +133,9 @@ struct Prefill::Impl {
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     qwada::kernels::KvHostPools stage;
+    cudaStream_t kv_out = nullptr;           // a chunk's cells on their way to the host copy, beside the layers after them
+    cudaEvent_t kv_ev = nullptr;
+    int64_t stage_pages = 0;                 // ... and the pages it was laid out for
     int32_t* ident_table = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;

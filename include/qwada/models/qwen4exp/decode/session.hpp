@@ -114,8 +114,23 @@ void session_release(SessionState& s);
 /// backed (-1: not elastic, every cell is).  `session_kv_grow_bytes`: the VRAM backing `cells` would add.  `map`
 /// backs at least `cells` cells in every layer (zeroed); `unmap` gives back what lies past `cells`.
 int64_t session_kv_cells(const SessionState& s);
+/// Streamed layers of an elastic session: the most cells their VRAM pools may hold (every other session: the context).
+/// Setting it maps nothing: `session_kv_map` / `session_kv_unmap` with the session's cells follow it.
+int64_t session_kv_pool(const SessionState& s);
+void session_kv_set_pool(SessionState& s, int64_t cells);
+/// qsa_kv_window, qsa_kv_at_home and qsa_kv_pool_covers over the session's layers: true when it is so for every one.
+bool session_kv_window(const SessionState& s, int64_t cells);
+bool session_kv_at_home(const SessionState& s, int64_t cells);
+bool session_kv_pool_covers(const SessionState& s, int64_t cells);
+/// The session's first `cells` cells at home in every layer whose pool can hold them (qsa_kv_reload); waits for the
+/// copies. True when all are.
+bool session_kv_bring_home(const SessionState& s, const ModelGeometry& g, int64_t cells);
+/// The pages the session's next prompt read stages from the host copy (KvHome::staged).
+void session_kv_stage(const SessionState& s, int64_t pages);
 uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells);
 uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
+/// ... with pools of at most `pool` cells (session_kv_set_pool).
+uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells, int64_t pool);
 /// The VRAM backing the session's elastic KV now (0 when it is not elastic).
 uint64_t session_kv_mapped_bytes(const SessionState& s);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom = nullptr, vmm::Transfer* pages = nullptr);

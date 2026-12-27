@@ -24,7 +24,7 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
     if (core::is_qsa_layer(g, L)) {
         int64_t qi = 0;
         for (int64_t i = 0; i < L; ++i) qi += core::is_qsa_layer(g, i) ? 1 : 0;
-        if (ss.qsa_states[(size_t) qi].kv_mode == 1) return;
+        if (!core::qsa_kv_at_home(ss.qsa_states[(size_t) qi], p0 + T)) return;
     }
     if (m.ahead_ev == nullptr && cudaEventCreateWithFlags(&m.ahead_ev, cudaEventDisableTiming) != cudaSuccess) {
         m.ahead_ev = nullptr;

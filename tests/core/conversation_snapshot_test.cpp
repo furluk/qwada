@@ -231,7 +231,7 @@ void full_session(int fmt, int mode, int experts) {
         SavedConversation later;
         std::vector<ConversationKvPiece> pieces;
         check(conversation_snapshot_save(later,view,ss,g,&draft.state,err,{},nullptr,nullptr,{},{&deferral,&pieces}) &&
-              pieces.empty()==(ss.qsa_states[0].kv_mode!=0),"capture B with its cells left as pieces");
+              !pieces.empty(),"capture B with its cells left as pieces");
         const size_t estimate=later.bytes();
         cells.start(std::move(pieces),ss,later.live.state_a.data());
         SavedConversation moved=std::move(later);   // the buffers stay where they are

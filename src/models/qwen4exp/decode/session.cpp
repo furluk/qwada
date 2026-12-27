@@ -155,6 +155,55 @@ void session_release(SessionState& s) {
         }
 }
 
+bool session_kv_window(const SessionState& s, int64_t cells) {
+    bool home = true;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (!qsa_kv_window(s.qsa_states[s.qsa_ord0 + j], cells)) home = false;
+    return home;
+}
+
+bool session_kv_at_home(const SessionState& s, int64_t cells) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (!qsa_kv_at_home(s.qsa_states[s.qsa_ord0 + j], cells)) return false;
+    return true;
+}
+
+bool session_kv_pool_covers(const SessionState& s, int64_t cells) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (!qsa_kv_pool_covers(s.qsa_states[s.qsa_ord0 + j], cells)) return false;
+    return true;
+}
+
+bool session_kv_bring_home(const SessionState& s, const ModelGeometry& g, int64_t cells) {
+    bool home = true, moved = false;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (qsa_kv_at_home(st, cells)) continue;
+        if (!qsa_kv_pool_covers(st, cells)) { home = false; continue; }
+        qsa_kv_reload(st, g, cells, nullptr);
+        moved = true;
+    }
+    return (!moved || cudaStreamSynchronize(nullptr) == cudaSuccess) && home;
+}
+
+void session_kv_stage(const SessionState& s, int64_t pages) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvHome* h = s.qsa_states[s.qsa_ord0 + j].home) h->staged = pages;
+}
+
+int64_t session_kv_pool(const SessionState& s) {
+    if (s.qsa_states == nullptr || s.qsa_alloc <= 0) return s.max_cells;
+    const QsaState& st = s.qsa_states[s.qsa_ord0];
+    return st.kv_mode == 1 && st.kv_arena != nullptr ? st.kv_arena->pool_pages() * st.kv_arena->page_cells() : s.max_cells;
+}
+
+void session_kv_set_pool(SessionState& s, int64_t cells) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_mode == 1 && st.kv_arena != nullptr) st.kv_arena->set_pool_pages(cells / st.kv_arena->page_cells());
+    }
+}
+
 int64_t session_kv_cells(const SessionState& s) {
     int64_t c = -1;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
@@ -178,6 +227,17 @@ uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells) {
     uint64_t b = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->bytes_for(cells);
+    for (const KvArena* a : s.kv_extra) b += a->bytes_for(cells);
+    return b;
+}
+
+uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells, int64_t pool) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (const KvArena* a = st.kv_arena)
+            b += a->bytes_for(cells, st.kv_mode == 1 ? pool / a->page_cells() : a->pool_pages());
+    }
     for (const KvArena* a : s.kv_extra) b += a->bytes_for(cells);
     return b;
 }
@@ -342,6 +402,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     sh.idx_dim = g.idx_key_dim;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        (void) qsa_kv_window(q, pos + 1);
         qsa_step_fill(q.host_step, pos, sh);
         for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
     }

@@ -442,7 +442,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         if (yield && yield()) return false;
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
                                   unchanged, reused_bytes, stream ? &stream->layers[j] : nullptr,
-                                  owned(ss, j).kv_mode == 0 ? defer.kv : nullptr)) return false;
+                                  defer.kv)) return false;
     }
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.

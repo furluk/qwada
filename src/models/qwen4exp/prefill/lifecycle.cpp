@@ -45,6 +45,8 @@ void Prefill::release() {
     }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->ple_s) cudaStreamDestroy(impl_->ple_s);
+    if (impl_->kv_out) cudaStreamDestroy(impl_->kv_out);
+    if (impl_->kv_ev) cudaEventDestroy(impl_->kv_ev);
     if (impl_->ple_free) cudaEventDestroy(impl_->ple_free);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     for (float* p : {impl_->cpu_x, impl_->cpu_rows})
@@ -57,6 +59,7 @@ void Prefill::release() {
 }
 
 void Prefill::set_session(core::SessionState& ss) { impl_->ss = &ss; }
+bool Prefill::stage_holds() const { return impl_->stage_pages >= stage_pages(*impl_->ss); }
 
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,

@@ -109,10 +109,11 @@ struct Experts::Impl {
     }
 
     const uint8_t* blob(int layer, int e) const { return ram + ((size_t) layer * n_expert + e) * blob_bytes; }
+    const uint8_t* columns(int layer, int e) const { return cols ? cols + ((size_t) layer * n_expert + e) * cols_bytes : nullptr; }
     cpu::ExpertJobMulti job(int layer, int e) const {
         cpu::ExpertJobMulti j;
         j.blob = blob(layer, e);
-        if (cols) j.down_cols = cols + ((size_t) layer * n_expert + e) * cols_bytes;
+        j.down_cols = columns(layer, e);
         return j;
     }
     // The hidden values are mostly zero: by columns the CPU reads the others' weights alone.
@@ -552,7 +553,13 @@ const uint8_t* Experts::copy(int layer, int e) const {
 
 const uint8_t* Experts::host(int layer, int e) const { return impl_->blob(layer, e); }
 
+const uint8_t* Experts::columns(int layer, int e) const { return impl_->columns(layer, e); }
+
 bool Experts::has_cpu() const { return impl_->pool != nullptr; }
+
+cpu::ExpertPool* Experts::pool() const { return impl_->pool.get(); }
+
+const cpu::NativeFmt& Experts::format() const { return impl_->fmt; }
 
 void Experts::compute(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out) {
     Impl& p = *impl_;

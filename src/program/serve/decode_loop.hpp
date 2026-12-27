@@ -20,8 +20,9 @@ Flow Request::decode_loop(B& b) {
     produced_n = 0;
     draft_offered = 0;
     draft_accepted = 0;
-    window = std::vector<int32_t>((size_t) b.max_window());
-    outv = std::vector<int32_t>((size_t) b.max_window());
+    const size_t most_rows = (size_t) (ppl != nullptr ? std::max(b.max_window(), req_ppl_t) : b.max_window());
+    window = std::vector<int32_t>(most_rows);
+    outv = std::vector<int32_t>(most_rows);
     consumed.reserve((size_t) (n + max_new + b.max_window()));
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
     finish = "length";
@@ -104,12 +105,13 @@ Flow Request::decode_loop(B& b) {
         if (ppl != nullptr) {   // every row scored and committed
             a = T - 1;
             for (int t = 0; t < T; ++t) {
+                outv[(size_t) t] = ppl->token(p + t + 1);   // as if every draft were accepted: x, the MTP
+                if (!ppl->scores(p + t)) continue;
                 std::vector<float> lg((size_t) runtime_.n_vocab);
                 if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
                     std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
                     return Flow::error;
                 }
-                outv[(size_t) t] = ppl->token(p + t + 1);   // as if every draft were accepted: x, the MTP
             }
         }
         bool hold = false;

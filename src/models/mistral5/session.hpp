@@ -20,6 +20,7 @@ public:
     int max_window() const override { return m_.window(); }
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
+    model::Result probe_env(program::ProbeEnv& env) override;
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
@@ -27,7 +28,8 @@ public:
     static model::Result decode_joint(Session* const* s, const model::DecodeRequest* r, int n);
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const float* bias, int32_t& token) override;
-    model::Result copy_logits(float* out) override;
+    model::Result copy_logits(int row, float* out) override;
+    int scored_window() const override { return kRows; }
     model::Result draft_begin(int32_t anchor, int64_t pos) override;
     static model::Result draft_joint(Session* const* s, const int32_t* anchors, const int64_t* pos, int n);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n) override;
@@ -35,8 +37,9 @@ public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     void end_prompt() override;
-    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows) override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos) override;
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               const std::function<bool(double)>& between) override;
+    model::Result prefill_embeddings(const model::PrefillRequest& r, const float* rows) override;
 
     // session_state.cpp
     model::Result reserve(int64_t positions) override;
@@ -74,7 +77,7 @@ private:
     // session_prompt.cpp
     model::Result read(const model::PrefillRequest& r, const float* embeddings);
     /// The request's rows, `share` of them done: other sessions' windows may run now.
-    bool between(const model::PrefillRequest& r, double share, std::string& err) const;
+    bool between(const std::function<bool(double)>& windows, int reader, double share, std::string& err) const;
     bool read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
     bool read_windows(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
 

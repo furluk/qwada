@@ -143,6 +143,8 @@ public:
     bool ahead(int reader, int64_t rows, std::string& err);
     /// Whether they still can, for a window each.
     bool beside(int reader) const;
+    /// While `still`, no cells move: some of the experts' copies are lent.
+    void keep_still(bool still) { still_ = still; }
 
     cudaStream_t stream() const { return stream_; }
     PromptPath& prompt() { return *prompt_; }
@@ -180,6 +182,7 @@ private:
     // window_cells.cpp
     int64_t first_cell(int slot) const { return slot * cells_.stride(); }
     bool lately(int slot) const { return seen_[(size_t) slot] > 0 && serial_ - seen_[(size_t) slot] < (uint64_t) slots_; }
+    bool still() const { return still_ || (prompt_ && prompt_->open()); }
     bool reach(int slot, int64_t positions, std::string& err);
     bool move_cells(int slot, int64_t positions, std::string& err);
     bool change(uint64_t takes, uint64_t gives, const std::function<bool(core::vmm::Transfer&)>& f, std::string& err);
@@ -231,6 +234,7 @@ private:
     void* pick_scr_ = nullptr;
     DraftTable *dt_ = nullptr, *dt_h_ = nullptr;
     Cells cells_;
+    bool still_ = false;
     std::vector<int64_t> want_, end_;            // [slot] the positions its conversation holds or will, and those of its last window
     std::vector<uint64_t> seen_, used_;          // [slot] that window's number, and the last one's when the slot was in use
     int64_t resident_ = 0;                       // the newest positions of a conversation in use that stay in VRAM (0: all)

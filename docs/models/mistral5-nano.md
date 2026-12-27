@@ -49,7 +49,8 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
   without it. The GPU reads the few rows it picks from there, and the result is the same. The indexer keys stay in VRAM.
 - **How much of each:** `--kv-resident N` keeps N positions instead. `--kv-ram-mib` limits the pinned RAM. Without it, there is room for
   every slot's whole context, 5.1 GiB for 1,048,576 positions.
-- **Long reads:** a read of 8,192 tokens or more first brings the conversation's rows back to VRAM, as far as there is room.
+- **Long reads:** a read of at least one token for every 50 whose rows wait in RAM first brings those rows back to VRAM, as
+  far as there is room.
 
 ## Prompts
 
@@ -88,7 +89,8 @@ An edited one continues from the last checkpoint before the edit (`--prompt-cach
   28 x 28 pixels and one for each line of cells: 204 for 448 x 336 pixels, 3,080 at most. `--vision-max-tokens` lowers the limit.
 - **Memory:** the encoder's weights take 3.1 GiB of page-locked RAM. While it runs, it borrows up to 0.85 GiB of VRAM from the experts'
   copies, which are filled again afterwards.
-- **Time:** every picture streams the weights over PCIe once, which sets the least time it takes. Replies in progress wait for it.
+- **Time:** every picture streams the weights over PCIe once, which sets the least time it takes. Replies in progress go on
+  between the encoder's layers, slower than alone, and between the layers of the read of its rows.
 - **Transparent pictures** are read on a white background.
 
 ## Chat format

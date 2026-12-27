@@ -77,12 +77,17 @@ public:
     /// Expert e's blob: its VRAM copy (null without one or while it is lent), and its place in RAM.
     const uint8_t* copy(int layer, int e) const;
     const uint8_t* host(int layer, int e) const;
+    /// Its down rows by columns for the CPU, null without that copy.
+    const uint8_t* columns(int layer, int e) const;
     /// Pairs [first, first + n) of a list belong to expert e.
     struct Share {
         int e = 0, first = 0, n = 0;
     };
     /// Whether the CPU can compute experts (it cannot when every one has a VRAM copy).
     bool has_cpu() const;
+    /// The CPU's pool (null: no expert is without a VRAM copy), and the format of the blobs it computes.
+    kernels::cpu::ExpertPool* pool() const;
+    const kernels::cpu::NativeFmt& format() const;
     /// On the CPU, between windows: pair i of `shares` takes row rows[i] of x [n_rows][width] into row i of `out`.
     void compute(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out);
 

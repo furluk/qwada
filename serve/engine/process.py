@@ -635,7 +635,7 @@ class ProcessEngine:
     def encode_images(self, jobs: list, timeout: float | None = None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
-        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
+        taken here too (the decoding slots go on slower, or pause for the encode). ValueError carries the engine's refusal."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout

@@ -21,6 +21,23 @@ QwAda scores a model against a full-precision reference on the same text, throug
   prompt across cards; those are measured separately ([Flash-Next prefill](qwen38-flash-next.md#prefill)).
 - **Determinism:** two runs of one build match row for row, with the tiers pinned and PCIe fitting disabled (see [greedy identity](#greedy-identity)).
 
+### Against whole conversations
+
+`--kld-base` also takes a reference of conversations in safetensors, such as those of
+[jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2). [Mistral 5 Nano](mistral5-nano.md) is scored this way.
+
+```sh
+qwada-bench --model PACK.basalt --quality 417 --quality-t 16 --kld-base ref_assistant.safetensors
+```
+
+- **Text:** `--quality N` takes N conversations spread evenly over the file. Each is prefilled up to its first assistant row. The context
+  is sized for the longest one unless `--max-context` is given after `--`.
+- **Scored rows:** those of tokens the assistant wrote. The rest of the conversation is decoded but not scored.
+- **KLD** covers the tokens the reference stored for the row, and all others as one.
+- **PPL** covers the rows whose next token is among the stored ones.
+
+The errors of the KLD, the top-1 agreement and ln(PPL / base) come from drawing whole chunks or conversations again, 2,000 times.
+
 ## The BF16 reference
 
 Every score is against the original model in BF16:

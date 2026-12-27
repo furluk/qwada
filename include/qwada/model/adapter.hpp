@@ -151,8 +151,10 @@ public:
     virtual Result draft_begin(int32_t anchor, int64_t pos) { (void) anchor; (void) pos; return {Status::NotImplemented, "this model has no drafter"}; }
     /// The drafts draft_begin started: `n` tokens and each one's estimated chance of acceptance, at most `max_n`.
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n) { (void) ids; (void) conf; (void) max_n; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
-    /// The last decoded row's logits (n_vocab floats).
-    virtual Result copy_logits(float* out) { (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// The logits (n_vocab floats) of row `row` of the last decode window.
+    virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// The rows a decode window may hold with every row's logits kept for copy_logits(): what the quality gate scores at once.
+    virtual int scored_window() const { return 1; }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now.
     virtual Result set_low_memory(bool low, int64_t& expert_slots) { (void) low; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
@@ -192,16 +194,17 @@ public:
     /// Facts for the engine's INFO lines once the session is prepared: `key=value` words.
     virtual std::string info_words() const { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block). Rows with no
-    /// vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows) {
-        (void) data; (void) bytes; (void) rows; (void) n_rows;
+    /// vision support leave the default. `between` as PrefillRequest's, or empty.
+    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                const std::function<bool(double)>& between) {
+        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) between;
         return {Status::NotImplemented, "this model takes no images"};
     }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
-    /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings.
-    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos) {
-        (void) rows; (void) n_rows; (void) pos;
+    /// As prefill_chunk, but the request has no tokens: its rows' embeddings are `rows` (from encode_image).
+    virtual Result prefill_embeddings(const PrefillRequest& r, const float* rows) {
+        (void) r; (void) rows;
         return {Status::NotImplemented, "this model takes no images"};
     }
 };

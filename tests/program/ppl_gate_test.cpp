@@ -1,4 +1,5 @@
 // tests/program/ppl_gate_test.cpp - the quality gate over a small base file: its shape checks, and the row of a chunk it reads.
+// With the argument `reference`, over a small reference of conversations.
 #include "qwada/platform/system.hpp"
 #include "qwada/program/ppl_gate.hpp"
 
@@ -49,9 +50,88 @@ static void write_base(const std::string& path) {
         }
 }
 
-int main() {
+// Two conversations; the second's tokens 0..5 have roles - user assistant assistant user assistant, so rows 1, 2 and 4 are scored.
+static std::string write_reference(const std::string& path, bool cut) {
+    const std::vector<int64_t> conv = {0, 3, 9}, row = {0, 0, 2, 2, 2, 4, 6, 6, 8, 8};
+    const std::vector<int32_t> tokens = {1, 2, 3, 1, 4, 5, 6, 2, 3}, ids = {3, 0, 5, 1, 2, 0, 3, 1};
+    const std::vector<uint8_t> roles = {0, 2, 1, 0, 2, 1, 1, 2, 1};
+    std::vector<float> lp, others(9, 0.f);
+    for (int i = 0; i < 4; ++i) lp.push_back(std::log(0.6f)), lp.push_back(std::log(0.3f));
+    for (size_t i = 0; i < others.size(); ++i) others[i] = row[i + 1] > row[i] ? 0.1f : 0.f;
+    std::string head = R"({"__metadata__":{"model":"a \"small\" one"})", data;
+    const auto add = [&](const char* name, const char* type, const void* p, size_t n, size_t width) {
+        head += std::string(",\"") + name + R"(":{"dtype":")" + type + R"(","shape":[)" + std::to_string(n) + R"(],"data_offsets":[)" +
+                std::to_string(data.size()) + "," + std::to_string(data.size() + n * width) + "]}";
+        data.append((const char*) p, n * width);
+    };
+    add("conv_off", "I64", conv.data(), conv.size(), 8);
+    add("row_off", "I64", row.data(), row.size(), 8);
+    add("tokens", "I32", tokens.data(), tokens.size(), 4);
+    add("topk_ids", "I32", ids.data(), ids.size(), 4);
+    add("topk_lp", "F32", lp.data(), lp.size(), 4);
+    add("leftover", "F32", others.data(), others.size(), 4);
+    add("roles", "U8", roles.data(), roles.size(), 1);
+    head += "}";
+    const uint64_t n = head.size();
+    std::ofstream f(path, std::ios::binary);
+    f.write((const char*) &n, 8);
+    f << head;
+    f.write(data.data(), (std::streamsize) (data.size() - (cut ? 4 : 0)));
+    return path;
+}
+
+static int reference_test(const std::filesystem::path& dir) {
+    std::string err;
+    qwada::program::QualityRef cut;
+    CHECK(!cut.open(write_reference((dir / "cut.safetensors").string(), true), err));
+    CHECK(!err.empty());
+    const std::string out = (dir / "rows.tsv").string();
+    PplGate::configure(write_reference((dir / "ref.safetensors").string(), false), out);
+    PplGate& g = PplGate::get();
+    CHECK(g.available());
+    const std::vector<int64_t> prompt = {1, 4};
+    CHECK(!g.begin(2, prompt.data(), 2, kVocab, err));
+    CHECK(!g.begin(1, prompt.data(), 1, kVocab, err));
+    CHECK(!g.begin(1, prompt.data(), 2, 6, err));   // token 6 is outside this vocabulary
+    CHECK(g.begin(1, prompt.data(), 2, kVocab, err));
+    CHECK(g.first() == 1 && g.end() == 5);
+    CHECK(g.scores(1) && g.scores(2) && !g.scores(3) && g.scores(4) && !g.scores(5));
+    // row 1 stores tokens 5 and 1, row 2 tokens 2 and 0: the first as the reference has it, the second with the two exchanged
+    const auto logits = [](int a, int b) {
+        std::vector<float> l(kVocab, std::log(0.1f / (kVocab - 2)) + 3.f);
+        l[(size_t) a] = std::log(0.6f) + 3.f, l[(size_t) b] = std::log(0.3f) + 3.f;
+        return l;
+    };
+    CHECK(g.score(1, logits(5, 1), err));
+    CHECK(g.score(2, logits(0, 2), err));
+    CHECK(g.finish(err));
+    std::ifstream rows(out);
+    double pos[2], nll[2], base[2], kld[2];
+    int tgt[2], same[2];
+    for (int i = 0; i < 2; ++i) {
+        std::string chunk, b;
+        std::string rest;
+        rows >> chunk >> pos[i] >> tgt[i] >> nll[i] >> b >> kld[i] >> same[i];
+        std::getline(rows, rest);
+        base[i] = std::atof(b.c_str());
+        CHECK(chunk == "1");
+    }
+    CHECK(pos[0] == 1 && tgt[0] == 5 && same[0] == 1 && std::fabs(kld[0]) < 1e-5 && std::fabs(nll[0] - base[0]) < 1e-5);
+    CHECK(pos[1] == 2 && tgt[1] == 6 && same[1] == 0 && std::fabs(kld[1] - 0.3 * std::log(2.0)) < 1e-5);
+    CHECK(!std::isfinite(base[1]));   // the reference has no log-probability of token 6
+    return g_fail;
+}
+
+int main(int argc, char**) {
     const auto dir = std::filesystem::temp_directory_path() / ("qwada-ppl-gate-" + std::to_string((long long) qwada::platform::process_id()));
     std::filesystem::create_directories(dir);
+    if (argc > 1) {
+        const int failed = reference_test(dir);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        if (failed == 0) std::printf("ppl_gate_test reference OK\n");
+        return failed == 0 ? 0 : 1;
+    }
     const std::string base = (dir / "base.kld").string(), out = (dir / "rows.tsv").string();
     write_base(base);
     PplGate::configure(base, out);

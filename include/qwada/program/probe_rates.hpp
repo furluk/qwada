@@ -45,6 +45,8 @@ public:
 struct ProbeEnv {
     kernels::cpu::ExpertPool* pool = nullptr;   ///< the engine's CPU pool (idle between requests)
     std::function<const uint8_t*(int64_t layer, int64_t expert)> ram_blob;   ///< a RAM-resident blob, or null
+    /// Its down rows by columns when the pool reads those (ExpertJobMulti::down_cols), or null; empty: never.
+    std::function<const uint8_t*(int64_t layer, int64_t expert)> down_cols;
     std::vector<kernels::cpu::NativeFmt> fmt;   ///< [layer] the expert format; empty: none the steps can run
     int peer_device = -1;                       ///< the peer card, or -1
     std::shared_ptr<ProbePeerPath> peer_path;   ///< its expert path; null: not measured

@@ -300,7 +300,8 @@ bool ImageEncoder::open(const uint8_t* data, size_t bytes, Picture& out, std::st
     return true;
 }
 
-bool ImageEncoder::run(const Picture& pic, uint8_t* region, std::vector<float>& out, std::string& err) const {
+bool ImageEncoder::run(const Picture& pic, uint8_t* region, const std::function<bool(double, std::string&)>& step,
+                       std::vector<float>& out, std::string& err) const {
     const Impl& m = *impl_;
     const ImagePlan& p = pic.plan;
     const std::vector<float>& planar = pic.planar;
@@ -359,6 +360,10 @@ bool ImageEncoder::run(const Picture& pic, uint8_t* region, std::vector<float>& 
         }
         for (int l = 0; ok && l < m.layers; ++l) {
             const int b = l & 1;
+            if (step && l > 0) {
+                cudaEventSynchronize(freed[b ^ 1]);
+                if (!(ok = step((double) l / m.layers, err))) break;
+            }
             cudaStreamWaitEvent(s, ready[b], 0);
             const uint8_t* L = r.layer[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);

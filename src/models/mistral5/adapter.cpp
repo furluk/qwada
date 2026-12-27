@@ -5,6 +5,7 @@
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/tokenizer/pretok.hpp"
+#include "qwada/core/diag.hpp"
 #include "qwada/log.hpp"
 #include "qwada/model/flags.hpp"
 #include "qwada/program/options.hpp"
@@ -43,6 +44,8 @@ public:
         f.reply_opens_think = true;
         return f;
     }
+    std::string model_name(const GgufFile& g) const override { return model_name_meta(g); }
+    int quality_window() const override { return kRows; }
     int max_expert_cards() const override { return 1; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (name == "--kv") o.kv = args.next("--kv");
@@ -53,6 +56,7 @@ public:
         else if (name == "--kv-ram-mib") o.kv_ram_mib = std::atoll(args.next("--kv-ram-mib"));
         else if (name == "--spec") o.spec = std::atoi(args.next("--spec")), o.spec_given = true;
         else if (name == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
+        else if (name == "--draft-log") core::diagnostics().draft_log = args.next("--draft-log");
         else if (name == "--diag-teacher") o.diag_teacher = true;
         else if (name == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else return false;

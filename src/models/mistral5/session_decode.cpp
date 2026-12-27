@@ -38,7 +38,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits)
-            if (model::Result c = copy_logits(r.logits); !c.ok()) return c;
+            if (model::Result c = copy_logits(st_.win_rows - 1, r.logits); !c.ok()) return c;
     }
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the window failed");
     if (m_.experts().failed(err)) return fail(err);
@@ -165,10 +165,12 @@ model::Result Session::resample_row(int row, const float* bias, int32_t& token) 
     return {};
 }
 
-model::Result Session::copy_logits(float* out) {
-    if (head_rows_ < 1 || head_serial_ != win_.serial()) return fail("the last window kept no logits");
+model::Result Session::copy_logits(int row, float* out) {
+    // the kept ones are the last of the window's rows
+    const int from_end = st_.win_rows - 1 - row;
+    if (from_end < 0 || from_end >= head_rows_ || head_serial_ != win_.serial()) return fail("the last window kept no logits");
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess ||
-        cudaMemcpy(out, win_.logits() + (size_t) (head_row_ + head_rows_ - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
+        cudaMemcpy(out, win_.logits() + (size_t) (head_row_ + head_rows_ - 1 - from_end) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                    cudaMemcpyDeviceToHost) != cudaSuccess)
         return fail("copying the logits failed");
     return {};

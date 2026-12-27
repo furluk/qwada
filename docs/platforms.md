@@ -49,7 +49,7 @@ through the platform file calls.
 
 - Pinned memory is capped under WDDM: the pinned slices are limited to `RAM/2 - 8 GiB` when the whole arena cannot be registered.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
-- No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
+- No shared arena files and no cgroup limits. `--ple-io direct` prefetches pages in batches through the file cache.
 - `qwada serve` runs the Python server as a child.
 - A display-attached GPU can hit the driver's timeout (TDR). Raise `TdrDelay` under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise

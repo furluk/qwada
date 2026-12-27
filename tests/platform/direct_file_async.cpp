@@ -2,6 +2,7 @@
 #include "qwada/platform/file.hpp"
 #include "qwada/platform/mapped_file.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -152,6 +153,55 @@ static void test_bounded_opens() {
           "open of a missing file accepted");
     check(!second.open(fx.name, error, -1) && !second.is_open(), "negative worker count accepted");
     check(!second.open(fx.name, error, 257) && !second.is_open(), "excessive worker count accepted");
+}
+
+/// Whole batches queued at once, with pauses, until far more than the file was read: the pages of a mapped file are
+/// given back between them and every read still returns the file's bytes. A batch with a bad read queues nothing.
+static void test_batches() {
+    using namespace qwada::platform;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned pages = 512, rounds = 80;
+    Fixture fx(pages, 0);
+    {
+        std::ofstream output(fx.name, std::ios::binary | std::ios::trunc);
+        for (unsigned i = 0; i < pages; ++i) {
+            const std::string content(page, (char) (i % 251));
+            output.write(content.data(), content.size());
+        }
+        check((bool) output, "cannot write the test contents");
+    }
+    for (bool mapped : {false, true}) {
+        DirectFile f;
+        std::string error;
+        call_ok(f.open(fx.name, error, 0, mapped), error, "open for batches");
+        std::vector<ReadRequest> reads(pages);
+        std::vector<Completion> got(pages);
+        for (unsigned r = 0; r < rounds; ++r) {
+            std::memset(fx.memory, 0xff, (size_t) pages * page);
+            for (unsigned i = 0; i < pages; ++i)
+                reads[i] = {(uint64_t) ((i * 37 + r) % pages) * page, fx.at(i), page, i};
+            call_ok(f.submit(reads.data(), reads.size(), error), error, "submit a batch");
+            std::vector<bool> seen(pages, false);
+            for (unsigned received = 0; received < pages;) {
+                const int n = f.wait(got.data(), (int) got.size(), 5000);
+                check(n > 0, "a batch's completion timed out");
+                for (int j = 0; j < n; ++j) {
+                    const Completion& c = got[j];
+                    check(c.tag < pages && !seen[c.tag], "a batch's completion repeated or wrong");
+                    seen[c.tag] = true;
+                    ++received;
+                    const char want = (char) ((c.tag * 37 + r) % pages % 251);
+                    check(c.ok && c.bytes == page && fx.at(c.tag)[0] == want && fx.at(c.tag)[page - 1] == want,
+                          "a batch's page data wrong");
+                }
+            }
+            if (r % 40 == 39) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        reads[pages - 1].offset += 1;
+        check(!f.submit(reads.data(), reads.size(), error), "a batch with an unaligned read accepted");
+        Completion c;
+        check(f.wait(&c, 1, 20) == 0, "a refused batch left a completion");
+    }
 }
 
 /// A file the process also maps and reads through a cached descriptor, read with either open: every read completes
@@ -415,6 +465,7 @@ int main() {
         f.close();
         test_bounded_opens();
         test_mapped_elsewhere();
+        test_batches();
 #if defined(_WIN32)
         test_unbuffered_descriptor();
         test_close_with_reads_in_flight();

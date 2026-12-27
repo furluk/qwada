@@ -47,7 +47,7 @@ CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GP
 
 - WDDM 下 pinned memory 受驱动上限约束：整个 arena 无法注册时，pinned 切片被限制在 `RAM/2 - 8 GiB`。
 - 大页需要"锁定内存页"特权（Administrators）。没有该特权时 engine 使用 4 KiB 页，并在启动时说明。
-- 没有共享 arena 文件，也没有 cgroup 配额。`--ple-io direct` 经由文件缓存读取。
+- 没有共享 arena 文件，也没有 cgroup 配额。`--ple-io direct` 经由文件缓存成批预取页面。
 - `qwada serve` 把 Python 服务器作为子进程运行。
 - 连接了显示器的 GPU 可能触发驱动的超时恢复（TDR）。请调高
   `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` 下的 `TdrDelay`。

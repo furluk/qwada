@@ -3,12 +3,14 @@
 
 #include "qwada/platform/file.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -48,16 +50,23 @@ void DirectFile::free_aligned(void* p) {
 #endif
 }
 
+bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    const ReadRequest one{offset, buffer, length, tag};
+    return submit(&one, 1, err);
+}
+
 namespace {
-/// A queued read: `submit` only queues it; the pool's threads issue it .  One thread
-/// issuing every read would limit the n-gram table's prompt reads to the kernel time per read, while an NVMe
-/// drive serves several times that at depth.
-struct Pending {
-    uint64_t offset;
-    void* buffer;
-    uint32_t length;
-    uint64_t tag;
-};
+bool aligned(const ReadRequest* reads, size_t n, std::string& err) {
+    for (size_t i = 0; i < n; ++i) {
+        const ReadRequest& r = reads[i];
+        if (r.offset % DirectFile::alignment() || r.length % DirectFile::alignment() ||
+            ((uintptr_t) r.buffer) % DirectFile::alignment() || r.length == 0) {
+            err = "DirectFile: unaligned request";
+            return false;
+        }
+    }
+    return true;
+}
 
 bool valid_workers(int workers, std::string& err) {
     if (workers >= 0 && workers <= 256) return true;
@@ -82,6 +91,33 @@ struct Req {
 /// associated with (0) and it always carries an OVERLAPPED.
 constexpr ULONG_PTR WAKE_KEY = 1;
 constexpr ULONG_PTR NUDGE_KEY = 2;
+
+/// Reads a thread takes at once from a mapped file.
+constexpr size_t VIEW_BATCH = 64;
+/// A view is replaced once this much was read through it: the first when no read came for VIEW_IDLE, since unmapping
+/// takes longer than the reads did, the second at once.
+constexpr uint64_t VIEW_IDLE_BYTES = 64ull << 20;
+constexpr uint64_t VIEW_MAX_BYTES = 2048ull << 20;
+constexpr auto VIEW_IDLE = std::chrono::milliseconds(5);
+
+/// A read-only view of the whole file. Unmapping it takes the pages it touched out of the process's working set.
+struct FileView {
+    const uint8_t* at = nullptr;
+    explicit FileView(HANDLE section) : at((const uint8_t*) MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0)) {}
+    ~FileView() { if (at != nullptr) UnmapViewOfFile(at); }
+    FileView(const FileView&) = delete;
+    FileView& operator=(const FileView&) = delete;
+};
+
+/// Copies out of a view; false when the drive failed to deliver a page.
+bool copy_from_view(void* dst, const void* src, size_t bytes) {
+    __try {
+        std::memcpy(dst, src, bytes);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
 }  // namespace
 
 struct DirectFile::Impl {
@@ -93,11 +129,15 @@ struct DirectFile::Impl {
     std::vector<Req*> all_reqs;
     std::deque<Completion> immediate;   // completions ready to hand out: a read that hit end of file or failed
                                         // without a port packet, a wake, and any that did not fit the last wait
-    std::deque<Pending> queue;          // submitted, not yet issued
+    std::deque<ReadRequest> queue;      // submitted, not yet issued
     size_t inflight = 0;                // reads whose completion packet has not been retrieved yet
     std::condition_variable cv;
     bool stop = false;
     std::vector<std::thread> pool;
+    HANDLE section = nullptr;           // set for a file mapped elsewhere: its reads go through a view
+    std::shared_ptr<const FileView> view;
+    uint64_t view_bytes = 0;            // handed out through `view` so far
+    size_t threads = 1;                 // the pool's size, fixed before its first thread starts
 
     Req* take() {
         if (free_reqs.empty()) {
@@ -110,7 +150,7 @@ struct DirectFile::Impl {
         return r;
     }
 
-    void issue(const Pending& p) {
+    void issue(const ReadRequest& p) {
         Req* r;
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -165,16 +205,73 @@ struct DirectFile::Impl {
         }
     }
 
+    /// One batch of reads through a view: the pages are asked for together, then copied out.
+    void read_view(const FileView& v, const std::vector<ReadRequest>& batch, std::vector<Completion>& out) {
+        WIN32_MEMORY_RANGE_ENTRY range[VIEW_BATCH];
+        size_t n = 0;
+        for (const ReadRequest& p : batch)
+            if (p.offset < size)
+                range[n++] = {(void*) (v.at + p.offset), (SIZE_T) std::min<uint64_t>(p.length, size - p.offset)};
+        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, range, 0);   // a page it misses faults below
+        out.clear();
+        for (const ReadRequest& p : batch) {
+            const uint32_t bytes = p.offset < size ? (uint32_t) std::min<uint64_t>(p.length, size - p.offset) : 0;
+            const bool ok = bytes == 0 || copy_from_view(p.buffer, v.at + p.offset, bytes);
+            out.push_back(Completion{p.tag, ok ? bytes : 0, ok});
+        }
+    }
+
+    /// A new view for the next reads; the caller drops the old one outside the lock.
+    std::shared_ptr<const FileView> replace_view() {
+        std::shared_ptr<const FileView> old;
+        if (auto next = std::make_shared<const FileView>(section); next->at != nullptr) {
+            old = std::move(view);
+            view = std::move(next);
+        }
+        view_bytes = 0;
+        return old;
+    }
+
     void worker() {
+        std::vector<ReadRequest> batch;
+        std::vector<Completion> done;
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            cv.wait(lk, [&] { return stop || !queue.empty(); });
+            const auto work = [&] { return stop || !queue.empty(); };
+            if (view_bytes < VIEW_IDLE_BYTES) {
+                cv.wait(lk, work);
+            } else if (!cv.wait_for(lk, VIEW_IDLE, work)) {
+                if (view_bytes < VIEW_IDLE_BYTES) continue;   // another thread was first
+                auto old = replace_view();
+                lk.unlock();
+                old.reset();
+                lk.lock();
+                continue;
+            }
             if (stop && queue.empty()) return;
-            const Pending p = queue.front();
-            queue.pop_front();
+            if (section == nullptr) {
+                const ReadRequest p = queue.front();
+                queue.pop_front();
+                lk.unlock();
+                issue(p);
+                lk.lock();
+                continue;
+            }
+            // an even share of what is queued, so every thread keeps the drive busy
+            const size_t share = std::clamp<size_t>((queue.size() + threads - 1) / threads, 1, VIEW_BATCH);
+            batch.assign(queue.begin(), queue.begin() + (ptrdiff_t) std::min(share, queue.size()));
+            queue.erase(queue.begin(), queue.begin() + (ptrdiff_t) batch.size());
+            std::shared_ptr<const FileView> old;
+            if (view_bytes >= VIEW_MAX_BYTES) old = replace_view();
+            for (const ReadRequest& p : batch) view_bytes += p.length;
+            std::shared_ptr<const FileView> v = view;
             lk.unlock();
-            issue(p);
+            old.reset();
+            read_view(*v, batch, done);
+            v.reset();   // the last user of a replaced view unmaps it, outside the lock
             lk.lock();
+            immediate.insert(immediate.end(), done.begin(), done.end());
+            PostQueuedCompletionStatus(port, 0, NUDGE_KEY, nullptr);
         }
     }
 
@@ -202,7 +299,8 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     if (!valid_workers(workers, err)) return false;
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for
     // a file mapped elsewhere: while a file has a mapped view or cached reads, NTFS completes its unbuffered reads one
-    // at a time, and its cached reads still run side by side.
+    // at a time. Such a file is read through a view of its own, whose pages are prefetched in batches; overlapped
+    // cached reads stay the fallback, since each of them costs several times the kernel time of a prefetched page.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
     const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
     impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -210,6 +308,17 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     if (impl_->file == INVALID_HANDLE_VALUE) {
         err = "DirectFile: cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
         return false;
+    }
+    if (mapped_elsewhere) {
+        impl_->section = CreateFileMappingW(impl_->file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (impl_->section != nullptr) {
+            impl_->view = std::make_shared<const FileView>(impl_->section);
+            if (impl_->view->at == nullptr) {
+                impl_->view.reset();
+                CloseHandle(impl_->section);
+                impl_->section = nullptr;
+            }
+        }
     }
     return finish_open(path, err, workers);
 }
@@ -229,6 +338,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         return false;
     }
     const int n = workers == 0 ? 16 : workers;
+    impl_->threads = (size_t) n;
     try {
         impl_->pool.reserve(n);
         for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
@@ -243,6 +353,10 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
 void DirectFile::close() {
     impl_->stop_pool();   // after this no thread is left that could issue another read
     impl_->drain();       // ... and every read already in flight has finished writing
+    impl_->view.reset();
+    impl_->view_bytes = 0;
+    if (impl_->section != nullptr) CloseHandle(impl_->section);
+    impl_->section = nullptr;
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
@@ -257,17 +371,15 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
-bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+bool DirectFile::submit(const ReadRequest* reads, size_t n, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
-        return false;
-    }
+    if (!aligned(reads, n, err)) return false;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        impl_->queue.insert(impl_->queue.end(), reads, reads + n);
     }
-    impl_->cv.notify_one();
+    if (n == 1) impl_->cv.notify_one();
+    else impl_->cv.notify_all();
     return true;
 }
 
@@ -340,7 +452,7 @@ struct DirectFile::Impl {
     uint64_t size = 0;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
-    std::deque<Pending> queue;
+    std::deque<ReadRequest> queue;
     std::deque<Completion> done;
     bool stop = false;
     std::vector<std::thread> pool;
@@ -350,7 +462,7 @@ struct DirectFile::Impl {
         for (;;) {
             cv_work.wait(lk, [&] { return stop || !queue.empty(); });
             if (stop && queue.empty()) return;
-            const Pending p = queue.front();
+            const ReadRequest p = queue.front();
             queue.pop_front();
             lk.unlock();
             const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
@@ -415,17 +527,15 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
-bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+bool DirectFile::submit(const ReadRequest* reads, size_t n, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
-        return false;
-    }
+    if (!aligned(reads, n, err)) return false;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        impl_->queue.insert(impl_->queue.end(), reads, reads + n);
     }
-    impl_->cv_work.notify_one();
+    if (n == 1) impl_->cv_work.notify_one();
+    else impl_->cv_work.notify_all();
     return true;
 }
 

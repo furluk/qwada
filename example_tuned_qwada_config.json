@@ -29,6 +29,15 @@
       "ple-io": "ram",
       "dflash2": "models/qwen4-dflash2",
       "spec": "8"
+    },
+    {
+      "model": "models/mistral5/Mistral-5-Nano-Preview-MXFP4.basalt",
+      "alias": "mistral-5-nano",
+      "gpu": "0",
+      "vision": "dynamic",
+      "max-context": 262144,
+      "parallel": 4,
+      "fit-max-tokens": true
     }
   ],
   "engine": {

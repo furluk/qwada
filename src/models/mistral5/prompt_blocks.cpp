@@ -319,6 +319,10 @@ bool PromptPath::pass(const PromptPass& p, const PromptState& st, bool& stopped,
     cudaEventRecord(staged_, st_);
     const std::vector<BlockWeights>& blocks = m_.blocks();
     const auto fresh = [&] { wide_at_.clear(), wide_used_ = 0; };
+    struct Passing {
+        bool& on;
+        ~Passing() { on = false; }
+    } passing{passing_ = true};
     try {
         for (int s = 0; s < p.chunks; ++s) {
             Chunk& c = chunks_[s];

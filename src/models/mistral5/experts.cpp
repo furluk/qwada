@@ -49,6 +49,7 @@ struct Experts::Impl {
     bool tab_old = false, d_old = false;   // both lack changes; the card's lacks the pinned one's
     std::vector<uint8_t> layer_off;        // [layer]
     Placement where;
+    bool lent = false;                     // slots are lent: the copies stay where they are
     int64_t draft_slots = 0;               // the drafter's slots, the first ones
     std::vector<Placement::Move> coming;   // the copies on their way, until arrived
     cudaStream_t copy = nullptr;
@@ -457,7 +458,7 @@ void Experts::ready(void* stream) {
 
 void Experts::bring_in() {
     Impl& p = *impl_;
-    if (!p.moving() || !p.coming.empty()) return;
+    if (!p.moving() || p.lent || !p.coming.empty()) return;
     std::vector<Placement::Move> m = p.where.fills(kFills);
     p.start(m.empty() ? p.where.swaps(kSwaps) : std::move(m));
 }
@@ -489,13 +490,14 @@ uint8_t* Experts::lend(int64_t slots) {
     Impl& p = *impl_;
     if (slots <= 0) return nullptr;
     p.where.lend(slots);
-    p.tab_old = true;
+    p.lent = p.tab_old = true;
     return p.cache.device_slot((int32_t) (this->slots() - slots));
 }
 
 bool Experts::restore(std::string& err) {
     Impl& p = *impl_;
     p.where.give_back();
+    p.lent = false;
     if (p.moving()) return bring_in(), true;
     for (;;) {
         std::vector<Placement::Move> m = p.where.fills(kFills);

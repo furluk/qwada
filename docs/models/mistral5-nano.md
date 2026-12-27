@@ -53,6 +53,12 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 5 GiB for a long one. They are filled again during the reply.
   With too few copies to borrow from (`--expert-cache`), every prompt runs as decode windows.
 
+## Several requests
+
+With `--parallel`, the replies in progress share their decode windows, up to 16 rows each. Every request gets one row, and drafts take
+further rows while their chance of being accepted is worth the time a row adds, measured as the server runs. A row's result does not
+depend on the rows beside it. Prompts are read one at a time, and replies wait meanwhile.
+
 ## Chat format
 
 The server writes Mistral's v15 instruct format itself (`serve/models/mistral5.py`); the pack has no chat template.

@@ -48,6 +48,12 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 - **显存：** 分块读取会从专家的显存副本中借用空间，长读取最多 5 GiB，并在回复期间重新填满。若可借用的副本太少（`--expert-cache`），
   所有提示词都以解码窗口运行。
 
+## 多个请求
+
+使用 `--parallel` 时，正在生成的回复共用解码窗口，每个窗口最多 16 行。每个请求占一行；其余的行分给草稿 token，
+条件是其被接受的概率抵得上多一行所增加的时间，该时间在服务器运行中测量。一行的结果与同一窗口中的其他行无关。
+提示词逐个读取，期间其他回复会等待。
+
 ## Chat 格式
 
 服务器自行生成 Mistral 的 v15 instruct 格式（`serve/models/mistral5.py`）；模型包中没有聊天模板。

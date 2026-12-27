@@ -113,6 +113,11 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 // Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
 // and launch helpers; only the
 // capability query returns false.
+/// MXFP8 (block_mxfp8 rows: 4 UE8M0 scales then 128 E4M3 codes in 132 bytes per 128 values; n_in a multiple of 128, n_out
+/// of 16) on tensor cores: each 32-value block's exact dot product with the q8_1 block, times both scales into fp32, in one
+/// fixed order. Any ncols; every column bitwise equal to a single-column call.
+void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

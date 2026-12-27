@@ -108,6 +108,42 @@ int main() {
         g.mask_bias({}, bias);
         CHECK(bias[10] == 0.0f && std::isinf(bias[12]));
     }
+    {   // control tokens a call is written with, JSON arguments, and thinking the model opens itself
+        const ToolForm saved = tool_form();
+        ToolForm f;
+        f.call_open = f.trigger = "[CALL]";
+        f.fn_mid = "[ARGS]";
+        f.json_args = true;
+        f.think_open = "[T]";
+        f.think_close = "[/T]";
+        f.reply_opens_think = true;
+        set_tool_form(f);
+        // 0 { 1 } 2 "a" 3 : 4 1 5 [CALL] 6 [ARGS] 7 [T] 8 [/T] 9 </s> 10 f 11 hello 12 [IMG]
+        PackVocab jv;
+        CHECK(vocab_from_pack("{\"{\": 0, \"}\": 1, \"\\\"a\\\"\": 2, \":\": 3, \"1\": 4, \"[CALL]\": 5, \"[ARGS]\": 6, \"[T]\": 7, "
+                              "\"[/T]\": 8, \"</s>\": 9, \"f\": 10, \"hello\": 11, \"[IMG]\": 12}",
+                              "[1, 1, 1, 1, 1, 3, 3, 4, 4, 3, 1, 1, 3]", 13, {9}, jv, err));
+        CHECK(jv.think_open == 7 && jv.think_close == 8 && jv.vocab->bytes(5) == "[CALL]" && jv.vocab->bytes(12).empty());
+        const std::string tools = R"({"kind":"tools","tools":[{"name":"f","parameters":{"type":"object",)"
+                                  R"("properties":{"a":{"type":"integer"}},"required":["a"]}}],"tool_choice":"auto"})";
+        Guard g(jv);
+        CHECK(g.begin(tools, nullptr, 0, err));
+        const int32_t calls[] = {7, 11, 5, 8, 11, 5, 10, 6, 0, 2, 3, 4, 1, 5, 10, 6, 0, 2, 3, 4, 1, 9};   // thinking is free text
+        CHECK(g.scan(calls, 22) == -1);
+        Guard w(jv);
+        CHECK(w.begin(tools, nullptr, 0, err));
+        const int32_t wrong[] = {5, 10, 6, 11};
+        CHECK(w.scan(wrong, 4) == 3);
+        Guard a(jv);
+        CHECK(a.begin(jo, nullptr, 0, err));
+        const int32_t answer[] = {7, 11, 8, 0, 2, 3, 4, 1, 9};
+        CHECK(a.scan(answer, 9) == -1);
+        Guard late(jv);
+        CHECK(late.begin(jo, nullptr, 0, err));
+        const int32_t reopened[] = {0, 7};
+        CHECK(late.scan(reopened, 2) == 1);
+        set_tool_form(saved);
+    }
     {   // tool_choice none: no grammar, the guard stays off
         Guard g(pv);
         CHECK(g.begin(R"({"kind":"tools","tools":[{"name":"f","parameters":{}}],"tool_choice":"none"})", nullptr, 0, err));

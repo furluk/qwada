@@ -280,6 +280,11 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
                         src/kernels/cuda/native_bf16.cu
+                        src/kernels/cuda/native_mmvq_mx.cu
+                        src/kernels/cuda/mxfp4_experts.cu
+                        src/kernels/cuda/expert_plan.cu
+                        src/kernels/cuda/router.cu
+                        src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
@@ -331,6 +336,7 @@ add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp sr
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 include(src/models/qwen4exp/qwen4exp.cmake)
+include(src/models/mistral5/mistral5.cmake)
 if(BUILD_TESTING)
   add_executable(cpu_warm_test tests/models/qwen4exp/cpu_warm_test.cpp)
   target_link_libraries(cpu_warm_test PRIVATE model_qwen4exp_engine)
@@ -509,15 +515,15 @@ add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 # the same tokenizer as a shared library in bin/, for the Python server; only its C interface is meant to be called
-add_library(model_qwen4exp_tokenizer SHARED src/models/qwen4exp/tokenizer/library.cpp
+add_library(tokenizer_library SHARED src/models/tokenizer_library.cpp src/models/mistral5/tokenizer/pretok.cpp
             src/models/qwen4exp/tokenizer/pretok_qwen35.cpp src/models/qwen4exp/tokenizer/pretokenizers.cpp
             src/program/tokenizer/bpe.cpp src/program/tokenizer/unicode_flags.cpp)
-target_include_directories(model_qwen4exp_tokenizer PRIVATE include src src/program/tokenizer)
-target_link_libraries(model_qwen4exp_tokenizer PRIVATE warnings)
-set_target_properties(model_qwen4exp_tokenizer PROPERTIES PREFIX "" OUTPUT_NAME qwada-tokenizer
+target_include_directories(tokenizer_library PRIVATE include src src/program/tokenizer)
+target_link_libraries(tokenizer_library PRIVATE warnings)
+set_target_properties(tokenizer_library PROPERTIES PREFIX "" OUTPUT_NAME qwada-tokenizer
                       WINDOWS_EXPORT_ALL_SYMBOLS ON
                       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
-add_dependencies(qwada model_qwen4exp_tokenizer)
+add_dependencies(qwada tokenizer_library)
 # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
 add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                src/models/qwen4exp/tokenizer/pretok_qwen35.cpp src/program/tokenizer/unicode_flags.cpp)
@@ -1322,6 +1328,8 @@ endforeach()
 target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
+                                         src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
+                                         src/kernels/cpu/mxfp4_cols.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/kq_avx2.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
@@ -1341,6 +1349,9 @@ set_source_files_properties(src/kernels/cpu/iq_avx2_vnni.cpp PROPERTIES COMPILE_
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with AVX-VNNI-INT8 (`vpdpbssd`), called only behind cpu_avxvnni_int8_ok()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnniint8_flags}")
+set_source_files_properties(src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/mxfp4_cols.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the router lookahead's AVX1 dot (called behind cpu_avx1_ok)
 set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx1_flags}")
@@ -1474,6 +1485,25 @@ if(BUILD_TESTING)
   qwada_gpu_test(NAME prefill_qsa_q_test COMMAND prefill_qsa_q_test --no-bench)
   set_tests_properties(prefill_qsa_q_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+# MXFP8 products, MXFP4 experts and their plan, the sigmoid router and the row norms against CPU references
+if(BUILD_TESTING)
+  add_executable(mx_kernels_parity tests/kernels/mx_kernels_parity.cpp)
+  target_include_directories(mx_kernels_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mx_kernels_parity PRIVATE kernels ${_gpu_runtime_target})
+  qwada_gpu_test(NAME mx_kernels_parity COMMAND mx_kernels_parity)
+  set_tests_properties(mx_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+# the prompt path's MXFP4 experts against a double-precision expert and the decode path's kernel
+add_library(prefill_mx STATIC src/prefill/moe_mxfp4.cu)
+target_include_directories(prefill_mx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(prefill_mx PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(mx_prompt_parity tests/prefill/mx_prompt_parity.cpp)
+  target_include_directories(mx_prompt_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mx_prompt_parity PRIVATE prefill_mx kernels ${_gpu_runtime_target})
+  qwada_gpu_test(NAME mx_prompt_parity COMMAND mx_prompt_parity)
+  set_tests_properties(mx_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
 target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
@@ -1566,6 +1596,11 @@ if(BUILD_TESTING)
   target_link_libraries(nvfp4_cpu_rows_test PRIVATE kernels_cpu)
   qwada_cpu_test(NAME nvfp4_cpu_rows_test COMMAND nvfp4_cpu_rows_test)
   set_tests_properties(nvfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+
+  add_executable(mxfp4_cpu_test tests/kernels/cpu/mxfp4_cpu_test.cpp)
+  target_link_libraries(mxfp4_cpu_test PRIVATE kernels_cpu)
+  qwada_cpu_test(NAME mxfp4_cpu_test COMMAND mxfp4_cpu_test)
+  set_tests_properties(mxfp4_cpu_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
   add_executable(kq_cpu_rows_test tests/kernels/cpu/kq_cpu_rows_test.cpp)
   target_link_libraries(kq_cpu_rows_test PRIVATE kernels_cpu)

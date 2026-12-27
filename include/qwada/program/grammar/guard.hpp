@@ -20,11 +20,12 @@ struct PackVocab {
     std::shared_ptr<const Vocab> vocab;
     int32_t think_open = -1;    ///< the token that opens a thinking block, or -1
     int32_t think_close = -1;   ///< the token that closes it, or -1
+    bool reply_opens_think = false;   ///< a reply may begin with think_open: the grammar starts after the block
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
 /// tokenizer/token_type.json (one type per id: 3 control, 4 user-defined added token, 5 unused, 6 byte). Ids from
-/// 0 to n_vocab - 1; an id without an entry has no text. `end_ids` are the tokens that finish generation.
+/// 0 to n_vocab - 1; an id without an entry has no text, nor has a control token that tool_form() does not write. `end_ids` are the tokens that finish generation.
 bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
                      const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err);
 
@@ -59,6 +60,7 @@ private:
     std::vector<uint8_t> mask_;
     bool on_ = false;
     bool thinking_ = false;
+    bool may_open_ = false;   // no token yet, or no grammar running: think_open starts a block
     int64_t windows_ = 0, misses_ = 0, ns_ = 0;
 };
 

@@ -6,8 +6,9 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODELS = ("qwen4exp",)
-NAMES = re.compile(r"qwen4exp|Flash-Next|Qwen3\.8|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+MODELS = ("qwen4exp", "mistral5")
+ROOTS = ("models", "tokenizer_library")   # they put the models together
+NAMES = re.compile(r"qwen4exp|Flash-Next|Qwen3\.8|mistral5|Mistral 5|NemoChonk|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
 
@@ -54,13 +55,13 @@ for verb in ("add_library", "add_executable"):
         targets[name] = sources
 
 for name, sources in targets.items():
-    if name == "models" or owner(name) or is_test(name, sources) or own_tool(sources):
+    if name in ROOTS or owner(name) or is_test(name, sources) or own_tool(sources):
         continue
     fail("shared target " + name + " builds a model's sources", [s for s in sources if s.startswith("src/models/")])
 
 for name, words in statements(text, "target_link_libraries"):
     who = owner(name)
-    if name not in targets or is_test(name, targets[name]) or name == "models" or name.startswith("qwada"):
+    if name not in targets or is_test(name, targets[name]) or name in ROOTS or name.startswith("qwada"):
         continue
     bad = [w for w in words if owner(w) and owner(w) != who]
     fail("target " + name + " links another model's library", bad)
@@ -103,7 +104,7 @@ for f in py:
     if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):
         continue
     for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        if re.search(r"qwen4exp|\b24804[456]\b", line):
+        if re.search(r"qwen4exp|mistral5|\b24804[456]\b", line):
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("the server names a model outside serve/models", hits)
 sys.exit(status)

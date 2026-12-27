@@ -1,0 +1,111 @@
+// The experts' placement (CPU): random routing, prompts, loans and exchanges against a plain model of the slots.
+#include "models/mistral5/placement.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <random>
+#include <set>
+#include <vector>
+
+using qwada::models::mistral5::Placement;
+
+namespace {
+int failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("  %-90s %s\n", what, ok ? "PASS" : "FAIL");
+    failures += !ok;
+}
+
+constexpr int kLayers = 5, kExperts = 64, kSlots = 150, kFixed = 32, kSpare = 4;   // layer 4 fills the fixed slots first
+
+std::vector<std::pair<int32_t, int32_t>> ranking() {
+    std::vector<std::pair<int32_t, int32_t>> o;
+    for (int e = 0; e < kExperts; ++e) o.emplace_back(4, e);
+    for (int e = kExperts - 1; e >= 0; --e)
+        for (int l = 0; l < 4; ++l) o.emplace_back(l, e);
+    return o;
+}
+int held(const Placement& p, int layer) {
+    int n = 0;
+    for (int e = 0; e < kExperts; ++e) n += p.slot_of(layer, e) >= 0;
+    return n;
+}
+bool distinct(const Placement& p) {
+    std::set<int32_t> s;
+    for (int l = 0; l < kLayers; ++l)
+        for (int e = 0; e < kExperts; ++e)
+            if (const int32_t at = p.slot_of(l, e); at >= 0 && (at >= kSlots || !s.insert(at).second)) return false;
+    return true;
+}
+}  // namespace
+
+int main() {
+    Placement p;
+    p.init(kLayers, kExperts, ranking(), kSlots, kFixed, kSpare);
+    std::vector<int> start;
+    for (int l = 0; l < kLayers; ++l) start.push_back(held(p, l));
+    check(start[4] == kExperts && start[0] == (kSlots - kSpare - kExperts + 3) / 4 && p.slot_of(0, kExperts - 1) >= 0 &&
+              p.slot_of(0, 0) < 0 && distinct(p), "the ranking's best take the slots, the spare ones stay free");
+    check(p.fills(100).empty() && p.swaps(100).empty(), "nothing to move without rows");
+
+    // a layer's rows choose experts the ranking has last
+    std::vector<int32_t> c(kExperts, 0);
+    for (int e = 0; e < 6; ++e) c[(size_t) e] = 40;
+    p.saw(1, c.data(), 40);
+    auto m = p.swaps(100);
+    check(m.size() == 1 && m[0].layer == 1 && m[0].e < 6 && p.slot_of(1, m[0].out) >= 0 && p.slot_of(1, m[0].e) < 0,
+          "one exchange a layer, the holders unchanged until it is done");
+    const int32_t left = p.slot_of(1, m[0].out);
+    p.done(m);
+    check(p.slot_of(1, m[0].e) == m[0].slot && p.slot_of(1, m[0].out) < 0 && held(p, 1) == start[1] && distinct(p),
+          "done: the new holder is in, the old one out");
+    for (int i = 0; i < 20; ++i) p.done(p.swaps(100));
+    bool in = true;
+    for (int e = 0; e < 6; ++e) in = in && p.slot_of(1, e) >= 0;
+    check(in && p.swaps(100).empty() && left >= 0, "the exchanges end with every chosen expert in");
+
+    std::fill(c.begin(), c.end(), 0);
+    c[3] = 50, c[4] = 50, c[(size_t) kExperts - 1] = 1;
+    p.saw(2, c.data(), 50);
+    const int32_t s = p.claim(2, 3, c.data());
+    check(s >= kFixed && p.slot_of(2, 3) == s && held(p, 2) == start[2] && p.slot_of(2, kExperts - 1) >= 0 && distinct(p),
+          "a claim takes an unchosen holder's slot");
+    check(p.claim(2, 5, c.data()) < 0, "an expert worth less than every holder claims nothing");
+
+    const int off = p.most_off(40);
+    p.lend(40);
+    int most = 0;
+    for (int l = 0; l < kLayers; ++l) most = std::max(most, kExperts - held(p, l));
+    bool kept = true;
+    for (int l = 0; l < kLayers; ++l)
+        for (int e = 0; e < kExperts; ++e) kept = kept && p.slot_of(l, e) < kSlots - 40;
+    check(most == off && kept, "a loan takes the last slots");
+    p.give_back();
+    m = p.fills(10);
+    check(m.size() == 10, "fills keep to their limit");
+    for (; !m.empty(); m = p.fills(10)) p.done(m);
+    bool full = true;
+    for (int l = 0; l < kLayers; ++l) full = full && held(p, l) == start[(size_t) l];
+    check(full && distinct(p) && p.slot_of(2, 3) >= 0, "after the loan every layer holds as many as before, the chosen among them");
+
+    std::mt19937 rng(5);
+    bool ok = true;
+    for (int i = 0; i < 3000 && ok; ++i) {
+        const int l = (int) (rng() % 5);
+        for (int32_t& v : c) v = rng() % 8 == 0 ? (int32_t) (rng() % 9) : 0;
+        p.saw(l, c.data(), 1 + (int) (rng() % 30));
+        if (rng() % 3 == 0 && l < 4)
+            if (const int e = (int) (rng() % kExperts); p.slot_of(l, e) < 0) p.claim(l, e, c.data());
+        if (rng() % 10 == 0) p.lend((int64_t) (rng() % 100)), p.give_back();
+        const auto f = p.fills((int) (rng() % 40));
+        const auto x = f.empty() ? p.swaps(1 + (int) (rng() % 6)) : f;
+        for (const auto& v : x) ok = ok && v.slot >= kFixed && v.slot < kSlots && p.slot_of(v.layer, v.e) < 0;
+        p.done(x);
+        ok = ok && distinct(p);
+        for (int e = 0; e < kFixed; ++e) ok = ok && p.slot_of(4, e) == e;
+        for (int j = 0; j < kLayers; ++j) ok = ok && held(p, j) <= start[(size_t) j];
+    }
+    check(ok, "3,000 random steps: one holder a slot, the fixed slots untouched, no layer above its share");
+    std::printf("mistral5_placement_test: %d failures\n", failures);
+    return failures != 0;
+}

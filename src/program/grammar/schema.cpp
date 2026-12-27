@@ -304,6 +304,20 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             for (const JsonValue& n : r->items) if (n.is(Type::String)) required.insert(n.s);
         }
         std::string fn_id = "fn" + std::to_string(ti);
+        if (form.json_args) {   // any object when the tool declares no parameters
+            JsonValue any;
+            any.type = Type::Object;
+            any.set("type", json_string("object"));
+            try {
+                SchemaDocument d = build_schema_document(params && params->is(Type::Object) ? *params : any);
+                const std::string args = c.add_schema(fn_id + "-args", *d.root);
+                fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + args + " " + literal(form.fn_close)));
+            } catch (const std::exception& e) {
+                err = "tools: " + nm->s + ": " + e.what();
+                return "";
+            }
+            continue;
+        }
         std::vector<std::string> req_items, opt_items;
         if (props && props->is(Type::Object)) {
             for (const auto& m : props->members) {

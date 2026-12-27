@@ -1,0 +1,80 @@
+// src/models/mistral5/session_state.cpp - a conversation's running state and cells for checkpoints and parking (adapted from
+// Basalt).
+#include "models/mistral5/session.hpp"
+
+#include "qwada/core/conversation_cache.hpp"
+
+#include <algorithm>
+
+namespace qwada::models::mistral5 {
+
+namespace {
+constexpr int kCellFormat = 0x4d35;   // the cells' range as it lies
+}
+
+// The DeltaProduct layers' kept states and convolution histories, and the last row's final state for the MTP block.
+size_t Session::running_bytes() const { return (gs_floats_ + gconv_floats_ + (m_.mtp() ? (size_t) g_.n_embd : 0)) * 4; }
+
+model::Result Session::save_running(uint8_t* host, int64_t pos) {
+    std::string err;
+    if (stale_ || pos < 0) return fail("the conversation has no state to save");
+    if (!settle(pos, err)) return fail(err);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the session stream failed");
+    const std::pair<const float*, size_t> parts[] = {{gs_, gs_floats_}, {gconv_, gconv_floats_}, {h_last_, m_.mtp() ? (size_t) g_.n_embd : 0}};
+    for (const auto& [p, n] : parts) {
+        if (n > 0 && cudaMemcpy(host, p, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return fail("saving the state failed");
+        host += n * 4;
+    }
+    return {};
+}
+
+model::Result Session::restore_running(const uint8_t* host, int64_t pos) {
+    if (pos < 0 || pos > m_.context()) return fail("a restored position outside the context");
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the session stream failed");
+    const std::pair<float*, size_t> parts[] = {{gs_, gs_floats_}, {gconv_, gconv_floats_}, {h_last_, m_.mtp() ? (size_t) g_.n_embd : 0}};
+    for (const auto& [p, n] : parts) {
+        if (n > 0 && cudaMemcpy(p, host, n * 4, cudaMemcpyHostToDevice) != cudaSuccess) return fail("restoring the state failed");
+        host += n * 4;
+    }
+    win_pos_ = pos;
+    win_rows_ = 0;
+    mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
+    head_rows_ = 0;
+    pending_ = 0;
+    stale_ = false;
+    return {};
+}
+
+model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (positions < 0 || positions > m_.context()) return fail("positions past the context");
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the session stream failed");
+    kv.clear();
+    core::ConversationKv k;
+    k.format = kCellFormat;
+    k.page_size = 1;
+    k.cells = positions;
+    k.head_dim = cs_;
+    k.k.resize_for_overwrite(cells_bytes(positions));
+    if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+            return cudaMemcpy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }))
+        return fail("reading the cells back failed");
+    kv.push_back(std::move(k));
+    return {};
+}
+
+model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (positions < 0 || positions > m_.context()) return fail("positions past the context");
+    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells < positions || kv[0].head_dim != cs_ ||
+        kv[0].k.size() < cells_bytes(positions))
+        return fail("a parked conversation has other cells");
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the session stream failed");
+    if (!kv[0].k.visit(0, cells_bytes(positions), [&](const uint8_t* p, size_t n, size_t at) {
+            return cudaMemcpy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+        }))
+        return fail("writing the cells back failed");
+    stale_ = true;   // until restore_running
+    return {};
+}
+
+}  // namespace qwada::models::mistral5

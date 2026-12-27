@@ -326,6 +326,25 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     if (e != cudaSuccess) { qwada::log::error("qwada", "dequant launch: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
+// A thread four codes: value = +-1.mmm 2^(e - 7) 2^(scale - 127), whose three mantissa bits BF16 holds.
+__global__ void mxfp8_bf16_kernel(const uint8_t* __restrict__ blocks, int64_t words, uint16_t* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const int c = (int) (i & 31);
+    const uint8_t* b = blocks + (i >> 5) * 132;
+    const uint32_t head = *reinterpret_cast<const uint32_t*>(b), code = *reinterpret_cast<const uint32_t*>(b + 4 + 4 * c);
+    const uint32_t e = (head >> (c & ~7)) & 0xffu;
+    const float d = e == 0xffu ? 0.0f : e == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(e << 23);
+    uint16_t v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t q = (code >> (8 * k)) & 0xffu, m = q & 0x7fu;
+        const float a = m < 8u ? (float) m * 0x1p-9f : __uint_as_float((m << 20) + (120u << 23));
+        v[k] = f2bf(q & 0x80u ? -a * d : a * d);
+    }
+    reinterpret_cast<uint2*>(out)[i] = make_uint2(v[0] | (uint32_t) v[1] << 16, v[2] | (uint32_t) v[3] << 16);
+}
+
 }  // namespace
 
 bool dequant_bf16_supported(int ggml_type) noexcept {
@@ -384,6 +403,16 @@ void unpack_ple_inputs(int type, const void* blocks, int64_t count, uint16_t* bf
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) {
         qwada::log::error("qwada", "PLE input unpack: %s", cudaGetErrorString(status));
+        std::exit(1);
+    }
+}
+
+void mxfp8_bf16(const void* blocks, int64_t rows, int64_t cols, uint16_t* out, void* stream) {
+    const int64_t words = rows * cols / 4;
+    if (words <= 0) return;
+    mxfp8_bf16_kernel<<<(unsigned) ((words + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), words, out);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        qwada::log::error("qwada", "MXFP8 to BF16: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

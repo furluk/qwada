@@ -2,8 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
-QwAda is a local inference engine for running Qwen mixture-of-experts models on one workstation.
-It runs **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** and optimizes inference on Ada Lovelace GPUs.
+QwAda is a local inference engine for running mixture-of-experts models on one workstation.
+It runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** and **Mistral 5 Nano**, and optimizes inference on Ada Lovelace GPUs.
 
 I forked Adamant to improve inference performance on my older workstation. Adamant is a fork of Basalt, which is a fork of Strata.
 [Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
@@ -176,15 +176,15 @@ context limit.
 
 ## Models
 
-| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
-|---|---|---|
-| Benchmark pack | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` |
-| Context | default 8,192; `--max-context` sets it | the same |
-| Drafting | MTP drafter in the pack, on; `--spec` default 8 | the same |
-| Images | yes | yes |
-| Video input | not implemented | not implemented |
-| Guide | [guide](docs/models/qwen38-flash-next.md) | [guide](docs/models/qwen4-35b-a3b.md) |
-| Precision | [precision](docs/precision/qwen38-flash-next.md) | [precision](docs/precision/qwen4-35b-a3b.md) |
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
+|---|---|---|---|
+| Pack | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` | `Mistral-5-Nano-Preview-MXFP4.basalt`, a [download](docs/models/mistral5-nano.md#pack) |
+| Context | default 8,192; `--max-context` sets it | the same | the same |
+| Drafting | MTP drafter in the pack, on; `--spec` default 8 | the same | the same; `--spec` default 4 |
+| Images | yes | yes | not implemented |
+| Video input | not implemented | not implemented | not implemented |
+| Guide | [guide](docs/models/qwen38-flash-next.md) | [guide](docs/models/qwen4-35b-a3b.md) | [guide](docs/models/mistral5-nano.md) |
+| Precision | [precision](docs/precision/qwen38-flash-next.md) | [precision](docs/precision/qwen4-35b-a3b.md) | [precision](docs/precision/mistral5-nano.md) |
 
 All models compared: [models](docs/models/index.md).
 
@@ -201,7 +201,7 @@ I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chi
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [diagnostics](docs/configuration/diagnostics.md), [qwada-probe](docs/probe.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md),
+- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [Mistral 5 Nano](docs/models/mistral5-nano.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality.md).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/adding-a-model.md), [community runs](docs/community.md),
@@ -212,7 +212,8 @@ I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chi
 Thank you to the developers of Qwen, Strata, Adamant, Basalt, and Unsloth for your incredible work and for sharing it under
 licenses that let projects like QwAda build on it.
 
-- The Qwen team released both models. [Qwen3.8-Flash-Next (Qwen Community License 1.0)](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B (Apache 2.0)](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
+- The Qwen team released both Qwen models. [Qwen3.8-Flash-Next (Qwen Community License 1.0)](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B (Apache 2.0)](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
+- Mistral AI released NemoChonk Nano 95B-A7B Preview under a modified MIT license with commercial terms, and Basalt published its pack and the engine code this port adapts. [Checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Pack](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)
 - Unsloth published the UD-IQ4_XS GGUFs used for the benchmark packs. [Unsloth on Hugging Face](https://huggingface.co/unsloth)
 - [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp): quantization formats and kernels extracted into `src/` (MIT, see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
 

@@ -48,10 +48,21 @@ QWEN35_PATTERN = (
 
 # Pre-tokenizers made of several regexes applied in turn, each one splitting the pieces the previous left; text a regex
 # does not match stays a piece for the next. Keyed by the GGUF's tokenizer.ggml.pre.
-PRE_PATTERNS: dict[str, list[str]] = {}
+# `mistral5` / `tekken`: upper- and lowercase runs split apart, digits in right-aligned runs of three.
+MISTRAL5_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
+PRE_PATTERNS: dict[str, list[str]] = {"mistral5": MISTRAL5_PATTERNS, "tekken": MISTRAL5_PATTERNS}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types); qwen4 is the qwen35 split, tiktoken-encoded
-IGNORE_MERGES = {"qwen4"}
+IGNORE_MERGES = {"qwen4", "mistral5", "tekken"}
 
 
 class Tokenizer:

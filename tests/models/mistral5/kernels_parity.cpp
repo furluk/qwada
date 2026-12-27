@@ -1,0 +1,685 @@
+// The Mistral 5 kernels against plain CPU references, at the model's shapes (GPU, synthetic, no model):
+//
+//     mistral5_kernels_parity [--exclusive-cuda] [--bench]
+//
+// The wide residual's step, the DeltaProduct (convolution, recurrence, gated norm), the sparse attention (cache rows,
+// indexer keys, scores, top-k, attention) and the glue in double precision; a window's rows bitwise equal to the same rows
+// alone; q8_1 codes left by a kernel bitwise those of native_quantize_q8_1; the hand-off of experts off the card with a
+// host thread. --bench: the time of each at 1 and 16 rows.
+#include "../../exclusive_cuda.hpp"
+
+#include "qwada/kernels/elementwise.hpp"
+#include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/models/mistral5/kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <numeric>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace qwada::models::mistral5;
+
+namespace {
+
+constexpr int W = 3072, R = kRows;
+int failures = 0;
+bool timed = false;
+cudaStream_t stream = nullptr;
+
+void check(bool ok, const std::string& what) {
+    std::printf("  %-90s %s\n", what.c_str(), ok ? "PASS" : "FAIL");
+    failures += !ok;
+}
+void ck(cudaError_t e, const char* what) {
+    if (e == cudaSuccess) return;
+    std::fprintf(stderr, "mistral5_kernels_parity: %s: %s\n", what, cudaGetErrorString(e));
+    std::exit(1);
+}
+template <class T>
+struct Dev {
+    T* p = nullptr;
+    size_t n = 0;
+    explicit Dev(size_t count) : n(std::max<size_t>(count, 1)) {
+        ck(cudaMalloc(&p, n * sizeof(T)), "malloc");
+        ck(cudaMemset(p, 0, n * sizeof(T)), "memset");
+    }
+    explicit Dev(const std::vector<T>& h) : Dev(h.size()) { set(h); }
+    ~Dev() { cudaFree(p); }
+    Dev(const Dev&) = delete;
+    Dev& operator=(const Dev&) = delete;
+    void set(const std::vector<T>& h) { ck(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "upload"); }
+    std::vector<T> host() const {
+        std::vector<T> h(n);
+        ck(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "download");
+        return h;
+    }
+};
+template <class T>
+bool same(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+std::vector<float> normals(size_t n, float sd, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.f, sd);
+    std::vector<float> v(n);
+    for (float& f : v) f = nd(rng);
+    return v;
+}
+float bf16(uint16_t v) {
+    const uint32_t u = (uint32_t) v << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+struct Err {
+    double num = 0, den = 0;
+    void add(double got, double want) { num += (got - want) * (got - want), den += want * want; }
+    double rel() const { return den > 0 ? std::sqrt(num / den) : num; }
+};
+std::string sci(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.2e", v);
+    return b;
+}
+void bench(const char* what, const std::function<void(int)>& call) {
+    if (!timed) return;
+    std::printf("    %-24s", what);
+    for (int rows : {1, 4, R}) {
+        std::vector<double> t;
+        cudaEvent_t a, b;
+        cudaEventCreate(&a), cudaEventCreate(&b);
+        for (int i = 0; i < 25; ++i) {
+            cudaEventRecord(a, stream);
+            for (int j = 0; j < 8; ++j) call(rows);
+            cudaEventRecord(b, stream);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            if (i >= 5) t.push_back(ms * 125.0);
+        }
+        cudaEventDestroy(a), cudaEventDestroy(b);
+        std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end());
+        std::printf("  %2d rows %7.1f us", rows, t[t.size() / 2]);
+    }
+    std::printf("\n");
+}
+double median_us(const std::function<void()>& call) {
+    std::vector<double> t;
+    cudaEvent_t a, b;
+    cudaEventCreate(&a), cudaEventCreate(&b);
+    for (int i = 0; i < 9; ++i) {
+        cudaEventRecord(a, stream);
+        call();
+        cudaEventRecord(b, stream);
+        cudaEventSynchronize(b);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        if (i >= 2) t.push_back(ms * 1000.0);
+    }
+    cudaEventDestroy(a), cudaEventDestroy(b);
+    std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end());
+    return t[t.size() / 2];
+}
+template <class T>
+std::vector<T> tile(const std::vector<T>& v, int times) {
+    std::vector<T> o;
+    for (int i = 0; i < times; ++i) o.insert(o.end(), v.begin(), v.end());
+    return o;
+}
+std::vector<uint8_t> q8_1(const Dev<float>& x, int n, int rows) {
+    Dev<uint8_t> q((size_t) rows * n / 32 * 36);
+    for (int r = 0; r < rows; r += 8)
+        qwada::kernels::native_quantize_q8_1(x.p + (size_t) r * n, q.p + (size_t) r * n / 32 * 36, n, std::min(8, rows - r), stream);
+    return q.host();
+}
+
+// ---- the wide residual and the glue
+void residual() {
+    const auto s0 = normals((size_t) R * kStreams * W, 2.f, 1), u = normals((size_t) R * W, 1.f, 2), u2 = normals((size_t) R * W, 1.f, 3);
+    const auto g = normals(12, 1.f, 4), n0 = normals(W, 1.f, 5), n1 = normals(W, 1.f, 6);
+    Dev<float> ds(s0), du(u), du2(u2), dg(g), dn0(n0), dn1(n1), o0((size_t) R * W), o1((size_t) R * W);
+    Dev<uint8_t> q1((size_t) R * W / 32 * 36);
+    const auto reads = [&](int r) {
+        return std::array<StreamRead, 2>{StreamRead{dg.p + 6, dn0.p, o0.p + (size_t) r * W, nullptr},
+                                         StreamRead{dg.p + 9, dn1.p, o1.p + (size_t) r * W, q1.p + (size_t) r * W / 32 * 36}};
+    };
+    stream_step(ds.p, du.p, du2.p, dg.p, dg.p + 3, 0.1f, reads(0).data(), 2, 1e-5f, R, W, stream);
+    const auto s1 = ds.host(), a0 = o0.host(), a1 = o1.host();
+    const auto qa = q1.host();
+    Err es, eo;
+    for (int r = 0; r < R; ++r) {
+        std::vector<double> t0(W), t1(W);
+        double ss0 = 0, ss1 = 0;
+        for (int i = 0; i < W; ++i)
+            for (int s = 0; s < kStreams; ++s) {
+                const size_t at = ((size_t) r * kStreams + s) * W + i;
+                const double v = s0[at] * (1.0 - 0.1 * sigmoid(-g[3 + s])) +
+                                 2.0 * sigmoid(g[s]) * ((double) u[(size_t) r * W + i] + u2[(size_t) r * W + i]);
+                es.add(s1[at], v);
+                t0[i] += sigmoid(g[6 + s]) * v, t1[i] += sigmoid(g[9 + s]) * v;
+            }
+        for (int i = 0; i < W; ++i) ss0 += t0[i] * t0[i], ss1 += t1[i] * t1[i];
+        for (int i = 0; i < W; ++i) {
+            eo.add(a0[(size_t) r * W + i], t0[i] / std::sqrt(ss0 / W + 1e-5) * n0[i]);
+            eo.add(a1[(size_t) r * W + i], t1[i] / std::sqrt(ss1 / W + 1e-5) * n1[i]);
+        }
+    }
+    check(es.rel() < 1e-6 && eo.rel() < 1e-6, "stream_step: write " + sci(es.rel()) + ", reads " + sci(eo.rel()));
+    check(same(qa, q8_1(o1, W, R)), "stream_step: the q8_1 codes of a read");
+    ds.set(s0);
+    for (int r = 0; r < R; ++r) {
+        const auto rd = reads(r);
+        stream_step(ds.p + (size_t) r * kStreams * W, du.p + (size_t) r * W, du2.p + (size_t) r * W, dg.p, dg.p + 3, 0.1f, rd.data(), 2, 1e-5f, 1, W, stream);
+    }
+    check(same(ds.host(), s1) && same(o0.host(), a0) && same(o1.host(), a1) && same(q1.host(), qa), "stream_step: rows alone, the window's bits");
+    bench("stream_step", [&](int n) { stream_step(ds.p, du.p, du2.p, dg.p, dg.p + 3, 0.1f, reads(0).data(), 2, 1e-5f, n, W, stream); });
+
+    Dev<float> y((size_t) R * W);
+    Dev<uint8_t> yq((size_t) R * W / 32 * 36);
+    relu2_q8_1(ds.p, y.p, yq.p, (int64_t) R * W, 16.f, stream);
+    const auto x = ds.host(), yh = y.host();
+    Err er;
+    for (size_t i = 0; i < yh.size(); ++i) {
+        const double v = std::max(16.0 * std::tanh(x[i] / 16.0), 0.0);
+        er.add(yh[i], v * v);
+    }
+    check(er.rel() < 1e-6 && same(yq.host(), q8_1(y, W, R)), "relu2_q8_1: " + sci(er.rel()) + " and its codes");
+    Dev<uint16_t> yb((size_t) R * W), xh((size_t) R * W), xl((size_t) R * W);
+    relu2_bf16(ds.p, yb.p, (int64_t) R * W, 16.f, stream);
+    qwada::kernels::f32_to_bf16_bulk(ds.p, xh.p, (int64_t) R * W, stream);
+    ck(cudaMemcpyAsync(xl.p, xh.p, (size_t) R * W * 2, cudaMemcpyDeviceToDevice, stream), "copy");
+    bf16_rest(ds.p, xl.p, (int64_t) R * W, stream);
+    const auto bh = yb.host(), hh = xh.host(), xlh = xl.host();
+    double wb = 0, ws = 0;
+    for (size_t i = 0; i < bh.size(); ++i) {
+        if (yh[i] > 1e-30f) wb = std::max(wb, std::fabs((double) bf16(bh[i]) - yh[i]) / yh[i]);
+        else wb = std::max(wb, (double) std::fabs(bf16(bh[i])));
+        if (x[i] != 0) ws = std::max(ws, std::fabs((double) bf16(hh[i]) + bf16(xlh[i]) - x[i]) / std::fabs(x[i]));
+    }
+    check(wb <= 1.0 / 256 && ws <= 1.0 / 65536, "relu2_bf16 " + sci(wb) + ", two BF16 halves " + sci(ws));
+    if (timed) {
+        constexpr int64_t N = (int64_t) 4096 * W;
+        Dev<float> big((size_t) N);
+        Dev<uint16_t> o((size_t) N);
+        std::printf("    %lld values: relu2_bf16 %.1f us", (long long) N, median_us([&] { relu2_bf16(big.p, o.p, N, 16.f, stream); }));
+        std::printf(", bf16_rest %.1f us\n", median_us([&] { bf16_rest(big.p, o.p, N, stream); }));
+    }
+
+    const int K = 10, L = 768;
+    const auto e = normals((size_t) R * K * L, 1.f, 7), w = normals((size_t) R * K, 1.f, 8), nl = normals(L, 1.f, 9);
+    Dev<float> de(e), dw(w), dnl(nl), lo((size_t) R * L), cat((size_t) R * 2 * W);
+    latent_combine(de.p, dw.p, R, K, L, dnl.p, 1e-5f, lo.p, stream);
+    mtp_concat(du.p, du2.p, dn0.p, dn1.p, 1e-5f, R, W, cat.p, stream);
+    const auto lh = lo.host(), ch = cat.host();
+    Err el, ec;
+    for (int r = 0; r < R; ++r) {
+        std::vector<double> t(L);
+        double ss = 0, su = 0, sv = 0;
+        for (int i = 0; i < L; ++i) {
+            for (int j = 0; j < K; ++j) t[i] += (double) w[(size_t) r * K + j] * e[((size_t) r * K + j) * L + i];
+            ss += t[i] * t[i];
+        }
+        for (int i = 0; i < L; ++i) el.add(lh[(size_t) r * L + i], t[i] / std::sqrt(ss / L + 1e-5) * nl[i]);
+        const float *a = u.data() + (size_t) r * W, *b = u2.data() + (size_t) r * W;
+        for (int i = 0; i < W; ++i) su += (double) a[i] * a[i], sv += (double) b[i] * b[i];
+        for (int i = 0; i < W; ++i) {
+            ec.add(ch[(size_t) r * 2 * W + i], a[i] / std::sqrt(su / W + 1e-5) * n0[i]);
+            ec.add(ch[((size_t) r * 2 + 1) * W + i], b[i] / std::sqrt(sv / W + 1e-5) * n1[i]);
+        }
+    }
+    check(el.rel() < 1e-6 && ec.rel() < 1e-6, "latent_combine " + sci(el.rel()) + ", mtp_concat " + sci(ec.rel()));
+    bench("latent_combine", [&](int n) { latent_combine(de.p, dw.p, n, K, L, dnl.p, 1e-5f, lo.p, stream); });
+
+    const int kPairs = 4096, kAll = 3 * kPairs;
+    float* hr = nullptr;
+    int32_t* hp = nullptr;
+    ck(cudaHostAlloc(&hr, (size_t) kPairs * L * 4, cudaHostAllocMapped), "host rows");
+    ck(cudaHostAlloc(&hp, (size_t) kPairs * 4, cudaHostAllocMapped), "host pairs");
+    const auto from = normals((size_t) kPairs * L, 1.f, 10);
+    std::memcpy(hr, from.data(), from.size() * 4);
+    std::vector<int32_t> order((size_t) kAll);
+    for (int i = 0; i < kAll; ++i) order[(size_t) i] = i;
+    std::shuffle(order.begin(), order.end(), std::mt19937(11));
+    std::memcpy(hp, order.data(), (size_t) kPairs * 4);
+    auto want = normals((size_t) kAll * L, 1.f, 12);
+    Dev<float> to(want);
+    for (int i = 0; i < kPairs; ++i) std::memcpy(want.data() + (size_t) order[(size_t) i] * L, from.data() + (size_t) i * L, L * 4);
+    moe_scatter(hr, hp, kPairs, L, to.p, stream);
+    ck(cudaStreamSynchronize(stream), "sync");
+    check(same(to.host(), want), "moe_scatter: the pairs' rows, the others untouched");
+    if (timed) std::printf("    %d pairs: moe_scatter %.1f us\n", kPairs, median_us([&] { moe_scatter(hr, hp, kPairs, L, to.p, stream); }));
+    cudaFreeHost(hr), cudaFreeHost(hp);
+}
+
+// ---- the DeltaProduct
+void gdp() {
+    const GdpShape s;
+    const int H = s.heads, N = s.n, C = s.conv_cols(), G = s.out_cols(), abn = H * (1 + N);
+    const int64_t ld = C + G;
+    const auto proj = normals((size_t) R * ld, 1.f, 11), w = normals((size_t) C * s.conv, 0.5f, 12), cs = normals((size_t) (s.conv - 1) * C, 1.f, 13);
+    const auto ab = normals((size_t) R * abn, 1.f, 14), al = normals(H, 1.f, 15), dt = normals(H, 1.f, 16), nw = normals(G, 1.f, 17);
+    const auto st = normals((size_t) H * kGdpV * kGdpK, 1.f, 18);
+    Dev<float> dp(proj), dw(w), dcs(cs), dab(ab), dal(al), ddt(dt), dnw(nw), dst(st), conv((size_t) R * C), in((size_t) R * C),
+        so(st.size()), out((size_t) R * G), y((size_t) R * G);
+    Dev<uint8_t> yq((size_t) R * G / 32 * 36);
+    gdp_conv_prep(dp.p, ld, dw.p, dcs.p, R, s, conv.p, in.p, dab.p, abn, dal.p, ddt.p, stream);
+    gdp_scan(conv.p, dab.p, abn, dst.p, so.p, R, s, out.p, stream);
+    gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, R, s, y.p, yq.p, stream);
+    const auto ch = conv.host(), ah = dab.host(), oh = out.host(), sh = so.host(), yh = y.host(), ih = in.host();
+    const auto qh = yq.host();
+    Err ec, ea, eo, es, ey;
+    std::vector<double> S(st.begin(), st.end()), c((size_t) C), a((size_t) abn);
+    bool copied = true;
+    for (int r = 0; r < R; ++r) {
+        for (int i = 0; i < C; ++i) {
+            double acc = 0;
+            for (int j = 0; j < s.conv; ++j) {
+                const int t = r - (s.conv - 1) + j;
+                acc += (double) w[(size_t) i * s.conv + j] * (t >= 0 ? proj[(size_t) t * ld + i] : cs[(size_t) (s.conv - 1 + t) * C + i]);
+            }
+            c[(size_t) i] = acc * sigmoid(acc);
+            copied = copied && ih[(size_t) r * C + i] == proj[(size_t) r * ld + i];
+        }
+        for (int v = 0; v < H * (1 + N); ++v) {
+            double ss = 1e-6;
+            for (int i = 0; i < kGdpK; ++i) ss += c[(size_t) v * kGdpK + i] * c[(size_t) v * kGdpK + i];
+            for (int i = 0; i < kGdpK; ++i) c[(size_t) v * kGdpK + i] /= std::sqrt(ss);
+        }
+        for (int i = 0; i < abn; ++i) {
+            const double x = ab[(size_t) r * abn + i];
+            a[(size_t) i] = i < H ? std::exp(-std::exp((double) al[(size_t) i]) * std::log1p(std::exp(x + dt[(size_t) i]))) : sigmoid(x);
+            ea.add(ah[(size_t) r * abn + i], a[(size_t) i]);
+        }
+        for (int i = 0; i < C; ++i) ec.add(ch[(size_t) r * C + i], c[(size_t) i]);
+        for (int h = 0; h < H; ++h) {
+            double* Sh = S.data() + (size_t) h * kGdpV * kGdpK;
+            for (int i = 0; i < kGdpV * kGdpK; ++i) Sh[i] *= a[(size_t) h];
+            for (int j = 0; j < N; ++j) {
+                const double* k = c.data() + s.q_cols() + ((size_t) h * N + j) * kGdpK;
+                const double* v = c.data() + s.q_cols() + s.k_cols() + ((size_t) h * N + j) * kGdpV;
+                for (int m = 0; m < kGdpV; ++m) {
+                    const double d = a[(size_t) H + h * N + j] * (v[m] - std::inner_product(k, k + kGdpK, Sh + (size_t) m * kGdpK, 0.0));
+                    for (int i = 0; i < kGdpK; ++i) Sh[(size_t) m * kGdpK + i] += d * k[i];
+                }
+            }
+            std::vector<double> t(kGdpV);
+            double ss = 0;
+            for (int m = 0; m < kGdpV; ++m) {
+                const double o = std::inner_product(c.data() + (size_t) h * kGdpK, c.data() + (size_t) (h + 1) * kGdpK, Sh + (size_t) m * kGdpK, 0.0) / std::sqrt((double) kGdpK);
+                eo.add(oh[((size_t) r * H + h) * kGdpV + m], o);
+                const double g = proj[(size_t) r * ld + C + h * kGdpV + m];
+                t[(size_t) m] = o * g * sigmoid(g);
+                ss += t[(size_t) m] * t[(size_t) m];
+            }
+            for (int m = 0; m < kGdpV; ++m)
+                ey.add(yh[((size_t) r * H + h) * kGdpV + m], t[(size_t) m] / std::sqrt(ss / kGdpV + 1e-5) * nw[(size_t) h * kGdpV + m]);
+        }
+    }
+    for (size_t i = 0; i < S.size(); ++i) es.add(sh[i], S[i]);
+    check(copied && ec.rel() < 1e-6 && ea.rel() < 1e-6, "gdp_conv_prep: " + sci(ec.rel()) + ", decays and betas " + sci(ea.rel()));
+    check(eo.rel() < 1e-5 && es.rel() < 1e-5, "gdp_scan: outputs " + sci(eo.rel()) + ", state " + sci(es.rel()));
+    check(ey.rel() < 1e-5 && same(qh, q8_1(y, G, R)), "gdp_gate_norm: " + sci(ey.rel()) + " and its codes");
+
+    // a row at a time, the state and the convolution's history moved on after each; then replayed from the records
+    dab.set(ab);
+    Dev<float> state(st), hist(cs), o1((size_t) R * G);
+    for (int r = 0; r < R; ++r) {
+        gdp_conv_prep(dp.p + (size_t) r * ld, ld, dw.p, hist.p, 1, s, conv.p + (size_t) r * C, in.p + (size_t) r * C, dab.p + (size_t) r * abn, abn, dal.p, ddt.p, stream);
+        gdp_scan(conv.p + (size_t) r * C, dab.p + (size_t) r * abn, abn, state.p, state.p, 1, s, o1.p + (size_t) r * G, stream);
+        gdp_conv_commit(in.p + (size_t) r * C, C, 0, hist.p, 1, 1, s, stream);
+    }
+    Dev<float> whole(cs);
+    gdp_conv_commit(in.p, C, 0, whole.p, 1, R, s, stream);
+    check(same(o1.host(), oh) && same(state.host(), sh) && same(hist.host(), whole.host()), "DeltaProduct: a row at a time, the window's bits");
+
+    // the prompt's scan of the same rows, over the window's prepared inputs
+    const int64_t lab = gdp_prompt_ab_cols(s);
+    std::vector<float> wide((size_t) R * lab);
+    for (int r = 0; r < R; ++r) std::copy(ah.begin() + (size_t) r * abn, ah.begin() + (size_t) (r + 1) * abn, wide.begin() + (size_t) r * lab);
+    Dev<float> dwide(wide), pconv(ch), pst(st), pout((size_t) R * G);
+    gdp_scan_prompt(pconv.p, dwide.p, lab, pst.p, pst.p, R, s, pout.p, stream);
+    const auto poh = pout.host(), psh = pst.host();
+    Err po, ps;
+    for (size_t i = 0; i < oh.size(); ++i) po.add(poh[i], oh[i]);
+    for (size_t i = 0; i < S.size(); ++i) ps.add(psh[i], S[i]);
+    check(po.rel() < 1e-5 && ps.rel() < 1e-5, "gdp_scan_prompt: outputs " + sci(po.rel()) + ", state " + sci(ps.rel()));
+    dwide.set(wide), pst.set(st);
+    gdp_scan_prompt(pconv.p, dwide.p, lab, pst.p, pst.p, 5, s, pout.p, stream);
+    gdp_scan_prompt(pconv.p + (size_t) 5 * C, dwide.p + 5 * lab, lab, pst.p, pst.p, R - 5, s, pout.p + (size_t) 5 * G, stream);
+    check(same(pout.host(), poh) && same(pst.host(), psh), "gdp_scan_prompt: two chunks, the bits of one");
+    if (timed) {
+        constexpr int T = 4096;
+        Dev<float> c4((size_t) T * C), a4((size_t) T * lab), o4((size_t) T * G);
+        std::printf("    gdp_scan_prompt T=%d %.1f us\n", T, median_us([&] { gdp_scan_prompt(c4.p, a4.p, lab, pst.p, pst.p, T, s, o4.p, stream); }));
+    }
+    bench("gdp_conv_prep", [&](int n) { gdp_conv_prep(dp.p, ld, dw.p, dcs.p, n, s, conv.p, in.p, dab.p, abn, dal.p, ddt.p, stream); });
+    bench("gdp_scan", [&](int n) { gdp_scan(conv.p, dab.p, abn, dst.p, so.p, n, s, out.p, stream); });
+    bench("gdp_gate_norm", [&](int n) { gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, n, s, y.p, yq.p, stream); });
+}
+
+// ---- the sparse attention
+double e4m3(uint8_t c) {
+    const int e = (c >> 3) & 15, m = c & 7;
+    const double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + m / 8.0, e - 7);
+    return c & 0x80 ? -v : v;
+}
+double scale_of(const uint8_t* p) {
+    float f;
+    std::memcpy(&f, p, 4);
+    return f;
+}
+void sdsa(KvFmt fmt, int64_t keys, const char* name) {
+    constexpr int H = 16, IH = 4, K = 2048;
+    const auto src = normals((size_t) R * 2 * kSdsaHeadDim, 1.f, 21);
+    SdsaCache c;
+    c.fmt = fmt;
+    c.cs = fmt == KvFmt::Bf16 ? 1024 + 132 : 528 + 132;
+    Dev<uint8_t> cells((size_t) keys * c.cs);
+    c.kv = cells.p, c.idx = cells.p + kv_row_bytes(fmt);
+    // fill the cache a window at a time, the indexer's keys with it
+    const auto kn = normals(kIdxDim, 0.3f, 22), kb = normals(kIdxDim, 0.3f, 23);
+    Dev<float> dkn(kn), dkb(kb), qf((size_t) R * IH * kIdxDim), qw((size_t) R * IH);
+    constexpr int64_t ld_kw = kIdxDim + IH;
+    std::vector<float> want;
+    std::vector<float> kw, iq = normals((size_t) R * IH * kIdxDim, 1.f, 24);
+    Dev<float> diq(iq), dkw((size_t) R * ld_kw), dkv((size_t) R * 2 * kSdsaHeadDim);
+    Dev<int32_t> dpos((size_t) R);
+    std::vector<int32_t> pos(R);
+    std::vector<float> all_k, last_kw;
+    for (int64_t p0 = 0; p0 < keys; p0 += R) {
+        const int n = (int) std::min<int64_t>(R, keys - p0);
+        for (int r = 0; r < R; ++r) pos[(size_t) r] = (int32_t) std::min(p0 + r, keys - 1);
+        dpos.set(pos);
+        last_kw = normals((size_t) R * ld_kw, 1.f, (uint32_t) (100 + p0));
+        const auto kv = normals((size_t) R * 2 * kSdsaHeadDim, 1.f, (uint32_t) (200000 + p0));
+        dkw.set(last_kw), dkv.set(kv);
+        kv_store(dkv.p, dkv.p + kSdsaHeadDim, 2 * kSdsaHeadDim, dpos.p, n, c, stream);
+        idx_prepare(diq.p, dkw.p, ld_kw, dkn.p, dkb.p, 1e-6f, dpos.p, n, IH, 0.044f, c, qf.p, qw.p, stream);
+        all_k.insert(all_k.end(), kv.begin(), kv.begin() + (size_t) n * 2 * kSdsaHeadDim);
+    }
+    const auto h = cells.host();
+    const size_t kvb = kv_row_bytes(fmt);
+    const auto key_value = [&](int64_t p, int part, int i) {   // part 0 key, 1 value
+        const uint8_t* row = h.data() + (size_t) p * c.cs;
+        if (fmt == KvFmt::Bf16) {
+            uint16_t b;
+            std::memcpy(&b, row + 2 * (part * 256 + i), 2);
+            const uint32_t u = (uint32_t) b << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            return (double) f;
+        }
+        const uint8_t code = row[part * 256 + i];
+        return (fmt == KvFmt::Fp8 ? e4m3(code) : (double) (int8_t) code) * scale_of(row + 512 + 4 * (part * 2 + i / 128));
+    };
+    Err ek;
+    for (int64_t p = 0; p < keys; p += 7)
+        for (int part = 0; part < 2; ++part)
+            for (int i = 0; i < 256; ++i) ek.add(key_value(p, part, i), all_k[((size_t) p * 2 + part) * 256 + i]);
+    check(ek.rel() < (fmt == KvFmt::Fp8 ? 0.03 : 0.01), std::string("kv_store ") + name + ": the values back within " + sci(ek.rel()));
+
+    // the last window's rows, at positions spread over the cache: some below top_k keys, some past it
+    for (int r = 0; r < R; ++r) pos[(size_t) r] = (int32_t) (r < 4 ? std::min<int64_t>(keys - 1, (r + 1) * 300) : keys - 1 - (R - 1 - r) * 5);
+    dpos.set(pos);
+    const auto qfh = qf.host(), qwh = qw.host();
+    const auto q = normals((size_t) R * H * kSdsaHeadDim, 1.f, 25);
+    Dev<float> dq(q), out((size_t) R * H * kSdsaHeadDim), scores((size_t) R * keys);
+    Dev<uint8_t> oq((size_t) R * H * kSdsaHeadDim / 32 * 36), ascr(attn_scratch_bytes(R, H, K, keys)), tscr(idx_topk_scratch_bytes(R, K, keys));
+    Dev<int32_t> sel((size_t) R * K);
+    const auto run = [&](int r0, int n) {
+        idx_scores(qf.p + (size_t) r0 * IH * kIdxDim, qw.p + (size_t) r0 * IH, dpos.p + r0, n, IH, K, c, keys, scores.p + (size_t) r0 * keys, keys, stream);
+        idx_topk(scores.p + (size_t) r0 * keys, keys, dpos.p + r0, n, K, keys, sel.p + (size_t) r0 * K, tscr.p, stream);
+        sdsa_attend(dq.p + (size_t) r0 * H * kSdsaHeadDim, H * kSdsaHeadDim, dpos.p + r0, sel.p + (size_t) r0 * K, n, H, K, 1.f / 16, c, keys, ascr.p,
+                    out.p + (size_t) r0 * H * kSdsaHeadDim, stream);
+        sdsa_attend_q8_1(dq.p + (size_t) r0 * H * kSdsaHeadDim, H * kSdsaHeadDim, dpos.p + r0, sel.p + (size_t) r0 * K, n, H, K, 1.f / 16, c, keys, ascr.p,
+                         oq.p + (size_t) r0 * H * kSdsaHeadDim / 32 * 36, stream);
+    };
+    run(0, R);
+    const auto sc = scores.host(), oh = out.host();
+    const auto se = sel.host();
+    const auto qh = oq.host();
+    Err es, eo;
+    bool top = true;
+    for (int r : {0, 3, 4, R - 1}) {
+        const int64_t n = (int64_t) pos[(size_t) r] + 1;
+        std::vector<int64_t> use((size_t) std::min<int64_t>(n, K));
+        std::iota(use.begin(), use.end(), 0);
+        if (n > K) {
+            std::vector<int64_t> o((size_t) n);
+            std::iota(o.begin(), o.end(), 0);
+            const float* row = sc.data() + (size_t) r * keys;
+            for (int64_t p = 0; p < n; p += 3) {
+                const uint8_t* ir = h.data() + (size_t) p * c.cs + kvb;
+                double v = 0;
+                for (int j = 0; j < IH; ++j) {
+                    double d = 0;
+                    for (int i = 0; i < kIdxDim; ++i) d += (double) qfh[((size_t) r * IH + j) * kIdxDim + i] * e4m3(ir[i]);
+                    v += qwh[(size_t) r * IH + j] * std::max(d, 0.0);
+                }
+                es.add(row[p], v * scale_of(ir + kIdxDim));
+            }
+            std::stable_sort(o.begin(), o.end(), [&](int64_t a, int64_t b) { return row[a] > row[b]; });
+            std::copy(o.begin(), o.begin() + K, use.begin());
+            std::sort(use.begin(), use.end());
+            for (int i = 0; i < K; ++i) top = top && se[(size_t) r * K + i] == use[(size_t) i];
+        }
+        for (int j = 0; j < H; j += 5) {
+            std::vector<double> s(use.size()), v(kSdsaHeadDim);
+            double mx = -1e300, sum = 0;
+            for (size_t i = 0; i < use.size(); ++i) {
+                double d = 0;
+                for (int e = 0; e < kSdsaHeadDim; ++e) d += q[((size_t) r * H + j) * kSdsaHeadDim + e] * key_value(use[i], 0, e);
+                s[i] = d / 16, mx = std::max(mx, s[i]);
+            }
+            for (size_t i = 0; i < use.size(); ++i) {
+                const double p = std::exp(s[i] - mx);
+                sum += p;
+                for (int e = 0; e < kSdsaHeadDim; ++e) v[(size_t) e] += p * key_value(use[i], 1, e);
+            }
+            for (int e = 0; e < kSdsaHeadDim; ++e) eo.add(oh[((size_t) r * H + j) * kSdsaHeadDim + e], v[(size_t) e] / sum);
+        }
+    }
+    check(es.rel() < 1e-6 && top, std::string("indexer ") + std::to_string(keys) + " keys: scores " + sci(es.rel()) + ", top-k exact");
+    check(eo.rel() < 2e-2, std::string("attention ") + name + ": " + sci(eo.rel()) + " (BF16 operands)");
+    check(same(qh, q8_1(out, H * kSdsaHeadDim, R)), "attention: the q8_1 form's codes");
+    Dev<float> orow(oh.size());
+    sdsa_attend_rows(dq.p, H * kSdsaHeadDim, dpos.p, sel.p, R, H, K, 1.f / 16, c, orow.p, stream);
+    Err er;
+    const auto roh = orow.host();
+    for (size_t i = 0; i < oh.size(); ++i) er.add(roh[i], oh[i]);
+    sdsa_attend_rows(dq.p + (size_t) 7 * H * kSdsaHeadDim, H * kSdsaHeadDim, dpos.p + 7, sel.p + (size_t) 7 * K, 1, H, K, 1.f / 16, c, orow.p, stream);
+    const auto r7 = orow.host();
+    check(er.rel() < 5e-3 && std::memcmp(r7.data(), roh.data() + (size_t) 7 * H * kSdsaHeadDim, (size_t) H * kSdsaHeadDim * 4) == 0,
+          "sdsa_attend_rows: within " + sci(er.rel()) + " of the window's, a row alone its bits");
+    for (int r = 0; r < R; ++r) run(r, 1);
+    bool scored = true;
+    const auto s1 = scores.host();
+    for (int r = 0; r < R; ++r)
+        if (pos[(size_t) r] + 1 > K) scored = scored && std::memcmp(s1.data() + (size_t) r * keys, sc.data() + (size_t) r * keys, ((size_t) pos[(size_t) r] + 1) * 4) == 0;
+    check(scored && same(sel.host(), se) && same(out.host(), oh) && same(oq.host(), qh), "sparse attention: rows alone, the window's bits");
+    if (fmt != KvFmt::Fp8) return;
+    for (int32_t& p : pos) p = (int32_t) keys - 1;
+    dpos.set(pos);
+    bench("idx_scores", [&](int n) { idx_scores(qf.p, qw.p, dpos.p, n, IH, K, c, keys, scores.p, keys, stream); });
+    bench("idx_topk", [&](int n) { idx_topk(scores.p, keys, dpos.p, n, K, keys, sel.p, tscr.p, stream); });
+    if (timed) {
+        constexpr int T = 2048;
+        Dev<float> qf2(tile(qf.host(), T / R)), qw2(tile(qw.host(), T / R)), q2(tile(q, T / R)), s2((size_t) T * keys), o2((size_t) T * H * kSdsaHeadDim);
+        Dev<int32_t> p2(tile(pos, T / R)), sel2((size_t) T * K);
+        Dev<uint8_t> t2(idx_topk_scratch_bytes(T, K, keys));
+        std::printf("    %d rows of %lld keys: idx_scores %.0f us", T, (long long) keys, median_us([&] { idx_scores(qf2.p, qw2.p, p2.p, T, IH, K, c, keys, s2.p, keys, stream); }));
+        std::printf(", idx_topk %.0f us", median_us([&] { idx_topk(s2.p, keys, p2.p, T, K, keys, sel2.p, t2.p, stream); }));
+        std::printf(", sdsa_attend_rows %.0f us\n", median_us([&] { sdsa_attend_rows(q2.p, H * kSdsaHeadDim, p2.p, sel2.p, T, H, K, 1.f / 16, c, o2.p, stream); }));
+    }
+    bench("sdsa_attend_q8_1", [&](int n) {
+        sdsa_attend_q8_1(dq.p, H * kSdsaHeadDim, dpos.p, sel.p, n, H, K, 1.f / 16, c, keys, ascr.p, oq.p, stream);
+    });
+}
+
+// ---- the hand-off: a host thread answers each pair off the card with the row plus the expert's number
+// The drafter's pick against the row's argmax and softmax in double.
+void draft_picks() {
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.f, 3.f);
+    bool id_ok = true;
+    double worst = 0;
+    for (const int V : {262144, 4096 * 3 + 5, 100}) {
+        Dev<uint8_t> scr(draft_pick_scratch_bytes(V));
+        Dev<int32_t> id(1);
+        Dev<float> prob(1);
+        for (int round = 0; round < 6; ++round) {
+            std::vector<float> x((size_t) V);
+            for (float& v : x) v = nd(rng) - 40.f * (float) (round % 2);
+            if (round % 3 == 2) x[(size_t) V / 3] = x[(size_t) V - 1] = 25.f;   // a tie: the lower token
+            // the last logits belong to other tokens, some to none
+            const int base = round < 3 ? V : V / 3 + 1;
+            std::vector<int32_t> more((size_t) (V - base) + 1);
+            for (size_t i = 0; i < more.size(); ++i) more[i] = (rng() & 1) ? (int32_t) (1000000 + i) : -1;
+            Dev<float> dx(x);
+            Dev<int32_t> dm(more);
+            draft_pick(dx.p, V, base, dm.p, id.p, prob.p, scr.p, stream);
+            const auto owned = [&](int i) { return i < base || more[(size_t) (i - base)] >= 0; };
+            int best = 0;
+            for (int i = 1; i < V; ++i)
+                if (owned(i) && x[(size_t) i] > x[(size_t) best]) best = i;
+            double sum = 0;
+            for (int i = 0; i < V; ++i)
+                if (owned(i)) sum += std::exp((double) x[(size_t) i] - (double) x[(size_t) best]);
+            id_ok = id_ok && id.host()[0] == (best < base ? best : more[(size_t) (best - base)]);
+            worst = std::max(worst, std::abs(prob.host()[0] * sum - 1.0));
+            if (V == 262144 && round == 0)
+                bench("draft_pick", [&](int) { draft_pick(dx.p, V, V, nullptr, id.p, prob.p, scr.p, stream); });
+        }
+    }
+    check(id_ok, "draft_pick: the row's lowest best token");
+    check(worst < 1e-5, "draft_pick: its probability, relative error " + std::to_string(worst));
+
+    constexpr int kRowBytes = 3168, kAll = 5000, kSlots = 4096, kNew = 700;
+    std::vector<uint8_t> head((size_t) kAll * kRowBytes);
+    for (uint8_t& b : head) b = (uint8_t) rng();
+    std::vector<int32_t> slot((size_t) kSlots), ids((size_t) kSlots, -1);
+    for (int i = 0; i < kSlots; ++i) slot[(size_t) i] = i;
+    std::shuffle(slot.begin(), slot.end(), rng);
+    int32_t* put = nullptr;
+    ck(cudaHostAlloc(&put, (size_t) 2 * kSlots * 4, cudaHostAllocMapped), "host tokens");
+    std::vector<uint8_t> want((size_t) kSlots * kRowBytes, 7);
+    const Dev<uint8_t> dh(head), dr(want);
+    const Dev<int32_t> di(ids);
+    for (int i = 0; i < kSlots; ++i) put[i] = (int32_t) (rng() % kAll), put[kSlots + i] = slot[(size_t) i];
+    for (int i = 0; i < kNew; ++i) {
+        std::memcpy(want.data() + (size_t) slot[(size_t) i] * kRowBytes, head.data() + (size_t) put[i] * kRowBytes, kRowBytes);
+        ids[(size_t) slot[(size_t) i]] = put[i];
+    }
+    head_rows(dh.p, kRowBytes, put, put + kSlots, kNew, dr.p, di.p, stream);
+    ck(cudaStreamSynchronize(stream), "sync");
+    check(same(dr.host(), want) && same(di.host(), ids), "head_rows: the tokens' rows and ids, the others untouched");
+    if (timed) std::printf("    %d rows: head_rows %.1f us\n", kSlots, median_us([&] { head_rows(dh.p, kRowBytes, put, put + kSlots, kSlots, dr.p, di.p, stream); }));
+    cudaFreeHost(put);
+}
+
+void doorbell() {
+    constexpr int K = 10, E = 512, L = 768, LAYERS = 40;
+    std::vector<unsigned long long> tab(E, 1);
+    for (int e = 0; e < E; e += 3) tab[(size_t) e] = 0;
+    std::mt19937 rng(31);
+    std::vector<int32_t> ids((size_t) R * K);
+    const auto x = normals((size_t) R * L, 1.f, 32);
+    MoeBell* bell = nullptr;
+    float *xm = nullptr, *om = nullptr;
+    int32_t* im = nullptr;
+    const auto mapped = [](auto*& p, size_t n) { ck(cudaHostAlloc((void**) &p, n * sizeof(*p), cudaHostAllocMapped), "host alloc"); };
+    mapped(bell, 1), mapped(xm, (size_t) R * L), mapped(om, (size_t) R * K * L), mapped(im, (size_t) R * K);
+    *bell = MoeBell{};
+    std::atomic<bool> stop{false};
+    std::atomic<int> rings{0};
+    std::thread host([&] {
+        std::atomic_ref<uint32_t> ring(bell->ring), done(bell->done);
+        while (!stop.load()) {
+            const uint32_t w = ring.load(std::memory_order_acquire);
+            if (!w) continue;
+            const uint32_t ticket = *(volatile uint32_t*) &bell->ticket;
+            ring.store(0);
+            const int rows = (int) (w >> 16);
+            for (int p = 0; p < rows * K; ++p)
+                if (!tab[(size_t) im[p]])
+                    for (int i = 0; i < L; ++i) om[(size_t) p * L + i] = xm[(size_t) (p / K) * L + i] + (float) im[p] + (float) (w >> 8 & 0xff);
+            ++rings;
+            done.store(ticket, std::memory_order_release);
+        }
+    });
+    Dev<unsigned long long> dt(tab);
+    Dev<float> dx(x), out((size_t) R * K * L);
+    Dev<uint32_t> seq(1);
+    bool ok = true;
+    int want = 0;
+    for (int l = 0; l < LAYERS; ++l) {
+        const int rows = 1 + l % R;
+        bool off = false;
+        for (int p = 0; p < rows * K; ++p) {
+            ids[(size_t) p] = (int32_t) (l % 5 == 4 ? 1 + 3 * (rng() % 170) : rng() % E);   // every fifth layer: all on the card
+            off = off || !tab[(size_t) ids[(size_t) p]];
+        }
+        want += off;
+        Dev<int32_t> di(ids);
+        ck(cudaMemset(out.p, 0, out.n * 4), "memset");
+        moe_ring(di.p, rows, K, dt.p, dx.p, L, l, xm, im, bell, seq.p, stream);
+        moe_merge(di.p, rows, K, dt.p, om, out.p, L, bell, seq.p, true, stream);
+        const auto o = out.host();
+        for (int p = 0; p < rows * K; ++p)
+            for (int i = 0; i < L; i += 97) {
+                const int e = ids[(size_t) p];
+                ok = ok && o[(size_t) p * L + i] == (tab[(size_t) e] ? 0.f : x[(size_t) (p / K) * L + i] + (float) e + (float) l);
+            }
+    }
+    check(ok && rings.load() == want, "doorbell: " + std::to_string(want) + " of " + std::to_string(LAYERS) + " layers rung, every row back in its place");
+    std::atomic_ref<uint32_t>(bell->abort).store(1);
+    stop.store(true);
+    host.join();
+    ids.assign(ids.size(), 0);
+    Dev<int32_t> di(ids);
+    moe_ring(di.p, 1, K, dt.p, dx.p, L, 0, xm, im, bell, seq.p, stream);
+    moe_merge(di.p, 1, K, dt.p, om, out.p, L, bell, seq.p, true, stream);
+    check(cudaStreamSynchronize(stream) == cudaSuccess, "doorbell: the abort word releases a wait nobody answers");
+    for (void* p : {(void*) bell, (void*) xm, (void*) om, (void*) im}) cudaFreeHost(p);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--exclusive-cuda") && !qwada::test::claim_cuda()) return 1;
+        timed = timed || !std::strcmp(argv[i], "--bench");
+    }
+    int dev = 0;
+    if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
+    ck(cudaStreamCreate(&stream), "stream");
+    try {
+        residual();
+        gdp();
+        sdsa(KvFmt::Fp8, 9000, "fp8");
+        sdsa(KvFmt::Fp8, 40000, "fp8");
+        sdsa(KvFmt::Int8, 3000, "int8");
+        sdsa(KvFmt::Bf16, 3000, "bf16");
+        draft_picks();
+        doorbell();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "mistral5_kernels_parity: %s\n", e.what());
+        return 1;
+    }
+    std::printf("mistral5_kernels_parity: %d failures\n", failures);
+    return failures != 0;
+}

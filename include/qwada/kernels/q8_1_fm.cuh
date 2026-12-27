@@ -1,5 +1,5 @@
 // include/qwada/kernels/q8_1_fm.cuh - native_quantize_q8_1's 32-value block (built with fast math) written with the
-// instructions it compiles to, so a kernel built without fast math quantizes its own output to the same bits.
+// instructions it compiles to, so a kernel built without fast math quantizes its own output to the same bits (from Basalt).
 #pragma once
 
 #include "qwada/kernels/q8_1_finite.hpp"

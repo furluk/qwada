@@ -422,6 +422,35 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
 }
 
 // ---- the hand-off: a host thread answers each pair off the card with the row plus the expert's number
+// The drafter's pick against the row's argmax and softmax in double.
+void draft_picks() {
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.f, 3.f);
+    bool id_ok = true;
+    double worst = 0;
+    for (const int V : {262144, 4096 * 3 + 5, 100}) {
+        Dev<uint8_t> scr(draft_pick_scratch_bytes(V));
+        Dev<int32_t> id(1);
+        Dev<float> prob(1);
+        for (int round = 0; round < 6; ++round) {
+            std::vector<float> x((size_t) V);
+            for (float& v : x) v = nd(rng) - 40.f * (float) (round % 2);
+            if (round % 3 == 2) x[(size_t) V / 3] = x[(size_t) V - 1] = 25.f;   // a tie: the lower token
+            Dev<float> dx(x);
+            draft_pick(dx.p, V, id.p, prob.p, scr.p, stream);
+            const int best = (int) (std::max_element(x.begin(), x.end()) - x.begin());
+            double sum = 0;
+            for (const float v : x) sum += std::exp((double) v - (double) x[(size_t) best]);
+            id_ok = id_ok && id.host()[0] == best;
+            worst = std::max(worst, std::abs(prob.host()[0] * sum - 1.0));
+            if (V == 262144 && round == 0)
+                bench("draft_pick", [&](int) { draft_pick(dx.p, V, id.p, prob.p, scr.p, stream); });
+        }
+    }
+    check(id_ok, "draft_pick: the row's lowest best token");
+    check(worst < 1e-5, "draft_pick: its probability, relative error " + std::to_string(worst));
+}
+
 void doorbell() {
     constexpr int K = 10, E = 512, L = 768, LAYERS = 40;
     std::vector<unsigned long long> tab(E, 1);
@@ -505,6 +534,7 @@ int main(int argc, char** argv) {
         sdsa(KvFmt::Fp8, 40000, "fp8");
         sdsa(KvFmt::Int8, 3000, "int8");
         sdsa(KvFmt::Bf16, 3000, "bf16");
+        draft_picks();
         doorbell();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "mistral5_kernels_parity: %s\n", e.what());

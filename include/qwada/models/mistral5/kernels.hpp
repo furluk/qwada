@@ -56,6 +56,9 @@ void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
+/// The drafter's greedy pick of a row of logits (the lowest token wins a tie) and its probability under their softmax.
+void draft_pick(const float* logits, int n_vocab, int32_t* id, float* prob, void* scratch, void* stream);
+size_t draft_pick_scratch_bytes(int n_vocab);
 
 // ---- the experts off the card: a decode window's hand-off to the host through mapped memory
 

@@ -10,7 +10,6 @@
 namespace qwada::models::qwen4exp {
 
 inline constexpr int kDFlash2VerifyDefault = 8;
-inline constexpr int64_t kKvResidentAuto = std::numeric_limits<int64_t>::min();   ///< --kv-resident auto
 
 enum class ExpertMirror { compact, automatic, full };
 
@@ -37,8 +36,6 @@ struct Options : CommonOptions {
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 1024;  // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
-    int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM; kKvResidentAuto)
-    int64_t kv_ram_mib = 0;            ///< --kv-resident auto: the pinned RAM the sessions share (0: a whole copy for each)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the large GEMV does not.

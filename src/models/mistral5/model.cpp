@@ -14,6 +14,8 @@ namespace {
 constexpr const char* kArea = "qwada mistral5";
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeMxfp8 = 46;
 constexpr uint64_t kStaging = 32ull << 20;
+// The newest positions --kv-resident auto keeps in VRAM: a window picks nearly all of its rows among them.
+constexpr int64_t kResidentAuto = 131072;
 // VRAM the kernel modules and the windows' graphs take after the experts' copies.
 constexpr int64_t kGraphRoom = 512ll << 20;
 
@@ -185,6 +187,7 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     if (!open_pack(path, pack_, err)) return fail(err);
     const Geometry& g = pack_.geo;
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    kv_resident_ = req.kv_resident, kv_ram_mib_ = req.kv_ram_mib;
     window_ = std::clamp(req.spec, 1, kRows);
     if (req.draft && g.mtp_layers > 0) {
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
@@ -228,12 +231,20 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     o.profile = req.expert_profile;
     o.slots = req.expert_cache;
     o.frozen = req.diag_tier_frozen;
+    o.elastic = core::vmm::supported();
     o.reserve_bytes = kGraphRoom + ((int64_t) req.vram_reserve_mib << 20);
     if (!experts_.load(path, pack_, o, err)) return fail(err);
     windows_ = std::make_unique<Windows>(*this);
     if (!windows_->init(req.sessions, err)) return fail(err);
     log::info(kArea, "context %lld, %s KV, drafts %d", (long long) ctx_, kv_ == KvFmt::Fp8 ? "fp8" : "int8", drafts_);
     return {};
+}
+
+int64_t Mistral5Model::kv_resident() const { return kv_resident_ < 0 ? kResidentAuto : kv_resident_; }
+
+uint64_t Mistral5Model::kv_ram(uint64_t all) const {
+    if (kv_resident_ == 0) return 0;
+    return kv_ram_mib_ > 0 ? std::min(all, (uint64_t) kv_ram_mib_ << 20) : all;
 }
 
 bool Mistral5Model::place_experts(std::string& err) const { return experts_.place(drafts_ > 0 ? pack_.geo.n_moe : -1, err); }

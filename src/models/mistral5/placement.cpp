@@ -17,7 +17,7 @@ constexpr float kMargin = 2;        // choices an exchange must gain
 void Placement::init(int n_layers, int n_expert, const std::vector<std::pair<int32_t, int32_t>>& order, int64_t slots, int64_t fixed,
                      int64_t spare) {
     n_layers_ = n_layers, n_expert_ = n_expert;
-    fixed_ = fixed, lent_ = 0;
+    fixed_ = fixed, lent_ = 0, spare_ = spare;
     const size_t n = (size_t) n_layers * n_expert;
     at_.assign(n, -1);
     held_.assign((size_t) slots, -1);
@@ -55,6 +55,59 @@ void Placement::saw(int layer, const int32_t* counts, int64_t n) {
     const double keep = std::exp2(-(double) n / kHalfLife), each = (1 - keep) / ((double) n * (1 - std::exp2(-1 / kHalfLife)));
     float* r = recent_.data() + key(layer, 0);
     for (int e = 0; e < n_expert_; ++e) r[e] = (float) keep * r[e] + (float) each * (float) counts[e];
+}
+
+// The layers' numbers for `slots` slots: one fewer or more at a time where most or fewest are due. The layers of the
+// fixed slots keep theirs.
+void Placement::share(int64_t slots) {
+    std::vector<uint8_t> keeps((size_t) n_layers_, 0);
+    for (int64_t s = 0; s < fixed_; ++s)
+        if (held_[(size_t) s] >= 0) keeps[(size_t) (held_[(size_t) s] / n_expert_)] = 1;
+    int64_t due = slots - spare_;
+    for (const int q : quota_) due -= q;
+    for (; due != 0; due += due < 0 ? 1 : -1) {
+        int pick = -1;
+        for (int l = 0; l < n_layers_; ++l) {
+            const int q = quota_[(size_t) l];
+            if (keeps[(size_t) l] || (due < 0 ? q == 0 : q == n_expert_)) continue;
+            if (pick < 0 || (due < 0 ? q >= quota_[(size_t) pick] : q < quota_[(size_t) pick])) pick = l;
+        }
+        if (pick < 0) return;
+        quota_[(size_t) pick] += due < 0 ? -1 : 1;
+    }
+}
+
+std::vector<Placement::Carry> Placement::resize(int64_t n) {
+    std::vector<Carry> carried;
+    const int64_t had = slots();
+    share(n);
+    if (n >= had) {
+        held_.resize((size_t) n, -1);
+        return carried;
+    }
+    std::vector<std::pair<float, int32_t>> holders;
+    for (int l = 0; l < n_layers_; ++l) {
+        const int over = on_[(size_t) l] - quota_[(size_t) l];
+        if (over <= 0) continue;
+        holders.clear();
+        for (int e = 0; e < n_expert_; ++e)
+            if (const int32_t s = slot_of(l, e); s >= fixed_) holders.emplace_back(score(key(l, e)), s);
+        const auto end = holders.begin() + std::min<std::ptrdiff_t>(over, (std::ptrdiff_t) holders.size());
+        std::partial_sort(holders.begin(), end, holders.end());
+        for (auto h = holders.begin(); h != end; ++h) drop(h->second);
+    }
+    int64_t to = fixed_;
+    for (int64_t s = n; s < had; ++s) {
+        const int32_t k = held_[(size_t) s];
+        if (k < 0) continue;
+        while (to < n && held_[(size_t) to] >= 0) ++to;
+        drop((int32_t) s);
+        if (to == n) continue;
+        put((int32_t) to, k / n_expert_, k % n_expert_);
+        carried.push_back({(int32_t) s, (int32_t) to});
+    }
+    held_.resize((size_t) n);
+    return carried;
 }
 
 int Placement::most_off(int64_t n) const {

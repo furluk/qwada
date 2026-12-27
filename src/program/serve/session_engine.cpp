@@ -247,29 +247,83 @@ public:
     // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no room or the
     // session goes on holding it (`kept`) and only the disk lacks it.
     bool park_current(size_t held, int64_t kept) override {
-        if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
-        if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
+        return !live_ok || live.empty() || park(live, live_imgs, checks, cvec_cached, held, kept);
+    }
+    bool park(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec, size_t held,
+              int64_t kept) {
+        if (!conversations->enabled() && !disk.enabled()) return true;
+        if (o.conversation_cache_min_tokens > 0 && (int64_t) ids.size() < o.conversation_cache_min_tokens) return true;
         int64_t deepest = 0;
-        for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
+        for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
+        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(ids, imgs, cks, cvec);
         bool to_disk = !conversations->enabled() || kept > 0;
         if (to_disk && !disk_wants) return true;
-        const int64_t positions = (int64_t) live.size();
+        const int64_t positions = (int64_t) ids.size();
         const size_t estimate = session().running_bytes() + session().cells_bytes(positions);
         const bool ram_room = !to_disk && conversations->make_room(estimate, held);
         if (!to_disk && !ram_room && disk_wants) to_disk = true;
         if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!capture_admit(estimate, floor)) {
-            qwada::log::info("qwada serve", "conversation cache: %zu tokens not parked (physical RAM admission)", live.size());
+            qwada::log::info("qwada serve", "conversation cache: %zu tokens not parked (physical RAM admission)", ids.size());
             return true;
         }
         qwada::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) return false;
+        if (!capture(image, ids, imgs, cks, cvec, err)) return false;
         (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
         for (auto& s : conversations->take_spilled())
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
         return true;
+    }
+    /// Memory for `positions` positions in slot b. While the model has none left, the idle slots give theirs up, the longest
+    /// idle first and `keep` never: their conversations go to the RAM or the disk tier.
+    qwada::model::Result reserve(int b, int64_t positions, int keep) {
+        std::vector<char> gone(sessions_.size(), 0);
+        for (;;) {
+            const qwada::model::Result r = sessions_[(size_t) b]->reserve(positions);
+            if (r.status != qwada::model::Status::NoRoom) return r;
+            int least = -1;
+            double since = 0;
+            for (int s = 0; s < (int) bs.size(); ++s) {
+                if (s == b || s == keep || gone[(size_t) s] || bs[(size_t) s].active || (s == 0 && solo_busy)) continue;
+                const double idle = bs[(size_t) s].cached ? bs[(size_t) s].idle_busy : s == 0 ? solo_idle_busy : 0;
+                if (least < 0 || idle < since) least = s, since = idle;
+            }
+            if (least < 0) return r;
+            gone[(size_t) least] = 1;
+            if (!give_up_slot(least)) return {qwada::model::Status::Error, err};
+        }
+    }
+    bool give_up_slot(int b) {
+        BSlot& sl = bs[(size_t) b];
+        const int active = active_;
+        set_active(b);
+        size_t tokens = 0;
+        bool ok = true;
+        if (sl.cached) {
+            tokens = sl.ids.size();
+            ok = sl.partial || park(sl.ids, sl.imgs, sl.checks, sl.cvec, 0, 0);
+            sl = BSlot{};
+        } else if (b == 0) {   // the solo session's conversation, here or set aside for a request in another slot
+            if (solo_out != nullptr) {
+                tokens = solo_out->live.size();
+                ok = !solo_out->live_ok || solo_out->live.empty() || park(solo_out->live, solo_out->live_imgs, solo_out->checks, solo_out->cvec, 0, 0);
+                *solo_out = SoloBook{};
+            } else {
+                tokens = live.size();
+                ok = park_current(0, 0);
+                live.clear();
+                live_imgs.clear();
+                checks.clear();
+                live_ok = false;
+                disk_prefix = {};
+            }
+        }
+        if (ok)
+            if (const qwada::model::Result r = session().release(); !r.ok()) err = r.message, ok = false;
+        set_active(active);
+        if (ok && tokens > 0) qwada::log::info("qwada batch", "slot %d gives up its idle conversation of %zu tokens for another's", b, tokens);
+        return ok;
     }
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override {
         const int64_t positions = (int64_t) (at != nullptr ? at->ids : bs[(size_t) b].ids).size();
@@ -318,6 +372,7 @@ public:
 
     qwada::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     void set_active(int slot) { active_ = slot; }
+    int active() const { return active_; }
     void set_slot_sampling(int slot, const qwada::kernels::SamplerParams& sp) { slot_sampling_[(size_t) slot] = sp; }
     const qwada::model::ModelDesc& desc() const { return model_.desc(); }
     /// --draft-log FILE, opened once.
@@ -334,6 +389,7 @@ private:
         const char* fin = nullptr;
     };
     bool run_group(std::vector<SlotWindow>& group, std::string& e);
+    void slot_done(int b, const char* fin);
     static constexpr double kReadPerWindow = 4;   // the reading between two windows, in window lengths
     double window_ms_ = 0;                        // the active slots' windows, drafts included (smoothed)
     bool in_read_ = false;
@@ -395,7 +451,14 @@ public:
     void fill_drafts(int T, bool) {
         for (int i = 1; i < T; ++i) window[(size_t) i] = drafts_[(size_t) i - 1];
     }
-    int before_window(int, int64_t) { return 0; }
+    int before_window(int T, int64_t pos) {
+        const qwada::model::Result r = rt_.reserve(rt_.active(), pos + T, -1);
+        if (r.ok()) return 0;
+        qwada::log::warn("qwada serve", "the reply ends after %lld tokens: %s", (long long) produced_n, r.message.c_str());
+        if (r.status == qwada::model::Status::NoRoom) return 1;
+        runtime_.err = r.message;
+        return 2;
+    }
     int32_t* history_stage() {
         history_.resize((size_t) max_window() * hist_n);
         return history_.data();
@@ -499,6 +562,25 @@ private:
     }
     Flow read_to(int64_t to) override;
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
+    Flow make_room() override {
+        const int64_t need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
+        const qwada::model::Result r = rt_.reserve(rt_.active(), need, slot_source);
+        if (r.ok()) return Flow::proceed;
+        const bool declined = r.status == qwada::model::Status::NoRoom;
+        // only the server knows whether another request will end and make room
+        const bool may_wait = declined && runtime_.admit_slot >= 0 && !solo_req;
+        qwada::log::warn("qwada serve", "prompt of %lld tokens %s: %s", (long long) n, may_wait ? "has no room now" : "refused",
+                          r.message.c_str());
+        if (may_wait) std::printf("BWAIT %d %s\n", slot_b, r.message.c_str());
+        else std::printf("ERR %s\n", r.message.c_str());
+        std::fflush(stdout);
+        if (!declined) return Flow::error;
+        if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
+        if (in_slot) keep_in_slot();
+        if (!leave_slot()) return Flow::error;
+        runtime_.admit_slot = -1;
+        return Flow::next;
+    }
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();
         qwada::model::Result r = rt_.session().restore_cells(incoming->kv, positions);
@@ -573,6 +655,16 @@ bool SessionRuntime::next_batch_window() {
         BSlot& sl = bs[(size_t) b];
         if (!sl.active) continue;
         const int T = width[(size_t) b];
+        if (const qwada::model::Result r = reserve(b, sl.p + T, -1); !r.ok()) {
+            if (r.status != qwada::model::Status::NoRoom) {
+                std::printf("ERR %s\n", r.message.c_str());
+                return false;
+            }
+            qwada::log::warn("qwada batch", "slot %d's reply ends after %lld tokens: %s", b, (long long) sl.produced, r.message.c_str());
+            slot_done(b, "length");
+            std::fflush(stdout);
+            continue;
+        }
         if (!group.empty() && rows + T > model_.window_rows() && !run()) return false;
         SlotWindow w;
         w.b = b;
@@ -632,6 +724,17 @@ std::vector<int> SessionRuntime::window_widths() const {
         --width[weakest];
     }
     return width;
+}
+
+void SessionRuntime::slot_done(int b, const char* fin) {
+    BSlot& sl = bs[(size_t) b];
+    std::printf("BDONE %d %lld %s %.1f %lld %lld\n", b, (long long) sl.produced, fin,
+                std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(), (long long) sl.drafts_accepted,
+                (long long) sl.drafts_offered);
+    sl.active = false;
+    sl.cached = o.prompt_cache > 0;
+    sl.idle_busy = busy_now();
+    sl.guard.reset();
 }
 
 bool SessionRuntime::run_group(std::vector<SlotWindow>& group, std::string& e) {
@@ -716,13 +819,7 @@ bool SessionRuntime::run_group(std::vector<SlotWindow>& group, std::string& e) {
     for (SlotWindow& w : group) {
         BSlot& sl = bs[(size_t) w.b];
         if (w.fin != nullptr) {
-            std::printf("BDONE %d %lld %s %.1f %lld %lld\n", w.b, (long long) sl.produced, w.fin,
-                        std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
-                        (long long) sl.drafts_accepted, (long long) sl.drafts_offered);
-            sl.active = false;
-            sl.cached = o.prompt_cache > 0;
-            sl.idle_busy = busy_now();
-            sl.guard.reset();
+            slot_done(w.b, w.fin);
         } else if (drafting) {
             qwada::model::ModelSession& ses = *sessions_[(size_t) w.b];
             const int max_n = std::min(ses.max_window() - 1, (int) std::size(sl.dr));

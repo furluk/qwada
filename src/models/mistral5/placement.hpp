@@ -17,7 +17,8 @@ public:
     };
 
     /// `order`: the experts, best first; the first `slots` - `spare` take the slots in order. The first `fixed` slots never
-    /// change hands. Each layer keeps the number of slots it starts with.
+    /// change hands. Each layer keeps the number of slots it starts with, until
+    /// resize().
     void init(int n_layers, int n_expert, const std::vector<std::pair<int32_t, int32_t>>& order, int64_t slots, int64_t fixed,
               int64_t spare);
 
@@ -32,7 +33,16 @@ public:
     void lend(int64_t n);
     void give_back() { lent_ = 0; }
 
-    /// Up to `most` moves into free slots of layers that hold fewer than they started with, best experts first.
+    /// An expert's blob to copy to another slot.
+    struct Carry {
+        int32_t from = 0, to = 0;
+    };
+    /// The slots become the first `n` (at least the fixed ones; none is lent). Fewer: the layers give up their worst holders
+    /// in equal parts, and the others from there on move below, their blobs carried over before the slots go. More: the new
+    /// ones are free.
+    std::vector<Carry> resize(int64_t n);
+
+    /// Up to `most` moves into free slots of layers that hold fewer than their number, best experts first.
     std::vector<Move> fills(int most) const;
     /// Up to `most` exchanges worth their copy, at most one a layer.
     std::vector<Move> swaps(int most) const;
@@ -47,12 +57,13 @@ private:
     std::vector<int32_t> free_slots() const;
     void put(int32_t slot, int layer, int e);
     void drop(int32_t slot);
+    void share(int64_t slots);
 
     int n_layers_ = 0, n_expert_ = 0;
-    int64_t fixed_ = 0, lent_ = 0;
+    int64_t fixed_ = 0, lent_ = 0, spare_ = 0;
     std::vector<int32_t> at_;            // [layer][expert] its slot, -1
     std::vector<int32_t> held_;          // [slot] the holder's key, -1
-    std::vector<int> on_, quota_;        // [layer] the slots it holds, and those it started with
+    std::vector<int> on_, quota_;        // [layer] the slots it holds, and those it is due
     std::vector<float> prior_, recent_;  // [layer][expert]
 };
 

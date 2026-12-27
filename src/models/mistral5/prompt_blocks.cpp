@@ -15,10 +15,6 @@ namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
 namespace mx = qwada::prefill::mxfp4;
 
-namespace {
-constexpr int64_t kKeyStep = 1024;   // the keys' bound of a chunk is a multiple of it
-}
-
 void PromptPath::gdp(const BlockWeights& b, const Chunk& c, const PromptState& st) {
     GdpBuf w;
     Bump a{scratch_, 0};

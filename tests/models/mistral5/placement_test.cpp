@@ -106,6 +106,54 @@ int main() {
         for (int j = 0; j < kLayers; ++j) ok = ok && held(p, j) <= start[(size_t) j];
     }
     check(ok, "3,000 random steps: one holder a slot, the fixed slots untouched, no layer above its share");
+
+    // fewer slots and more again: what each slot holds follows the blobs carried
+    p.init(kLayers, kExperts, ranking(), kSlots, kFixed, kSpare);
+    std::vector<int> blob((size_t) kSlots, -1);
+    const auto fill = [&](const std::vector<Placement::Move>& moves) {
+        for (const auto& v : moves) blob[(size_t) v.slot] = v.layer * kExperts + v.e;
+        p.done(moves);
+    };
+    for (int l = 0; l < kLayers; ++l)
+        for (int e = 0; e < kExperts; ++e)
+            if (const int32_t at = p.slot_of(l, e); at >= 0) blob[(size_t) at] = l * kExperts + e;
+    std::fill(c.begin(), c.end(), 0);
+    c[1] = c[2] = 90;
+    p.saw(0, c.data(), 90);
+    for (int i = 0; i < 4; ++i) fill(p.swaps(100));
+    const auto down = p.resize(100);
+    std::set<int32_t> to;
+    bool below = true;
+    for (const auto& v : down) {
+        below = below && v.from >= 100 && v.to < 100 && to.insert(v.to).second;
+        blob[(size_t) v.to] = blob[(size_t) v.from];
+    }
+    check(below && !down.empty() && p.slots() == 100 && held(p, 4) == kExperts && held(p, 0) == 8 && held(p, 3) == 8 &&
+              p.slot_of(0, 1) >= 0 && p.slot_of(0, 2) >= 0 && distinct(p),
+          "fewer slots: equal parts of them, the most chosen kept, the last slots' blobs carried below");
+    ok = true;
+    int64_t n = 100;
+    for (int i = 0; i < 3000 && ok; ++i) {
+        for (int32_t& v : c) v = rng() % 8 == 0 ? (int32_t) (rng() % 9) : 0;
+        p.saw((int) (rng() % 5), c.data(), 1 + (int) (rng() % 30));
+        if (rng() % 4 == 0) {
+            n = kExperts + kSpare + (int64_t) (rng() % (kSlots - kExperts - kSpare + 1));
+            for (const auto& v : p.resize(n)) blob[(size_t) v.to] = blob[(size_t) v.from];
+        }
+        const auto f = p.fills(1 + (int) (rng() % 40));
+        fill(f.empty() ? p.swaps(1 + (int) (rng() % 6)) : f);
+        int all = 0;
+        for (int l = 0; l < kLayers; ++l)
+            for (int e = 0; e < kExperts; ++e)
+                if (const int32_t at = p.slot_of(l, e); at >= 0) ++all, ok = ok && at < n && blob[(size_t) at] == l * kExperts + e;
+        ok = ok && distinct(p) && all <= n - kSpare && held(p, 4) == kExperts;
+    }
+    check(ok, "3,000 random steps with other numbers of slots: every holder's blob is in its slot, the spare ones stay free");
+    p.resize(kSlots);
+    for (auto f = p.fills(100); !f.empty(); f = p.fills(100)) fill(f);
+    full = true;
+    for (int l = 0; l < kLayers; ++l) full = full && std::abs(held(p, l) - start[(size_t) l]) <= 1;
+    check(full, "all slots again: the layers' first shares");
     std::printf("mistral5_placement_test: %d failures\n", failures);
     return failures != 0;
 }

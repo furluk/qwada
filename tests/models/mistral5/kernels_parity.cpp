@@ -460,8 +460,8 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     const auto src = normals((size_t) R * 2 * kSdsaHeadDim, 1.f, 21);
     SdsaCache c;
     c.fmt = fmt;
-    c.cs = fmt == KvFmt::Bf16 ? 1024 + 132 : 528 + 132;
-    Dev<uint8_t> cells((size_t) keys * c.cs);
+    c.kv_cs = c.idx_cs = fmt == KvFmt::Bf16 ? 1024 + 132 : 528 + 132;
+    Dev<uint8_t> cells((size_t) keys * c.kv_cs);
     c.kv = cells.p, c.idx = cells.p + kv_row_bytes(fmt);
     // fill the cache a window at a time, the indexer's keys with it
     const auto kn = normals(kIdxDim, 0.3f, 22), kb = normals(kIdxDim, 0.3f, 23);
@@ -487,7 +487,7 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     const auto h = cells.host();
     const size_t kvb = kv_row_bytes(fmt);
     const auto key_value = [&](int64_t p, int part, int i) {   // part 0 key, 1 value
-        const uint8_t* row = h.data() + (size_t) p * c.cs;
+        const uint8_t* row = h.data() + (size_t) p * c.kv_cs;
         if (fmt == KvFmt::Bf16) {
             uint16_t b;
             std::memcpy(&b, row + 2 * (part * 256 + i), 2);
@@ -536,7 +536,7 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
             std::iota(o.begin(), o.end(), 0);
             const float* row = sc.data() + (size_t) r * keys;
             for (int64_t p = 0; p < n; p += 3) {
-                const uint8_t* ir = h.data() + (size_t) p * c.cs + kvb;
+                const uint8_t* ir = h.data() + (size_t) p * c.kv_cs + kvb;
                 double v = 0;
                 for (int j = 0; j < IH; ++j) {
                     double d = 0;
@@ -588,7 +588,7 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     // a second conversation's cells before the first's in one range: each row its own conversation's bits
     {
         std::vector<uint8_t> both(2 * h.size());
-        for (int64_t p = 0; p < keys; ++p) std::memcpy(both.data() + (size_t) p * c.cs, h.data() + (size_t) (keys - 1 - p) * c.cs, (size_t) c.cs);
+        for (int64_t p = 0; p < keys; ++p) std::memcpy(both.data() + (size_t) p * c.kv_cs, h.data() + (size_t) (keys - 1 - p) * c.kv_cs, (size_t) c.kv_cs);
         std::copy(h.begin(), h.end(), both.begin() + (std::ptrdiff_t) h.size());
         Dev<uint8_t> two(both);
         SdsaCache c2 = c, other = c;
@@ -624,7 +624,7 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
         two.set(both);
         for (int r = 0; r < R; ++r) {
             SdsaCache own = c2;
-            own.kv += (size_t) first[(size_t) r] * c.cs, own.idx += (size_t) first[(size_t) r] * c.cs;
+            own.kv += (size_t) first[(size_t) r] * c.kv_cs, own.idx += (size_t) first[(size_t) r] * c.kv_cs;
             kv_store(dkv.p + (size_t) r * 2 * kSdsaHeadDim, dkv.p + (size_t) r * 2 * kSdsaHeadDim + kSdsaHeadDim, 2 * kSdsaHeadDim, dpos.p + r, 1, own, stream);
             idx_prepare(diq.p + (size_t) r * IH * kIdxDim, dkw.p + (size_t) r * ld_kw, ld_kw, dkn.p, dkb.p, 1e-6f, dpos.p + r, 1, IH, 0.044f, own, qf.p, qw.p, stream);
         }

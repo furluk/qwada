@@ -9,7 +9,7 @@
 namespace qwada::models::mistral5 {
 
 namespace {
-constexpr int kCellFormat = 0x4d35;   // the cells' range as it lies
+constexpr int kCellFormat = 0x4d36;   // the cells' two ranges as they lie
 }
 
 // The DeltaProduct layers' kept states and convolution histories, and the last row's final state for the MTP block.
@@ -57,7 +57,10 @@ model::Result Session::copy_conversation(model::ModelSession& from, int64_t posi
     if (!running && src.st_.stale) return fail("the conversation has no state to copy");
     if (!running && !src.settle(positions, err)) return fail(err);
     st_.stale = true;   // until all of it is in
-    cudaMemcpyAsync(win_.cells(st_.id), win_.cells(src.st_.id), cells_bytes(positions), cudaMemcpyDeviceToDevice, win_.stream());
+    if (!win_.hold(st_.id, positions, err)) return fail(err);
+    const auto to = cell_ranges(), cells = src.cell_ranges();
+    for (size_t i = 0; i < to.size(); ++i)
+        if (!win_.copy_cells(to[i].first, cells[i].first, (size_t) (positions * to[i].second), win_.stream())) return fail("copying the cells failed");
     if (running) return restore_running(running, positions);
     cudaMemcpyAsync(win_.gs(st_.id), win_.gs(src.st_.id), win_.gs_floats() * 4, cudaMemcpyDeviceToDevice, win_.stream());
     cudaMemcpyAsync(win_.gconv(st_.id), win_.gconv(src.st_.id), win_.gconv_floats() * 4, cudaMemcpyDeviceToDevice, win_.stream());
@@ -67,34 +70,55 @@ model::Result Session::copy_conversation(model::ModelSession& from, int64_t posi
     return {};
 }
 
+model::Result Session::reserve(int64_t positions) {
+    std::string err;
+    bool ok = false;
+    if (!win_.room(st_.id, std::min(positions, m_.context()), ok, err)) return fail(err);
+    return ok ? model::Result{} : model::Result{model::Status::NoRoom, "no memory for a conversation of " + std::to_string(positions) + " tokens (--kv-ram-mib)"};
+}
+
+model::Result Session::release() {
+    std::string err;
+    st_.stale = true;
+    return win_.release(st_.id, err) ? model::Result{} : fail(err);
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return fail("positions past the context");
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the session stream failed");
     kv.clear();
-    core::ConversationKv k;
-    k.format = kCellFormat;
-    k.page_size = 1;
-    k.cells = positions;
-    k.head_dim = win_.cell_bytes();
-    k.k.resize_for_overwrite(cells_bytes(positions));
-    if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-            return cudaMemcpy(p, win_.cells(st_.id) + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-        }))
-        return fail("reading the cells back failed");
-    kv.push_back(std::move(k));
+    for (const auto& [from, cell] : cell_ranges()) {
+        core::ConversationKv k;
+        k.format = kCellFormat;
+        k.page_size = 1;
+        k.cells = positions;
+        k.head_dim = cell;
+        k.k.resize_for_overwrite((size_t) (positions * cell));
+        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                return win_.copy_cells(p, from + at, n);
+            }))
+            return fail("reading the cells back failed");
+        kv.push_back(std::move(k));
+    }
     return {};
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return fail("positions past the context");
-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells < positions || kv[0].head_dim != win_.cell_bytes() ||
-        kv[0].k.size() < cells_bytes(positions))
-        return fail("a parked conversation has other cells");
+    const auto ranges = cell_ranges();
+    bool same = kv.size() == ranges.size();
+    for (size_t i = 0; same && i < kv.size(); ++i)
+        same = kv[i].format == kCellFormat && kv[i].cells >= positions && kv[i].head_dim == ranges[i].second &&
+               kv[i].k.size() >= (size_t) (positions * ranges[i].second);
+    if (!same) return fail("a parked conversation has other cells");
+    std::string err;
+    if (!win_.hold(st_.id, positions, err)) return fail(err);
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the session stream failed");
-    if (!kv[0].k.visit(0, cells_bytes(positions), [&](const uint8_t* p, size_t n, size_t at) {
-            return cudaMemcpy(win_.cells(st_.id) + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-        }))
-        return fail("writing the cells back failed");
+    for (size_t i = 0; i < kv.size(); ++i)
+        if (!kv[i].k.visit(0, (size_t) (positions * ranges[i].second), [&](const uint8_t* p, size_t n, size_t at) {
+                return win_.copy_cells(ranges[i].first + at, p, n);
+            }))
+            return fail("writing the cells back failed");
     st_.stale = true;   // until restore_running
     return {};
 }

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "models/mistral5/pack.hpp"
+#include "qwada/core/vmm.hpp"
 #include "qwada/kernels/cpu/pool.hpp"
 
 #include <cstdint>
@@ -17,6 +18,7 @@ struct ExpertOptions {
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     std::string profile;              ///< the routing order that decides which experts start with a VRAM copy (empty: by index)
     int slots = 0;                    ///< VRAM copies over all layers (0 or less: what the free memory holds)
+    bool elastic = false;             ///< the slots' cells may take VRAM from the copies (give_up)
     int64_t reserve_bytes = 0;        ///< VRAM left free beside them (negative: as much past the free figure)
     bool frozen = false;              ///< diagnostic: the experts that start with a copy keep it
 };
@@ -51,6 +53,15 @@ public:
     void saw(int layer, const int32_t* counts, int rows);
     /// The VRAM slot of a copy worth less than expert e and not among counts[], for the caller to copy e into; null without one.
     uint8_t* claim(int layer, int e, const int32_t* counts);
+
+    // ---- the VRAM the slots' cells take from the copies and give back, by granules; nothing is lent, no window is running
+    /// What give_up() can take now (without copies yet, the driver has the VRAM: no limit).
+    uint64_t spare(int64_t least) const;
+    /// `bytes` of the copies' VRAM into `pages`, their least used experts losing theirs. False with `err` when that leaves
+    /// fewer than `least` slots, and nothing has changed.
+    bool give_up(uint64_t bytes, int64_t least, core::vmm::Transfer& pages, std::string& err);
+    /// What give_up() took and `pages` holds goes back behind the copies, filled again beside the next windows.
+    bool take_back(core::vmm::Transfer& pages, std::string& err);
 
     // ---- the slots a prompt borrows, the last ones; the streams idle
     int64_t blob_bytes() const;

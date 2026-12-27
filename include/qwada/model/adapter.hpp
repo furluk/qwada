@@ -62,7 +62,7 @@ struct TokenizerSpec {
 };
 
 /// Outcome of a model operation.
-enum class Status { Ok, NotImplemented, Error };
+enum class Status { Ok, NotImplemented, Error, NoRoom };
 
 struct Result {
     Status status = Status::Ok;
@@ -95,6 +95,8 @@ struct LoadRequest {
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
+    int64_t kv_resident = 0;          ///< --kv-resident: a conversation's newest positions that stay in VRAM (0: all, < 0: the model's choice)
+    int64_t kv_ram_mib = 0;           ///< --kv-ram-mib: pinned RAM all conversations share for the others (0: for all of them)
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
 };
 
@@ -156,6 +158,11 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
+    /// Memory for a conversation of `positions` positions, before anything writes them. NoRoom while the model's other sessions
+    /// hold it: nothing has changed for this one.
+    virtual Result reserve(int64_t positions) { (void) positions; return {}; }
+    /// Nothing continues the session's conversation: the memory behind it is free for the others.
+    virtual Result release() { return {}; }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.
     virtual size_t running_bytes() const { return 0; }
     virtual Result save_running(uint8_t* host, int64_t pos) { (void) host; (void) pos; return {Status::NotImplemented, "this model keeps no checkpoint"}; }

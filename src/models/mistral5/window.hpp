@@ -8,6 +8,7 @@
 // graphs serve any slots.
 #pragma once
 
+#include "models/mistral5/cells.hpp"
 #include "models/mistral5/draft_vocab.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -115,11 +116,33 @@ public:
     float* gconv(int slot) const { return gconv_ + (size_t) slot * gconv_floats_; }
     /// The state of the row before mtp_next, then the last window's rows' final normed states: [1 + kRows][E].
     float* tap(int slot) const { return tap_ + (size_t) slot * (1 + kRows) * g_.n_embd; }
-    /// Position p's cells of a slot: cells(slot) + p * cell_bytes().
-    uint8_t* cells(int slot) const { return cells_ + (size_t) slot * (size_t) m_.context() * (size_t) cs_; }
-    int64_t cell_bytes() const { return cs_; }
+    /// Position p's key/value rows of a slot: values(slot) + p * value_bytes(); its indexer keys: keys(slot) + p * key_bytes().
+    uint8_t* values(int slot) const { return cells_.values() + first_cell(slot) * cells_.value_bytes(); }
+    uint8_t* keys(int slot) const { return cells_.keys() + first_cell(slot) * cells_.key_bytes(); }
+    int64_t value_bytes() const { return cells_.value_bytes(); }
+    int64_t key_bytes() const { return cells_.key_bytes(); }
     /// The sparse attention layers' caches of a slot, and the MTP block's last.
     std::vector<SdsaCache> caches(int slot) const;
+
+    // window_cells.cpp: the VRAM behind the slots' cells, taken from the experts' copies as conversations grow, and the rows
+    // that wait in pinned RAM instead (--kv-resident, --kv-ram-mib)
+    /// Whether the slot's conversation can hold `positions` (`ok`), which are backed then. What the slots hold past their
+    /// conversations goes first, then rows go to RAM.
+    bool room(int slot, int64_t positions, bool& ok, std::string& err);
+    /// The slot's conversation is gone, and its cells with it.
+    bool release(int slot, std::string& err);
+    /// Before a read of `rows` rows from position `pos` on in passes: the slot's rows the read uses most come back to VRAM.
+    bool bring(int slot, int64_t pos, int64_t rows, std::string& err);
+    /// Copies to or from cells, on `stream` or at once without one.
+    bool copy_cells(void* to, const void* from, size_t n, cudaStream_t stream = nullptr) const { return cells_.copy(to, from, n, stream); }
+    /// The slot's conversation will hold `positions`: they are backed from now on, and what it holds past them goes back
+    /// beside the next windows.
+    bool hold(int slot, int64_t positions, std::string& err);
+    /// The slots that decode lately, but `reader`, can go on for `rows` positions beside a read, when nothing may move, unless
+    /// there is no room for them.
+    bool ahead(int reader, int64_t rows, std::string& err);
+    /// Whether they still can, for a window each.
+    bool beside(int reader) const;
 
     cudaStream_t stream() const { return stream_; }
     PromptPath& prompt() { return *prompt_; }
@@ -154,7 +177,20 @@ private:
     RowTable& table();
     void stage();
 
-    // windows_blocks.cpp: launches on cur_
+    // window_cells.cpp
+    int64_t first_cell(int slot) const { return slot * cells_.stride(); }
+    bool lately(int slot) const { return seen_[(size_t) slot] > 0 && serial_ - seen_[(size_t) slot] < (uint64_t) slots_; }
+    bool reach(int slot, int64_t positions, std::string& err);
+    bool move_cells(int slot, int64_t positions, std::string& err);
+    bool change(uint64_t takes, uint64_t gives, const std::function<bool(core::vmm::Transfer&)>& f, std::string& err);
+    bool rows_out(int slot, const std::vector<size_t>& which, std::string& err);
+    bool rows_in(int slot, const std::vector<size_t>& which, size_t kept, std::string& err);
+    size_t to_ram_before(int slot) const;
+    size_t spare() const;
+    bool make_room(size_t need, std::string& err);
+    bool tidy(std::string& err);
+
+    // window_blocks.cpp: launches on cur_
     void window(const Shape& s, int head, const std::function<void()>& cut);
     void quantize(const float* x, void* xq, int64_t K, int rows);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantized = false);
@@ -169,7 +205,7 @@ private:
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
     void shared_expert(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* out, bool quantized);
 
-    // windows_draft.cpp
+    // window_draft.cpp
     void mtp_history(int rows);
     void draft_chain(int n, int rows, int64_t keys);
 
@@ -182,7 +218,7 @@ private:
     /// their merge.
     cudaStream_t side_ = nullptr;
     cudaEvent_t fork_ = nullptr, join_ = nullptr;
-    void *block_ = nullptr, *cells_mem_ = nullptr, *pinned_ = nullptr;
+    void *block_ = nullptr, *pinned_ = nullptr;
     std::unique_ptr<PromptPath> prompt_;
     DraftVocab vocab_;
     Work w_;
@@ -194,11 +230,13 @@ private:
     float *cat_ = nullptr, *x_ = nullptr, *res_ = nullptr, *lo_ = nullptr, *hi_ = nullptr;
     void* pick_scr_ = nullptr;
     DraftTable *dt_ = nullptr, *dt_h_ = nullptr;
-    // every slot's: the cells, the kept DeltaProduct states ([slot][layer][heads][V][K]), a window's after its last row, the
+    Cells cells_;
+    std::vector<int64_t> want_, end_;            // [slot] the positions its conversation holds or will, and those of its last window
+    std::vector<uint64_t> seen_, used_;          // [slot] that window's number, and the last one's when the slot was in use
+    int64_t resident_ = 0;                       // the newest positions of a conversation in use that stay in VRAM (0: all)
+    // every slot's: the kept DeltaProduct states ([slot][layer][heads][V][K]), a window's after its last row, the
     // convolution histories ([slot][layer][conv - 1][conv_cols]), and by layer the windows' rows' inputs, convolutions and
     // decays ([layer][slots * kRows][...])
-    uint8_t* cells_ = nullptr;
-    int64_t cs_ = 0;                             // the cell stride
     std::vector<SdsaCache> caches_;              // slot 0's, the MTP block's last
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;

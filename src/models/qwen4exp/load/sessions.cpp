@@ -183,13 +183,13 @@ int sessions(Context& context) {
     const int64_t kv_floor = o.serve && !multi_gpu && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
     qwada::core::qsa_set_kv_elastic(kv_floor);
-    if (o.kv_resident == kKvResidentAuto && kv_floor == 0) {
+    if (o.kv_resident == qwada::program::kKvResidentAuto && kv_floor == 0) {
         qwada::core::qsa_set_kv_resident(0);
         qwada::log::info("qwada generate", "--kv-resident auto: no elastic KV here, every cell in VRAM");
     }
     // the shared RAM of --kv-ram-mib, before the first session reserves its ranges over it
     qwada::core::RamPool kv_ram;
-    if (o.kv_ram_mib > 0 && o.kv_resident == kKvResidentAuto && kv_floor > 0) {
+    if (o.kv_ram_mib > 0 && o.kv_resident == qwada::program::kKvResidentAuto && kv_floor > 0) {
         if (!kv_ram.open((uint64_t) o.kv_ram_mib << 20, err)) return fatal_start_error("--kv-ram-mib: " + err);
         qwada::core::qsa_set_kv_ram(&kv_ram);
     }
@@ -212,7 +212,7 @@ int sessions(Context& context) {
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             qwada::log::info("qwada generate", "KV streaming: %s%lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM%s",
-                         o.kv_resident == kKvResidentAuto ? "up to " : "",
+                         o.kv_resident == qwada::program::kKvResidentAuto ? "up to " : "",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context,
                          (double) (qwada::core::qsa_kv_host_bytes() + kv_ram.bytes()) / 1073741824.0,

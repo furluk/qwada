@@ -66,7 +66,7 @@ bool Windows::draft_begin(const Lane* lanes, int n_lanes, int n, std::string& er
         const Lane& l = lanes[i];
         for (int j = 0; j < kMaxDrafts; ++j) t.pos[j][i] = (int32_t) (l.pos - 1 + j);
         t.tok[0][i] = l.tokens[0];
-        t.first[i] = (int32_t) (l.s->id * m_.context());
+        t.first[i] = (int32_t) first_cell(l.s->id);
         t.from[i] = l.s->id * (1 + kRows);
         t.tiles[i] = {i, 1};
         last = std::max(last, l.pos + n - 2);

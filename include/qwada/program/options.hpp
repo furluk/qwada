@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@ namespace qwada::program {
 
 /// The context of every model without --max-context.
 inline constexpr int64_t kDefaultContext = 8192;
+inline constexpr int64_t kKvResidentAuto = std::numeric_limits<int64_t>::min();   ///< --kv-resident auto
 
 /// The flags every model takes.
 struct CommonOptions {
@@ -48,6 +50,8 @@ struct CommonOptions {
     int peer_reserve_mib = 600;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
+    int64_t kv_resident = 0;      ///< --kv-resident: a conversation's positions whose K/V stays in VRAM (0: all; kKvResidentAuto)
+    int64_t kv_ram_mib = 0;       ///< --kv-ram-mib: the pinned RAM the conversations share for the rest (0: room for all of them)
     /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key),
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.

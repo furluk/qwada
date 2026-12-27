@@ -198,11 +198,11 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
 }
 
 std::optional<int> validate_kv_streaming(const Options& o) {
-    if (o.kv_resident < 0 && o.kv_resident != kKvResidentAuto) {
+    if (o.kv_resident < 0 && o.kv_resident != qwada::program::kKvResidentAuto) {
         qwada::log::error("qwada generate", "--kv-resident must be auto or >= 0");
         return 2;
     }
-    if (o.kv_ram_mib < 0 || (o.kv_ram_mib > 0 && o.kv_resident != kKvResidentAuto)) {
+    if (o.kv_ram_mib < 0 || (o.kv_ram_mib > 0 && o.kv_resident != qwada::program::kKvResidentAuto)) {
         qwada::log::error("qwada generate", "--kv-ram-mib must be >= 0 and needs --kv-resident auto");
         return 2;
     }

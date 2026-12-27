@@ -12,6 +12,7 @@ target_link_libraries(model_mistral5_kernels PUBLIC kernels)
 
 add_library(model_mistral5 STATIC
   src/models/mistral5/adapter.cpp
+  src/models/mistral5/cells.cpp
   src/models/mistral5/draft_vocab.cpp
   src/models/mistral5/experts.cpp
   src/models/mistral5/model.cpp
@@ -27,6 +28,7 @@ add_library(model_mistral5 STATIC
   src/models/mistral5/vision.cpp
   src/models/mistral5/window.cpp
   src/models/mistral5/window_blocks.cpp
+  src/models/mistral5/window_cells.cpp
   src/models/mistral5/window_draft.cpp)
 target_include_directories(model_mistral5 PRIVATE ${_gpu_include_directories})
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -50,4 +52,8 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_kernels_parity PRIVATE model_mistral5_kernels ${_gpu_runtime_target})
   qwada_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
   set_tests_properties(mistral5_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(mistral5_cells_test tests/models/mistral5/cells_test.cpp)
+  target_link_libraries(mistral5_cells_test PRIVATE model_mistral5)
+  qwada_gpu_test(NAME mistral5_cells_test COMMAND mistral5_cells_test)
+  set_tests_properties(mistral5_cells_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()

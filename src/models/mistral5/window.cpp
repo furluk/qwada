@@ -5,6 +5,7 @@
 #include "models/mistral5/bump.hpp"
 #include "qwada/kernels/mxfp4_experts.hpp"
 #include "qwada/kernels/sampler.hpp"
+#include "qwada/log.hpp"
 
 #include <algorithm>
 
@@ -72,7 +73,6 @@ Windows::~Windows() {
     if (side_) cudaStreamDestroy(side_);
     if (stream_) cudaStreamDestroy(stream_);
     if (block_) cudaFree(block_);
-    if (cells_mem_) cudaFree(cells_mem_);
     if (pinned_) cudaFreeHost(pinned_);
 }
 
@@ -91,24 +91,27 @@ bool Windows::init(int slots, std::string& err) {
         return false;
     }
     cur_ = stream_;
-    // a position's cells side by side: each sparse attention layer's key/value row and indexer key, then the MTP block's
-    std::vector<int64_t> at;
-    const auto cell = [&](size_t bytes) {
-        at.push_back(cs_);
-        cs_ += (int64_t) (bytes + 15) / 16 * 16;
-    };
+    // a position's rows side by side, and its indexer keys: each sparse attention layer's, then the MTP block's
     const bool mtp = m_.mtp() != nullptr;
-    for (int i = 0; i < g_.sdsa_layers(); ++i) cell(kv_row_bytes(m_.kv_fmt())), cell(kIdxRowBytes);
-    if (mtp) cell(kv_row_bytes(KvFmt::Bf16)), cell(kIdxRowBytes);
-    if (cudaMalloc(&cells_mem_, (size_t) cs_ * (size_t) m_.context() * (size_t) slots_) != cudaSuccess) {
-        cudaGetLastError();
-        err = "--max-context " + std::to_string(m_.context()) + " needs " + std::to_string(cs_ * m_.context() >> 20) +
-              " MiB of VRAM a slot for its caches, " + std::to_string(slots_) + " slots";
-        return false;
+    const int layers = g_.sdsa_layers();
+    const auto cell = [](size_t bytes) { return (int64_t) (bytes + 15) / 16 * 16; };
+    const auto fmt = [&](int i) { return i < layers ? m_.kv_fmt() : KvFmt::Bf16; };
+    std::vector<int64_t> at{0};
+    for (int i = 0; i < layers + mtp; ++i) at.push_back(at.back() + cell(kv_row_bytes(fmt(i))));
+    const int64_t key = cell(kIdxRowBytes);
+    if (!cells_.open(slots_, m_.context(), at.back(), key * (layers + mtp), err)) return false;
+    for (int i = 0; i < layers + mtp; ++i)
+        caches_.push_back({cells_.values() + at[(size_t) i], cells_.keys() + i * key, fmt(i), cells_.value_bytes(), cells_.key_bytes()});
+    want_.assign((size_t) slots_, 0), end_ = want_;
+    seen_.assign((size_t) slots_, 0), used_ = seen_;
+    if (const uint64_t ram = m_.kv_ram(cells_.stride() * cells_.value_bytes() * slots_); ram > 0 && cells_.elastic()) {
+        if (!cells_.open_ram(ram, err)) return false;
+        resident_ = m_.kv_resident();
+        log::info("qwada mistral5", "K/V: the newest %lld positions in VRAM, older and idle ones in %llu MiB of pinned RAM",
+                  (long long) resident_, (unsigned long long) (ram >> 20));
     }
-    cells_ = static_cast<uint8_t*>(cells_mem_);
-    for (size_t i = 0; i < at.size() / 2; ++i)
-        caches_.push_back({cells_ + at[2 * i], cells_ + at[2 * i + 1], (int) i < g_.sdsa_layers() ? m_.kv_fmt() : KvFmt::Bf16, cs_});
+    for (int s = 0; s < slots_; ++s)
+        if (!hold(s, 0, err)) return false;
 
     const GdpShape& gs = g_.gdp;
     const uint64_t S = (uint64_t) slots_, D = std::min<uint64_t>(S, kRuns), ng = (uint64_t) g_.gdp_layers(), cc = (uint64_t) gs.conv_cols(),
@@ -172,12 +175,12 @@ int Windows::take_slot() {
 void Windows::free_slot(int slot) {
     cudaStreamSynchronize(stream_);
     taken_[(size_t) slot] = false;
+    want_[(size_t) slot] = 0;
 }
 
 std::vector<SdsaCache> Windows::caches(int slot) const {
     std::vector<SdsaCache> out = caches_;
-    const size_t at = (size_t) slot * (size_t) m_.context() * (size_t) cs_;
-    for (SdsaCache& c : out) c.kv += at, c.idx += at;
+    for (SdsaCache& c : out) c.kv += first_cell(slot) * c.kv_cs, c.idx += first_cell(slot) * c.idx_cs;
     return out;
 }
 
@@ -283,7 +286,7 @@ bool Windows::settle_some(const Lane* const* lanes, int n, std::string& err) {
             const int at = (int) (p - (s.win_pos - keep));   // -1: the row before the window
             t.tok[known] = s.win_tok[(size_t) at + 1];
             t.pos[known] = (int32_t) p;
-            t.first[known] = (int32_t) (s.id * m_.context());
+            t.first[known] = (int32_t) first_cell(s.id);
             t.tap[known] = tap + 1 + at;
         }
         s.mtp_next = s.win_pos - 1;
@@ -302,6 +305,13 @@ bool Windows::settle_some(const Lane* const* lanes, int n, std::string& err) {
 
 bool Windows::forward(const Lane* lanes, int n, int head, std::string& err) {
     if (!prompt_->end(err)) return false;
+    for (int i = 0; i < n; ++i) {
+        const int id = lanes[i].s->id;
+        if (!reach(id, lanes[i].pos + lanes[i].rows, err)) return false;
+        end_[(size_t) id] = lanes[i].pos + lanes[i].rows;
+        seen_[(size_t) id] = used_[(size_t) id] = serial_ + 1;
+    }
+    if (!tidy(err)) return false;
     m_.experts().ready(stream_);
     RowTable& t = table();
     Shape sh;
@@ -316,7 +326,7 @@ bool Windows::forward(const Lane* lanes, int n, int head, std::string& err) {
             const int r = sh.rows + j;
             t.tok[r] = l.tokens[j];
             t.pos[r] = (int32_t) (l.pos + j);
-            t.first[r] = (int32_t) (s.id * m_.context());
+            t.first[r] = (int32_t) first_cell(s.id);
             t.at[r] = s.id * kRows + j;
             t.tap[r] = s.id * (1 + kRows) + 1 + j;
         }

@@ -40,8 +40,16 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **The copies follow the conversation:** a read of up to 4,096 tokens leaves the experts it copied in where unused ones were, and up to
   16 experts are exchanged beside each decode window. An expert's worth is its recent use, with the shipped ranking as a start. The
   drafter's experts always stay.
-- **Context:** 528 bytes of attention cache and 132 bytes of indexer keys a position in each attention layer. `--kv` takes `fp8`
-  (default) or `int8`, the same size.
+- **Context:** up to 1,048,576 tokens. A position takes 6.4 KiB over all layers: 5.1 KiB of attention rows and 1.3 KiB of indexer keys.
+  `--kv` takes `fp8` (default) or `int8`, the same size.
+- **Elastic K/V:** a conversation takes VRAM as it grows, 4,096 positions at a time, from the least used experts' copies. They get it
+  back beside the next windows once a shorter conversation has the slot.
+- **Rows in RAM:** with `--kv-resident auto`, a conversation in use keeps the attention rows of its newest 131,072 positions in VRAM.
+  Older rows move to pinned RAM. So do all rows of a conversation of 16,384 positions or more once the others have run 1,024 windows
+  without it. The GPU reads the few rows it picks from there, and the result is the same. The indexer keys stay in VRAM.
+- **How much of each:** `--kv-resident N` keeps N positions instead. `--kv-ram-mib` limits the pinned RAM. Without it, there is room for
+  every slot's whole context, 5.1 GiB for 1,048,576 positions.
+- **Long reads:** a read of 8,192 tokens or more first brings the conversation's rows back to VRAM, as far as there is room.
 
 ## Prompts
 
@@ -63,8 +71,11 @@ Prompts are read one at a time. The replies in progress go on meanwhile: a read 
 about four window lengths of reading. The read takes longer for it, and the replies are slower, because the CPU computes the experts whose
 VRAM the read borrows.
 
-`--max-context` is divided among the slots. `--slot-full-context` gives each one all of it, but the attention cache then takes that much
-more VRAM from the experts' copies: 1.3 GiB for each slot of 262,144 positions.
+`--max-context` is divided among the slots. `--slot-full-context` gives each one all of it; an unused context takes no VRAM.
+
+When neither VRAM nor the pinned RAM has room for a prompt, idle conversations leave their slots for the conversation cache, the longest
+idle first. If that is not enough, the request waits for another to end, or is refused when none is running. A reply that finds no more
+room ends with `length`.
 
 A request that repeats, continues or edits a conversation held by another slot copies the common part within VRAM and reads the rest.
 An edited one continues from the last checkpoint before the edit (`--prompt-cache`).

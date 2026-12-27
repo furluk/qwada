@@ -9,6 +9,11 @@
       "vision-max-tokens": 16384,
       "kv": "int8",
       "max-context": 262144,
+      "parallel": 4,
+      "slot-full-context": true,
+      "kv-resident": 0,
+      "conversation-cache-mib": 4096,
+      "conversation-cache-min-free-mib": 3072,
       "fit-max-tokens": true
     },
     {
@@ -20,6 +25,7 @@
       "kv": "int8",
       "exp": "qwen4_early_fusion=1,prefill_reuse_mib=2048,dmtp_min_prob=0.99",
       "max-context": 1048576,
+      "parallel": 4,
       "fit-max-tokens": true,
       "dflash2": "models/qwen4-dflash2",
       "spec": "8"

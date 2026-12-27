@@ -96,7 +96,7 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
 Both configurations use Qwen4-35B-A3B on GPU 0 and resolve the model path relative to the configuration file.
 
 - **Standard** uses the default 8,192-token context and platform memory settings. To enable images, add `"vision": "dynamic"` to the model entry. [qwada_config.json](qwada_config.json)
-- **Tuned** uses the maintainer's dedicated RTX 4090 configuration for Windows, with a 1,048,576-token context, dynamic vision, and int8 KV. It uses negative VRAM reserve and `exclusive-cuda`, which changes a global NVIDIA driver setting. [example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [Memory and GPU sharing](docs/running.md#memory-floors)
+- **Tuned** uses the maintainer's dedicated RTX 4090 configuration for Windows, with four parallel slots of up to 262,144 tokens, dynamic vision, and int8 KV. It uses negative VRAM reserve and `exclusive-cuda`, which changes a global NVIDIA driver setting. [example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [Memory and GPU sharing](docs/running.md#memory-floors)
 
 **Linux**
 

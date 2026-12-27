@@ -94,7 +94,7 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
 两份配置都在 GPU 0 上运行 Qwen4-35B-A3B，模型路径相对于配置文件。
 
 - **标准配置**使用默认的 8,192 token 上下文和平台内存设置。要启用图像输入，请在模型条目中添加 `"vision": "dynamic"`。[qwada_config.json](qwada_config.json)
-- **调优配置**用于维护者运行 Windows 的专用 RTX 4090，设有 1,048,576 token 上下文、动态视觉和 int8 KV。它采用负值显存预留，并启用会修改 NVIDIA 驱动全局设置的 `exclusive-cuda`。[example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [内存与 GPU 共享](docs/zh/running.md#内存下限)
+- **调优配置**用于维护者运行 Windows 的专用 RTX 4090，设有四个并行槽位（每个最多 262,144 token）、动态视觉和 int8 KV。它采用负值显存预留，并启用会修改 NVIDIA 驱动全局设置的 `exclusive-cuda`。[example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [内存与 GPU 共享](docs/zh/running.md#内存下限)
 
 **Linux**
 

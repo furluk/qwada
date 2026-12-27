@@ -133,7 +133,8 @@ void Windows::window(const Shape& s, int head, const std::function<void()>& cut)
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, g_.rms_eps, rows, E, cur_);
         pend = {};
     };
-    embed_streams(m_.embedding(), rt_->tok, rows, E, w.streams, cur_);
+    if (s.embedded) replicate_streams(w.hn, rows, E, w.streams, cur_);
+    else embed_streams(m_.embedding(), rt_->tok, rows, E, w.streams, cur_);
     bool whole = true;
     for (const BlockWeights& b : m_.blocks()) {
         if (b.moe.layer >= 0 && std::exchange(whole, false)) cut();

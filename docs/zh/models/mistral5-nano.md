@@ -56,6 +56,16 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 
 若请求重复、延续或修改了另一个槽位持有的对话，公共部分在显存内复制，只读取其余部分。修改过的对话从修改处之前的最后一个检查点继续（`--prompt-cache`）。
 
+## 图像
+
+`--vision dynamic` 在引擎内运行官方发布的图像编码器。其他 `--vision` 模式会被拒绝。
+
+- **尺寸：** 图片保持宽高比，并缩小到每边最多 1,540 像素。每个 28 x 28 像素的单元格占一个 token，每行单元格另占一个：
+  448 x 336 像素占 204 个，最多 3,080 个。`--vision-max-tokens` 可降低上限。
+- **内存：** 编码器权重占用 3.1 GiB 锁页内存。运行时从专家的显存副本中借用最多 0.85 GiB，之后重新填满。
+- **时间：** 每张图片都要通过 PCIe 传输一次权重，这决定了所需的最短时间。期间正在生成的回复会等待。
+- **透明图片**按白色背景读取。
+
 ## Chat 格式
 
 服务器自行生成 Mistral 的 v15 instruct 格式（`serve/models/mistral5.py`）；模型包中没有聊天模板。
@@ -67,4 +77,4 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 
 ## 尚未实现
 
-- 图像输入和第二块 GPU。
+- 第二块 GPU。

@@ -80,6 +80,7 @@ struct Lane {
     const int32_t* tokens = nullptr;
     int rows = 0;
     int64_t pos = 0;
+    const float* embeddings = nullptr;    ///< [rows][n_embd] in place of the tokens'; only for a window of one lane
 };
 
 constexpr int kStage = 4;   ///< pinned staging slots for the calls' row tables
@@ -140,6 +141,7 @@ private:
     struct Shape {
         int rows = 0, runs = 0, tiles = 0;
         int64_t keys = 0;
+        bool embedded = false;            // the rows' embeddings are in w_.hn
     };
 
     bool check(std::string& err);

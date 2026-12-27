@@ -5,7 +5,7 @@
 // The wide residual's step, the DeltaProduct (convolution, recurrence, gated norm), the sparse attention (cache rows,
 // indexer keys, scores, top-k, attention) and the glue in double precision; a window's rows bitwise equal to the same rows
 // alone; q8_1 codes left by a kernel bitwise those of native_quantize_q8_1; the hand-off of experts off the card with a
-// host thread. --bench: the time of each at 1 and 16 rows.
+// host thread; the image encoder's steps. --bench: the time of each at 1 and 16 rows.
 #include "../../exclusive_cuda.hpp"
 
 #include "qwada/kernels/elementwise.hpp"
@@ -803,6 +803,132 @@ void doorbell() {
     for (void* p : {(void*) bell, (void*) xm, (void*) om, (void*) im}) cudaFreeHost(p);
 }
 
+// The image encoder's steps at its widths, on a grid of 6 x 4 patches.
+void vision() {
+    std::printf("image encoder\n");
+    constexpr int gx = 6, gy = 4, n = gx * gy, V = 2048, H = 16, hd = V / H, F = 6144, patch = 14, pp = 3 * patch * patch;
+    const auto rel = [](double got, double want, double floor) { return std::fabs(got - want) / (std::fabs(want) + floor); };
+
+    std::vector<float> planar((size_t) n * pp);
+    std::iota(planar.begin(), planar.end(), 0.f);
+    Dev<float> d_planar(planar), d_rows(planar.size());
+    v_patches(d_planar.p, gx, gy, patch, d_rows.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_patches");
+    const auto rows = d_rows.host();
+    bool ok = true;
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < gy * patch; ++y)
+            for (int x = 0; x < gx * patch; ++x)
+                ok = ok && rows[(size_t) (y / patch * gx + x / patch) * pp + (c * patch + y % patch) * patch + x % patch] ==
+                               planar[((size_t) c * gy * patch + y) * gx * patch + x];
+    check(ok, "v_patches: every pixel in its place");
+
+    const auto x = normals((size_t) n * V, 3.f, 901), w = normals(V, 1.f, 902);
+    Dev<float> d_x(x), d_w(w);
+    Dev<uint16_t> d_h((size_t) n * V), d_u((size_t) n * V);
+    v_rms_bf16(d_x.p, d_w.p, n, V, 1e-5f, d_h.p, stream);
+    v_unfold2(d_h.p, gx, gy, V, d_u.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_rms_bf16");
+    const auto h = d_h.host(), u = d_u.host();
+    double worst = 0;
+    for (int r = 0; r < n; ++r) {
+        double ss = 0;
+        for (int i = 0; i < V; ++i) ss += (double) x[(size_t) r * V + i] * x[(size_t) r * V + i];
+        const double inv = 1.0 / std::sqrt(ss / V + 1e-5);
+        for (int i = 0; i < V; ++i) worst = std::max(worst, rel(bf16(h[(size_t) r * V + i]), x[(size_t) r * V + i] * inv * w[i], 1e-30));
+    }
+    check(worst <= 1.0 / 250, "v_rms_bf16 " + sci(worst));
+    ok = true;
+    for (int y = 0; y < gy; ++y)
+        for (int c = 0; c < gx; ++c)
+            for (int i = 0; i < V; ++i)
+                ok = ok && u[(size_t) (y / 2 * (gx / 2) + c / 2) * 4 * V + i * 4 + y % 2 * 2 + c % 2] == h[(size_t) (y * gx + c) * V + i];
+    check(ok, "v_unfold2: every value in its place");
+
+    // pair i of a head: the first half of the pairs turn by the row, the second by the column
+    const auto qkv = normals((size_t) n * 3 * V, 1.f, 903);
+    Dev<float> d_qkv(qkv);
+    Dev<uint16_t> d_q((size_t) n * V), d_k((size_t) n * V), d_v((size_t) n * V);
+    v_qkv_rope(d_qkv.p, n, gx, H, hd, 1e4f, d_q.p, d_k.p, d_v.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_qkv_rope");
+    const std::vector<uint16_t> part[3] = {d_q.host(), d_k.host(), d_v.host()};
+    Err rope;
+    worst = 0;
+    for (int r = 0; r < n; ++r)
+        for (int p = 0; p < 3; ++p)
+            for (int j = 0; j < V; j += 2) {
+                const int i = j % hd / 2, m = i < hd / 4 ? 2 * i : 2 * (i - hd / 4) + 1;
+                const double a = p == 2 ? 0 : (i < hd / 4 ? r / gx : r % gx) * std::pow(1e4, -2.0 * m / hd);
+                const double v0 = qkv[((size_t) r * 3 + p) * V + j], v1 = qkv[((size_t) r * 3 + p) * V + j + 1];
+                const double want[2] = {v0 * std::cos(a) - v1 * std::sin(a), v0 * std::sin(a) + v1 * std::cos(a)};
+                for (int t = 0; t < 2; ++t) {
+                    const double got = bf16(part[p][(size_t) r * V + j + t]);
+                    rope.add(got, want[t]);
+                    worst = std::max(worst, rel(got, want[t], 1e-2));
+                }
+            }
+    check(worst <= 1.0 / 200, "v_qkv_rope " + sci(worst) + ", overall " + sci(rope.rel()));
+
+    constexpr int S = 37, N = 4 * 23 * 7;
+    const auto s = normals((size_t) S * N, 4.f, 904);
+    Dev<float> d_s(s);
+    Dev<uint16_t> d_p((size_t) S * N);
+    v_softmax_bf16(d_s.p, S, N, d_p.p, stream);
+    const auto gu = normals((size_t) n * 2 * F, 2.f, 905);
+    Dev<float> d_gu(gu);
+    Dev<uint16_t> d_act((size_t) n * F), d_g((size_t) n * V);
+    v_swiglu(d_gu.p, n, F, d_act.p, stream);
+    v_gelu_bf16(d_x.p, (int64_t) n * V, d_g.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_softmax_bf16");
+    const auto prob = d_p.host(), act = d_act.host(), ge = d_g.host();
+    worst = 0;
+    for (int r = 0; r < S; ++r) {
+        const float* row = s.data() + (size_t) r * N;
+        const double top = *std::max_element(row, row + N);
+        double sum = 0;
+        for (int i = 0; i < N; ++i) sum += std::exp(row[i] - top);
+        for (int i = 0; i < N; ++i) worst = std::max(worst, rel(bf16(prob[(size_t) r * N + i]), std::exp(row[i] - top) / sum, 1e-30));
+    }
+    check(worst <= 1.0 / 250, "v_softmax_bf16 " + sci(worst));
+    worst = 0;
+    for (int r = 0; r < n; ++r)
+        for (int i = 0; i < F; ++i) {
+            const double g = gu[(size_t) r * 2 * F + i];
+            worst = std::max(worst, rel(bf16(act[(size_t) r * F + i]), g * sigmoid(g) * gu[(size_t) r * 2 * F + F + i], 1e-30));
+        }
+    check(worst <= 1.0 / 250, "v_swiglu " + sci(worst));
+    worst = 0;
+    for (size_t i = 0; i < ge.size(); ++i) {
+        const double v = x[i];
+        worst = std::max(worst, rel(bf16(ge[i]), 0.5 * v * (1 + std::tanh(std::sqrt(2 / 3.14159265358979323846) * (v + 0.044715 * v * v * v))), 1e-4));
+    }
+    check(worst <= 1.0 / 200, "v_gelu_bf16 " + sci(worst));
+
+    Dev<float> d_e(normals((size_t) R * W, 1.f, 906)), d_st((size_t) R * kStreams * W);
+    replicate_streams(d_e.p, R, W, d_st.p, stream);
+    ck(cudaStreamSynchronize(stream), "replicate_streams");
+    const auto e = d_e.host(), st = d_st.host();
+    ok = true;
+    for (int r = 0; r < R; ++r)
+        for (int k = 0; k < kStreams; ++k) ok = ok && !std::memcmp(&st[((size_t) r * kStreams + k) * W], &e[(size_t) r * W], W * sizeof(float));
+    check(ok, "replicate_streams: each row in every stream");
+    bench("replicate_streams", [&](int T) { replicate_streams(d_e.p, T, W, d_st.p, stream); });
+
+    if (!timed) return;
+    // a picture of 32 x 32 cells
+    constexpr int G = 64, P = G * G, Q = H * 256;
+    Dev<float> big(std::max<size_t>((size_t) P * 3 * V, (size_t) Q * P)), pic((size_t) P * pp);
+    Dev<uint16_t> a((size_t) P * V), b((size_t) P * V), c((size_t) P * V), pr((size_t) Q * P);
+    const auto line = [](const char* what, const std::function<void()>& call) { std::printf("    %-24s  %d patches %8.1f us\n", what, P, median_us(call)); };
+    line("v_patches", [&] { v_patches(pic.p, G, G, patch, big.p, stream); });
+    line("v_rms_bf16", [&] { v_rms_bf16(big.p, d_w.p, P, V, 1e-5f, a.p, stream); });
+    line("v_qkv_rope", [&] { v_qkv_rope(big.p, P, G, H, hd, 1e4f, a.p, b.p, c.p, stream); });
+    line("v_softmax_bf16, 256 rows", [&] { v_softmax_bf16(big.p, Q, P, pr.p, stream); });
+    line("v_swiglu, a quarter", [&] { v_swiglu(big.p, P / 4, F, a.p, stream); });
+    line("v_unfold2", [&] { v_unfold2(a.p, G, G, V, b.p, stream); });
+    line("v_gelu_bf16", [&] { v_gelu_bf16(big.p, (int64_t) P / 4 * W, b.p, stream); });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -821,6 +947,7 @@ int main(int argc, char** argv) {
         sdsa(KvFmt::Int8, 3000, "int8");
         sdsa(KvFmt::Bf16, 3000, "bf16");
         draft_picks();
+        vision();
         doorbell();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "mistral5_kernels_parity: %s\n", e.what());

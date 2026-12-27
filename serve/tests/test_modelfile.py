@@ -169,6 +169,19 @@ class Vision(Tmp):
         self.assertEqual(cfg["args"][-3:], ["--vision", "--vision-max-tokens", "1024"])
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
 
+    def test_encoder_among_the_models_own_tensors(self):
+        kv = {"general.architecture": "mistral5"}
+        def config(vision, layers):
+            path = self.build(meta={**META, "gguf_kv": {**kv, "mistral5.vision.block_count": layers}})
+            return modelfile.model_config(modelfile.ModelSpec(path, vision=vision), str(self.engine_bin))
+        cfg = config("dynamic", 30)
+        self.assertEqual(cfg["args"][-1], "--vision")
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+        with self.assertRaisesRegex(ValueError, "--vision dynamic, not cpu"):
+            config("cpu", 30)
+        with self.assertRaisesRegex(ValueError, "no image encoder"):
+            config("dynamic", 0)
+
     def test_off_by_default(self):
         path = self.build(vision=True)
         (self.engine_bin.parent / "qwada-vision").write_text("")

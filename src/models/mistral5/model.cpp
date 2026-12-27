@@ -181,7 +181,6 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     const auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.paths.empty()) return fail("no model path");
     if (!req.peer_devices.empty()) return fail("runs on one card");
-    if (req.vision) return fail("takes no images");
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return fail(err);
     const Geometry& g = pack_.geo;
@@ -213,6 +212,11 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     if (fd_ < 0) return fail("cannot open " + path);
     if (cudaHostAlloc((void**) &staging_, kStaging, cudaHostAllocDefault) != cudaSuccess) return fail("cannot pin the staging");
     if (!dense(drafts_ > 0, err)) return fail(err);
+    if (req.vision) {
+        if (g.v_layers < 1) return fail("the pack has no image encoder");
+        if (!encoder_.load(pack_, fd_, req.vision_max_tokens, err)) return fail(err);
+        log::info(kArea, "image encoder: %.2f GiB in pinned RAM", (double) encoder_.weight_bytes() / 1073741824.0);
+    }
     cudaFreeHost(staging_);
     staging_ = nullptr;
     log::info(kArea, "dense weights: %.2f GiB in VRAM, embedding %.2f GiB in RAM", (double) weight_bytes_ / 1073741824.0,

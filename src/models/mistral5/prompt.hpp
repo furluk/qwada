@@ -34,6 +34,7 @@ struct PromptState {
 
 struct PromptPass {
     const int32_t* tokens = nullptr;
+    const float* embeddings = nullptr;       ///< [rows][n_embd] in place of the tokens' (null: theirs)
     int rows = 0, chunks = 1;                ///< the chunks split the rows evenly
     int64_t pos = 0;
     bool before = false;                     ///< the MTP's caches still lack the row before `pos`

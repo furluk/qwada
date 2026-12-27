@@ -115,8 +115,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if "vision/mmproj" not in mf.sections:
-            raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+        if not (meta.get("gguf_kv") or {}).get(f"{cfg['arch']}.vision.block_count"):
+            raise ValueError("this model file has no image encoder; drop --vision")
         args.append("--vision")
         if spec.vision_max_tokens is not None:
             args += ["--vision-max-tokens", str(spec.vision_max_tokens)]

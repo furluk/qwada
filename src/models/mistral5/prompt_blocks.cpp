@@ -320,8 +320,16 @@ bool PromptPath::pass(const PromptPass& p, const PromptState& st, bool& stopped,
     const std::vector<BlockWeights>& blocks = m_.blocks();
     const auto fresh = [&] { wide_at_.clear(), wide_used_ = 0; };
     try {
-        for (int s = 0; s < p.chunks; ++s)
-            embed_streams(m_.embedding(), chunks_[s].tokens, chunks_[s].rows, g_.n_embd, chunks_[s].streams, st_);
+        for (int s = 0; s < p.chunks; ++s) {
+            Chunk& c = chunks_[s];
+            if (!p.embeddings) {
+                embed_streams(m_.embedding(), c.tokens, c.rows, g_.n_embd, c.streams, st_);
+                continue;
+            }
+            cudaMemcpyAsync(xr_, p.embeddings + (size_t) (c.pos0 - p.pos) * g_.n_embd, (size_t) c.rows * g_.n_embd * 4,
+                            cudaMemcpyHostToDevice, st_);
+            replicate_streams(xr_, c.rows, g_.n_embd, c.streams, st_);
+        }
         start();
         for (size_t b = 0; b < blocks.size(); ++b) {
             if (b >= 2) {   // two blocks ahead of the card at most

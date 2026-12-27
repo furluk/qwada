@@ -329,10 +329,13 @@ bool Windows::forward(const Lane* lanes, int n, int head, std::string& err) {
     sh.runs = padded(n, std::min(kRuns, slots_));
     sh.tiles = padded(tiles, kRows);
     sh.keys = keys_of(last);
+    if ((sh.embedded = lanes[0].embeddings != nullptr))
+        cudaMemcpyAsync(w_.hn, lanes[0].embeddings, (size_t) sh.rows * g_.n_embd * 4, cudaMemcpyHostToDevice, stream_);
     stage();
     ++serial_;
     lookups_ += (int64_t) sh.rows * g_.n_used * g_.n_moe;
-    const uint64_t key = ((uint64_t) sh.keys << 32) | ((uint64_t) sh.tiles << 24) | ((uint64_t) sh.runs << 16) | ((uint64_t) head << 8) | (uint64_t) sh.rows;
+    uint64_t key = (uint64_t) sh.keys;
+    for (const int part : {sh.tiles, sh.runs, head, sh.rows, (int) sh.embedded}) key = key << 6 | (uint64_t) part;
     return run(windows_, key, [&](const auto& cut) { window(sh, head, cut); }, err) && !m_.experts().failed(err);
 }
 

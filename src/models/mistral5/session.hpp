@@ -35,6 +35,8 @@ public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     void end_prompt() override;
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos) override;
 
     // session_state.cpp
     size_t running_bytes() const override;
@@ -64,8 +66,9 @@ private:
     bool set_draw(const Head& h, std::string& err);
 
     // session_prompt.cpp
-    bool read_passes(const model::PrefillRequest& r, bool& stopped, std::string& err);
-    bool read_windows(const model::PrefillRequest& r, bool& stopped, std::string& err);
+    model::Result read(const model::PrefillRequest& r, const float* embeddings);
+    bool read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
+    bool read_windows(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
 
     const Mistral5Model& m_;
     const Geometry& g_;

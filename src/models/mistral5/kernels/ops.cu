@@ -77,6 +77,12 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
         y[i] = a[i] + b[i];
 }
 
+__global__ void replicate_kernel(const float* __restrict__ x, int width, float* __restrict__ streams) {
+    const float* a = x + (size_t) blockIdx.x * width;
+    float* b = streams + ((size_t) blockIdx.x * kStreams + blockIdx.y) * width;
+    for (int j = threadIdx.x; j < width; j += blockDim.x) b[j] = a[j];
+}
+
 __global__ void copy_rows_kernel(const float* __restrict__ src, const int32_t* __restrict__ from, float* __restrict__ dst,
                                  const int32_t* __restrict__ to, int width) {
     const int i = blockIdx.x;
@@ -393,6 +399,12 @@ void add(const float* a, const float* b, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     launch(add_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, a, b, y, n);
     check("add");
+}
+
+void replicate_streams(const float* x, int rows, int width, float* streams, void* stream) {
+    if (rows <= 0) return;
+    launch(replicate_kernel, dim3(rows, kStreams), dim3(256), 0, (cudaStream_t) stream, x, width, streams);
+    check("replicate_streams");
 }
 
 void copy_rows(const float* src, const int32_t* from, float* dst, const int32_t* to, int n, int width, void* stream) {

@@ -5,6 +5,7 @@
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/vision.hpp"
 #include "qwada/model/adapter.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 
@@ -87,6 +88,8 @@ public:
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return drafts_ > 0 ? &mtp_ : nullptr; }
     const uint16_t* embedding() const { return embd_dev_; }
+    const uint16_t* embedding_host() const { return embd_host_; }
+    const ImageEncoder& encoder() const { return encoder_; }   ///< loaded with --vision
     const Mx8& head() const { return head_; }
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
@@ -127,6 +130,7 @@ private:
     int fd_ = -1;
     uint8_t* staging_ = nullptr;   // pinned, while the weights load
     mutable Experts experts_;
+    ImageEncoder encoder_;
     std::unique_ptr<Windows> windows_;
 };
 

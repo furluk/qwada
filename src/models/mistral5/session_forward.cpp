@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
+#include <utility>
 
 namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
@@ -33,7 +33,7 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
-// A window of `rows` rows at pos0, the head over its last `head` rows: its graph by shape. A shape's first window runs direct.
+// A window of `rows` rows at pos0, the head over its last `head` rows.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     if (!sh_.prompt->end(err)) return false;
     m_.experts().ready(stream_);
@@ -44,23 +44,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     win_rows_ = rows;
     win_tok_.assign(tokens, tokens + rows);
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
-    try {
-        if (const auto it = graphs_.find(key); it != graphs_.end()) {
-            if (!it->second.launch(stream_, err)) return false;
-        } else if (direct_.insert(key).second) {
-            window(rows, head, keys);
-        } else {
-            core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return false;
-            window(rows, head, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return false;
-            graphs_.emplace(key, std::move(gr));
-        }
-    } catch (const std::exception& e) {
-        err = e.what();
-        return false;
-    }
-    return check(err) && !m_.experts().failed(err);
+    return run(windows_, key, [&](const auto& cut) { window(rows, head, keys, cut); }, err) && !m_.experts().failed(err);
 }
 
 void Session::quantize(const float* x, void* xq, int64_t K, int rows) {
@@ -159,8 +143,9 @@ void Session::shared_expert(Work& w, const Mx8& up, const Mx8& down, const float
 }
 
 // The embedding, the blocks and the head over the staged rows: every row's final normed state into the tap, the head over the
-// last `head` rows into the logits. A sublayer's write into the streams waits for the next reads and goes with them.
-void Session::window(int rows, int head, int64_t keys) {
+// last `head` rows into the logits. A sublayer's write into the streams waits for the next reads and goes with them. `cut`
+// splits the graph where the CPU's part begins.
+void Session::window(int rows, int head, int64_t keys, const std::function<void()>& cut) {
     Work& w = sh_.w;
     const int E = g_.n_embd;
     const int32_t* pos = w.io + w.R;
@@ -173,7 +158,9 @@ void Session::window(int rows, int head, int64_t keys) {
         pend = {};
     };
     embed_streams(m_.embedding(), w.io, rows, E, w.streams, cur_);
+    bool whole = true;
     for (const BlockWeights& b : m_.blocks()) {
+        if (b.moe.layer >= 0 && std::exchange(whole, false)) cut();
         if (b.b.kind == Kind::Mlp) {
             step({b.ffn.read, b.ffn_norm, w.xf, w.xq}, {}, 1);
             shared_expert(w, b.up, b.down, w.xf, rows, w.upd, true);

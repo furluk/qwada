@@ -160,9 +160,8 @@ bool Session::init(std::string& err) {
         b.take(rec_conv_, ng * kRows * cc);
         b.take(rec_ab_, ng * kRows * gs.heads * (1 + gs.n));
         b.take(logits_, kRows * V);
-        b.take(tap_, kRows * E);
-        b.take(h_last_, E);
-        b.take(h_row_, E);
+        b.take(h_last_, (1 + kRows) * E);
+        tap_ = h_last_ + E;
         b.take(pick_, kRows);
         b.take(bias_, V);
         b.take(bias_row_, V);
@@ -223,6 +222,34 @@ int64_t Session::keys_of(int64_t last) const {
     return std::min<int64_t>(k, m_.context());
 }
 
+bool Session::run(Graphs& g, uint64_t key, const std::function<void(const std::function<void()>&)>& launches, std::string& err) {
+    try {
+        if (const auto it = g.parts.find(key); it != g.parts.end()) {
+            for (const core::CapturedGraph& p : it->second)
+                if (!p.launch(stream_, err)) return false;
+        } else if (g.direct.insert(key).second) {
+            launches([] {});
+        } else {
+            std::vector<core::CapturedGraph> parts(1);
+            bool ok = parts.back().begin(stream_, err);
+            if (!ok) return false;
+            launches([&] {
+                ok = ok && parts.back().end(stream_, err);
+                parts.emplace_back();
+                ok = ok && parts.back().begin(stream_, err);
+            });
+            if (!ok || !parts.back().end(stream_, err)) return false;
+            for (const core::CapturedGraph& p : parts)
+                if (!p.launch(stream_, err)) return false;
+            g.parts.emplace(key, std::move(parts));
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    return check(err);
+}
+
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_pos_ = 0;
@@ -240,6 +267,20 @@ bool Session::settle(int64_t pos, std::string& err) {
         return false;
     }
     const int n = (int) kept;
+    // the MTP block's rows whose next token is known: the one before the window (its state in h_last_) and the kept but the last
+    const bool before = m_.mtp() && mtp_next_ < win_pos_;
+    const int known = m_.mtp() ? n - 1 + before : 0;
+    if (known > 0) stage(sh_.w, win_tok_.data() + !before, known, win_pos_ - before);
+    const uint64_t key = ((uint64_t) before << 16) | ((uint64_t) win_rows_ << 8) | (uint64_t) n;
+    if (!run(settles_, key, [&](const auto&) { settle_rows(n, known, before ? h_last_ : tap_); }, err)) return false;
+    if (m_.mtp()) mtp_next_ = win_pos_ + n - 1;
+    win_pos_ = pos;
+    win_rows_ = 0;
+    return true;
+}
+
+// The window's first n rows into the kept states; `known` rows of the MTP block, their states at `h`.
+void Session::settle_rows(int n, int known, const float* h) {
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n), E = g_.n_embd;
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
@@ -252,20 +293,9 @@ bool Session::settle(int64_t pos, std::string& err) {
                          gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
     }
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
-    if (m_.mtp()) {
-        // the rows whose next token is known: the row before the window (its state in h_last_) and the kept rows but the last
-        const int64_t to = win_pos_ + n - 1;
-        if (mtp_next_ < win_pos_) {
-            cudaMemcpyAsync(h_row_, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-            if (!mtp_history(win_pos_ - 1, 1, win_tok_.data(), h_row_, err)) return false;
-        }
-        if (n > 1 && !mtp_history(win_pos_, n - 1, win_tok_.data() + 1, tap_, err)) return false;
-        cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-        mtp_next_ = to;
-    }
-    win_pos_ = pos;
-    win_rows_ = 0;
-    return check(err);
+    if (!m_.mtp()) return;
+    if (known > 0) mtp_history(known, h);
+    cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 
 }  // namespace qwada::models::mistral5

@@ -5,22 +5,20 @@
 #include "qwada/kernels/row_norm.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
 
-// The MTP caches of positions pos0 .. pos0 + rows (at most kRows): row i reads the embedding of next[i] and the state h[i].
-bool Session::mtp_history(int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err) {
+// The MTP caches of the staged positions (at most kRows; launches only): row i reads the embedding of the staged next token and
+// the state h[i].
+void Session::mtp_history(int rows, const float* h) {
     const MtpWeights& mt = *m_.mtp();
     Work& w = sh_.w;
-    stage(w, next, rows, pos0);
     embed_rows(m_.embedding(), w.io, rows, g_.n_embd, w.xr, cur_);
     mtp_concat(w.xr, h, mt.enorm, mt.hnorm, g_.rms_eps, rows, g_.n_embd, w.proj, cur_);
     mx8(w, mt.eh, w.proj, rows, w.xf);
     bk::rms_norm_rows(w.xf, mt.attn_norm, rows, g_.n_embd, g_.rms_eps, w.xa, cur_);
     sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false);
-    return check(err);
 }
 
 // `n` drafts in a chain (launches only): step j at position dio_[j] embeds token dio_[kMaxDrafts + j] beside the state (the
@@ -73,23 +71,9 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos) {
     cudaMemcpyAsync(sh_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
-    try {
-        sh_.vocab.note(&anchor, 1);
-        sh_.vocab.bring(stream_);
-        if (const auto it = draft_graphs_.find(key); it != draft_graphs_.end()) {
-            if (!it->second.launch(stream_, err)) return fail("the drafter: " + err);
-        } else if (draft_direct_.insert(key).second) {
-            draft_chain(n, keys);
-        } else {
-            core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return fail("the drafter: " + err);
-            draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return fail("the drafter: " + err);
-            draft_graphs_.emplace(key, std::move(gr));
-        }
-    } catch (const std::exception& e) {
-        return fail(std::string("the drafter: ") + e.what());
-    }
+    sh_.vocab.note(&anchor, 1);
+    sh_.vocab.bring(stream_);
+    if (!run(drafts_, key, [&](const auto&) { draft_chain(n, keys); }, err)) return fail("the drafter: " + err);
     cudaMemcpyAsync(dio_h_ + kMaxDrafts + 1, dio_ + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(dprob_h_, dprob_, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     pending_ = n;

@@ -13,6 +13,7 @@
 #include "qwada/core/graph.hpp"
 #include "qwada/kernels/sampler.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -102,12 +103,22 @@ public:
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n) override;
 
 private:
+    /// Launch sequences by their shape: the first run goes direct, the second is captured.
+    struct Graphs {
+        std::map<uint64_t, std::vector<core::CapturedGraph>> parts;
+        std::set<uint64_t> direct;
+    };
+
     static model::Result fail(const std::string& why) { return {model::Status::Error, "mistral5: " + why}; }
     bool check(std::string& err);
     /// The last window's first `pos - win_pos_` rows into the kept states, and the MTP block's caches of the positions whose
     /// next token is now known.
     bool settle(int64_t pos, std::string& err);
+    void settle_rows(int n, int known, const float* h);
     int64_t keys_of(int64_t last) const;
+    /// Runs `launches` (launches on cur_ only) through its graphs. It may call its argument to end one graph and begin the
+    /// next: the first runs while the rest is being submitted.
+    bool run(Graphs& g, uint64_t key, const std::function<void(const std::function<void()>&)>& launches, std::string& err);
 
     // session_prompt.cpp
     bool read_passes(const model::PrefillRequest& r, bool& stopped, std::string& err);
@@ -116,7 +127,7 @@ private:
     // session_forward.cpp: launches on cur_
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
-    void window(int rows, int head, int64_t keys);
+    void window(int rows, int head, int64_t keys, const std::function<void()>& cut);
     void quantize(const float* x, void* xq, int64_t K, int rows);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantized = false);
     void bf16(const Bf16& m, const float* x, int rows, float* y, int64_t ld_y);
@@ -132,7 +143,7 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
 
     // session_mtp.cpp
-    bool mtp_history(int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    void mtp_history(int rows, const float* h);
     void draft_chain(int n, int64_t keys);
 
     const Mistral5Model& m_;
@@ -149,12 +160,10 @@ private:
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0, gconv_floats_ = 0;
-    std::map<uint64_t, core::CapturedGraph> graphs_, draft_graphs_;   // by window shape: keys' bound, head rows, rows
-    std::set<uint64_t> direct_, draft_direct_;
+    Graphs windows_, settles_, drafts_;
     float* logits_ = nullptr;                // [kRows][V]
+    float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_; tap_ follows it
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
-    float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
-    float* h_row_ = nullptr;                 // [E] that row's copy while the caches take it
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     std::vector<int32_t> win_tok_;

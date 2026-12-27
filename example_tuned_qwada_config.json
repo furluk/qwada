@@ -11,7 +11,8 @@
       "max-context": 262144,
       "parallel": 4,
       "slot-full-context": true,
-      "kv-resident": 0,
+      "kv-resident": "auto",
+      "kv-ram-mib": 1584,
       "conversation-cache-mib": 4096,
       "conversation-cache-min-free-mib": 3072,
       "fit-max-tokens": true
@@ -27,6 +28,7 @@
       "max-context": 1048576,
       "parallel": 4,
       "fit-max-tokens": true,
+      "ple-io": "ram",
       "dflash2": "models/qwen4-dflash2",
       "spec": "8"
     }

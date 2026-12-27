@@ -27,6 +27,7 @@
   ],
   "engine": {
     "vram-reserve-mib": -400,
+    "kv-resident": "auto",
     "exclusive-cuda": true,
     "prefill": "auto",
     "conversation-cache-mib": 8192,

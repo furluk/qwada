@@ -181,7 +181,7 @@ context limit.
 | Pack | `Qwen3.8-FN-UD-IQ4_XS.basalt` | `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` | `Mistral-5-Nano-Preview-MXFP4.basalt`, a [download](docs/models/mistral5-nano.md#pack) |
 | Context | default 8,192; `--max-context` sets it | the same | the same |
 | Drafting | MTP drafter in the pack, on; `--spec` default 8 | the same | the same; `--spec` default 4 |
-| Images | yes | yes | not implemented |
+| Images | yes | yes | yes |
 | Video input | not implemented | not implemented | not implemented |
 | Guide | [guide](docs/models/qwen38-flash-next.md) | [guide](docs/models/qwen4-35b-a3b.md) | [guide](docs/models/mistral5-nano.md) |
 | Precision | [precision](docs/precision/qwen38-flash-next.md) | [precision](docs/precision/qwen4-35b-a3b.md) | [precision](docs/precision/mistral5-nano.md) |

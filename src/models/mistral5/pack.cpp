@@ -91,6 +91,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.clamp = (float) num("activation_clamp");
     g.mtp_layers = (int) opt("nextn_predict_layers", 0);
     g.mtp_depth = (int) opt("nextn_depth", 0);
+    if (opt("vision.block_count", 0) > 0) {
+        g.v_layers = (int) num("vision.block_count");
+        g.v_width = (int) num("vision.embedding_length");
+        g.v_ff = (int) num("vision.feed_forward_length");
+        g.v_heads = (int) num("vision.head_count");
+        g.v_patch = (int) num("vision.patch_size");
+        g.v_image = (int) num("vision.image_size");
+        g.v_merge = (int) num("vision.spatial_merge_size");
+        g.v_theta = (float) num("vision.rope.freq_base");
+        g.img_token = (int) num("vision.image_token_id");
+        g.img_break = (int) num("vision.image_break_token_id");
+        g.img_end = (int) num("vision.image_end_token_id");
+    }
     if (!missing.empty()) {
         err = path + ": meta.gguf_kv lacks " + missing;
         return false;

@@ -5,7 +5,8 @@ add_library(model_mistral5_kernels STATIC
   src/models/mistral5/kernels/moe_ring.cu
   src/models/mistral5/kernels/ops.cu
   src/models/mistral5/kernels/sdsa.cu
-  src/models/mistral5/kernels/streams.cu)
+  src/models/mistral5/kernels/streams.cu
+  src/models/mistral5/kernels/vision.cu)
 target_include_directories(model_mistral5_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_mistral5_kernels PUBLIC kernels)
 
@@ -20,14 +21,16 @@ add_library(model_mistral5 STATIC
   src/models/mistral5/prompt_blocks.cpp
   src/models/mistral5/session.cpp
   src/models/mistral5/session_decode.cpp
-  src/models/mistral5/session_forward.cpp
-  src/models/mistral5/session_mtp.cpp
   src/models/mistral5/session_prompt.cpp
   src/models/mistral5/session_state.cpp
-  src/models/mistral5/tokenizer/pretok.cpp)
+  src/models/mistral5/tokenizer/pretok.cpp
+  src/models/mistral5/vision.cpp
+  src/models/mistral5/window.cpp
+  src/models/mistral5/window_blocks.cpp
+  src/models/mistral5/window_draft.cpp)
 target_include_directories(model_mistral5 PRIVATE ${_gpu_include_directories})
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(model_mistral5 PUBLIC model tokenizer core tiers kernels_cpu model_mistral5_kernels prefill_mx ${_gpu_blas_target}
+target_link_libraries(model_mistral5 PUBLIC model tokenizer core tiers kernels_cpu model_mistral5_kernels prefill_mx vision_core ${_gpu_blas_target}
                       ${_gpu_runtime_target})
 target_link_libraries(models PUBLIC model_mistral5)
 
@@ -39,6 +42,9 @@ if(BUILD_TESTING)
   add_executable(mistral5_placement_test tests/models/mistral5/placement_test.cpp src/models/mistral5/placement.cpp)
   target_include_directories(mistral5_placement_test PRIVATE include src)
   add_test(NAME mistral5_placement_test COMMAND mistral5_placement_test)
+  add_executable(mistral5_vision_test tests/models/mistral5/vision_test.cpp)
+  target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
+  qwada_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
   add_executable(mistral5_kernels_parity tests/models/mistral5/kernels_parity.cpp)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE model_mistral5_kernels ${_gpu_runtime_target})

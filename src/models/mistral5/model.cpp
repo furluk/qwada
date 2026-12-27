@@ -24,7 +24,7 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
-    shared_.reset();
+    windows_.reset();
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (staging_) cudaFreeHost(staging_);
@@ -181,7 +181,6 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     const auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.paths.empty()) return fail("no model path");
     if (!req.peer_devices.empty()) return fail("runs on one card");
-    if (req.vision) return fail("takes no images");
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return fail(err);
     const Geometry& g = pack_.geo;
@@ -213,6 +212,11 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     if (fd_ < 0) return fail("cannot open " + path);
     if (cudaHostAlloc((void**) &staging_, kStaging, cudaHostAllocDefault) != cudaSuccess) return fail("cannot pin the staging");
     if (!dense(drafts_ > 0, err)) return fail(err);
+    if (req.vision) {
+        if (g.v_layers < 1) return fail("the pack has no image encoder");
+        if (!encoder_.load(pack_, fd_, req.vision_max_tokens, err)) return fail(err);
+        log::info(kArea, "image encoder: %.2f GiB in pinned RAM", (double) encoder_.weight_bytes() / 1073741824.0);
+    }
     cudaFreeHost(staging_);
     staging_ = nullptr;
     log::info(kArea, "dense weights: %.2f GiB in VRAM, embedding %.2f GiB in RAM", (double) weight_bytes_ / 1073741824.0,
@@ -226,8 +230,8 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     o.frozen = req.diag_tier_frozen;
     o.reserve_bytes = kGraphRoom + ((int64_t) req.vram_reserve_mib << 20);
     if (!experts_.load(path, pack_, o, err)) return fail(err);
-    shared_ = std::make_unique<Shared>();
-    if (!shared_->init(*this, err)) return fail(err);
+    windows_ = std::make_unique<Windows>(*this);
+    if (!windows_->init(req.sessions, err)) return fail(err);
     log::info(kArea, "context %lld, %s KV, drafts %d", (long long) ctx_, kv_ == KvFmt::Fp8 ? "fp8" : "int8", drafts_);
     return {};
 }
@@ -240,6 +244,23 @@ model::Result Mistral5Model::make_session(std::unique_ptr<model::ModelSession>& 
     if (!s->init(err)) return {model::Status::Error, "mistral5: " + err};
     out = std::move(s);
     return {};
+}
+
+int Mistral5Model::window_rows() const { return kRows; }
+
+model::Result Mistral5Model::decode_windows(model::ModelSession* const* s, const model::DecodeRequest* r, int n) {
+    bool joint = n > 1;
+    for (int i = 0; i < n; ++i) joint = joint && !r[i].logits && (r[i].row_tokens || (r[i].n_tokens == 1 && r[i].next_token));
+    if (!joint) return LoadedModel::decode_windows(s, r, n);
+    std::vector<Session*> own;
+    for (int i = 0; i < n; ++i) own.push_back(static_cast<Session*>(s[i]));
+    return Session::decode_joint(own.data(), r, n);
+}
+
+model::Result Mistral5Model::draft_begin(model::ModelSession* const* s, const int32_t* anchors, const int64_t* pos, int n) {
+    std::vector<Session*> own;
+    for (int i = 0; i < n; ++i) own.push_back(static_cast<Session*>(s[i]));
+    return n > 0 ? Session::draft_joint(own.data(), anchors, pos, n) : model::Result{};
 }
 
 }  // namespace qwada::models::mistral5

@@ -53,6 +53,26 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 5 GiB for a long one. They are filled again during the reply.
   With too few copies to borrow from (`--expert-cache`), every prompt runs as decode windows.
 
+## Several requests
+
+With `--parallel`, the replies in progress share their decode windows, up to 16 rows each. Every request gets one row, and drafts take
+further rows while their chance of being accepted is worth the time a row adds, measured as the server runs. A row's result does not
+depend on the rows beside it. Prompts are read one at a time, and replies wait meanwhile.
+
+A request that repeats, continues or edits a conversation held by another slot copies the common part within VRAM and reads the rest.
+An edited one continues from the last checkpoint before the edit (`--prompt-cache`).
+
+## Images
+
+`--vision dynamic` runs the release's image encoder inside the engine. The other `--vision` modes are refused.
+
+- **Size:** a picture keeps its aspect ratio and is scaled down to at most 1,540 pixels a side. It takes a token for each cell of
+  28 x 28 pixels and one for each line of cells: 204 for 448 x 336 pixels, 3,080 at most. `--vision-max-tokens` lowers the limit.
+- **Memory:** the encoder's weights take 3.1 GiB of page-locked RAM. While it runs, it borrows up to 0.85 GiB of VRAM from the experts'
+  copies, which are filled again afterwards.
+- **Time:** every picture streams the weights over PCIe once, which sets the least time it takes. Replies in progress wait meanwhile.
+- **Transparent pictures** are read on a white background.
+
 ## Chat format
 
 The server writes Mistral's v15 instruct format itself (`serve/models/mistral5.py`); the pack has no chat template.
@@ -64,5 +84,4 @@ The server writes Mistral's v15 instruct format itself (`serve/models/mistral5.p
 
 ## Not implemented
 
-- Images and a second GPU.
-- With `--parallel`, a request that repeats or edits an earlier conversation reads it again when another slot holds it.
+- A second GPU.

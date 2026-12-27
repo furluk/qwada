@@ -22,14 +22,20 @@ __device__ __forceinline__ bool above(float a, int ia, float b, int ib) { return
 // A logit nobody owns takes no part.
 __device__ __forceinline__ bool owned(int i, int base, const int32_t* more) { return i < base || more[i - base] >= 0; }
 
-__global__ void part_kernel(const float* __restrict__ logits, int n, int base, const int32_t* __restrict__ more, Part* __restrict__ parts) {
+// A block per (span, row).
+__global__ void part_kernel(const float* __restrict__ lo_all, int base, const float* __restrict__ hi_all, const int32_t* __restrict__ more,
+                            int n_more, Part* __restrict__ parts) {
+    const int n = base + n_more;
+    const float* first = lo_all + (size_t) blockIdx.y * base;
+    const float* rest = hi_all + (size_t) blockIdx.y * n_more;
+    const auto logit = [&](int i) { return i < base ? first[i] : rest[i - base]; };
     __shared__ float best[kThreads];
     __shared__ int id[kThreads];
     const int t = threadIdx.x, lo = blockIdx.x * kSpan, hi = min(lo + kSpan, n);
     float b = -FLT_MAX;
     int bi = 0x7fffffff;
     for (int i = lo + t; i < hi; i += kThreads)
-        if (owned(i, base, more) && above(logits[i], i, b, bi)) b = logits[i], bi = i;
+        if (owned(i, base, more) && above(logit(i), i, b, bi)) b = logit(i), bi = i;
     best[t] = b, id[t] = bi;
     __syncthreads();
     for (int w = kThreads / 2; w; w >>= 1) {
@@ -40,24 +46,26 @@ __global__ void part_kernel(const float* __restrict__ logits, int n, int base, c
     __syncthreads();
     float s = 0.f;
     for (int i = lo + t; i < hi; i += kThreads)
-        if (owned(i, base, more)) s += expf(logits[i] - b);
+        if (owned(i, base, more)) s += expf(logit(i) - b);
     best[t] = s;
     __syncthreads();
     for (int w = kThreads / 2; w; w >>= 1) {
         if (t < w) best[t] += best[t + w];
         __syncthreads();
     }
-    if (t == 0) parts[blockIdx.x] = {b, bi, best[0]};
+    if (t == 0) parts[blockIdx.y * gridDim.x + blockIdx.x] = {b, bi, best[0]};
 }
 
-__global__ void merge_kernel(const Part* __restrict__ parts, int n, int base, const int32_t* __restrict__ more, int32_t* __restrict__ id, float* __restrict__ prob) {
+__global__ void merge_kernel(const Part* __restrict__ all, int n, int base, const int32_t* __restrict__ more, int32_t* __restrict__ id, float* __restrict__ prob) {
+    const int r = blockIdx.x;
+    const Part* parts = all + (size_t) r * n;
     Part m = parts[0];
     for (int i = 1; i < n; ++i)
         if (above(parts[i].best, parts[i].id, m.best, m.id)) m.best = parts[i].best, m.id = parts[i].id;
     float s = 0.f;
     for (int i = 0; i < n; ++i) s += parts[i].sum * expf(parts[i].best - m.best);
-    *id = m.id < base ? m.id : more[m.id - base];
-    *prob = 1.0f / s;
+    id[r] = m.id < base ? m.id : more[m.id - base];
+    prob[r] = 1.0f / s;
 }
 
 __global__ void rows_kernel(const uint8_t* __restrict__ head, int64_t row_bytes, const int32_t* __restrict__ token,
@@ -71,13 +79,15 @@ __global__ void rows_kernel(const uint8_t* __restrict__ head, int64_t row_bytes,
 
 }  // namespace
 
-size_t draft_pick_scratch_bytes(int n) { return (size_t) ((n + kSpan - 1) / kSpan) * sizeof(Part); }
+size_t draft_pick_scratch_bytes(int logits, int rows) { return (size_t) ((logits + kSpan - 1) / kSpan) * rows * sizeof(Part); }
 
-void draft_pick(const float* logits, int n, int base, const int32_t* more, int32_t* id, float* prob, void* scratch, void* stream) {
-    const int blocks = (n + kSpan - 1) / kSpan;
+void draft_pick(const float* lo, int base, const float* hi, const int32_t* more, int n_more, int rows, int32_t* id, float* prob,
+                void* scratch, void* stream) {
+    if (rows <= 0) return;
+    const int blocks = (base + n_more + kSpan - 1) / kSpan;
     Part* parts = static_cast<Part*>(scratch);
-    launch(part_kernel, dim3(blocks), dim3(kThreads), 0, (cudaStream_t) stream, logits, n, base, more, parts);
-    launch(merge_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, (const Part*) parts, blocks, base, more, id, prob);
+    launch(part_kernel, dim3(blocks, rows), dim3(kThreads), 0, (cudaStream_t) stream, lo, base, hi, more, n_more, parts);
+    launch(merge_kernel, dim3(rows), dim3(1), 0, (cudaStream_t) stream, (const Part*) parts, blocks, base, more, id, prob);
     check("draft_pick");
 }
 

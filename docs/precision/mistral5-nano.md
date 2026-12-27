@@ -16,6 +16,7 @@ The release has no BF16 copy of its routed experts: they were trained and publis
 | Residual streams, norms, convolutions, DeltaProduct state | FP32 | FP32 |
 | Attention cache | FP8 (E4M3, a power-of-two scale per 128 values); `--kv int8`: int8 with an absmax/127 scale | FP32 softmax |
 | Indexer scores | FP8 keys and queries | FP16 tensor-core products, which hold every E4M3 value exactly |
+| Image encoder | BF16 | BF16 activations, FP32 sums and residual |
 
 q8_1 activations are int8 codes with one scale per 32 values, made once per product from FP32 rows.
 
@@ -31,6 +32,10 @@ q8_1 activations are int8 codes with one scale per 32 values, made once per prod
     so a repeated read can differ in its last bits.
   - The DeltaProduct sums a row's products with the state together before its steps. The state stays FP32.
   - A row can differ in its last bits with the prompt's split into chunks.
+- **Images:** the encoder's rows were compared with a float32 computation of the same tower on the CPU, for four generated pictures of
+  48 to 726 rows. The cosine averages 0.984 to 0.999 over a picture, and the relative error is 0.03 to 0.20. Some rows of blank areas are
+  unstable: they change with the last bits of the input, in the float32 tower with rounded activations as well. Such a row accounts for
+  the largest error; without the flip that picture's error is 0.03.
 
 ## Quality against the reference
 

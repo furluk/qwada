@@ -157,6 +157,8 @@ CUDA - GPUs 也可以。仅 Windows。
 
 启用视觉功能后，服务器接受静态图像。目前尚未实现视频输入。
 
+本节描述 Qwen 模型；Mistral 5 Nano 只支持 `dynamic`（[图像](models/mistral5-nano.md#图像)）。
+
 `--vision off | dynamic | cpu | <GPU 编号>`（配置：模型条目中的 `"vision"`）。编码器是 QwAda 自己的，所有模式给出的嵌入
 逐位相同。所有模式都就地读取模型文件 `vision/mmproj` section 中的 projector。文本仍可能因模式而不同：sidecar 的 VRAM
 开销会缩小专家缓存，而哪些专家在 GPU 或 CPU 上运行会改变 logits 的最后几位，所以贪心答案可能在某些 token 后分叉

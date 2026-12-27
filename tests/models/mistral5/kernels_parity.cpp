@@ -5,7 +5,7 @@
 // The wide residual's step, the DeltaProduct (convolution, recurrence, gated norm), the sparse attention (cache rows,
 // indexer keys, scores, top-k, attention) and the glue in double precision; a window's rows bitwise equal to the same rows
 // alone; q8_1 codes left by a kernel bitwise those of native_quantize_q8_1; the hand-off of experts off the card with a
-// host thread. --bench: the time of each at 1 and 16 rows.
+// host thread; the image encoder's steps. --bench: the time of each at 1 and 16 rows.
 #include "../../exclusive_cuda.hpp"
 
 #include "qwada/kernels/elementwise.hpp"
@@ -242,6 +242,19 @@ void residual() {
         }
     }
     check(el.rel() < 1e-6 && ec.rel() < 1e-6, "latent_combine " + sci(el.rel()) + ", mtp_concat " + sci(ec.rel()));
+    {   // the same states picked by a list
+        std::vector<int32_t> back((size_t) R);
+        std::vector<float> turned((size_t) R * W);
+        const auto h = du2.host();
+        for (int r = 0; r < R; ++r) {
+            back[(size_t) r] = R - 1 - r;
+            std::copy_n(h.begin() + (std::ptrdiff_t) r * W, W, turned.begin() + (std::ptrdiff_t) (R - 1 - r) * W);
+        }
+        const Dev<float> dh(turned);
+        const Dev<int32_t> db(back);
+        mtp_concat(du.p, dh.p, dn0.p, dn1.p, 1e-5f, R, W, cat.p, stream, db.p);
+        check(same(ch, cat.host()), "mtp_concat: listed states, the same bits");
+    }
     bench("latent_combine", [&](int n) { latent_combine(de.p, dw.p, n, K, L, dnl.p, 1e-5f, lo.p, stream); });
 
     const int kPairs = 4096, kAll = 3 * kPairs;
@@ -266,6 +279,60 @@ void residual() {
 }
 
 // ---- the DeltaProduct
+// A window over three slots' rows, then its settling, against each conversation on its own.
+void gdp_slots(const GdpShape& s, const std::vector<float>& proj, int64_t ld, const Dev<float>& dw, const Dev<float>& dal, const Dev<float>& ddt,
+               const std::vector<float>& ab) {
+    constexpr int S = 3, L = 2;
+    const int C = s.conv_cols(), G = s.out_cols(), abn = s.heads * (1 + s.n);
+    const size_t sf = (size_t) s.heads * kGdpV * kGdpK, cf = (size_t) (s.conv - 1) * C, recs = (size_t) S * kRows;
+    const std::vector<RowRun> runs{{0, 3, 2, 2}, {3, 7, 0, 7}, {0, 0, 0, 0}, {10, 1, 1, 1}};
+    const int rows = 11;
+    std::vector<int32_t> at((size_t) rows);
+    for (const RowRun& u : runs)
+        for (int i = 0; i < u.rows; ++i) at[(size_t) u.row + i] = u.slot * kRows + i;
+    const auto st = normals(S * L * sf, 1.f, 51), cs = normals(S * L * cf, 1.f, 52);
+    Dev<float> state(st), hist(cs), win(S * L * sf), in(L * recs * C), conv(L * recs * C), rab(L * recs * abn), out((size_t) rows * G);
+    Dev<float> dp(proj), dab(ab), c1((size_t) R * C), i1((size_t) R * C), o1((size_t) R * G), s1(sf), h1(cf);
+    const Dev<int32_t> dat(at);
+    const Dev<RowRun> dr(runs);
+    bool rows_ok = true, kept_ok = true;
+    std::vector<std::vector<float>> want_s, want_h;
+    for (int l = 0; l < L; ++l) {
+        const GdpRecords rec{dat.p, (int64_t) (L * cf), rab.p + l * recs * abn};
+        gdp_conv_prep(dp.p, ld, dw.p, hist.p + l * cf, rows, s, conv.p + l * recs * C, in.p + l * recs * C, dab.p, abn, dal.p, ddt.p, stream, &rec);
+        gdp_scan(conv.p + l * recs * C, rab.p + l * recs * abn, abn, state.p + l * sf, win.p + l * sf, (int64_t) (L * sf), dr.p, (int) runs.size(), s, out.p, stream);
+        const auto got = out.host();
+        for (const RowRun& u : runs) {
+            if (u.rows == 0) continue;
+            const size_t slot = ((size_t) u.slot * L + l);
+            Dev<float> ab1(std::vector<float>(ab.begin() + (size_t) u.row * abn, ab.begin() + (size_t) (u.row + u.rows) * abn));
+            const Dev<RowRun> whole(std::vector<RowRun>{{0, u.rows, 0, u.rows}}), kept(std::vector<RowRun>{{0, u.keep, 0, u.keep}});
+            gdp_conv_prep(dp.p + (size_t) u.row * ld, ld, dw.p, hist.p + slot * cf, u.rows, s, c1.p, i1.p, ab1.p, abn, dal.p, ddt.p, stream);
+            gdp_scan(c1.p, ab1.p, abn, state.p + slot * sf, s1.p, 0, whole.p, 1, s, o1.p, stream);
+            const auto w = o1.host();
+            rows_ok = rows_ok && std::memcmp(w.data(), got.data() + (size_t) u.row * G, (size_t) u.rows * G * 4) == 0;
+            gdp_scan(c1.p, ab1.p, abn, state.p + slot * sf, s1.p, 0, kept.p, 1, s, o1.p, stream);
+            h1.set(std::vector<float>(cs.begin() + slot * cf, cs.begin() + (slot + 1) * cf));
+            gdp_conv_commit(i1.p, C, 0, h1.p, 1, u.keep, s, stream);
+            want_s.push_back(s1.host()), want_h.push_back(h1.host());
+        }
+    }
+    const GdpKept k{state.p, hist.p, win.p, in.p, conv.p, rab.p, S, L};
+    gdp_settle(k, dr.p, (int) runs.size(), s, stream);
+    const auto sh = state.host(), hh = hist.host();
+    size_t i = 0;
+    for (int l = 0; l < L; ++l)
+        for (const RowRun& u : runs) {
+            if (u.rows == 0) continue;
+            const size_t slot = ((size_t) u.slot * L + l);
+            kept_ok = kept_ok && std::memcmp(want_s[i].data(), sh.data() + slot * sf, sf * 4) == 0 && std::memcmp(want_h[i].data(), hh.data() + slot * cf, cf * 4) == 0;
+            ++i;
+        }
+    check(rows_ok, "DeltaProduct: a window of three slots, each one's own bits");
+    check(kept_ok, "gdp_settle: the kept rows' states and histories, each slot's own bits");
+    if (timed) std::printf("    gdp_settle %d slots, %d layers %.1f us\n", S, L, median_us([&] { gdp_settle(k, dr.p, (int) runs.size(), s, stream); }));
+}
+
 void gdp() {
     const GdpShape s;
     const int H = s.heads, N = s.n, C = s.conv_cols(), G = s.out_cols(), abn = H * (1 + N);
@@ -276,8 +343,9 @@ void gdp() {
     Dev<float> dp(proj), dw(w), dcs(cs), dab(ab), dal(al), ddt(dt), dnw(nw), dst(st), conv((size_t) R * C), in((size_t) R * C),
         so(st.size()), out((size_t) R * G), y((size_t) R * G);
     Dev<uint8_t> yq((size_t) R * G / 32 * 36);
+    const Dev<RowRun> all(std::vector<RowRun>{{0, R, 0, R}}), one(std::vector<RowRun>{{0, 1, 0, 1}});
     gdp_conv_prep(dp.p, ld, dw.p, dcs.p, R, s, conv.p, in.p, dab.p, abn, dal.p, ddt.p, stream);
-    gdp_scan(conv.p, dab.p, abn, dst.p, so.p, R, s, out.p, stream);
+    gdp_scan(conv.p, dab.p, abn, dst.p, so.p, 0, all.p, 1, s, out.p, stream);
     gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, R, s, y.p, yq.p, stream);
     const auto ch = conv.host(), ah = dab.host(), oh = out.host(), sh = so.host(), yh = y.host(), ih = in.host();
     const auto qh = yq.host();
@@ -339,12 +407,14 @@ void gdp() {
     Dev<float> state(st), hist(cs), o1((size_t) R * G);
     for (int r = 0; r < R; ++r) {
         gdp_conv_prep(dp.p + (size_t) r * ld, ld, dw.p, hist.p, 1, s, conv.p + (size_t) r * C, in.p + (size_t) r * C, dab.p + (size_t) r * abn, abn, dal.p, ddt.p, stream);
-        gdp_scan(conv.p + (size_t) r * C, dab.p + (size_t) r * abn, abn, state.p, state.p, 1, s, o1.p + (size_t) r * G, stream);
+        gdp_scan(conv.p + (size_t) r * C, dab.p + (size_t) r * abn, abn, state.p, state.p, 0, one.p, 1, s, o1.p + (size_t) r * G, stream);
         gdp_conv_commit(in.p + (size_t) r * C, C, 0, hist.p, 1, 1, s, stream);
     }
     Dev<float> whole(cs);
     gdp_conv_commit(in.p, C, 0, whole.p, 1, R, s, stream);
     check(same(o1.host(), oh) && same(state.host(), sh) && same(hist.host(), whole.host()), "DeltaProduct: a row at a time, the window's bits");
+
+    gdp_slots(s, proj, ld, dw, dal, ddt, ab);
 
     // the prompt's scan of the same rows, over the window's prepared inputs
     const int64_t lab = gdp_prompt_ab_cols(s);
@@ -367,7 +437,10 @@ void gdp() {
         std::printf("    gdp_scan_prompt T=%d %.1f us\n", T, median_us([&] { gdp_scan_prompt(c4.p, a4.p, lab, pst.p, pst.p, T, s, o4.p, stream); }));
     }
     bench("gdp_conv_prep", [&](int n) { gdp_conv_prep(dp.p, ld, dw.p, dcs.p, n, s, conv.p, in.p, dab.p, abn, dal.p, ddt.p, stream); });
-    bench("gdp_scan", [&](int n) { gdp_scan(conv.p, dab.p, abn, dst.p, so.p, n, s, out.p, stream); });
+    std::vector<RowRun> by_rows((size_t) R + 1);
+    for (int n = 1; n <= R; ++n) by_rows[(size_t) n] = {0, n, 0, n};
+    const Dev<RowRun> widths(by_rows);
+    bench("gdp_scan", [&](int n) { gdp_scan(conv.p, dab.p, abn, dst.p, so.p, 0, widths.p + n, 1, s, out.p, stream); });
     bench("gdp_gate_norm", [&](int n) { gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, n, s, y.p, yq.p, stream); });
 }
 
@@ -511,6 +584,54 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     for (int r = 0; r < R; ++r)
         if (pos[(size_t) r] + 1 > K) scored = scored && std::memcmp(s1.data() + (size_t) r * keys, sc.data() + (size_t) r * keys, ((size_t) pos[(size_t) r] + 1) * 4) == 0;
     check(scored && same(sel.host(), se) && same(out.host(), oh) && same(oq.host(), qh), "sparse attention: rows alone, the window's bits");
+
+    // a second conversation's cells before the first's in one range: each row its own conversation's bits
+    {
+        std::vector<uint8_t> both(2 * h.size());
+        for (int64_t p = 0; p < keys; ++p) std::memcpy(both.data() + (size_t) p * c.cs, h.data() + (size_t) (keys - 1 - p) * c.cs, (size_t) c.cs);
+        std::copy(h.begin(), h.end(), both.begin() + (std::ptrdiff_t) h.size());
+        Dev<uint8_t> two(both);
+        SdsaCache c2 = c, other = c;
+        c2.kv = two.p, c2.idx = two.p + kv_row_bytes(fmt);
+        other = c2;
+        const std::vector<RowTile> tiles{{0, 4}, {4, 3}, {0, 0}, {7, 4}, {11, 4}, {15, 1}};
+        const std::vector<int> conv{1, 0, 0, 1, 0, 0};
+        std::vector<int32_t> first((size_t) R);
+        for (size_t t = 0; t < tiles.size(); ++t)
+            for (int i = 0; i < tiles[t].rows; ++i) first[(size_t) tiles[t].row + i] = conv[t] * (int32_t) keys;
+        const Dev<int32_t> df(first);
+        const Dev<RowTile> dt(tiles);
+        const RowCells at{df.p, dt.p, (int) tiles.size()};
+        idx_scores(qf.p, qw.p, dpos.p, R, IH, K, c2, keys, scores.p, keys, stream, at);
+        idx_topk(scores.p, keys, dpos.p, R, K, keys, sel.p, tscr.p, stream);
+        sdsa_attend_q8_1(dq.p, H * kSdsaHeadDim, dpos.p, sel.p, R, H, K, 1.f / 16, c2, keys, ascr.p, oq.p, stream, at);
+        const auto sj = scores.host();
+        const auto oj = oq.host();
+        const size_t row_q = (size_t) H * kSdsaHeadDim / 32 * 36;
+        bool ok = true;
+        for (int r = 0; r < R; ++r) {
+            const SdsaCache& own = first[(size_t) r] ? c : other;
+            idx_scores(qf.p + (size_t) r * IH * kIdxDim, qw.p + (size_t) r * IH, dpos.p + r, 1, IH, K, own, keys, scores.p, keys, stream);
+            idx_topk(scores.p, keys, dpos.p + r, 1, K, keys, sel.p, tscr.p, stream);
+            sdsa_attend_q8_1(dq.p + (size_t) r * H * kSdsaHeadDim, H * kSdsaHeadDim, dpos.p + r, sel.p, 1, H, K, 1.f / 16, own, keys, ascr.p, oq.p, stream);
+            if (pos[(size_t) r] + 1 > K) ok = ok && std::memcmp(scores.host().data(), sj.data() + (size_t) r * keys, ((size_t) pos[(size_t) r] + 1) * 4) == 0;
+            ok = ok && std::memcmp(oq.host().data(), oj.data() + (size_t) r * row_q, row_q) == 0;
+        }
+        check(ok, std::string("sparse attention ") + name + ": rows of two conversations, each one's own bits");
+        kv_store(dkv.p, dkv.p + kSdsaHeadDim, 2 * kSdsaHeadDim, dpos.p, R, c2, stream, at);
+        idx_prepare(diq.p, dkw.p, ld_kw, dkn.p, dkb.p, 1e-6f, dpos.p, R, IH, 0.044f, c2, qf.p, qw.p, stream, at);
+        const auto joint = two.host();
+        two.set(both);
+        for (int r = 0; r < R; ++r) {
+            SdsaCache own = c2;
+            own.kv += (size_t) first[(size_t) r] * c.cs, own.idx += (size_t) first[(size_t) r] * c.cs;
+            kv_store(dkv.p + (size_t) r * 2 * kSdsaHeadDim, dkv.p + (size_t) r * 2 * kSdsaHeadDim + kSdsaHeadDim, 2 * kSdsaHeadDim, dpos.p + r, 1, own, stream);
+            idx_prepare(diq.p + (size_t) r * IH * kIdxDim, dkw.p + (size_t) r * ld_kw, ld_kw, dkn.p, dkb.p, 1e-6f, dpos.p + r, 1, IH, 0.044f, own, qf.p, qw.p, stream);
+        }
+        ck(cudaStreamSynchronize(stream), "sync");
+        check(same(joint, two.host()), std::string("cache rows ") + name + ": two conversations, the same cells");
+        idx_prepare(diq.p, dkw.p, ld_kw, dkn.p, dkb.p, 1e-6f, dpos.p, R, IH, 0.044f, c, qf.p, qw.p, stream);
+    }
     if (fmt != KvFmt::Fp8) return;
     for (int32_t& p : pos) p = (int32_t) keys - 1;
     dpos.set(pos);
@@ -538,9 +659,9 @@ void draft_picks() {
     bool id_ok = true;
     double worst = 0;
     for (const int V : {262144, 4096 * 3 + 5, 100}) {
-        Dev<uint8_t> scr(draft_pick_scratch_bytes(V));
-        Dev<int32_t> id(1);
-        Dev<float> prob(1);
+        Dev<uint8_t> scr(draft_pick_scratch_bytes(V, 3));
+        Dev<int32_t> id(3);
+        Dev<float> prob(3);
         for (int round = 0; round < 6; ++round) {
             std::vector<float> x((size_t) V);
             for (float& v : x) v = nd(rng) - 40.f * (float) (round % 2);
@@ -551,7 +672,18 @@ void draft_picks() {
             for (size_t i = 0; i < more.size(); ++i) more[i] = (rng() & 1) ? (int32_t) (1000000 + i) : -1;
             Dev<float> dx(x);
             Dev<int32_t> dm(more);
-            draft_pick(dx.p, V, base, dm.p, id.p, prob.p, scr.p, stream);
+            // the row third among others of the same two parts
+            std::vector<float> lo, hi;
+            for (int r = 0; r < 3; ++r) {
+                for (int i = 0; i < V; ++i) (i < base ? lo : hi).push_back(r == 2 ? x[(size_t) i] : x[(size_t) (V - 1 - i)] * 0.5f);
+            }
+            hi.push_back(0.f);
+            const Dev<float> dlo(lo), dhi(hi);
+            draft_pick(dlo.p, base, dhi.p, dm.p, V - base, 3, id.p, prob.p, scr.p, stream);
+            const int32_t id3 = id.host()[2];
+            const float prob3 = prob.host()[2];
+            draft_pick(dx.p, base, dx.p + base, dm.p, V - base, 1, id.p, prob.p, scr.p, stream);
+            id_ok = id_ok && id3 == id.host()[0] && prob3 == prob.host()[0];
             const auto owned = [&](int i) { return i < base || more[(size_t) (i - base)] >= 0; };
             int best = 0;
             for (int i = 1; i < V; ++i)
@@ -562,10 +694,24 @@ void draft_picks() {
             id_ok = id_ok && id.host()[0] == (best < base ? best : more[(size_t) (best - base)]);
             worst = std::max(worst, std::abs(prob.host()[0] * sum - 1.0));
             if (V == 262144 && round == 0)
-                bench("draft_pick", [&](int) { draft_pick(dx.p, V, V, nullptr, id.p, prob.p, scr.p, stream); });
+                bench("draft_pick", [&](int) { draft_pick(dx.p, V, nullptr, nullptr, 0, 1, id.p, prob.p, scr.p, stream); });
         }
     }
-    check(id_ok, "draft_pick: the row's lowest best token");
+    check(id_ok, "draft_pick: each row's lowest best token, the same alone");
+    {
+        constexpr int W = 3072;
+        const auto a = normals((size_t) 8 * W, 1.f, 61), b = normals((size_t) 8 * W, 1.f, 62);
+        const std::vector<int32_t> from{5, 0, 7}, to{2, 6, 1};
+        auto want = b;
+        for (int i = 0; i < 3; ++i) std::copy_n(a.begin() + (std::ptrdiff_t) from[(size_t) i] * W, W, want.begin() + (std::ptrdiff_t) to[(size_t) i] * W);
+        const Dev<float> da(a), db(b);
+        const Dev<int32_t> df(from), dt(to);
+        copy_rows(da.p, df.p, db.p, dt.p, 3, W, stream);
+        const bool listed = same(db.host(), want);
+        copy_rows(da.p, nullptr, db.p, nullptr, 8, W, stream);
+        check(listed && same(db.host(), a), "copy_rows: the rows, the others untouched");
+        bench("copy_rows", [&](int n) { copy_rows(da.p, nullptr, db.p, nullptr, std::min(n, 8), W, stream); });
+    }
     check(worst < 1e-5, "draft_pick: its probability, relative error " + std::to_string(worst));
 
     constexpr int kRowBytes = 3168, kAll = 5000, kSlots = 4096, kNew = 700;
@@ -657,6 +803,132 @@ void doorbell() {
     for (void* p : {(void*) bell, (void*) xm, (void*) om, (void*) im}) cudaFreeHost(p);
 }
 
+// The image encoder's steps at its widths, on a grid of 6 x 4 patches.
+void vision() {
+    std::printf("image encoder\n");
+    constexpr int gx = 6, gy = 4, n = gx * gy, V = 2048, H = 16, hd = V / H, F = 6144, patch = 14, pp = 3 * patch * patch;
+    const auto rel = [](double got, double want, double floor) { return std::fabs(got - want) / (std::fabs(want) + floor); };
+
+    std::vector<float> planar((size_t) n * pp);
+    std::iota(planar.begin(), planar.end(), 0.f);
+    Dev<float> d_planar(planar), d_rows(planar.size());
+    v_patches(d_planar.p, gx, gy, patch, d_rows.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_patches");
+    const auto rows = d_rows.host();
+    bool ok = true;
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < gy * patch; ++y)
+            for (int x = 0; x < gx * patch; ++x)
+                ok = ok && rows[(size_t) (y / patch * gx + x / patch) * pp + (c * patch + y % patch) * patch + x % patch] ==
+                               planar[((size_t) c * gy * patch + y) * gx * patch + x];
+    check(ok, "v_patches: every pixel in its place");
+
+    const auto x = normals((size_t) n * V, 3.f, 901), w = normals(V, 1.f, 902);
+    Dev<float> d_x(x), d_w(w);
+    Dev<uint16_t> d_h((size_t) n * V), d_u((size_t) n * V);
+    v_rms_bf16(d_x.p, d_w.p, n, V, 1e-5f, d_h.p, stream);
+    v_unfold2(d_h.p, gx, gy, V, d_u.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_rms_bf16");
+    const auto h = d_h.host(), u = d_u.host();
+    double worst = 0;
+    for (int r = 0; r < n; ++r) {
+        double ss = 0;
+        for (int i = 0; i < V; ++i) ss += (double) x[(size_t) r * V + i] * x[(size_t) r * V + i];
+        const double inv = 1.0 / std::sqrt(ss / V + 1e-5);
+        for (int i = 0; i < V; ++i) worst = std::max(worst, rel(bf16(h[(size_t) r * V + i]), x[(size_t) r * V + i] * inv * w[i], 1e-30));
+    }
+    check(worst <= 1.0 / 250, "v_rms_bf16 " + sci(worst));
+    ok = true;
+    for (int y = 0; y < gy; ++y)
+        for (int c = 0; c < gx; ++c)
+            for (int i = 0; i < V; ++i)
+                ok = ok && u[(size_t) (y / 2 * (gx / 2) + c / 2) * 4 * V + i * 4 + y % 2 * 2 + c % 2] == h[(size_t) (y * gx + c) * V + i];
+    check(ok, "v_unfold2: every value in its place");
+
+    // pair i of a head: the first half of the pairs turn by the row, the second by the column
+    const auto qkv = normals((size_t) n * 3 * V, 1.f, 903);
+    Dev<float> d_qkv(qkv);
+    Dev<uint16_t> d_q((size_t) n * V), d_k((size_t) n * V), d_v((size_t) n * V);
+    v_qkv_rope(d_qkv.p, n, gx, H, hd, 1e4f, d_q.p, d_k.p, d_v.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_qkv_rope");
+    const std::vector<uint16_t> part[3] = {d_q.host(), d_k.host(), d_v.host()};
+    Err rope;
+    worst = 0;
+    for (int r = 0; r < n; ++r)
+        for (int p = 0; p < 3; ++p)
+            for (int j = 0; j < V; j += 2) {
+                const int i = j % hd / 2, m = i < hd / 4 ? 2 * i : 2 * (i - hd / 4) + 1;
+                const double a = p == 2 ? 0 : (i < hd / 4 ? r / gx : r % gx) * std::pow(1e4, -2.0 * m / hd);
+                const double v0 = qkv[((size_t) r * 3 + p) * V + j], v1 = qkv[((size_t) r * 3 + p) * V + j + 1];
+                const double want[2] = {v0 * std::cos(a) - v1 * std::sin(a), v0 * std::sin(a) + v1 * std::cos(a)};
+                for (int t = 0; t < 2; ++t) {
+                    const double got = bf16(part[p][(size_t) r * V + j + t]);
+                    rope.add(got, want[t]);
+                    worst = std::max(worst, rel(got, want[t], 1e-2));
+                }
+            }
+    check(worst <= 1.0 / 200, "v_qkv_rope " + sci(worst) + ", overall " + sci(rope.rel()));
+
+    constexpr int S = 37, N = 4 * 23 * 7;
+    const auto s = normals((size_t) S * N, 4.f, 904);
+    Dev<float> d_s(s);
+    Dev<uint16_t> d_p((size_t) S * N);
+    v_softmax_bf16(d_s.p, S, N, d_p.p, stream);
+    const auto gu = normals((size_t) n * 2 * F, 2.f, 905);
+    Dev<float> d_gu(gu);
+    Dev<uint16_t> d_act((size_t) n * F), d_g((size_t) n * V);
+    v_swiglu(d_gu.p, n, F, d_act.p, stream);
+    v_gelu_bf16(d_x.p, (int64_t) n * V, d_g.p, stream);
+    ck(cudaStreamSynchronize(stream), "v_softmax_bf16");
+    const auto prob = d_p.host(), act = d_act.host(), ge = d_g.host();
+    worst = 0;
+    for (int r = 0; r < S; ++r) {
+        const float* row = s.data() + (size_t) r * N;
+        const double top = *std::max_element(row, row + N);
+        double sum = 0;
+        for (int i = 0; i < N; ++i) sum += std::exp(row[i] - top);
+        for (int i = 0; i < N; ++i) worst = std::max(worst, rel(bf16(prob[(size_t) r * N + i]), std::exp(row[i] - top) / sum, 1e-30));
+    }
+    check(worst <= 1.0 / 250, "v_softmax_bf16 " + sci(worst));
+    worst = 0;
+    for (int r = 0; r < n; ++r)
+        for (int i = 0; i < F; ++i) {
+            const double g = gu[(size_t) r * 2 * F + i];
+            worst = std::max(worst, rel(bf16(act[(size_t) r * F + i]), g * sigmoid(g) * gu[(size_t) r * 2 * F + F + i], 1e-30));
+        }
+    check(worst <= 1.0 / 250, "v_swiglu " + sci(worst));
+    worst = 0;
+    for (size_t i = 0; i < ge.size(); ++i) {
+        const double v = x[i];
+        worst = std::max(worst, rel(bf16(ge[i]), 0.5 * v * (1 + std::tanh(std::sqrt(2 / 3.14159265358979323846) * (v + 0.044715 * v * v * v))), 1e-4));
+    }
+    check(worst <= 1.0 / 200, "v_gelu_bf16 " + sci(worst));
+
+    Dev<float> d_e(normals((size_t) R * W, 1.f, 906)), d_st((size_t) R * kStreams * W);
+    replicate_streams(d_e.p, R, W, d_st.p, stream);
+    ck(cudaStreamSynchronize(stream), "replicate_streams");
+    const auto e = d_e.host(), st = d_st.host();
+    ok = true;
+    for (int r = 0; r < R; ++r)
+        for (int k = 0; k < kStreams; ++k) ok = ok && !std::memcmp(&st[((size_t) r * kStreams + k) * W], &e[(size_t) r * W], W * sizeof(float));
+    check(ok, "replicate_streams: each row in every stream");
+    bench("replicate_streams", [&](int T) { replicate_streams(d_e.p, T, W, d_st.p, stream); });
+
+    if (!timed) return;
+    // a picture of 32 x 32 cells
+    constexpr int G = 64, P = G * G, Q = H * 256;
+    Dev<float> big(std::max<size_t>((size_t) P * 3 * V, (size_t) Q * P)), pic((size_t) P * pp);
+    Dev<uint16_t> a((size_t) P * V), b((size_t) P * V), c((size_t) P * V), pr((size_t) Q * P);
+    const auto line = [](const char* what, const std::function<void()>& call) { std::printf("    %-24s  %d patches %8.1f us\n", what, P, median_us(call)); };
+    line("v_patches", [&] { v_patches(pic.p, G, G, patch, big.p, stream); });
+    line("v_rms_bf16", [&] { v_rms_bf16(big.p, d_w.p, P, V, 1e-5f, a.p, stream); });
+    line("v_qkv_rope", [&] { v_qkv_rope(big.p, P, G, H, hd, 1e4f, a.p, b.p, c.p, stream); });
+    line("v_softmax_bf16, 256 rows", [&] { v_softmax_bf16(big.p, Q, P, pr.p, stream); });
+    line("v_swiglu, a quarter", [&] { v_swiglu(big.p, P / 4, F, a.p, stream); });
+    line("v_unfold2", [&] { v_unfold2(a.p, G, G, V, b.p, stream); });
+    line("v_gelu_bf16", [&] { v_gelu_bf16(big.p, (int64_t) P / 4 * W, b.p, stream); });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -675,6 +947,7 @@ int main(int argc, char** argv) {
         sdsa(KvFmt::Int8, 3000, "int8");
         sdsa(KvFmt::Bf16, 3000, "bf16");
         draft_picks();
+        vision();
         doorbell();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "mistral5_kernels_parity: %s\n", e.what());

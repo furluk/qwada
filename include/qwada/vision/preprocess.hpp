@@ -35,10 +35,11 @@ struct Size {
 /// camera's full-resolution photo.
 inline constexpr int64_t kMaxImagePixels = 64ll << 20;
 
-/// JPEG, PNG, BMP or GIF (first frame) from memory, three channels (alpha dropped).  False on a bad image, or on
+/// JPEG, PNG, BMP or GIF (first frame) from memory, three channels (alpha dropped, or kept in `alpha`, w * h values, when the
+/// file has one).  False on a bad image, or on
 /// one whose header claims more than `max_pixels` - checked before any pixel buffer is allocated.
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
-                  int64_t max_pixels = kMaxImagePixels);
+                  int64_t max_pixels = kMaxImagePixels, std::vector<uint8_t>* alpha = nullptr);
 
 /// `src` resampled to w x h (Pillow-style bicubic).
 Image resize_bicubic_to(const Image& src, int w, int h);

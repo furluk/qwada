@@ -41,6 +41,10 @@ struct Geometry {
     float routed_scale = 1.f, clamp = 16.f;
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
+    // the image encoder (0 layers: none) and its tokens
+    int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;
+    float v_theta = 1e4f;
+    int img_token = 0, img_break = 0, img_end = 0;
 
     int sdsa_layers() const {
         int n = 0;

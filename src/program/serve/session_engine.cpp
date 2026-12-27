@@ -1,4 +1,4 @@
-// src/program/serve/session_engine.cpp - the shared server over a model's ModelSession: one token per window.
+// src/program/serve/session_engine.cpp - the shared server over a model's ModelSession.
 #include "session_engine.hpp"
 
 #include "decode_loop.hpp"
@@ -9,9 +9,15 @@
 #include "qwada/program/conv_cache.hpp"
 #include "qwada/program/probe_rates.hpp"
 #include "qwada/protocol.hpp"
+#include "qwada/spec/window_rows.hpp"
 
+#include <algorithm>
+#include <array>
+#include <functional>
 #include <iterator>
+#include <numeric>
 #include <sstream>
+#include <type_traits>
 
 namespace qwada::program::serve {
 
@@ -263,14 +269,19 @@ public:
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
         return true;
     }
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
+    bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override {
+        const int64_t positions = (int64_t) (at != nullptr ? at->ids : bs[(size_t) b].ids).size();
+        const qwada::model::Result r = session().copy_conversation(*sessions_[(size_t) b], positions, at != nullptr ? at->state_a.data() : nullptr);
+        if (!r.ok()) e = r.message;
+        return r.ok();
+    }
     // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override {
         if (b == 0) return true;
-        e = "this model's slots copy no cells";
+        e = "a request reads its prompt in its own slot";
         return false;
     }
-    bool slots_share_cells() const override { return false; }
+    bool slots_share_cells() const override { return sessions_[0]->copies_conversations(); }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 
@@ -314,6 +325,14 @@ public:
     }
 
 private:
+    /// One slot's part of a batch window: the tokens it feeds, its picks, and why it ends there (null: it goes on).
+    struct SlotWindow {
+        int b = 0;
+        std::vector<int32_t> in, out, history;
+        const char* fin = nullptr;
+    };
+    bool run_group(std::vector<SlotWindow>& group, std::string& e);
+    std::vector<int> window_widths() const;
     bool memory_reply(long long reserve, int64_t slots, std::string* reply) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -329,7 +348,7 @@ private:
     qwada::model::LoadedModel& model_;
     std::vector<std::unique_ptr<qwada::model::ModelSession>> sessions_;
     std::vector<qwada::kernels::SamplerParams> slot_sampling_;
-    std::vector<int32_t> win_, out_;   // a batch window's fed tokens and picks
+    qwada::spec::WindowRows window_rows_;   // what the batch windows cost
     int active_ = 0;
 };
 
@@ -531,95 +550,167 @@ private:
     double live_ms_ = -1e9;
 };
 
-// One window of every active slot, one session at a time: the slot's drafts as a solo window takes them, then the
-// drafts of its next window, which run while its tokens go out.
+// A window of every active slot: as many slots as fit run together, with their drafts as a solo window takes them. Then the
+// drafts of their next windows, which run while the tokens go out.
 bool SessionRuntime::next_batch_window() {
-    std::vector<int32_t> history;
-    std::vector<float> grammar_bias;
-    const auto failed = [&](const std::string& m) {
-        std::printf("ERR %s\n", m.c_str());
-        set_active(0);
-        return false;
+    std::vector<SlotWindow> group;
+    int rows = 0;
+    const std::vector<int> width = window_widths();
+    const auto run = [&] {
+        std::string e;
+        const bool ok = group.empty() || run_group(group, e);
+        group.clear();
+        rows = 0;
+        if (!ok) std::printf("ERR %s\n", e.c_str());
+        return ok;
     };
     for (int b = 0; b < (int) bs.size(); ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.active) continue;
-        set_active(b);
-        const int most = (int) std::min<int64_t>({(int64_t) session().max_window(), o.max_context - sl.p, (int64_t) std::size(sl.dr) + 1});
-        const int T = std::max(1, chance_window(sl.dprob, sl.n_dr, sl.cum.th(), most));
-        win_.assign((size_t) T, 0);
-        out_.assign((size_t) T, -1);
-        win_[0] = sl.x;
-        std::copy(sl.dr, sl.dr + (T - 1), win_.begin() + 1);
-        qwada::kernels::SamplerParams& sp = slot_sampling_[(size_t) b];
+        const int T = width[(size_t) b];
+        if (!group.empty() && rows + T > model_.window_rows() && !run()) return false;
+        SlotWindow w;
+        w.b = b;
+        w.in.assign((size_t) T, sl.x);
+        std::copy(sl.dr, sl.dr + (T - 1), w.in.begin() + 1);
+        w.out.assign((size_t) T, -1);
+        rows += T;
+        group.push_back(std::move(w));
+    }
+    return run();
+}
+
+// Each active slot's rows. A lone slot's drafts stay as a solo window takes them; several slots share their rows out by the
+// drafts' chances and what the windows of each size cost.
+std::vector<int> SessionRuntime::window_widths() const {
+    std::vector<int> width(bs.size(), 0);
+    std::vector<std::array<float, std::extent_v<decltype(BSlot::dr)>>> chance(bs.size());
+    std::vector<float> all;
+    int n = 0;
+    for (size_t b = 0; b < bs.size(); ++b) {
+        const BSlot& sl = bs[b];
+        if (!sl.active) continue;
+        ++n;
+        const int most = (int) std::min<int64_t>({(int64_t) sessions_[b]->max_window(), o.max_context - sl.p, (int64_t) sl.n_dr + 1});
+        width[b] = std::max(1, most);
+        float c = 1.0f;
+        for (int j = 0; j + 1 < width[b]; ++j) all.push_back(chance[b][(size_t) j] = c *= sl.dprob[j]);
+    }
+    const int room = std::min(model_.window_rows(), qwada::spec::WindowRows::kMaxRows);
+    if (n < 2 || n > room) {
+        for (size_t b = 0; b < bs.size(); ++b)
+            if (width[b] > 1) width[b] = std::max(1, chance_window(bs[b].dprob, bs[b].n_dr, bs[b].cum.th(), width[b]));
+        return width;
+    }
+    std::sort(all.begin(), all.end(), std::greater<float>());
+    all.resize(std::min(all.size(), (size_t) (room - n)));
+    const int keep = window_rows_.choose(n, all.data(), (int) all.size());
+    for (int rows = std::accumulate(width.begin(), width.end(), 0); rows > n + keep; --rows) {
+        size_t weakest = bs.size();   // of the slots' last drafts: a slot's chances fall from draft to draft
+        for (size_t b = 0; b < bs.size(); ++b)
+            if (width[b] > 1 && (weakest == bs.size() || chance[b][(size_t) width[b] - 2] < chance[weakest][(size_t) width[weakest] - 2])) weakest = b;
+        --width[weakest];
+    }
+    return width;
+}
+
+bool SessionRuntime::run_group(std::vector<SlotWindow>& group, std::string& e) {
+    const auto t0 = Clock::now();
+    int rows = 0, tokens = 0;
+    std::vector<qwada::model::ModelSession*> who;
+    std::vector<qwada::model::DecodeRequest> req;
+    for (SlotWindow& w : group) {
+        BSlot& sl = bs[(size_t) w.b];
+        const int T = (int) w.in.size();
+        qwada::kernels::SamplerParams& sp = slot_sampling_[(size_t) w.b];
+        sp.counter = (uint64_t) sl.produced;
         qwada::model::DecodeRequest d;
-        d.tokens = win_.data();
+        d.tokens = w.in.data();
         d.n_tokens = T;
         d.pos = sl.p;
-        (T > 1 ? d.row_tokens : d.next_token) = out_.data();
+        (T > 1 ? d.row_tokens : d.next_token) = w.out.data();
         d.sampling = &sp;
         if (sl.pen_n > 0) {
-            history.resize((size_t) T * sl.pen_n);
-            qwada::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), win_.data(), T, sl.pen_n, history.data());
-            d.history = history.data();
+            w.history.resize((size_t) T * sl.pen_n);
+            qwada::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.in.data(), T, sl.pen_n, w.history.data());
+            d.history = w.history.data();
             d.history_len = sl.pen_n;
         }
-        sp.counter = (uint64_t) sl.produced;
-        if (const qwada::model::Result r = session().decode_window(d); !r.ok()) return failed(r.message);
+        who.push_back(sessions_[(size_t) w.b].get());
+        req.push_back(d);
+    }
+    if (const qwada::model::Result r = model_.decode_windows(who.data(), req.data(), (int) who.size()); !r.ok()) { e = r.message; return false; }
+    who.clear();
+    std::vector<int32_t> anchors;
+    std::vector<int64_t> at;
+    std::string lines;
+    for (SlotWindow& w : group) {
+        BSlot& sl = bs[(size_t) w.b];
+        const int T = (int) w.in.size();
+        rows += T;
         int a = 0;
-        while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+        while (a < T - 1 && w.in[(size_t) a + 1] == w.out[(size_t) a]) ++a;
         if (sl.guard != nullptr && sl.guard->on()) {
             // the first pick the grammar refuses is drawn again under its mask, and the window ends there
-            const int miss = sl.guard->scan(out_.data(), a + 1);
+            const int miss = sl.guard->scan(w.out.data(), a + 1);
             if (miss >= 0) {
-                sl.guard->mask_bias({}, grammar_bias);
+                std::vector<float> bias;
+                sl.guard->mask_bias({}, bias);
                 int32_t y = -1;
-                if (const qwada::model::Result r = session().resample_row(miss, grammar_bias.data(), y); !r.ok()) return failed(r.message);
-                out_[(size_t) miss] = y;
+                if (const qwada::model::Result r = sessions_[(size_t) w.b]->resample_row(miss, bias.data(), y); !r.ok()) { e = r.message; return false; }
+                w.out[(size_t) miss] = y;
                 a = miss;
-                if (!sl.guard->take(y)) qwada::log::info("qwada grammar", "slot %d: the masked draw was token %d", b, (int) y);
+                if (!sl.guard->take(y)) qwada::log::info("qwada grammar", "slot %d: the masked draw was token %d", w.b, (int) y);
             }
         }
         sl.cum.observe_chances(sl.dprob, T - 1, a);
         sl.drafts_offered += T - 1;
         sl.drafts_accepted += a;
-        std::string line = "BT " + std::to_string(b);
-        const char* fin = nullptr;
-        for (int i = 0; i <= a && fin == nullptr; ++i) {
-            const int32_t y = out_[(size_t) i];
-            sl.ids.push_back(win_[(size_t) i]);
+        lines += "BT " + std::to_string(w.b);
+        for (int i = 0; i <= a && w.fin == nullptr; ++i) {
+            const int32_t y = w.out[(size_t) i];
+            sl.ids.push_back(w.in[(size_t) i]);
             ++sl.produced;
             ++sl.p;
+            ++tokens;
             sl.x = y;
-            line += " " + std::to_string(y);
+            lines += " " + std::to_string(y);
             const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > o.max_context ? "length" : nullptr;
+            w.fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > o.max_context ? "length" : nullptr;
         }
+        lines += "\n";
         sl.n_dr = 0;
-        bool drafting = false;
-        if (fin == nullptr && session().max_window() > 1) {
-            const qwada::model::Result r = session().draft_begin(sl.x, sl.p);
-            if (!r.ok() && r.status != qwada::model::Status::NotImplemented) return failed(r.message);
-            drafting = r.ok();
-        }
-        qwada::protocol::emit_text(line + "\n");
-        qwada::core::progress_beat();
-        if (drafting) {
-            const int max_n = std::min(session().max_window() - 1, (int) std::size(sl.dr));
-            if (const qwada::model::Result r = session().draft_end(sl.dr, sl.dprob, max_n, sl.n_dr); !r.ok()) return failed(r.message);
-        }
-        if (fin != nullptr) {
-            std::printf("BDONE %d %lld %s %.1f %lld %lld\n", b, (long long) sl.produced, fin,
+        if (w.fin != nullptr || sessions_[(size_t) w.b]->max_window() < 2) continue;
+        who.push_back(sessions_[(size_t) w.b].get());
+        anchors.push_back(sl.x);
+        at.push_back(sl.p);
+    }
+    bool drafting = !who.empty();
+    if (drafting) {
+        const qwada::model::Result r = model_.draft_begin(who.data(), anchors.data(), at.data(), (int) who.size());
+        if (!r.ok() && r.status != qwada::model::Status::NotImplemented) { e = r.message; return false; }
+        drafting = r.ok();
+    }
+    qwada::protocol::emit_text(lines);
+    qwada::core::progress_beat();
+    for (SlotWindow& w : group) {
+        BSlot& sl = bs[(size_t) w.b];
+        if (w.fin != nullptr) {
+            std::printf("BDONE %d %lld %s %.1f %lld %lld\n", w.b, (long long) sl.produced, w.fin,
                         std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                         (long long) sl.drafts_accepted, (long long) sl.drafts_offered);
             sl.active = false;
             sl.cached = o.prompt_cache > 0;
             sl.idle_busy = busy_now();
             sl.guard.reset();
+        } else if (drafting) {
+            qwada::model::ModelSession& ses = *sessions_[(size_t) w.b];
+            const int max_n = std::min(ses.max_window() - 1, (int) std::size(sl.dr));
+            if (const qwada::model::Result r = ses.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr); !r.ok()) { e = r.message; return false; }
         }
-        std::fflush(stdout);
     }
-    set_active(0);
+    std::fflush(stdout);
+    window_rows_.observe(rows, tokens, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
 }
 
@@ -628,7 +719,7 @@ Flow SessionRuntime::run_request() {
     return request.execute();
 }
 
-// Each run of pad tokens takes the next picture's rows from the request's embeddings file.
+// Each picture's pad tokens take its rows from the request's embeddings file, in order.
 Flow SessionRequest::prepare_image() {
     // a session keeps one row of logits, so the gate scores one row per window
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, 1); flow != Flow::proceed) return flow;
@@ -640,9 +731,12 @@ Flow SessionRequest::prepare_image() {
         if (ids[(size_t) i] != runtime_.o.image_pad_id) { ++i; continue; }
         int32_t hdr[5];
         if (!ef.read((char*) hdr, sizeof hdr) || hdr[0] != kEmbeddingsMagic) { bad = "bad embeddings file"; break; }
-        int64_t run = 0;
-        while (i + run < n && ids[(size_t) (i + run)] == runtime_.o.image_pad_id) ++run;
-        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
+        // pictures may follow each other without a token between them
+        const int64_t run = hdr[1];
+        if (run < 1 || run > n - i || !std::all_of(ids.begin() + i, ids.begin() + i + run, [&](auto t) { return t == runtime_.o.image_pad_id; })) {
+            bad = "the prompt and its images do not match";
+            break;
+        }
         Block b;
         b.at = i;
         b.n_rows = hdr[1];

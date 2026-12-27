@@ -147,12 +147,12 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm
 
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // Block (chunk, row): its partial sums into parts / outs.
-// With `ROW`, a block takes all the keys of row r0 + blockIdx.x and writes the finished row into `outs` ([rows][heads][256]).
+// `first`: the cell of each row's position 0. With `ROW`, a block takes all the keys of row r0 + blockIdx.x and writes the finished row into `outs` ([rows][heads][256]).
 template <KvFmt F, bool ROW = false>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
-                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                   float* __restrict__ outs, int r0) {
+                                   const uint8_t* __restrict__ cells, size_t rb, int chunks, Part* __restrict__ parts,
+                                   float* __restrict__ outs, int r0, const int32_t* __restrict__ first = nullptr) {
     const int rs = ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = ROW ? 0 : (int) blockIdx.x;
@@ -160,6 +160,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     const int32_t nk = n > top_k ? top_k : n;
     const int32_t k0 = c * kAttnChunk;
     if (k0 >= nk) return;
+    const uint8_t* __restrict__ cache = first ? cells + (size_t) first[r] * rb : cells;
     const int32_t k1 = ROW ? nk : min(nk, k0 + kAttnChunk);
     const bool aligned16 = ((((uintptr_t) cache) | rb) & 15u) == 0u;
     __shared__ __align__(16) AttnSmem sm;

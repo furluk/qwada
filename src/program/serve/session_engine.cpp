@@ -719,7 +719,7 @@ Flow SessionRuntime::run_request() {
     return request.execute();
 }
 
-// Each run of pad tokens takes the next picture's rows from the request's embeddings file.
+// Each picture's pad tokens take its rows from the request's embeddings file, in order.
 Flow SessionRequest::prepare_image() {
     // a session keeps one row of logits, so the gate scores one row per window
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, 1); flow != Flow::proceed) return flow;
@@ -731,9 +731,12 @@ Flow SessionRequest::prepare_image() {
         if (ids[(size_t) i] != runtime_.o.image_pad_id) { ++i; continue; }
         int32_t hdr[5];
         if (!ef.read((char*) hdr, sizeof hdr) || hdr[0] != kEmbeddingsMagic) { bad = "bad embeddings file"; break; }
-        int64_t run = 0;
-        while (i + run < n && ids[(size_t) (i + run)] == runtime_.o.image_pad_id) ++run;
-        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
+        // pictures may follow each other without a token between them
+        const int64_t run = hdr[1];
+        if (run < 1 || run > n - i || !std::all_of(ids.begin() + i, ids.begin() + i + run, [&](auto t) { return t == runtime_.o.image_pad_id; })) {
+            bad = "the prompt and its images do not match";
+            break;
+        }
         Block b;
         b.at = i;
         b.n_rows = hdr[1];

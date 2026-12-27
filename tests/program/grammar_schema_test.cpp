@@ -367,6 +367,28 @@ static void test_multibyte_text_end() {
     CHECK(call_ok(g, head + "a " + bar + " </ </\xef\xbd\x9d" + end));   // a near match and a neighbour character stay text
 }
 
+// Arguments as one JSON object of the tool's schema.
+static void test_json_args() {
+    const ToolForm saved = tool_form();
+    ToolForm f;
+    f.call_open = f.trigger = "[C]";
+    f.fn_mid = "[A]";
+    f.json_args = true;
+    set_tool_form(f);
+    std::string err;
+    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"c":{"type":"string"},"n":{"type":"integer"}},"required":["c"]}},{"name":"ping"}])",
+                                           ToolGrammarOptions{}, err), err);
+    set_tool_form(saved);
+    CHECK(g);
+    if (!g) return;
+    CHECK(call_ok(g, R"([C]w[A]{"c": "Paris"})"));
+    CHECK(call_ok(g, R"([C]w[A]{"c":"Paris","n":3})"));
+    CHECK(!call_ok(g, R"([C]w[A]{"n":3})"));       // c is required
+    CHECK(!call_ok(g, R"([C]w[A]{"c":3})"));       // a string
+    CHECK(!call_ok(g, R"([C]v[A]{})"));            // no such tool
+    CHECK(call_ok(g, R"([C]w[A]{"c":"Oslo"}[C]ping[A]{"x":[1]})"));
+}
+
 int main() {
     set_test_tool_form();
     test_request();
@@ -380,6 +402,7 @@ int main() {
     test_union_parameters();
     test_control_escapes();
     test_multibyte_text_end();
+    test_json_args();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

@@ -28,10 +28,21 @@ public:
         return {key + ".prof"};
     }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
-    PreTokenizer pretokenizer() const override { return {"mistral5", pretok, true}; }
-    std::vector<PreTokenizer> pretokenizers() const override { return {pretokenizer(), {"tekken", pretok, true}}; }
+    PreTokenizer pretokenizer() const override { return mistral5::pretokenizers().front(); }
+    std::vector<PreTokenizer> pretokenizers() const override { return mistral5::pretokenizers(); }
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]"}; }
-    program::grammar::ToolForm tool_form() const override { return {}; }
+    // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS]. The model opens its thinking
+    // itself.
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f;
+        f.call_open = f.trigger = "[TOOL_CALLS]";
+        f.fn_mid = "[ARGS]";
+        f.json_args = true;
+        f.think_open = "[THINK]";
+        f.think_close = "[/THINK]";
+        f.reply_opens_think = true;
+        return f;
+    }
     int max_expert_cards() const override { return 1; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (name == "--kv") o.kv = args.next("--kv");

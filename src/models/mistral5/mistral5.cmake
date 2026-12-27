@@ -21,7 +21,7 @@ add_library(model_mistral5 STATIC
   src/models/mistral5/tokenizer/pretok.cpp)
 target_include_directories(model_mistral5 PRIVATE ${_gpu_include_directories})
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(model_mistral5 PUBLIC model tokenizer core kernels_cpu model_mistral5_kernels ${_gpu_runtime_target})
+target_link_libraries(model_mistral5 PUBLIC model tokenizer core tiers kernels_cpu model_mistral5_kernels ${_gpu_runtime_target})
 target_link_libraries(models PUBLIC model_mistral5)
 
 if(BUILD_TESTING)

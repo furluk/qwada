@@ -32,6 +32,12 @@ const std::unordered_map<uint32_t, uint8_t>& char_to_byte() {
     return table;
 }
 
+bool in_tool_form(const ToolForm& f, const std::string& key) {
+    for (const std::string* s : {&f.call_open, &f.call_close, &f.fn_open, &f.fn_mid, &f.fn_close, &f.trigger})
+        if (!key.empty() && s->find(key) != std::string::npos) return true;
+    return false;
+}
+
 }  // namespace
 
 bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
@@ -52,6 +58,8 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     }
     std::vector<std::string> bytes(n_vocab);
     out.think_open = out.think_close = -1;
+    const ToolForm& form = tool_form();
+    out.reply_opens_think = form.reply_opens_think;
     const auto& to_byte = char_to_byte();
     Scan sc{vocab_json};
     if (!sc.eat('{')) { err = "vocab.json: not an object"; return false; }
@@ -63,11 +71,13 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             if (id < 0 || (size_t) id >= n_vocab) continue;
             const int ty = types[(size_t) id];
             std::string& b = bytes[(size_t) id];
-            if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
-            if (ty == 4) {
+            if (ty == 5 || ty == 6) continue;   // unused and byte entries never appear as text
+            if (ty == 3 && (!in_tool_form(form, key) || std::find(end_ids.begin(), end_ids.end(), (int32_t) id) != end_ids.end()))
+                continue;   // nor does a control token, except in a call
+            if (ty == 3 || ty == 4) {
                 b = key;   // an added token keeps its literal text
-                if (key == "<think>") out.think_open = (int32_t) id;
-                else if (key == "</think>") out.think_close = (int32_t) id;
+                if (key == form.think_open) out.think_open = (int32_t) id;
+                else if (key == form.think_close) out.think_close = (int32_t) id;
                 continue;
             }
             for (size_t i = 0; i < key.size();) {
@@ -97,6 +107,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         if (t == pv_.think_close) break;
         if (t == pv_.think_open) { thinking_ = true; break; }
     }
+    may_open_ = pv_.reply_opens_think;
     on_ = true;
     return true;
 }
@@ -105,6 +116,13 @@ bool Guard::feed(int32_t token) {
     if (thinking_) {
         if (token == pv_.think_close) thinking_ = false;
         return true;
+    }
+    if (pv_.reply_opens_think) {
+        if (token == pv_.think_open && (may_open_ || !st_.active())) {
+            thinking_ = true;
+            return true;
+        }
+        may_open_ = false;
     }
     const auto& ends = pv_.vocab->end_ids();
     if (std::find(ends.begin(), ends.end(), token) != ends.end()) return !st_.active() || st_.allows_end();

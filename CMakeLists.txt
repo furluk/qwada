@@ -280,6 +280,11 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
                         src/kernels/cuda/native_bf16.cu
+                        src/kernels/cuda/native_mmvq_mx.cu
+                        src/kernels/cuda/mxfp4_experts.cu
+                        src/kernels/cuda/expert_plan.cu
+                        src/kernels/cuda/router.cu
+                        src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
@@ -1476,6 +1481,14 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_qsa_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   qwada_gpu_test(NAME prefill_qsa_q_test COMMAND prefill_qsa_q_test --no-bench)
   set_tests_properties(prefill_qsa_q_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+# MXFP8 products, MXFP4 experts and their plan, the sigmoid router and the row norms against CPU references
+if(BUILD_TESTING)
+  add_executable(mx_kernels_parity tests/kernels/mx_kernels_parity.cpp)
+  target_include_directories(mx_kernels_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mx_kernels_parity PRIVATE kernels ${_gpu_runtime_target})
+  qwada_gpu_test(NAME mx_kernels_parity COMMAND mx_kernels_parity)
+  set_tests_properties(mx_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
 target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})

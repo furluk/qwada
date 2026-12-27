@@ -1,5 +1,6 @@
-// The engine's tokenizer as a shared library with a C interface, for the Python server: it needs a prompt's ids before
-// the engine sees the request (serve/util/native_tokenizer.py).
+// src/models/tokenizer_library.cpp - the engine's tokenizer as a shared library with a C interface, for the Python server:
+// it needs a prompt's ids before the engine sees the request (serve/util/native_tokenizer.py).
+#include "models/mistral5/tokenizer/pretok.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "qwada/program/tokenizer.hpp"
 
@@ -34,7 +35,9 @@ extern "C" {
 void* qwada_tokenizer_open(const char* vocab, size_t vocab_size, const char* merges, size_t merges_size,
                            const char* types, size_t types_size, const char* pre, char* err, size_t err_size) {
     try {
-        for (const auto& p : qwada::models::qwen4exp::tokenizer::pretokenizers()) {
+        auto known = qwada::models::qwen4exp::tokenizer::pretokenizers();
+        for (auto& p : qwada::models::mistral5::pretokenizers()) known.push_back(p);
+        for (const auto& p : known) {
             if (std::string_view(p.name) != pre) continue;
             auto h = std::make_unique<Handle>();
             h->tok.set_pretokenize(p.split);

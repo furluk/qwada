@@ -515,15 +515,15 @@ add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 # the same tokenizer as a shared library in bin/, for the Python server; only its C interface is meant to be called
-add_library(model_qwen4exp_tokenizer SHARED src/models/qwen4exp/tokenizer/library.cpp
+add_library(tokenizer_library SHARED src/models/tokenizer_library.cpp src/models/mistral5/tokenizer/pretok.cpp
             src/models/qwen4exp/tokenizer/pretok_qwen35.cpp src/models/qwen4exp/tokenizer/pretokenizers.cpp
             src/program/tokenizer/bpe.cpp src/program/tokenizer/unicode_flags.cpp)
-target_include_directories(model_qwen4exp_tokenizer PRIVATE include src src/program/tokenizer)
-target_link_libraries(model_qwen4exp_tokenizer PRIVATE warnings)
-set_target_properties(model_qwen4exp_tokenizer PROPERTIES PREFIX "" OUTPUT_NAME qwada-tokenizer
+target_include_directories(tokenizer_library PRIVATE include src src/program/tokenizer)
+target_link_libraries(tokenizer_library PRIVATE warnings)
+set_target_properties(tokenizer_library PROPERTIES PREFIX "" OUTPUT_NAME qwada-tokenizer
                       WINDOWS_EXPORT_ALL_SYMBOLS ON
                       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
-add_dependencies(qwada model_qwen4exp_tokenizer)
+add_dependencies(qwada tokenizer_library)
 # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
 add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                src/models/qwen4exp/tokenizer/pretok_qwen35.cpp src/program/tokenizer/unicode_flags.cpp)

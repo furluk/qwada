@@ -1,0 +1,358 @@
+// src/prefill/moe_mxfp4.cu - see include/qwada/prefill/moe_mxfp4.hpp.
+//
+// The arithmetic. A weight is w = d_w u' with u' = 2 w / 2^e an integer in -12..12. The kernels multiply u = u' + 12 (0..24):
+//     sum u' a = sum u a - 12 sum a,
+// the activations' own sum is stored with their block. An MMA starts at the bits of 1.5 2^23, so its int32 result read as a
+// float is 1.5 2^23 + sum u a exactly, and the block stores c = -(1.5 2^23 + 12 sum a).
+//
+// The K order. Byte j of a weight block holds value j (low nibble) and j + 16. A code is a prmt selector nibble: its low three
+// bits pick the magnitude's byte, its sign bit turns the byte to zero, so four codes of one 16-bit half become four values in
+// one prmt from the table of the positive codes and one from that of the negative ones. An MMA register thus holds values
+// {4 t, 4 t + 16, 4 t + 1, 4 t + 17} (first half of k) or {4 t + 2, 4 t + 18, 4 t + 3, 4 t + 19}; the activations are stored
+// in that order (act_pos), a lane's two registers side by side.
+#include "qwada/prefill/moe_mxfp4.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+namespace qwada::prefill::mxfp4 {
+namespace {
+
+constexpr int kEmbd = 768, kFF = 4096;
+constexpr int kStep = 128;                  // values of K a stage: 4 blocks
+constexpr int kBlk = 17, kWRow = 4 * kBlk;  // bytes of a weight block, of a row's stage
+constexpr int kARow = kStep + 4 * 8;        // bytes of an activation row's stage: 128 codes, {d, c} a block
+constexpr int kTile = 128, kWRows = 256;    // tokens and weight rows of a work item
+constexpr int kThreads = 512;               // 16 warps: 4 along the weight rows (64 each) x 4 along the tokens (32 each)
+constexpr int kStages = 2;
+constexpr int kStage = kWRows * kWRow + kTile * kARow;
+constexpr int kSmem = kStages * kStage + kTile * 4;
+constexpr uint32_t kMagic = 0x4B400000u;    // the bits of 1.5 2^23
+constexpr float kMagicF = 12582912.0f;
+
+void check(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("prompt MXFP4 experts, ") + what + ": " + cudaGetErrorString(e));
+}
+
+__device__ __forceinline__ int act_pos(int v) {
+    const int r = v & 3;
+    return 8 * ((v & 15) >> 2) + 4 * (r >> 1) + 2 * (r & 1) + (v >> 4);
+}
+
+struct Tables {
+    int32_t *cnt, *off, *fill, *ts;   // an expert's pairs, its first entry [E + 1], the placement's cursor, its first tile [E + 1]
+    int2* tiles;                      // {expert, first entry}
+};
+size_t tiles_at(int n_expert) { return ((size_t) (4 * n_expert + 2) * 4 + 15) / 16 * 16; }
+Tables tables(void* scratch, int n) {
+    int32_t* p = static_cast<int32_t*>(scratch);
+    return {p, p + n, p + 2 * n + 1, p + 3 * n + 1, reinterpret_cast<int2*>(static_cast<uint8_t*>(scratch) + tiles_at(n))};
+}
+
+// A warp a block of 32 values.
+__global__ void quantize_kernel(const float* __restrict__ x, int64_t blocks, uint8_t* __restrict__ act) {
+    const int64_t b = (int64_t) blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= blocks) return;
+    const float v = x[b * 32 + lane];
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float d = am / 127.0f;
+    const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(v / d))) : 0;
+    int s = q;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    uint8_t* row = act + (b >> 2) * kARow;
+    row[32 * (b & 3) + act_pos(lane)] = (uint8_t) (int8_t) q;
+    if (lane == 0) *reinterpret_cast<float2*>(row + kStep + 8 * (b & 3)) = make_float2(d, -(kMagicF + 12.0f * (float) s));
+}
+
+__global__ void count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
+    extern __shared__ int32_t hist[];
+    for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
+    __syncthreads();
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        if ((unsigned) ids[i] < (unsigned) E) atomicAdd(&hist[ids[i]], 1);
+    __syncthreads();
+    for (int e = threadIdx.x; e < E; e += blockDim.x)
+        if (hist[e]) atomicAdd(&cnt[e], hist[e]);
+}
+
+// One block, a thread an expert: the prefix sums of the entries and of the tiles.
+__global__ void scan_kernel(Tables tb, int E) {
+    __shared__ int2 s[1024];
+    const int e = threadIdx.x, c = e < E ? tb.cnt[e] : 0, nt = (c + kTile - 1) / kTile;
+    s[e] = make_int2(c, nt);
+    __syncthreads();
+    for (int o = 1; o < (int) blockDim.x; o <<= 1) {
+        const int2 v = e >= o ? s[e - o] : make_int2(0, 0);
+        __syncthreads();
+        s[e] = make_int2(s[e].x + v.x, s[e].y + v.y);
+        __syncthreads();
+    }
+    if (e >= E) return;
+    const int o = s[e].x - c, to = s[e].y - nt;
+    tb.off[e] = tb.fill[e] = o;
+    tb.ts[e] = to;
+    for (int i = 0; i < nt; ++i) tb.tiles[to + i] = make_int2(e, o + i * kTile);
+    if (e == E - 1) tb.off[E] = s[e].x, tb.ts[E] = s[e].y;
+}
+
+__global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb, int32_t* __restrict__ pair,
+                             int32_t* __restrict__ tok) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || (unsigned) ids[i] >= (unsigned) E) return;
+    const int p = atomicAdd(&tb.fill[ids[i]], 1);
+    pair[p] = (int32_t) i;
+    tok[p] = (int32_t) (i / k);
+}
+
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+__device__ __forceinline__ uint32_t prmt(uint32_t lo, uint32_t hi, uint32_t sel) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(lo), "r"(hi), "r"(sel));
+    return r;
+}
+// Eight E2M1 codes as their doubled values plus 12: the low half's four in `a`, the high half's in `b`.
+__device__ __forceinline__ void codes8(uint32_t w, uint32_t& a, uint32_t& b) {
+    const uint32_t x = w ^ 0x88888888u;
+    a = prmt(0x0F0E0D0Cu, 0x18141210u, w) | prmt(0x090A0B0Cu, 0x00040608u, x);
+    b = prmt(0x0F0E0D0Cu, 0x18141210u, w >> 16) | prmt(0x090A0B0Cu, 0x00040608u, x >> 16);
+}
+// Half the E8M0 scale 2^(e - 127) (the values are doubled), subnormal at e < 2.
+__device__ __forceinline__ float half_scale(uint32_t e) { return __uint_as_float(e < 2u ? 0x00200000u << e : (e - 1u) << 23); }
+// d = A (16 x 32, row) B (32 x 8, column) + the magic bits
+__device__ __forceinline__ void mma_s8(uint32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kMagic));
+}
+
+struct Args {
+    const unsigned long long* blobs;
+    Tables tb;
+    int E;
+    const uint8_t* act;
+    const int32_t *pair, *tok;
+    uint8_t* hidden;
+    float* out;
+    float cap;
+};
+
+// A work item is a tile of up to 128 entries of one expert times 256 of its weight rows; a persistent grid walks them (their
+// count is on the device). Warp (wf, wt): weight rows 64 wf.. as four m16 tiles, entries 32 wt.. as four n8 tiles.
+template <bool UP>
+__global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
+    constexpr int kSteps = (UP ? kEmbd : kFF) / kStep, kFBlocks = (UP ? kFF : kEmbd) / kWRows;
+    constexpr size_t kRowBytes = (size_t) kSteps * kWRow, kAct = (size_t) kSteps * kARow;
+    constexpr size_t kOff = UP ? 0 : (size_t) kFF * (kEmbd / 32) * kBlk;
+    extern __shared__ __align__(16) uint8_t smem[];
+    int32_t* srow = reinterpret_cast<int32_t*>(smem + kStages * kStage);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int wf = warp & 3, n0 = 32 * (warp >> 2), items = a.tb.ts[a.E] * kFBlocks;
+    for (int w = blockIdx.x; w < items; w += gridDim.x) {
+        const int2 tl = a.tb.tiles[w / kFBlocks];
+        const int row0 = w % kFBlocks * kWRows, ent0 = tl.y, n = min(kTile, a.tb.off[tl.x + 1] - ent0);
+        const uint8_t* wsrc = reinterpret_cast<const uint8_t*>(a.blobs[tl.x]) + kOff + (size_t) row0 * kRowBytes;
+        __syncthreads();
+        if (tid < kTile) {
+            const int e = ent0 + min(tid, n - 1);
+            srow[tid] = UP ? a.tok[e] : e;
+        }
+        __syncthreads();
+        const auto load = [&](int k) {
+            uint8_t* st = smem + (k & (kStages - 1)) * kStage;
+            for (int i = tid; i < kWRows * (kWRow / 4); i += kThreads) {
+                const int r = i / (kWRow / 4), c = i % (kWRow / 4);
+                cp4(st + r * kWRow + 4 * c, wsrc + (size_t) r * kRowBytes + (size_t) k * kWRow + 4 * c);
+            }
+            for (int i = tid; i < n * (kARow / 16); i += kThreads) {
+                const int r = i / (kARow / 16), c = i % (kARow / 16);
+                cp16(st + kWRows * kWRow + r * kARow + 16 * c, a.act + (size_t) srow[r] * kAct + (size_t) k * kARow + 16 * c);
+            }
+        };
+        load(0);
+        cp_commit();
+        float acc[4][4][4] = {};
+        for (int k = 0; k < kSteps; ++k) {
+            if (k + 1 < kSteps) load(k + 1);
+            cp_commit();
+            cp_wait<1>();
+            __syncthreads();
+            if (n0 < n) {
+                const uint8_t* st = smem + (k & (kStages - 1)) * kStage;
+                const uint8_t* sa = st + kWRows * kWRow + n0 * kARow;
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    uint2 bq[4];
+                    float2 sc[4][2];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (n0 + 8 * j >= n) break;   // warp-uniform
+                        bq[j] = *reinterpret_cast<const uint2*>(sa + (8 * j + g) * kARow + 32 * ks + 8 * t);
+                        sc[j][0] = *reinterpret_cast<const float2*>(sa + (8 * j + 2 * t) * kARow + kStep + 8 * ks);
+                        sc[j][1] = *reinterpret_cast<const float2*>(sa + (8 * j + 2 * t + 1) * kARow + kStep + 8 * ks);
+                    }
+                    constexpr int kB = kBlk;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t ar[4];
+                        float dw[2];
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            const uint8_t* p = st + (64 * wf + 16 * i + 8 * half + g) * kWRow + ks * kB;
+                            const int at = ks * kB + 1, sh = at & 3;   // the codes start `sh` bytes past a word
+                            const uint32_t* q = reinterpret_cast<const uint32_t*>(p + 1 - sh) + t;
+                            const uint32_t word = sh ? __funnelshift_r(q[0], q[1], 8 * sh) : q[0];
+                            codes8(word, ar[half], ar[2 + half]);
+                            dw[half] = half_scale(*p);
+                        }
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            if (n0 + 8 * j >= n) break;
+                            uint32_t d[4];
+                            mma_s8(d, ar, bq[j].x, bq[j].y);
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float2 z = sc[j][q & 1];
+                                acc[i][j][q] = fmaf(dw[q >> 1], z.x * (__uint_as_float(d[q]) + z.y), acc[i][j][q]);
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();   // the stage is free for the load after the next
+        }
+        cp_wait<0>();
+        if (n0 >= n) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (n0 + 8 * j >= n) break;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int r = n0 + 8 * j + 2 * t + c;
+                if constexpr (UP) {
+                    // values 16 (i & 1) + 8 half + g of hidden block 2 wf + (i >> 1): eight lanes hold a block
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        float h[4], am = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float v = fmaxf(a.cap * tanhf(acc[2 * b + (i >> 1)][j][2 * (i & 1) + c] / a.cap), 0.0f);
+                            h[i] = v * v;
+                            am = fmaxf(am, h[i]);
+                        }
+#pragma unroll
+                        for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                        const float d = am / 127.0f;
+                        int q[4], s = 0;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            q[i] = d > 0.0f ? min(127, __float2int_rn(h[i] / d)) : 0;
+                            s += q[i];
+                        }
+#pragma unroll
+                        for (int o = 4; o < 32; o <<= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+                        if (r >= n) continue;
+                        const int hb = row0 / 32 + 2 * wf + b;
+                        uint8_t* row = a.hidden + (size_t) (ent0 + r) * (kFF / kStep * kARow) + (size_t) (hb >> 2) * kARow;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) row[32 * (hb & 3) + act_pos(8 * i + g)] = (uint8_t) q[i];
+                        if (g == 0)
+                            *reinterpret_cast<float2*>(row + kStep + 8 * (hb & 3)) = make_float2(d, -(kMagicF + 12.0f * (float) s));
+                    }
+                } else if (r < n) {
+                    float* o = a.out + (size_t) a.pair[ent0 + r] * kEmbd + row0 + 64 * wf + g;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        o[16 * i] = acc[i][j][c];
+                        o[16 * i + 8] = acc[i][j][2 + c];
+                    }
+                }
+            }
+        }
+    }
+}
+
+int multiprocessors() {
+    int dev = 0, n = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    return std::max(n, 1);
+}
+
+template <bool UP>
+void launch(const Args& a, int64_t tiles, cudaStream_t s) {
+    static const bool ok = cudaFuncSetAttribute(expert_kernel<UP>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess;
+    if (!ok) throw std::runtime_error("prompt MXFP4 experts: shared memory");
+    const int64_t items = tiles * (UP ? kFF : kEmbd) / kWRows;
+    expert_kernel<UP><<<(unsigned) std::min<int64_t>(items, multiprocessors()), kThreads, kSmem, s>>>(a);
+    check(UP ? "up" : "down");
+}
+
+}  // namespace
+
+bool supported(const Shape& s) { return s.n_embd == kEmbd && s.n_ff == kFF && s.cap > 0.0f; }
+
+size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / kStep) * kARow; }
+
+void quantize_act(const float* x, int64_t rows, int64_t cols, void* act, void* stream) {
+    if (rows <= 0) return;
+    const int64_t blocks = rows * (cols / 32);
+    quantize_kernel<<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, blocks, static_cast<uint8_t*>(act));
+    check("activations");
+}
+
+size_t group_bytes(int64_t pairs, int n_expert) {
+    return tiles_at(n_expert) + ((size_t) (pairs + kTile - 1) / kTile + (size_t) n_expert) * sizeof(int2);
+}
+
+void group(const int32_t* ids, int64_t pairs, int k, int n_expert, void* scratch, int32_t* pair, int32_t* tok, void* stream) {
+    if (n_expert < 1 || n_expert > 1024) throw std::invalid_argument("prompt MXFP4 experts: 1 to 1024 experts");
+    if (pairs <= 0) return;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const Tables tb = tables(scratch, n_expert);
+    cudaMemsetAsync(tb.cnt, 0, (size_t) n_expert * 4, s);
+    count_kernel<<<(unsigned) std::min<int64_t>((pairs + 1023) / 1024, 512), 1024, (size_t) n_expert * 4, s>>>(ids, pairs, n_expert, tb.cnt);
+    scan_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
+    place_kernel<<<(unsigned) ((pairs + 255) / 256), 256, 0, s>>>(ids, pairs, k, n_expert, tb, pair, tok);
+    check("grouping");
+}
+
+void experts(const Shape& sh, const unsigned long long* blobs, int n_expert, int64_t pairs, const void* scratch,
+             const int32_t* pair, const int32_t* tok, const void* lat, void* hidden, float* out, void* stream) {
+    if (!supported(sh)) throw std::invalid_argument("prompt MXFP4 experts: a shape without a kernel");
+    if (pairs <= 0) return;
+    const auto s = static_cast<cudaStream_t>(stream);
+    Args a{};
+    a.blobs = blobs;
+    a.tb = tables(const_cast<void*>(scratch), n_expert);
+    a.E = n_expert;
+    a.act = static_cast<const uint8_t*>(lat);
+    a.pair = pair;
+    a.tok = tok;
+    a.hidden = static_cast<uint8_t*>(hidden);
+    a.out = out;
+    a.cap = sh.cap;
+    const int64_t tiles = (pairs + kTile - 1) / kTile + n_expert;
+    launch<true>(a, tiles, s);
+    a.act = static_cast<const uint8_t*>(hidden);
+    launch<false>(a, tiles, s);
+}
+
+}  // namespace qwada::prefill::mxfp4

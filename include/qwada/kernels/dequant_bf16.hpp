@@ -27,4 +27,7 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 /// Contiguous PLE blocks to aligned BF16 rows and, when requested, aligned FP16 rows in the same pass.
 void unpack_ple_inputs(int ggml_type, const void* blocks, int64_t count, uint16_t* bf16, uint16_t* f16, void* stream);
 
+/// MXFP8 blocks (4 UE8M0 scales, then 128 E4M3 codes) [rows][cols] (cols a multiple of 128) as BF16, exactly.
+void mxfp8_bf16(const void* blocks, int64_t rows, int64_t cols, uint16_t* out, void* stream);
+
 }  // namespace qwada::kernels

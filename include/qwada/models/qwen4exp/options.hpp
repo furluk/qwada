@@ -35,7 +35,7 @@ struct Options : CommonOptions {
     /// How the n-gram table is read.  Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
-    int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
+    int ple_inflight = 1024;  // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM; kKvResidentAuto)
     int64_t kv_ram_mib = 0;            ///< --kv-resident auto: the pinned RAM the sessions share (0: a whole copy for each)

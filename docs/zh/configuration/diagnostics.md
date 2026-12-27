@@ -52,9 +52,9 @@
 | 标志 | 所属程序 | 取值、默认值 | 作用 |
 | --- | --- | --- | --- |
 | `--ple-gguf` | engine | 路径，默认为模型文件 | 从这个 GGUF 而不是模型文件读取该表。 |
-| `--ple-io` | engine | `direct`、`ram`；默认 `direct` | `direct` 按需读取并使用有容量限制的行缓存。此路径在 Linux 上使用无缓冲读取，在 Windows 上使用文件缓存。`ram` 在启动时将整张表预加载到内存。 |
+| `--ple-io` | engine | `direct`、`ram`；默认 `direct` | `direct` 按需读取并使用有容量限制的行缓存。此路径在 Linux 上使用无缓冲读取，在 Windows 上经由文件缓存成批预取页面。`ram` 在启动时将整张表预加载到内存。 |
 | `--ple-row-cache` | engine | 行数，1048576 | 已取行的有界缓存，每行占一行自己的字节数；`0` 关闭。 |
-| `--ple-inflight` | engine | 整数，256 | 未完成的读取数。 |
+| `--ple-inflight` | engine | 1..1024，默认 1024 | 未完成的读取数。 |
 | `--ple-delay-us` | engine | 微秒，0 | 故障注入：每次行读取不会早于这个时间完成。 |
 
 ## 质量门与 benchmark

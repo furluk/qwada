@@ -53,9 +53,9 @@ use the file's stored format (`IQ4_NL`, `Q5_0`, `Q8_0`, or `BF16`). The byte cou
 | Flag | Binary | Value, default | What it does |
 | --- | --- | --- | --- |
 | `--ple-gguf` | engine | path, the model file | Read the table from this GGUF instead of the model file. |
-| `--ple-io` | engine | `direct`, `ram`; `direct` | `direct` reads rows on demand and uses the bounded row cache. Linux uses unbuffered reads and Windows uses the file cache for this path. `ram` preloads the table into RAM at startup. |
+| `--ple-io` | engine | `direct`, `ram`; `direct` | `direct` reads rows on demand and uses the bounded row cache. Linux uses unbuffered reads. Windows prefetches the pages in batches through the file cache. `ram` preloads the table into RAM at startup. |
 | `--ple-row-cache` | engine | rows, 1048576 | A bounded cache of fetched rows, one row's bytes each; `0` turns it off. |
-| `--ple-inflight` | engine | integer, 256 | Outstanding reads. |
+| `--ple-inflight` | engine | 1..1024, 1024 | Outstanding reads. |
 | `--ple-delay-us` | engine | microseconds, 0 | Fault injection: each row read completes no earlier than this. |
 
 ## Quality gate and bench

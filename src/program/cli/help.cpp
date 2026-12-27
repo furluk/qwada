@@ -27,7 +27,7 @@ void usage() {
                  "  --ple-io direct|ram  n-gram table reads. direct (default): 4 KiB SSD\n"
                  "                       reads, the table stays out of the engine's memory; ram: the whole table read into locked RAM at start\n"
                  "  --ple-row-cache N    bounded cache of fetched rows, one row's bytes (default 1048576; 0 = off)\n"
-                 "  --ple-inflight N     outstanding SSD reads (default 256)\n"
+                 "  --ple-inflight N     outstanding SSD reads, at most 1024 (default 1024)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --kv fp16|int8       KV storage: int8 codes + fp16 scale per 64 values, half the\n"
                  "                       VRAM; default fp16\n"

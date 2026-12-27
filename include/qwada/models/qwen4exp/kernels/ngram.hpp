@@ -125,7 +125,7 @@ enum class PleIo { Direct, Mmap };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
-    uint32_t max_inflight = 256;     ///< outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD at 256)
+    uint32_t max_inflight = 1024;    ///< outstanding SSD reads (decode needs 16; a prompt chunk keeps them all busy)
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
     /// Mmap mode only (`--ple-io ram`): read the whole table into locked RAM at open, so no SSD read ever sits on
     /// the prompt or token path. Needs RAM for the full table. Read on several threads around the OS file cache

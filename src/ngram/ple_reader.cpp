@@ -108,6 +108,7 @@ struct PleReader::Impl {
     std::vector<Job> inflight;            // indexed by slot
     std::vector<Completion> delayed;      // completed but held back by fault injection
     std::deque<Job> queue;                // not yet submitted
+    std::vector<qwada::platform::ReadRequest> going;   // the reads of one `pump`
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
@@ -145,35 +146,43 @@ struct PleReader::Impl {
         else stats.read_us[ring_pos++ % LATENCY_RING] = (float) us;
     }
 
+    /// Queued jobs onto the free slots, their reads handed over together.
     bool pump() {
+        const double now = now_us();
+        going.clear();
         while (!queue.empty() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
             inflight[s] = std::move(queue.front());
             queue.pop_front();
             Job& j = inflight[s];
-            j.issued_us = now_us();
-            std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
-            if (!file.submit(j.offset, slot_buf(s), PAGE, s, j.keepalive ? kerr : error)) {
-                if (j.keepalive) {                 // no more of them: the SSD may sleep as before
+            j.issued_us = now;
+            last_read_us = now;
+            if (j.keepalive) {
+                std::string kerr;                  // a keep-alive read that cannot go out must not fail the reader
+                if (!file.submit(j.offset, slot_buf(s), PAGE, s, kerr)) {   // the SSD may sleep as before
                     keep_us = 0;
                     j.keepalive = false;
                     free_slots.push_back(s);
-                    continue;
                 }
+                continue;                          // it counts when it completes (`finish`)
+            }
+            going.push_back({j.offset, slot_buf(s), PAGE, s});
+        }
+        if (going.empty()) return true;
+        if (!file.submit(going.data(), going.size(), error)) {
+            for (const auto& r : going) {
+                Job& j = inflight[(uint32_t) r.tag];
                 j.uses.clear();
                 auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-                free_slots.push_back(s);
-                cancel_queued();
-                return false;
+                free_slots.push_back((uint32_t) r.tag);
             }
-            last_read_us = j.issued_us;
-            if (!j.keepalive) {                    // a keep-alive read counts when it completes (`finish`)
-                stats.submit_us += now_us() - j.issued_us;
-                ++stats.reads;
-            }
+            cancel_queued();
+            return false;
         }
+        stats.submit_us += now_us() - now;
+        stats.reads += going.size();
         return true;
     }
 
@@ -213,7 +222,7 @@ struct PleReader::Impl {
             }
             j.keepalive = false;
             free_slots.push_back(s);
-            return error.empty() ? pump() : true;
+            return true;
         }
         if (!c.ok) {
             error = "PleReader: a table read failed";
@@ -246,7 +255,7 @@ struct PleReader::Impl {
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
         j.uses.clear();
         free_slots.push_back(s);
-        return error.empty() ? pump() : true;
+        return true;
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -306,8 +315,8 @@ struct PleReader::Impl {
             // Block in the port WITHOUT the lock, so `issue` can queue work; `issue` wakes us with a packet.
             const int timeout = delayed.empty() ? -1 : 0;
             lk.unlock();
-            Completion got[64];
-            const int n = file.wait(got, 64, timeout);
+            Completion got[256];
+            const int n = file.wait(got, 256, timeout);
             lk.lock();
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
             cv_done.notify_all();

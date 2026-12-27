@@ -35,9 +35,11 @@
       "alias": "mistral-5-nano",
       "gpu": "0",
       "vision": "dynamic",
-      "max-context": 262144,
+      "max-context": 1048576,
       "parallel": 4,
-      "fit-max-tokens": true
+      "slot-full-context": true,
+      "fit-max-tokens": true,
+      "kv-ram-mib": 8192
     }
   ],
   "engine": {

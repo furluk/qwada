@@ -57,7 +57,14 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 
 With `--parallel`, the replies in progress share their decode windows, up to 16 rows each. Every request gets one row, and drafts take
 further rows while their chance of being accepted is worth the time a row adds, measured as the server runs. A row's result does not
-depend on the rows beside it. Prompts are read one at a time, and replies wait meanwhile.
+depend on the rows beside it.
+
+Prompts are read one at a time. The replies in progress go on meanwhile: a read stops between two layers for one of their windows, after
+about four window lengths of reading. The read takes longer for it, and the replies are slower, because the CPU computes the experts whose
+VRAM the read borrows.
+
+`--max-context` is divided among the slots. `--slot-full-context` gives each one all of it, but the attention cache then takes that much
+more VRAM from the experts' copies: 1.3 GiB for each slot of 262,144 positions.
 
 A request that repeats, continues or edits a conversation held by another slot copies the common part within VRAM and reads the rest.
 An edited one continues from the last checkpoint before the edit (`--prompt-cache`).
@@ -70,7 +77,7 @@ An edited one continues from the last checkpoint before the edit (`--prompt-cach
   28 x 28 pixels and one for each line of cells: 204 for 448 x 336 pixels, 3,080 at most. `--vision-max-tokens` lowers the limit.
 - **Memory:** the encoder's weights take 3.1 GiB of page-locked RAM. While it runs, it borrows up to 0.85 GiB of VRAM from the experts'
   copies, which are filled again afterwards.
-- **Time:** every picture streams the weights over PCIe once, which sets the least time it takes. Replies in progress wait meanwhile.
+- **Time:** every picture streams the weights over PCIe once, which sets the least time it takes. Replies in progress wait for it.
 - **Transparent pictures** are read on a white background.
 
 ## Chat format

@@ -86,6 +86,8 @@ public:
     size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    /// Prompts run as decode windows, so even a short read costs more than the file.
+    int64_t disk_min_tokens() const override { return 512; }
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos) override;

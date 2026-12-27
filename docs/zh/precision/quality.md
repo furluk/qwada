@@ -21,6 +21,23 @@ QwAda 在同一段文本上把模型对照一个全精度参考打分，走的�
   prompt；两者单独测量（[Flash-Next prefill](qwen38-flash-next.md#prefill)）。
 - **确定性：** 固定专家层级并关闭 PCIe 动态调整后，同一构建的两次运行逐行一致（见[贪心一致性](#贪心一致性)）。
 
+### 对照整段对话
+
+`--kld-base` 也接受 safetensors 格式的对话参考，例如
+[jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) 中的文件。[Mistral 5 Nano](mistral5-nano.md) 就是这样打分的。
+
+```sh
+qwada-bench --model PACK.basalt --quality 417 --quality-t 16 --kld-base ref_assistant.safetensors
+```
+
+- **文本：** `--quality N` 从文件中均匀选取 N 个对话。每个对话 prefill 到第一个助手行为止。上下文按最长的对话设定，除非在 `--` 之后
+  给出 `--max-context`。
+- **打分的行：** 助手所写 token 对应的行。对话的其余部分会解码，但不打分。
+- **KLD** 涵盖参考为该行保存的 token，其他所有 token 合并为一项。
+- **PPL** 涵盖下一个 token 在已保存 token 之中的行。
+
+KLD、top-1 一致率和 ln(PPL / 基准) 的误差来自对整个 chunk 或对话重复抽样 2,000 次。
+
 ## BF16 参考基准
 
 每个分数都对照原始模型的 BF16：

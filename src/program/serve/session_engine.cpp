@@ -493,7 +493,7 @@ public:
         if (!r.ok()) e = r.message;
         return r.ok();
     }
-    bool copy_logits(int, float* out) { return rt_.session().copy_logits(out).ok(); }
+    bool copy_logits(int row, float* out) { return rt_.session().copy_logits(row, out).ok(); }
     bool after_accept(int, int&, int, bool, bool, bool, bool& hold) {
         hold = false;
         return true;
@@ -514,7 +514,7 @@ public:
     bool draft_next(int T, int a, int, int, bool, bool, bool will_draft, After& after_launch) {
         cum_.observe_chances(conf_.data(), T - 1, a);
         n_draft_ = 0;
-        if (!will_draft || max_window() < 2) return true;
+        if (!will_draft || ppl != nullptr || max_window() < 2) return true;
         if (qwada::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1); !r.ok()) {
             if (r.status == qwada::model::Status::NotImplemented) return true;
             runtime_.err = r.message;
@@ -841,8 +841,7 @@ Flow SessionRuntime::run_request() {
 
 // Each picture's pad tokens take its rows from the request's embeddings file, in order.
 Flow SessionRequest::prepare_image() {
-    // a session keeps one row of logits, so the gate scores one row per window
-    if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, 1); flow != Flow::proceed) return flow;
+    if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, rt_.session().scored_window()); flow != Flow::proceed) return flow;
     if (!geni) return Flow::proceed;
     std::string bad;
     std::ifstream ef(emb_path, std::ios::binary);

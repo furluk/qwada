@@ -45,6 +45,7 @@ public:
         return f;
     }
     std::string model_name(const GgufFile& g) const override { return model_name_meta(g); }
+    int quality_window() const override { return kRows; }
     int max_expert_cards() const override { return 1; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (name == "--kv") o.kv = args.next("--kv");

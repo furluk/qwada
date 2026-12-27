@@ -63,7 +63,7 @@ use the file's stored format (`IQ4_NL`, `Q5_0`, `Q8_0`, or `BF16`). The byte cou
 | Flag or key | Binary | Default | What it does |
 |---|---|---|---|
 | `--quality` | bench | 20 chunks | Run the PPL/KLD/top-1 gate through decode. [method](../precision/quality.md) |
-| `--kld-base FILE` | bench | | The llama.cpp KL-divergence base. |
+| `--kld-base FILE` | bench | | The llama.cpp KL-divergence base, or a [reference of conversations](../precision/quality.md#against-whole-conversations). |
 | `--quality-t N` | bench | 3 | Tokens per verify window in the gate. |
 | `--ppl-base`, `--ppl-out` | serve | | Base file for `ppl=` requests, and where they write rows. |
 | `ppl=K`, `ppl_t=T` | request keys | | Score chunk K; window width T. |

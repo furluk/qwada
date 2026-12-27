@@ -33,6 +33,7 @@
 #include "qwada/program/engine_session.hpp"
 #include "qwada/program/gpu_select.hpp"
 #include "qwada/program/options.hpp"
+#include "qwada/program/quality_ref.hpp"
 
 #include <errno.h>
 
@@ -261,7 +262,8 @@ void usage(const std::string& engine) {
         "  --quality [N]      the quality gate on N chunks (default 20): PPL / KLD / top-1 against --kld-base,\n"
         "                     through the decode path, adaptation off, --spec 5. Alone it runs\n"
         "                     only the gate; with -p / -t it runs after them\n"
-        "  --kld-base FILE    llama.cpp KL-divergence base for the quality gate\n"
+        "  --kld-base FILE    llama.cpp KL-divergence base for the quality gate, or a reference of conversations\n"
+        "                     (.safetensors): N of them spread over the file, their assistant rows scored\n"
         "  --quality-t T      tokens per verify window in the quality gate (default 3)\n"
         "  --seed N           sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n"
         "                     (conv, prose) give the same text on every run; without it each request is seeded\n"
@@ -560,6 +562,7 @@ struct Quality {
     std::string err;
     long long rows = 0, chunks = 0;
     double ppl = 0, ppl_err = 0, base_ppl = 0, ln_ratio = 0, kld_mean = 0, kld_median = 0, kld_p99 = 0, kld_max = 0;
+    double kld_err = 0, top1_err = 0, ln_ratio_err = 0;   // over resampled chunks
     double top1_pct = 0, dlogp = 0, load_s = 0, run_s = 0, prompt_ms_chunk = 0, decode_ms_chunk = 0;
     int t = 3, n_chunks_asked = 0;
     std::string args;
@@ -569,44 +572,98 @@ void summarize_rows(const std::string& path, Quality& q) {
     std::ifstream f(path);
     std::string line;
     std::vector<double> nll, nllb, kld, dlp;
-    long long same = 0;
-    std::vector<long long> chunk_ids;
+    long long same = 0, n = 0;
+    std::map<long long, std::array<double, 5>> chunks;   // rows, KLD, same top-1, rows with a base nll, nll over the base's
     while (std::getline(f, line)) {
         std::vector<std::string> c = split(line, '\t');
         if (c.size() < 10) continue;
-        chunk_ids.push_back(std::atoll(c[0].c_str()));
-        nll.push_back(std::atof(c[3].c_str()));
-        nllb.push_back(std::atof(c[4].c_str()));
-        kld.push_back(std::atof(c[5].c_str()));
-        same += std::atoll(c[6].c_str());
+        const double a = std::atof(c[3].c_str()), b = std::atof(c[4].c_str()), k = std::atof(c[5].c_str());
+        const long long top = std::atoll(c[6].c_str());
+        std::array<double, 5>& s = chunks[std::atoll(c[0].c_str())];
+        s[0] += 1, s[1] += k, s[2] += (double) top;
+        if (std::isfinite(b)) {   // else the base has no log-probability of the target
+            nll.push_back(a);
+            nllb.push_back(b);
+            s[3] += 1, s[4] += a - b;
+        }
+        kld.push_back(k);
+        same += top;
         dlp.push_back(std::atof(c[9].c_str()));
+        ++n;
     }
-    const size_t n = nll.size();
-    if (n == 0) { q.err = "no rows in " + path; return; }
-    std::sort(chunk_ids.begin(), chunk_ids.end());
-    q.chunks = (long long) (std::unique(chunk_ids.begin(), chunk_ids.end()) - chunk_ids.begin());
-    q.rows = (long long) n;
+    if (nll.empty()) { q.err = "no rows in " + path; return; }
+    q.chunks = (long long) chunks.size();
+    q.rows = n;
     double mn = 0, mb = 0, sq = 0, mk = 0, md = 0;
-    for (size_t i = 0; i < n; ++i) { mn += nll[i]; mb += nllb[i]; sq += nll[i] * nll[i]; mk += kld[i]; md += dlp[i]; }
-    mn /= (double) n; mb /= (double) n; mk /= (double) n; md /= (double) n;
-    const double se = std::sqrt(std::max(0.0, sq / (double) n - mn * mn) / (double) std::max<size_t>(1, n - 1));
+    for (size_t i = 0; i < nll.size(); ++i) { mn += nll[i]; mb += nllb[i]; sq += nll[i] * nll[i]; }
+    for (size_t i = 0; i < kld.size(); ++i) { mk += kld[i]; md += dlp[i]; }
+    const double targets = (double) nll.size();
+    mn /= targets; mb /= targets; mk /= (double) n; md /= (double) n;
+    const double se = std::sqrt(std::max(0.0, sq / targets - mn * mn) / std::max(1.0, targets - 1));
     q.ppl = std::exp(mn);
     q.ppl_err = q.ppl * se;
     q.base_ppl = std::exp(mb);
     q.ln_ratio = mn - mb;
     std::sort(kld.begin(), kld.end());
-    auto pct = [&](double p) { return kld[std::min(n - 1, (size_t) std::llround(p * (double) (n - 1)))]; };
+    auto pct = [&](double p) { return kld[std::min(kld.size() - 1, (size_t) std::llround(p * (double) (n - 1)))]; };
     q.kld_mean = mk;
     q.kld_median = pct(0.5);
     q.kld_p99 = pct(0.99);
     q.kld_max = kld.back();
     q.top1_pct = 100.0 * (double) same / (double) n;
     q.dlogp = md;
+    // the rows of a chunk go together, so whole chunks are drawn again
+    std::vector<std::array<double, 5>> parts;
+    for (const auto& c : chunks) parts.push_back(c.second);
+    constexpr int kDraws = 2000;
+    std::mt19937_64 rng(0);
+    std::array<std::array<double, 2>, 3> sums{};   // of the KLD, the top-1 share and ln(PPL / base): the values, their squares
+    for (int d = 0; d < kDraws; ++d) {
+        std::array<double, 5> s{};
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const auto& c = parts[rng() % parts.size()];
+            for (size_t k = 0; k < s.size(); ++k) s[k] += c[k];
+        }
+        const double v[3] = {s[1] / s[0], 100.0 * s[2] / s[0], s[4] / std::max(s[3], 1.0)};
+        for (size_t k = 0; k < sums.size(); ++k) sums[k][0] += v[k], sums[k][1] += v[k] * v[k];
+    }
+    const auto spread = [&](size_t k) {
+        const double mean = sums[k][0] / kDraws;
+        return std::sqrt(std::max(0.0, sums[k][1] / kDraws - mean * mean));
+    };
+    q.kld_err = spread(0);
+    q.top1_err = spread(1);
+    q.ln_ratio_err = spread(2);
     q.ran = true;
 }
 
-bool read_kld_base(const std::string& path, uint32_t& n_ctx, int32_t& n_vocab, int32_t& n_chunk,
-                   std::vector<std::vector<int64_t>>& chunks, long long want, std::string& err) {
+// What the gate asks for: a chunk of the base, its prompt, and the rows forced after it.
+struct QualityChunk {
+    int index = 0;
+    std::vector<int64_t> prompt;
+    long long rows = 0;
+};
+
+bool read_reference(const std::string& path, std::vector<QualityChunk>& chunks, long long want, std::string& err) {
+    qwada::program::QualityRef ref;
+    if (!ref.open(path, err)) return false;
+    const long long all = ref.conversations(), take = std::min(want, all);
+    for (long long k = 0; k < take; ++k) {
+        QualityChunk c;
+        c.index = (int) (k * all / take);
+        const int64_t first = ref.first(c.index);
+        if (first < 0) continue;
+        const std::vector<int32_t> t = ref.tokens(c.index);
+        c.prompt.assign(t.begin(), t.begin() + first + 1);
+        c.rows = (long long) t.size() - 1 - first;
+        chunks.push_back(std::move(c));
+    }
+    return true;
+}
+
+bool read_kld_base(const std::string& path, std::vector<QualityChunk>& chunks, long long want, std::string& err) {
+    uint32_t n_ctx = 0;
+    int32_t n_vocab = 0, n_chunk = 0;
     std::ifstream f(path, std::ios::binary);
     char magic[8];
     if (!f.read(magic, 8) || std::memcmp(magic, "_logits_", 8) != 0) { err = path + ": not a KL-divergence base"; return false; }
@@ -618,7 +675,8 @@ bool read_kld_base(const std::string& path, uint32_t& n_ctx, int32_t& n_vocab, i
     for (long long k = 0; k < take; ++k) {
         std::vector<int32_t> t(n_ctx);
         if (!f.read((char*) t.data(), (std::streamsize) (4ull * n_ctx))) { err = path + ": truncated tokens"; return false; }
-        chunks.emplace_back(t.begin(), t.end());
+        const long long first = n_ctx / 2;
+        chunks.push_back({(int) k, {t.begin(), t.begin() + first + 1}, (long long) n_ctx - 1 - first});
     }
     return true;
 }
@@ -803,7 +861,8 @@ int main(int argc, char** argv) {
     }
 
     // the context the fixtures need, unless the command line gives one
-    if (!has_arg(args, "--max-context")) {
+    const bool own_context = !has_arg(args, "--max-context");
+    if (own_context) {
         long long need = qwada::program::kDefaultContext;
         for (size_t i = 0; i < 3; ++i)
             if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
@@ -1020,12 +1079,12 @@ int main(int argc, char** argv) {
 
     // ---- quality session
     if (do_quality) {
-        uint32_t n_ctx = 0;
-        int32_t n_vocab = 0, n_chunk = 0;
-        std::vector<std::vector<int64_t>> chunks;
+        std::vector<QualityChunk> chunks;
+        const bool whole = qwada::program::QualityRef::named(o.kld_base);
         quality.t = o.quality_t;
         quality.n_chunks_asked = o.quality_chunks;
-        if (!read_kld_base(o.kld_base, n_ctx, n_vocab, n_chunk, chunks, o.quality_chunks, quality.err)) {
+        if (!(whole ? read_reference(o.kld_base, chunks, o.quality_chunks, quality.err)
+                    : read_kld_base(o.kld_base, chunks, o.quality_chunks, quality.err))) {
             qwada::log::error("qwada-bench", "%s", quality.err.c_str());
         } else {
             std::vector<std::string> qa = args;
@@ -1037,6 +1096,11 @@ int main(int argc, char** argv) {
                 } else if (!has_arg(qa, a) && !(a == "--resident-experts" && has_arg(qa, "--mmap-experts"))) {
                     qa.push_back(a);
                 }
+            }
+            if (whole && own_context) {   // the longest conversation fits
+                size_t longest = 0;
+                for (const QualityChunk& c : chunks) longest = std::max(longest, c.prompt.size() + (size_t) c.rows);
+                set_arg(qa, "--max-context", std::to_string(longest + 16));
             }
             const std::string rows = (fs::path(work) / "rows.tsv").string();
             std::remove(rows.c_str());
@@ -1051,15 +1115,13 @@ int main(int argc, char** argv) {
             } else {
                 quality.load_s = secs(t0, Clock::now());
                 const auto t1 = Clock::now();
-                const int64_t first = (int64_t) (n_ctx / 2);
                 double pp_ms = 0, dec_ms = 0;
                 bool ok = true;
                 for (size_t k = 0; k < chunks.size(); ++k) {
-                    std::vector<int64_t> ids(chunks[k].begin(), chunks[k].begin() + first + 1);
                     Done d;
-                    const std::string keys = fmt(" ppl=%zu ppl_t=%d", k, o.quality_t);
-                    if (!eng.request(keys, (long long) n_ctx - 1 - first, ids, d)) {
-                        quality.err = fmt("chunk %zu: %s", k, d.err.c_str());
+                    const std::string keys = fmt(" ppl=%d ppl_t=%d", chunks[k].index, o.quality_t);
+                    if (!eng.request(keys, chunks[k].rows, chunks[k].prompt, d)) {
+                        quality.err = fmt("chunk %d: %s", chunks[k].index, d.err.c_str());
                         ok = false;
                         break;
                     }
@@ -1249,9 +1311,9 @@ int main(int argc, char** argv) {
             rep += "quality gate failed: " + quality.err + "\n";
         } else {
             rep += fmt("chunks %lld  rows %lld\n", quality.chunks, quality.rows);
-            rep += fmt("PPL %.4f +/- %.4f   base PPL %.4f   ln(PPL/base) %.5f\n", quality.ppl, quality.ppl_err, quality.base_ppl, quality.ln_ratio);
-            rep += fmt("KLD mean %.5f  median %.5f  p99 %.4f  max %.4f\n", quality.kld_mean, quality.kld_median, quality.kld_p99, quality.kld_max);
-            rep += fmt("same top-1 %.2f%%   mean |dlogp| of the base top-1 %.5f\n", quality.top1_pct, quality.dlogp);
+            rep += fmt("PPL %.4f +/- %.4f   base PPL %.4f   ln(PPL/base) %.5f +/- %.5f\n", quality.ppl, quality.ppl_err, quality.base_ppl, quality.ln_ratio, quality.ln_ratio_err);
+            rep += fmt("KLD mean %.5f +/- %.5f  median %.5f  p99 %.4f  max %.4f\n", quality.kld_mean, quality.kld_err, quality.kld_median, quality.kld_p99, quality.kld_max);
+            rep += fmt("same top-1 %.2f%% +/- %.2f   mean |dlogp| of the base top-1 %.5f\n", quality.top1_pct, quality.top1_err, quality.dlogp);
         }
     }
 
@@ -1363,11 +1425,15 @@ int main(int argc, char** argv) {
             j.key("ppl"); j.num(quality.ppl);
             j.key("ppl_err"); j.num(quality.ppl_err);
             j.key("base_ppl"); j.num(quality.base_ppl);
+            j.key("ln_ratio"); j.num(quality.ln_ratio);
+            j.key("ln_ratio_err"); j.num(quality.ln_ratio_err);
             j.key("kld_mean"); j.num(quality.kld_mean);
+            j.key("kld_err"); j.num(quality.kld_err);
             j.key("kld_median"); j.num(quality.kld_median);
             j.key("kld_p99"); j.num(quality.kld_p99);
             j.key("kld_max"); j.num(quality.kld_max);
             j.key("top1_pct"); j.num(quality.top1_pct);
+            j.key("top1_err"); j.num(quality.top1_err);
             j.key("prompt_ms_per_chunk"); j.num(quality.prompt_ms_chunk);
             j.key("decode_ms_per_chunk"); j.num(quality.decode_ms_chunk);
             j.key("engine_args"); j.str(quality.args);

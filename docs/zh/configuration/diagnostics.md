@@ -62,7 +62,7 @@
 | 标志或键 | 所属程序 | 默认值 | 作用 |
 |---|---|---|---|
 | `--quality` | bench | 20 个 chunk | 通过 decode 路径运行 PPL/KLD/top-1 质量门。[方法](../precision/quality.md) |
-| `--kld-base FILE` | bench | | llama.cpp 的 KL 散度基准文件。 |
+| `--kld-base FILE` | bench | | llama.cpp 的 KL 散度基准文件，或[对话参考](../precision/quality.md#对照整段对话)。 |
 | `--quality-t N` | bench | 3 | 质量门中每个校验窗口的 token 数。 |
 | `--ppl-base`、`--ppl-out` | serve | | `ppl=` 请求使用的基准文件，以及它们写行的位置。 |
 | `ppl=K`、`ppl_t=T` | 请求键 | | 给第 K 个 chunk 打分；窗口宽度 T。 |

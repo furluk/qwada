@@ -45,21 +45,22 @@ The reference is Basalt's: the release in Mistral's vLLM fork with BF16 activati
 thinking, top-256 log-probabilities a row
 ([jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2), `mistral5-nano-preview/`).
 
-Scored on 35 of its conversations in random order, 100,651 tokens with 47,031 assistant rows, through the decode path with `--kv fp8`
-on an RTX 4090 at 450 W. The error is a bootstrap over conversations.
+Scored through the decode path by [`qwada-bench --quality`](quality.md#against-whole-conversations), 16 rows a window, on an RTX 4090
+at 450 W. The errors are a bootstrap over conversations.
 
-| | KLD mean | Same top-1 | PPL ratio |
-| --- | --- | --- | --- |
-| QwAda, 35 conversations, decode path | 0.0064 ± 0.0006 | 97.16% | 1.0055 |
-| QwAda, the same 35, every row computed by the prompt path | 0.0062 ± 0.0006 | 97.19% | 1.0048 |
-| Basalt's published figures, all 417 (RTX 5090) | 0.0060 ± 0.0002 | 97.32% | 1.0053 |
+| | Conversations | Rows | KLD mean | Same top-1 | PPL ratio |
+| --- | --- | --- | --- | --- | --- |
+| QwAda, `--kv fp8` | all 417 | 491,059 | 0.0059 ± 0.0002 | 97.34 ± 0.06% | 1.0052 ± 0.0002 |
+| Basalt's published figures (RTX 5090) | all 417 | – | 0.0060 ± 0.0002 | 97.32% | 1.0053 |
+| QwAda, `--kv fp8` | 110 | 136,323 | 0.0059 ± 0.0003 | 97.33 ± 0.10% | 1.0054 ± 0.0004 |
+| QwAda, `--kv int8` | the same 110 | 136,323 | 0.0053 ± 0.0003 | 97.42 ± 0.10% | 1.0049 ± 0.0004 |
+
+On the same rows `--kv int8` is closer to the reference than `fp8`: KLD lower by 0.0005 ± 0.0001.
+
+Every row computed by the prompt path instead scores the same within the error: 0.0062 against 0.0064 over 35 conversations.
 
 Reading the first 60% of a conversation on the prompt path and decoding the rest scores as decoding all of it: KLD 0.0065 against 0.0065
 over 6,068 rows of 7 conversations.
-
-The conversation kinds differ in KLD, so the sample's mix matters: Basalt's figures per kind predict about 0.006 for it.
-`--kv int8` is not scored. `qwada-bench --quality` does not read this reference; the scores came from a separate program that runs
-the same session and computes the same metrics.
 
 ## Prompt format
 

@@ -536,9 +536,9 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const qwada::core::Ses
 
 // The VRAM session `s` is `need` bytes short of comes first from the KV idle conversations hold (idle_list), each
 // moved out whole by park_one.  Returns the bytes given back, -1 when cells could not be given back.  The device is
-// idle.  `in_shared_ram`: only those that hold some of it.
+// idle.  `in_shared_ram`: only those that hold some of it.  `drop`: see park_one.
 int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e,
-                              bool in_shared_ram) {
+                              bool in_shared_ram, bool drop) {
     int64_t given = 0;
     for (const auto& idle : idle_list(s, any)) {
         if (given >= need) break;
@@ -547,7 +547,7 @@ int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, 
         if (in_shared_ram && qwada::core::session_kv_ram_cells(u) == 0) continue;
         const uint64_t had = qwada::core::session_kv_mapped_bytes(u);
         const int64_t granted = draft_budget;
-        if (!park_one(b, e)) {
+        if (!park_one(b, e, drop)) {
             if (!e.empty()) return -1;
             continue;
         }
@@ -572,8 +572,9 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
 
 // Idle conversation `b` (a batch slot; -1: the solo session's) out of VRAM, its K/V cells beyond the base back to the
 // driver: into the RAM tier when the RAM a capture must leave admits it, else nothing is copied when the disk tier
-// holds it.  False when it stays in VRAM (`e` empty) or its cells could not be given back (`e` set).
-bool QfnRuntime::park_one(int b, std::string& e) {
+// holds it.  False when it stays in VRAM (`e` empty) or its cells could not be given back (`e` set).  `drop`: it leaves
+// VRAM even when neither tier can hold it, to be read again if it goes on.
+bool QfnRuntime::park_one(int b, std::string& e, bool drop) {
     ckd_finish();
     const auto t0 = Clock::now();
     qwada::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
@@ -591,7 +592,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     std::string se;
     const qwada::core::ConversationView view{ids, imgs, cks, cvec, dflash2, store};
     size_t est = 0;
-    if (!qwada::core::conversation_snapshot_bytes(view, *cap, g, mtp_kv, est, se)) {
+    if (!qwada::core::conversation_snapshot_bytes(view, *cap, g, mtp_kv, est, se) && !drop) {
         qwada::log::warn("qwada serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
         return false;
     }
@@ -603,14 +604,14 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     // below the token minimum: cells go back, the conversation is kept in neither tier
     const bool keep = o.conversation_cache_min_tokens <= 0 ||
                       (int64_t) ids.size() >= o.conversation_cache_min_tokens;
-    bool to_ram = keep && capture_admit(est > moved ? est - moved : 0, floor);
+    bool to_ram = keep && !drop && capture_admit(est > moved ? est - moved : 0, floor);
     if (o.conversation_cache_dynamic && to_ram) {
         const uint64_t cap = (uint64_t) o.conversation_cache_mib << 20;
         to_ram = est <= cap && conversations->bytes() <= cap - est;
     }
     const bool on_disk = keep && !to_ram && disk.enabled() && (int64_t) ids.size() >= disk_min_tokens() &&
                          disk_has(ids, imgs, cks, cvec);
-    if (!to_ram && !on_disk && keep) {   // said once per idle stretch
+    if (!to_ram && !on_disk && keep && !drop) {   // said once per idle stretch
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
         if (noted != since)
@@ -661,6 +662,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     char where[64];
     if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
     else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
+    else if (keep) std::snprintf(where, sizeof where, "dropped, no room in RAM");
     else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
     qwada::log::info("qwada serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
                       who.c_str(), (long long) tokens, where,

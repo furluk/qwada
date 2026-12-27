@@ -6,9 +6,9 @@ namespace qwada::models::qwen4exp::serve {
 
 // the expert cache never shrinks below the slots the prompt path's smallest loan needs (a 256-token chunk, and
 // the 128 slots a loan leaves), so the next prompt can always be read
-int64_t QfnRuntime::cache_floor_slots() {
+int64_t QfnRuntime::cache_floor_slots(int64_t chunk) {
     if (pf_parts.empty() || pf_parts[0].first < 0) return 0;
-    const int64_t k = part_slots(pf_parts[0], 256);
+    const int64_t k = part_slots(pf_parts[0], chunk);
     int64_t f = k + 128;
     if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
     return std::min<int64_t>(f, xcache.full_slots());
@@ -524,8 +524,8 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     if (!shrink && add > room) { e.clear(); return false; }
     // the KV of idle conversations whose time is up goes before the expert cache's slots, any idle one's before
     // a refusal
-    auto park = [&](bool any) {
-        const int64_t got = add > room ? park_idle(&s, add - room, any, e) : 0;
+    auto park = [&](bool any, bool drop = false) {
+        const int64_t got = add > room ? park_idle(&s, add - room, any, e, false, drop) : 0;
         if (got > 0) {
             parked += got;
             room = kv_room();
@@ -545,6 +545,7 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
             return fits((int64_t) qwada::core::session_kv_grow_bytes(s, c));
         };
         if (!leaves_floor(cells) && !park(true)) return false;
+        if (!leaves_floor(min_cells > 0 ? std::min(min_cells, cells) : cells) && !park(true, true)) return false;
         if (!leaves_floor(cells)) {
             // the most cells on the 256-cell grid that leave it, down to `min_cells`
             int64_t best = -1;
@@ -649,6 +650,27 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
                  (long long) qwada::core::session_kv_cells(s), in_vram.c_str(), (double) add / 1048576.0, (long long) before,
                  (long long) xcache.slots(), (long long) displaced, (long long) with_home,
                  (long long) routed_no_home, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    return true;
+}
+
+// Before `unread` prompt tokens are read into `s`: a cache too small to lend the slots for large chunks gets the VRAM
+// of idle conversations back, even of those neither tier can hold: reading one again is faster than such a read.
+bool QfnRuntime::room_to_read(const qwada::core::SessionState& s, int64_t unread, std::string& e) {
+    if (kv_floor <= 0 || !xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes() || unread < kFastReadChunk)
+        return true;
+    const int64_t want = cache_floor_slots(kFastReadChunk), before = xcache.slots();
+    if (before >= want || idle_list(&s, true).empty()) return true;
+    if (!kv_drain(e)) return false;
+    const int64_t need = (want - before) * (xcache.mapped_bytes() / std::max<int64_t>(before, 1));
+    int64_t got = 0;
+    for (const bool drop : {false, true}) {
+        const int64_t more = got < need ? park_idle(&s, need - got, true, e, false, drop) : 0;
+        if (more < 0) return false;
+        got += more;
+    }
+    if (!cache_regrow(got, e)) return false;
+    qwada::log::info("qwada serve", "a long read: the expert cache %lld -> %lld slots", (long long) before,
+                      (long long) xcache.slots());
     return true;
 }
 

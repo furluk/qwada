@@ -9,7 +9,8 @@
 
 - 一个 adapter（`include/qwada/model/adapter.hpp`），在 `src/models/builtin.cpp` 注册：校验文件、描述文件、加载文件，
   命名它的 token、pre-tokenizer 和 tool-call 形式。
-- 一个 `ModelSession`，带 `decode_window`、`prefill_chunk` 和它支持的状态调用。
+- 一个 `ModelSession`，带 `decode_window`、`prefill_chunk` 和它支持的状态调用。若模型的窗口可以容纳多个会话的行，
+  还应重写 `LoadedModel::window_rows`、`decode_windows` 和 `draft_begin`。
 - `serve/models/` 里的一个方言：提示词渲染、输出解析、停止文本。
 
 路由随后只需要一条配置条目。服务器里没有任何地方点名某个模型。

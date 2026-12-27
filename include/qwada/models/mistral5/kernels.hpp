@@ -23,6 +23,18 @@ constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
 constexpr int kGdpV = 64;            ///< its value width
 constexpr int kGdpMaxN = 4;          ///< its Householder steps a token at most
+constexpr int kRuns = kRows;         ///< conversations of a decode window at most
+constexpr int kTileRows = 4;         ///< rows of a tile of the indexer's scores in a decode window
+
+/// Rows [row, row + rows) of a decode window belong to the conversation in `slot`, in order; the first `keep` of them stay.
+/// A run without rows does nothing.
+struct RowRun {
+    int32_t row = 0, rows = 0, slot = 0, keep = 0;
+};
+/// At most kTileRows rows of one conversation.
+struct RowTile {
+    int32_t row = 0, rows = 0;
+};
 
 // ---- the wide residual ------------------------------------------------------------------------------------------------
 
@@ -57,13 +69,17 @@ void relu2_bf16(const float* x, uint16_t* y, int64_t n, float cap, void* stream)
 void bf16_rest(const float* x, uint16_t* hi, int64_t n, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
-/// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
+/// out[r] = [rms(e[r]) * we | rms(h[from[r]]) * wh]: the MTP block's input before its projection (e, h of `width` values;
+/// `from` null: h[r]).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
-                float* out, void* stream);
-/// The drafter's greedy pick of `n` logits and its probability under their softmax. Logit i < base is token i's, a later one
-/// token more[i - base]'s, or nobody's (-1). The lowest i wins a tie.
-void draft_pick(const float* logits, int n, int base, const int32_t* more, int32_t* id, float* prob, void* scratch, void* stream);
-size_t draft_pick_scratch_bytes(int n);
+                float* out, void* stream, const int32_t* from = nullptr);
+/// Row to[i] of `dst` takes row from[i] of `src`, i < n (`width` floats a row; null: row i; to[i] < 0: none). No row is both read and written.
+void copy_rows(const float* src, const int32_t* from, float* dst, const int32_t* to, int n, int width, void* stream);
+/// The drafter's greedy pick of each row's logits and its probability under their softmax. A row's logits are lo [base], token
+/// i's, then hi [n_more], token more[i]'s or nobody's (-1). The lowest place wins a tie.
+void draft_pick(const float* lo, int base, const float* hi, const int32_t* more, int n_more, int rows, int32_t* id, float* prob,
+                void* scratch, void* stream);
+size_t draft_pick_scratch_bytes(int logits, int rows);
 /// Row slot[i] of `rows` takes row token[i] of `head` (`row_bytes` each, a multiple of 16), and ids[slot[i]] that token, i < n
 /// (`token` and `slot` mapped host memory, the slots distinct).
 void head_rows(const uint8_t* head, int64_t row_bytes, const int32_t* token, const int32_t* slot, int n, uint8_t* rows,
@@ -107,6 +123,12 @@ struct GdpShape {
     int conv_cols() const { return q_cols() + k_cols() + v_cols(); }
     int out_cols() const { return heads * kGdpV; }
 };
+/// Where a decode window's rows of several conversations keep their DeltaProduct state and records.
+struct GdpRecords {
+    const int32_t* at = nullptr;   ///< [rows] row r is row at[r] % kRows of slot at[r] / kRows, and its records' row is at[r]
+    int64_t state = 0;             ///< floats between two slots' convolution states
+    float* ab = nullptr;           ///< the decays' and betas' records
+};
 /// The convolution states of `layers` layers (`in_stride` floats apart in `in`, conv_cols() rows of `ld` floats; the states
 /// one after another) moved on by `rows` inputs.
 void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
@@ -117,16 +139,26 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 /// ([rows][conv_cols]). Then the rows' scan inputs in place: in `out` each head's q and each step's k L2-normed (a 1e-6
 /// floor under the squared norm); in `ab` (rows `ld_ab` apart) the decay input of head h to its decay
 /// exp(-exp(a_log[h]) softplus(ab[r][h] + dt_bias[h])) and the step inputs ab[r][heads + h * n + j] to their betas
-/// sigmoid(.).
+/// sigmoid(.). With `rec`, `state` is slot 0's, and the rows of `out`, `in_copy` and rec->ab (which then takes the decays and
+/// betas) are the records'.
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
-                   void* stream);
-/// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
-/// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
-/// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
-/// ab as gdp_conv_prep leaves them.
-void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
-              const GdpShape& s, float* out, void* stream);
+                   void* stream, const GdpRecords* rec = nullptr);
+/// The recurrence over each run's rows in order from its slot's `state` (fp32 [heads][kGdpV][kGdpK], the slots `stride` floats
+/// apart), the state after the last row into `state_out` (it may be `state`): each row decays the state by its decay, then for
+/// each step j moves it toward v_j along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out
+/// [rows][heads][kGdpV]. conv and ab: the records gdp_conv_prep leaves. `runs`: device memory.
+void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int64_t stride,
+              const RowRun* runs, int n_runs, const GdpShape& s, float* out, void* stream);
+/// The kept DeltaProduct states of `layers` layers, and a window's records beside them.
+struct GdpKept {
+    float *state = nullptr, *conv = nullptr;   ///< [slot][layer][heads][kGdpV][kGdpK], [slot][layer][taps - 1][conv_cols]
+    const float* state_win = nullptr;          ///< the states after the runs' last rows, as `state`
+    const float *in = nullptr, *rec = nullptr, *ab = nullptr;   ///< [layer][slots * kRows][conv_cols], the same, [heads * (1 + n)]
+    int slots = 1, layers = 0;
+};
+/// Moves the runs' slots on by the rows they keep (at least one).
+void gdp_settle(const GdpKept& k, const RowRun* runs, int n_runs, const GdpShape& s, void* stream);
 /// Floats of a head's record of a prompt row: its decay, its betas, the inner products of the row's steps.
 constexpr int kGdpRec = 16;
 constexpr int64_t gdp_prompt_ab_cols(const GdpShape& s) { return (int64_t) s.heads * (1 + s.n) + (int64_t) s.heads * kGdpRec; }
@@ -165,8 +197,16 @@ struct SdsaCache {
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
+/// The conversations of a call's rows when the caches' range holds several, on the card.
+struct RowCells {
+    const int32_t* first = nullptr;   ///< [rows] row r's position p lies at cell first[r] + p (null: at p)
+    const RowTile* tiles = nullptr;   ///< the rows by conversation, for idx_scores
+    int n_tiles = 0;
+};
+
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              const RowCells& at = {});
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
@@ -174,11 +214,11 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 /// head_scale. kw rows `ld_kw` apart.
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream);
+                 void* stream, const RowCells& at = {});
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
-                int64_t max_keys, float* scores, int64_t ld, void* stream);
+                int64_t max_keys, float* scores, int64_t ld, void* stream, const RowCells& at = {});
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected in two stages over several blocks, with the same result as one block.
@@ -195,7 +235,8 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream);
 /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream);
+                      float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
+                      const RowCells& at = {});
 /// sdsa_attend for a prompt chunk's rows: a block a row over all its keys in one running softmax, no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream);

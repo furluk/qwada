@@ -10,7 +10,8 @@ checks the boundary.
 
 - An adapter (`include/qwada/model/adapter.hpp`), registered in `src/models/builtin.cpp`: validate the file, describe it, load it,
   name its tokens, pre-tokenizer and tool-call form.
-- A `ModelSession` with `decode_window`, `prefill_chunk` and the state calls it supports.
+- A `ModelSession` with `decode_window`, `prefill_chunk` and the state calls it supports. A model whose windows can hold rows of several
+  sessions also overrides `LoadedModel::window_rows`, `decode_windows` and `draft_begin`.
 - A dialect in `serve/models/`: prompt rendering, output parsing, stop texts.
 
 The router then needs one config entry. Nothing in the server names a model.

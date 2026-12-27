@@ -1,0 +1,212 @@
+// src/models/mistral5/windows.hpp - the decode windows of every slot: all slots' caches and states in one range each, a window
+// over rows of several conversations replayed from a CUDA graph per shape, and the MTP block's drafts for several of them.
+// Adapted from Basalt.
+//
+// A row's result does not depend on the other rows of its call. A window does not write the DeltaProduct states: it reads a
+// slot's kept state and leaves the one after its last row beside it, with its rows' inputs; the next call, whose position says
+// how many rows were kept, moves the kept state on by those rows (settle). A table on the card names each row's slot, so the
+// graphs serve any slots.
+#pragma once
+
+#include "models/mistral5/draft_vocab.hpp"
+#include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt.hpp"
+#include "qwada/core/graph.hpp"
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace qwada::models::mistral5 {
+
+/// The forward's scratch for `R` rows.
+struct Work {
+    int R = 0;
+    float *streams = nullptr;                                   // [R][kStreams][E]
+    float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
+    float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
+    float *proj = nullptr;                                      // [R][the widest input projection]
+    float *ab = nullptr, *go = nullptr, *gn = nullptr;          // [R][heads * (1 + n)], [R][gdp out]
+    float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
+    float *ffh = nullptr;
+    void* xq = nullptr;                                         // q8_1 rows of the widest product input
+    float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
+    int32_t* ids = nullptr;
+    void* exq = nullptr;
+    unsigned long long* ex_ptr = nullptr;
+    int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
+    void* ex_scr = nullptr;
+    float* scores = nullptr;                                    // [R][context]
+    int32_t* sel = nullptr;                                     // [R][top_k]
+    void* attn_scr = nullptr;
+    void* top_scr = nullptr;
+};
+
+/// A call's rows, on the card.
+struct RowTable {
+    int32_t tok[kRows], pos[kRows];
+    int32_t first[kRows];                 ///< the cell of position 0 of the row's slot
+    int32_t at[kRows];                    ///< slot * kRows + the row's place in its slot's window
+    int32_t tap[kRows];                   ///< the row's place in the tap
+    int32_t from[kRuns], to[kRuns];       ///< settling: the tap rows of the last kept states and where they go (-1: none)
+    RowRun runs[kRuns];
+    RowTile tiles[kRows];
+};
+/// A chain of drafts for several slots, on the card.
+struct DraftTable {
+    int32_t pos[kMaxDrafts][kRuns];
+    int32_t tok[1 + kMaxDrafts][kRuns];   ///< the anchors, then the picks
+    float prob[kMaxDrafts][kRuns];
+    int32_t first[kRuns], from[kRuns];    ///< as RowTable's first; the tap row of the state before the anchor
+    RowTile tiles[kRuns];
+};
+
+/// Where a slot's conversation stands.
+struct SlotState {
+    int id = 0;
+    int64_t win_pos = 0;                  ///< the last window's first position and rows (0 rows: settled)
+    int win_rows = 0;
+    std::vector<int32_t> win_tok;
+    int64_t mtp_next = 0;                 ///< the MTP's caches hold the positions before it
+    bool stale = false;                   ///< a failed call left the state unknown
+};
+
+/// One slot's part of a window.
+struct Lane {
+    SlotState* s = nullptr;
+    const int32_t* tokens = nullptr;
+    int rows = 0;
+    int64_t pos = 0;
+};
+
+constexpr int kStage = 4;   ///< pinned staging slots for the calls' row tables
+
+class Windows {
+public:
+    explicit Windows(const Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    ~Windows();
+    bool init(int slots, std::string& err);
+
+    /// A free slot, or -1.
+    int take_slot();
+    void free_slot(int slot);
+
+    /// Moves the slots on to the positions `pos` of their lanes: the last windows' kept rows into the kept states, and the MTP
+    /// block's caches of the positions whose next token is now known.
+    bool settle(const Lane* lanes, int n, std::string& err);
+    /// A window over settled lanes, at most kRows rows in all: the head over the last `head` rows, into logits() from row 0.
+    bool forward(const Lane* lanes, int n, int head, std::string& err);
+
+    /// A lane's drafts: `tokens` its anchor, at `pos`.
+    /// Starts at most `n` drafts for each of the settled lanes (at most kRuns).
+    bool draft_begin(const Lane* lanes, int n_lanes, int n, std::string& err);
+    /// Waits for them; lane i's draft j is drafted().tok[1 + j][i].
+    bool draft_end(std::string& err);
+    const DraftTable& drafted() const { return *dt_h_; }
+
+    // ---- a slot's own memory
+    size_t gs_floats() const { return gs_floats_; }
+    size_t gconv_floats() const { return gconv_floats_; }
+    float* gs(int slot) const { return gs_ + (size_t) slot * gs_floats_; }
+    float* gconv(int slot) const { return gconv_ + (size_t) slot * gconv_floats_; }
+    /// The state of the row before mtp_next, then the last window's rows' final normed states: [1 + kRows][E].
+    float* tap(int slot) const { return tap_ + (size_t) slot * (1 + kRows) * g_.n_embd; }
+    /// Position p's cells of a slot: cells(slot) + p * cell_bytes().
+    uint8_t* cells(int slot) const { return cells_ + (size_t) slot * (size_t) m_.context() * (size_t) cs_; }
+    int64_t cell_bytes() const { return cs_; }
+    /// The sparse attention layers' caches of a slot, and the MTP block's last.
+    std::vector<SdsaCache> caches(int slot) const;
+
+    cudaStream_t stream() const { return stream_; }
+    PromptPath& prompt() { return *prompt_; }
+    DraftVocab& vocab() { return vocab_; }
+    float* logits() const { return logits_; }        ///< [kRows][V] the last window's
+    int32_t* picks() const { return pick_; }         ///< [kRows]
+    int32_t* picks_host() const { return pick_h_; }
+    float* bias_row() const { return bias_row_; }    ///< [V] a redraw's bias
+    uint64_t serial() const { return serial_; }      ///< the last window's number: whose logits they are
+    int64_t lookups() const { return lookups_; }
+
+private:
+    /// Launch sequences by their shape: the first run goes direct, the second is captured.
+    struct Graphs {
+        std::map<uint64_t, std::vector<core::CapturedGraph>> parts;
+        std::set<uint64_t> direct;
+    };
+    /// A call's shape: what its launches depend on beside the row table.
+    struct Shape {
+        int rows = 0, runs = 0, tiles = 0;
+        int64_t keys = 0;
+    };
+
+    bool check(std::string& err);
+    int64_t keys_of(int64_t last) const;
+    /// Runs `launches` (launches on cur_ only) through its graphs. It may call its argument to end one graph and begin the
+    /// next: the first runs while the rest is being submitted.
+    bool run(Graphs& g, uint64_t key, const std::function<void(const std::function<void()>&)>& launches, std::string& err);
+    bool settle_some(const Lane* const* lanes, int n, std::string& err);
+    /// The next call's host table; stage() sends it.
+    RowTable& table();
+    void stage();
+
+    // windows_blocks.cpp: launches on cur_
+    void window(const Shape& s, int head, const std::function<void()>& cut);
+    void quantize(const float* x, void* xq, int64_t K, int rows);
+    void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantized = false);
+    void bf16(const Bf16& m, const float* x, int rows, float* y, int64_t ld_y);
+    void gdp(Work& w, const BlockWeights& b, const Shape& s);
+    void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, const RowCells& at,
+                   bool keys_only, bool quantized);
+    void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, const RowCells& at,
+              int64_t keys, float* out, bool quantized);
+    void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    void moe_own(Work& w, const MoeWeights& mw, int rows);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
+    void shared_expert(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* out, bool quantized);
+
+    // windows_draft.cpp
+    void mtp_history(int rows);
+    void draft_chain(int n, int rows, int64_t keys);
+
+    const Mistral5Model& m_;
+    const Geometry& g_;
+    int slots_ = 0;
+    std::vector<bool> taken_;
+    cudaStream_t stream_ = nullptr, cur_ = nullptr;
+    /// A block's routed experts run here beside its mixer and shared expert: forked after the block's reads, joined before
+    /// their merge.
+    cudaStream_t side_ = nullptr;
+    cudaEvent_t fork_ = nullptr, join_ = nullptr;
+    void *block_ = nullptr, *cells_mem_ = nullptr, *pinned_ = nullptr;
+    std::unique_ptr<PromptPath> prompt_;
+    DraftVocab vocab_;
+    Work w_;
+    RowTable *rt_ = nullptr, *rt_h_ = nullptr;   // the pinned tables [kStage]
+    cudaEvent_t stage_ev_[kStage] = {};
+    uint64_t stage_n_ = 0;
+    // the drafter's chain, a row a slot
+    Work dw_;
+    float *cat_ = nullptr, *x_ = nullptr, *res_ = nullptr, *lo_ = nullptr, *hi_ = nullptr;
+    void* pick_scr_ = nullptr;
+    DraftTable *dt_ = nullptr, *dt_h_ = nullptr;
+    // every slot's: the cells, the kept DeltaProduct states ([slot][layer][heads][V][K]), a window's after its last row, the
+    // convolution histories ([slot][layer][conv - 1][conv_cols]), and by layer the windows' rows' inputs, convolutions and
+    // decays ([layer][slots * kRows][...])
+    uint8_t* cells_ = nullptr;
+    int64_t cs_ = 0;                             // the cell stride
+    std::vector<SdsaCache> caches_;              // slot 0's, the MTP block's last
+    float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
+    float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
+    size_t gs_floats_ = 0, gconv_floats_ = 0;    // a slot's
+    float* tap_ = nullptr;
+    float *logits_ = nullptr, *bias_row_ = nullptr;
+    int32_t *pick_ = nullptr, *pick_h_ = nullptr;
+    uint64_t serial_ = 0;
+    int64_t lookups_ = 0;
+    Graphs windows_, settles_, drafts_;
+};
+
+}  // namespace qwada::models::mistral5

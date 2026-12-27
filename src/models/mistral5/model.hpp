@@ -69,7 +69,7 @@ struct MtpWeights {
     MoeWeights moe;
 };
 
-struct Shared;
+class Windows;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -79,6 +79,9 @@ public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
     model::Result make_session(std::unique_ptr<model::ModelSession>& out) override;
+    int window_rows() const override;
+    model::Result decode_windows(model::ModelSession* const* s, const model::DecodeRequest* r, int n) override;
+    model::Result draft_begin(model::ModelSession* const* s, const int32_t* anchors, const int64_t* pos, int n) override;
 
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
@@ -93,8 +96,8 @@ public:
     Experts& experts() const { return experts_; }
     /// The experts' VRAM copies, taken once every session holds its own memory.
     bool place_experts(std::string& err) const;
-    /// What the sessions share: one stream, so no slot's work runs beside another's on the shared buffers.
-    Shared& shared() const { return *shared_; }
+    /// The sessions' windows and memory: one stream, so no slot's work runs beside another's on the shared buffers.
+    Windows& windows() const { return *windows_; }
 
 private:
     void* device_buf(uint64_t bytes);
@@ -124,7 +127,7 @@ private:
     int fd_ = -1;
     uint8_t* staging_ = nullptr;   // pinned, while the weights load
     mutable Experts experts_;
-    std::unique_ptr<Shared> shared_;
+    std::unique_ptr<Windows> windows_;
 };
 
 }  // namespace qwada::models::mistral5

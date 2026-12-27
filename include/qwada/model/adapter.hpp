@@ -198,6 +198,21 @@ public:
     /// The context the loaded model runs with, when it sizes that itself (0: the caller's --max-context stands).
     virtual int64_t context() const { return 0; }
     virtual Result make_session(std::unique_ptr<ModelSession>& out) = 0;
+    /// The most rows a window over several sessions may hold (0: the model runs them one after another).
+    virtual int window_rows() const { return 0; }
+    /// decode_window() of `n` different sessions of this model, at most window_rows() rows in all when it has any. After an
+    /// error the state of every one of them is unknown.
+    virtual Result decode_windows(ModelSession* const* s, const DecodeRequest* r, int n) {
+        for (int i = 0; i < n; ++i)
+            if (Result e = s[i]->decode_window(r[i]); !e.ok()) return e;
+        return {};
+    }
+    /// draft_begin() of `n` different sessions; each one's draft_end() comes before the next call of this.
+    virtual Result draft_begin(ModelSession* const* s, const int32_t* anchors, const int64_t* pos, int n) {
+        for (int i = 0; i < n; ++i)
+            if (Result e = s[i]->draft_begin(anchors[i], pos[i]); !e.ok()) return e;
+        return {};
+    }
 };
 
 /// The texts of the model's own tokens in the pack's vocabulary: the defaults of --eos-ids, --turn-token, --image-pad-id.

@@ -2,6 +2,7 @@
 // (adapted from Basalt).
 #include "models/mistral5/session.hpp"
 
+#include "models/mistral5/bump.hpp"
 #include "qwada/kernels/mxfp4_experts.hpp"
 
 #include <algorithm>
@@ -10,22 +11,6 @@ namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
 
 namespace {
-
-/// Hands out 256-byte aligned pieces of a region (null: counts only).
-struct Bump {
-    uint8_t* base = nullptr;
-    uint64_t at = 0;
-    template <class T>
-    void take(T*& p, uint64_t n) {
-        p = base ? reinterpret_cast<T*>(base + at) : nullptr;
-        at += (std::max<uint64_t>(n * sizeof(T), 16) + 255) / 256 * 256;
-    }
-    void bytes(void*& p, uint64_t n) {
-        uint8_t* q = nullptr;
-        take(q, n);
-        p = q;
-    }
-};
 
 uint64_t q8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 36; }
 
@@ -85,6 +70,7 @@ bool device_block(void*& block, F&& lay) {
 
 Shared::~Shared() {
     if (stream) cudaStreamSynchronize(stream);
+    prompt.reset();
     for (cudaEvent_t e : {fork, join})
         if (e) cudaEventDestroy(e);
     if (side) cudaStreamDestroy(side);
@@ -114,8 +100,12 @@ bool Shared::init(const Mistral5Model& m, std::string& err) {
         b.take(logits, (uint64_t) V);
         b.bytes(pick_scr, draft_pick_scratch_bytes((int) V));
     });
-    if (!ok) err = "out of device memory for the sessions' scratch";
-    return ok;
+    if (!ok) {
+        err = "out of device memory for the sessions' scratch";
+        return false;
+    }
+    prompt = std::make_unique<PromptPath>(m);
+    return prompt->init(stream, err);
 }
 
 Session::~Session() {

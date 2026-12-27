@@ -42,6 +42,8 @@ struct Experts::Impl {
     unsigned long long* d_tab = nullptr;   // [layer][n_expert]
     std::vector<uint8_t> on_card;          // [layer * n_expert + e]
     std::vector<uint8_t> layer_off;        // [layer]
+    std::vector<std::pair<int32_t, int32_t>> held;   // [slot] its layer and expert
+    int64_t draft_slots = 0, lent = 0;     // the drafter's slots, the first ones; the last slots lent
     cpu::NativeFmt fmt;
     std::unique_ptr<cpu::ExpertPool> pool;
 
@@ -293,6 +295,7 @@ bool Experts::place(int draft_layer, std::string& err) {
     if (slots > 0) {
         std::vector<std::pair<int32_t, int32_t>> order;
         if (!p.order(draft_layer, order, err)) return false;
+        p.draft_slots = draft_layer >= 0 ? std::min<int64_t>(slots, p.n_expert) : 0;
         p.cache.allow_past_free(-p.opt.reserve_bytes);
         if (!p.cache.open(slots, p.n_layers, p.n_expert, (int64_t) p.blob_bytes, err)) return false;
         int device = 0;
@@ -304,6 +307,7 @@ bool Experts::place(int draft_layer, std::string& err) {
             if (slot < 0 || !p.cache.fill_slot_queued(slot, p.blob(l, e), err)) return false;
             tab[(size_t) l * p.n_expert + e] = (unsigned long long) p.cache.device_slot(slot);
             p.on_card[(size_t) l * p.n_expert + e] = 1;
+            p.held.emplace_back(l, e);
             prog.add(p.blob_bytes);
         }
         if (!p.cache.sync_queued(err)) return false;
@@ -335,6 +339,40 @@ bool Experts::place(int draft_layer, std::string& err) {
 int64_t Experts::slots() const { return impl_->cache.valid() ? impl_->cache.slots() : 0; }
 bool Experts::off_card(int layer) const { return impl_->layer_off[(size_t) layer] != 0; }
 const unsigned long long* Experts::table(int layer) const { return impl_->d_tab + (size_t) layer * impl_->n_expert; }
+
+int64_t Experts::blob_bytes() const { return (int64_t) impl_->blob_bytes; }
+int64_t Experts::lendable() const { return slots() - impl_->draft_slots; }
+
+int Experts::most_off(int64_t slots) const {
+    const Impl& p = *impl_;
+    std::vector<int> on((size_t) p.n_layers, 0);
+    for (size_t i = 0; i + (size_t) slots < p.held.size(); ++i) ++on[(size_t) p.held[i].first];
+    return p.n_expert - *std::min_element(on.begin(), on.end());
+}
+
+uint8_t* Experts::lend(int64_t slots) {
+    impl_->lent = slots;
+    return slots > 0 ? impl_->cache.device_slot((int32_t) (this->slots() - slots)) : nullptr;
+}
+
+bool Experts::restore(std::string& err) {
+    Impl& p = *impl_;
+    for (; p.lent > 0; --p.lent) {
+        const int64_t slot = slots() - p.lent;
+        const auto [l, e] = p.held[(size_t) slot];
+        if (!p.cache.fill_slot_queued((int32_t) slot, p.blob(l, e), err)) return false;
+    }
+    return !p.cache.valid() || p.cache.sync_queued(err);
+}
+
+const uint8_t* Experts::copy(int layer, int e) const {
+    const Impl& p = *impl_;
+    if (!p.cache.valid()) return nullptr;
+    const int32_t slot = p.cache.slot_of(layer, e);
+    return slot < 0 || slot >= slots() - p.lent ? nullptr : p.cache.device_slot(slot);
+}
+
+const uint8_t* Experts::host(int layer, int e) const { return impl_->blob(layer, e); }
 
 void Experts::ring(int layer, int rows, const float* x, const int32_t* ids, void* stream) {
     Impl& p = *impl_;

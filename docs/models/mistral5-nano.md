@@ -5,8 +5,6 @@
 Mistral's [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) runs with the same command
 as any model: `qwada serve PACK`. What it supports: [models](index.md). Rounding: [precision](../precision/mistral5-nano.md).
 
-Support is early: prompts are read by the decode path, so long prompts take much longer than on the Qwen models.
-
 ## Pack
 
 The engine reads Basalt's pack as published, 55.15 GiB: [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt).
@@ -38,6 +36,15 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
   The CPU computes the experts without a copy.
 - **Context:** 528 bytes of attention cache and 132 bytes of indexer keys a position in each attention layer. `--kv` takes `fp8`
   (default) or `int8`, the same size.
+
+## Prompts
+
+- **From 192 new tokens** a prompt is read on the GPU alone, in chunks of up to 4,096 tokens and passes of up to eight chunks. Each
+  pass copies the experts without a VRAM copy over PCIe once, about 32 GiB, so every read of up to about 8,000 tokens takes the time of
+  that copy.
+- **Shorter ones** run as decode windows, with the CPU's experts.
+- **VRAM:** a long read borrows 2.5 to 5 GiB from the experts' VRAM copies and fills them again before the reply. With too few copies to
+  borrow from (`--expert-cache`), every prompt runs as decode windows.
 
 ## Chat format
 

@@ -8,10 +8,12 @@
 #pragma once
 
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt.hpp"
 #include "qwada/core/graph.hpp"
 #include "qwada/kernels/sampler.hpp"
 
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -57,6 +59,7 @@ struct Shared {
     float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *logits = nullptr;
     void* pick_scr = nullptr;
     void* block = nullptr;   // the scratch's memory
+    std::unique_ptr<PromptPath> prompt;
     ~Shared();
     bool init(const Mistral5Model& m, std::string& err);
 };
@@ -74,10 +77,13 @@ public:
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
-    model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const float* bias, int32_t& token) override;
     model::Result copy_logits(float* out) override;
+
+    // session_prompt.cpp
+    model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    void end_prompt() override;
 
     // session_state.cpp
     size_t running_bytes() const override;
@@ -86,7 +92,7 @@ public:
     size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
-    /// Prompts run as decode windows, so even a short read costs more than the file.
+    /// Even a short read costs more than the file: it runs as decode windows, or copies in the experts off the card.
     int64_t disk_min_tokens() const override { return 512; }
 
     // session_mtp.cpp
@@ -100,6 +106,10 @@ private:
     /// next token is now known.
     bool settle(int64_t pos, std::string& err);
     int64_t keys_of(int64_t last) const;
+
+    // session_prompt.cpp
+    bool read_passes(const model::PrefillRequest& r, bool& stopped, std::string& err);
+    bool read_windows(const model::PrefillRequest& r, bool& stopped, std::string& err);
 
     // session_forward.cpp: launches on cur_
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);

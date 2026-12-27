@@ -35,6 +35,7 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
 
 // A window of `rows` rows at pos0, the head over its last `head` rows: its graph by shape. A shape's first window runs direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
+    if (!sh_.prompt->end(err)) return false;
     m_.experts().wake();
     stage(sh_.w, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);

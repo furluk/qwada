@@ -63,7 +63,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos) {
     const int n = (int) std::min<int64_t>(m_.drafts(), m_.context() - pos - 1);
     if (n < 1 || pos < 1 || stale_) return {};
     std::string err;
-    if (!settle(pos, err)) return fail("the drafter: " + err);
+    if (!sh_.prompt->end(err) || !settle(pos, err)) return fail("the drafter: " + err);
     if (mtp_next_ != pos - 1) return {};   // no state for the row before the anchor
     for (int j = 0; j < kMaxDrafts; ++j) dio_h_[j] = (int32_t) (pos - 1 + j);
     dio_h_[kMaxDrafts] = anchor;

@@ -1,0 +1,142 @@
+// src/models/mistral5/prompt.hpp - long reads: a pass runs up to kMaxPass chunks of up to kMaxChunk rows block by block, the
+// products on the tensor cores, so every chunk of the pass shares a layer's experts. Those without a VRAM copy are copied in
+// two layers ahead. The buffers and that staging lie in slots the experts' VRAM copies lend while prompts are read. The scheme
+// is Basalt's.
+//
+// The dense products take their MXFP8 weights widened to BF16 (exact) and the inputs rounded to BF16; the BF16 matrices take
+// the inputs as two BF16 halves; the routed experts round as the decode path's do.
+#pragma once
+
+#include "models/mistral5/model.hpp"
+
+#include <cuda_runtime.h>
+
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace qwada::models::mistral5 {
+
+struct Bump;
+
+/// The conversation a pass reads for.
+struct PromptState {
+    float *gs = nullptr, *gconv = nullptr;   ///< the DeltaProduct states and convolution histories, moved on in place
+    const SdsaCache* caches = nullptr;       ///< [sparse attention layer]
+    const SdsaCache* mtp = nullptr;          ///< the MTP block's (null: no drafting)
+    float* h_last = nullptr;                 ///< [n_embd] the final state of the row before the pass, then of its last row
+};
+
+struct PromptPass {
+    const int32_t* tokens = nullptr;
+    int rows = 0, chunks = 1;                ///< the chunks split the rows evenly
+    int64_t pos = 0;
+    bool before = false;                     ///< the MTP's caches still lack the row before `pos`
+    bool follows = false;                    ///< another pass comes right after this one
+    /// Between blocks, with the share of the pass the card has finished; false stops the pass (its rows are not in).
+    std::function<bool(double)> step;
+};
+
+class PromptPath {
+public:
+    static constexpr int kMaxChunk = 4096, kMinChunk = 512, kMaxPass = 8;
+
+    explicit PromptPath(const Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    ~PromptPath();
+    PromptPath(const PromptPath&) = delete;
+    PromptPath& operator=(const PromptPath&) = delete;
+    bool init(cudaStream_t stream, std::string& err);
+
+    /// Opens the buffers for a read of `rows` rows unless they are open. `room` false: the copies cannot lend enough.
+    bool begin(int64_t rows, bool& room, std::string& err);
+    /// Gives the slots back, their experts copied in again: before anything decodes.
+    bool end(std::string& err);
+    bool open() const { return open_; }
+    int chunk_rows() const { return R_; }
+    int pass_chunks() const { return S_; }
+
+    /// Reads a pass of at most pass_chunks() chunks of at most chunk_rows() rows. `stopped`: step() ended it.
+    bool pass(const PromptPass& p, const PromptState& st, bool& stopped, std::string& err);
+
+private:
+    /// A chunk's own buffers; everything else is shared by the chunks of a pass.
+    struct Chunk {
+        float* streams = nullptr;            // [R][kStreams][E]
+        int32_t *tokens = nullptr, *pos = nullptr;   // [R], [1 + R]: the position before the chunk first
+        int rows = 0;
+        int64_t pos0 = 0;
+    };
+    // the sublayers' scratch, one range: a sublayer's own layout at a time
+    struct GdpBuf {
+        uint16_t *hi = nullptr, *lo = nullptr;
+        float *proj = nullptr, *ab = nullptr, *conv = nullptr, *go = nullptr, *gn = nullptr;
+    };
+    struct SdsaBuf {
+        uint16_t *hi = nullptr, *lo = nullptr;
+        float *cat = nullptr, *proj = nullptr, *kw = nullptr, *xln = nullptr, *iq = nullptr, *qf = nullptr, *qw = nullptr, *att = nullptr;
+        int32_t* sel = nullptr;
+        void* top = nullptr;
+        float* scores = nullptr;             // the rest of the range
+    };
+    struct MoeBuf {
+        uint16_t *hi = nullptr, *lo = nullptr;
+        float *rlog = nullptr, *lat = nullptr, *rw = nullptr, *rows = nullptr, *latn = nullptr;
+        int32_t *ids = nullptr, *pair = nullptr, *tok = nullptr;
+        void *act = nullptr, *group = nullptr, *hidden = nullptr;
+    };
+    struct MlpBuf {
+        uint16_t *x = nullptr, *h = nullptr;
+        float* v = nullptr;
+    };
+    void lay(GdpBuf& b, Bump& a, int64_t R) const;
+    void lay(SdsaBuf& b, Bump& a, int64_t R) const;
+    void lay(MoeBuf& b, Bump& a, int64_t R) const;
+    void lay(MlpBuf& b, Bump& a, int64_t R) const;
+    void lay_all(Bump& a, int R, int S);
+
+    // prompt.cpp: the products and the staging
+    const uint16_t* widened(const Mx8& m);
+    void gemm(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y, bool add);
+    void split(const float* x, int64_t n, uint16_t* hi, uint16_t* lo);
+    void product(const Bf16& m, const uint16_t* hi, const uint16_t* lo, int rows, float* y, int64_t ld_y);
+    void product(const Mx8& m, const uint16_t* x, int rows, float* y);
+    void issue(int layer);
+    void start();
+
+    // prompt_blocks.cpp
+    void block(const BlockWeights& b, Chunk& c, const PromptState& st, bool last, bool follows);
+    void gdp(const BlockWeights& b, const Chunk& c, const PromptState& st);
+    void sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& b, const float* x, int rows, const int32_t* pos, bool keys_only);
+    void sdsa(const SdsaWeights& s, const SdsaCache& cache, const Chunk& c);
+    void moe(const MoeWeights& mw, int rows, bool last, bool follows);
+    void mlp(const Mx8& up, const Mx8& down, int rows);
+    void finish(Chunk& c, const PromptState& st, bool before);
+
+    const Mistral5Model& m_;
+    const Geometry& g_;
+    cudaStream_t st_ = nullptr, copy_ = nullptr;
+    void* blas_ = nullptr;                   // cublasHandle_t
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, ran_[2] = {};
+    int32_t* io_h_ = nullptr;                // pinned: a pass's tokens and positions
+    bool open_ = false, ahead_ = false;      // ahead_: the next pass's first two layers are being copied in
+    int R_ = 0, S_ = 0;
+    Chunk chunks_[kMaxPass];
+    float *xa_ = nullptr, *xr_ = nullptr, *routed_ = nullptr, *upd_ = nullptr;   // [R][E], upd_ with a row before it
+    uint16_t* wide_ = nullptr;               // a block's MXFP8 matrices widened
+    uint64_t wide_values_ = 0, wide_used_ = 0;
+    std::vector<std::pair<const uint8_t*, const uint16_t*>> wide_at_;
+    void* blas_ws_ = nullptr;
+    unsigned long long* blobs_ = nullptr;    // [n_moe][n_expert] VRAM addresses
+    uint8_t* scratch_ = nullptr;
+    uint64_t scratch_bytes_ = 0;
+    uint8_t* staging_ = nullptr;             // [2][stage_n_] blobs
+    int stage_n_ = 0;
+    struct Copy {
+        const uint8_t* from;
+        int at, n;                           // blobs, the first one's place in the layer's staging
+    };
+    std::vector<std::vector<Copy>> copies_;  // [MoE layer]
+};
+
+}  // namespace qwada::models::mistral5

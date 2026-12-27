@@ -23,7 +23,12 @@ q8_1 activations are int8 codes with one scale per 32 values, made once per prod
   copy in VRAM. A start with `--spec 0` places different experts than a drafting start.
 - **Window width:** at a fixed placement a row's result does not depend on the rows beside it. Windows of 1, 4 and 16 rows gave the same
   greedy tokens over a 128-token reply.
-- **Prompts** run as decode windows of 16 rows, so they round as decode does.
+- **Prompts:** short ones run as decode windows of 16 rows. From 192 new tokens they take the prompt path, which rounds differently:
+  - The MXFP8 products take their weights widened to BF16, which is exact, and BF16 activations, with FP32 sums.
+  - The BF16 matrices take each FP32 activation as the sum of two BF16 values.
+  - The routed experts round as in decode, all on the GPU.
+  - The DeltaProduct sums a row's products with the state together before its steps. The state stays FP32.
+  - A row can differ in its last bits with the prompt's split into chunks.
 
 ## Quality against the reference
 
@@ -36,8 +41,12 @@ on an RTX 4090 at 450 W. The error is a bootstrap over conversations.
 
 | | KLD mean | Same top-1 | PPL ratio |
 | --- | --- | --- | --- |
-| QwAda, 35 conversations | 0.0064 ± 0.0006 | 97.16% | 1.0055 |
+| QwAda, 35 conversations, decode path | 0.0064 ± 0.0006 | 97.16% | 1.0055 |
+| QwAda, the same 35, every row computed by the prompt path | 0.0062 ± 0.0006 | 97.13% | 1.0052 |
 | Basalt's published figures, all 417 (RTX 5090) | 0.0060 ± 0.0002 | 97.32% | 1.0053 |
+
+Reading the first 60% of a conversation on the prompt path and decoding the rest scores as decoding all of it: KLD 0.0065 against 0.0065
+over 6,068 rows of 7 conversations.
 
 The conversation kinds differ in KLD, so the sample's mix matters: Basalt's figures per kind predict about 0.006 for it.
 `--kv int8` is not scored. `qwada-bench --quality` does not read this reference; the scores came from a separate program that runs

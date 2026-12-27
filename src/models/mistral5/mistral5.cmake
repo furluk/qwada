@@ -14,15 +14,19 @@ add_library(model_mistral5 STATIC
   src/models/mistral5/experts.cpp
   src/models/mistral5/model.cpp
   src/models/mistral5/pack.cpp
+  src/models/mistral5/prompt.cpp
+  src/models/mistral5/prompt_blocks.cpp
   src/models/mistral5/session.cpp
   src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_forward.cpp
   src/models/mistral5/session_mtp.cpp
+  src/models/mistral5/session_prompt.cpp
   src/models/mistral5/session_state.cpp
   src/models/mistral5/tokenizer/pretok.cpp)
 target_include_directories(model_mistral5 PRIVATE ${_gpu_include_directories})
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(model_mistral5 PUBLIC model tokenizer core tiers kernels_cpu model_mistral5_kernels ${_gpu_runtime_target})
+target_link_libraries(model_mistral5 PUBLIC model tokenizer core tiers kernels_cpu model_mistral5_kernels prefill_mx ${_gpu_blas_target}
+                      ${_gpu_runtime_target})
 target_link_libraries(models PUBLIC model_mistral5)
 
 if(BUILD_TESTING)

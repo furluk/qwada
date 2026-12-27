@@ -38,6 +38,18 @@ public:
     /// The layer's table on the card: each expert's VRAM address, 0 without a copy.
     const unsigned long long* table(int layer) const;
 
+    // ---- the slots a long prompt borrows: the last ones, which hold the least used experts; the streams idle
+    int64_t blob_bytes() const;
+    /// The slots that can be lent (not the drafter's), and the most experts of a layer without a copy while `slots` are.
+    int64_t lendable() const;
+    int most_off(int64_t slots) const;
+    /// Lends the last `slots` slots, one range from the address returned. Until restore() no window may run.
+    uint8_t* lend(int64_t slots);
+    bool restore(std::string& err);
+    /// Expert e's blob: its VRAM copy (null without one or while it is lent), and its place in RAM.
+    const uint8_t* copy(int layer, int e) const;
+    const uint8_t* host(int layer, int e) const;
+
     /// On `stream`: the pairs without a VRAM copy go to the CPU (x: the rows' latent inputs), and come back into their rows
     /// of `out` in merge(). `wait` false (the drafter): nothing was rung and those pairs are zero.
     void ring(int layer, int rows, const float* x, const int32_t* ids, void* stream);

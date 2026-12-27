@@ -5,8 +5,6 @@
 Mistral 的 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) 与任何模型一样用同一条命令运行：
 `qwada serve PACK`。它支持什么：[模型](index.md)。舍入：[精度](../precision/mistral5-nano.md)。
 
-目前仍是早期支持：提示词由解码路径读取，因此长提示词的读取时间远长于 Qwen 模型。
-
 ## Pack
 
 引擎直接读取 Basalt 发布的模型包，大小为 55.15 GiB：[jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)。
@@ -35,6 +33,14 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 - **显存：** 先放 4.3 GiB 稠密权重和对话状态，剩余空间存放路由次数最多的专家的副本。`--expert-cache N` 设置副本数量，
   `--vram-reserve-mib` 调整留空的显存。副本在启动时选定，之后不再更换。没有副本的专家由 CPU 计算。
 - **上下文：** 每个注意力层每个位置占 528 字节注意力缓存和 132 字节索引键。`--kv` 可取 `fp8`（默认）或 `int8`，两者大小相同。
+
+## 提示词
+
+- **新增 192 个 token 起**，提示词完全在 GPU 上读取：每块最多 4,096 个 token，每遍最多八块。每遍通过 PCIe 将没有显存副本的专家复制一次，
+  约 32 GiB，因此约 8,000 个 token 以内的读取都只需这次复制的时间。
+- **更短的提示词**以解码窗口运行，部分专家由 CPU 计算。
+- **显存：** 长读取会从专家的显存副本中借用 2.5 到 5 GiB，并在回复开始前重新填满。若可借用的副本太少（`--expert-cache`），
+  所有提示词都以解码窗口运行。
 
 ## Chat 格式
 

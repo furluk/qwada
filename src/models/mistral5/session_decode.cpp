@@ -1,4 +1,4 @@
-// src/models/mistral5/session_decode.cpp - decode windows, prompt reads and the calls on a window's logits (adapted from
+// src/models/mistral5/session_decode.cpp - decode windows and the calls on a window's logits (adapted from
 // Basalt).
 #include "models/mistral5/session.hpp"
 
@@ -6,10 +6,6 @@
 
 namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
-
-namespace {
-constexpr int kReportRows = 512;   // prompt rows between two progress reports
-}
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     std::string err;
@@ -34,27 +30,6 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             if (model::Result c = copy_logits(r.logits); !c.ok()) return c;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the window failed");
-    if (m_.experts().failed(err)) return fail(err);
-    stale_ = false;
-    return {};
-}
-
-model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    std::string err;
-    if (stale_ && r.pos > 0) return fail("a failed call left the conversation's state unknown: start it over");
-    if (r.pos + r.n_tokens > m_.context()) return fail("the prompt runs past --max-context");
-    if (!m_.place_experts(err)) return fail(err);
-    stale_ = true;
-    head_rows_ = 0;
-    int reported = 0;
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        if (r.stop && r.stop()) return {};   // the conversation stays stale: nothing continues from here
-        const int n = std::min(kRows, r.n_tokens - t0);
-        if (!settle(r.pos + t0, err) || !forward(r.tokens + t0, n, r.pos + t0, 0, err)) return fail(err);
-        if (r.live) r.live(t0);
-        if (r.progress && t0 + n - reported >= kReportRows) r.progress(reported = t0 + n);
-    }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the prompt failed");
     if (m_.experts().failed(err)) return fail(err);
     stale_ = false;
     return {};

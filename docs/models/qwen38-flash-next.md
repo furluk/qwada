@@ -35,6 +35,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   not. The experts they displace keep a RAM copy: the lent slots' own, or one copied from the file beside the prompt read. An idle
   conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures. With `--kv-resident N` a
   session's K/V stops taking VRAM at N cells and the rest is read from RAM; the index keys still grow with the conversation.
+  `--kv-resident auto` moves N with the load: 20,480 cells for each working conversation, and more while the experts leave
+  VRAM free. When VRAM gets short, the largest K/V shrinks first, without a copy. All of the K/V is also kept in pinned RAM.
 
 ## Long prompts
 

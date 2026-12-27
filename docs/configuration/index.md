@@ -98,7 +98,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | 8192 | Longest context. Shared by `parallel` slots. The KV cache grows with it. |
 | `kv` | engine | `fp16`, `int8`, `q4_0`, `k8v4` | `fp16` | KV storage. `int8` halves VRAM. `q4_0` is 4-bit after rotation; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056). Not with `kv-resident`. Any other value is refused. |
-| `kv-resident` | engine | cells (min 20,480) or `0` | 0 | Keep at most N cells of KV in VRAM and all of it in pinned RAM. With `parallel` and `kv` `int8`, every slot streams its own K/V this way. With elastic KV, a conversation holds only the VRAM its cells need, up to N. |
+| `kv-resident` | engine | `auto`, cells (min 20,480) or `0` | 0 | Keep at most N cells of KV in VRAM and all of it in pinned RAM. With `parallel` and `kv` `int8`, every slot streams its own K/V this way. With elastic KV, a conversation holds only the VRAM its cells need, up to N. `auto` (elastic KV only) sizes N by itself: K/V beyond 20,480 cells per working conversation takes only VRAM the experts leave free, shared between the conversations. |
 | `rope-scaling` | engine | `none`, `linear`, `yarn` | model's, else `none` | Extend past the trained length. Fixed for the run. |
 | `rope-scale` | engine | number | model's, else 1 | Factor for `linear` and `yarn`. |
 | `rope-freq-base`, `rope-freq-scale` | engine | number | 0 (model's own) | Raw RoPE values. Leave at 0 unless you know them. |
@@ -158,7 +158,7 @@ With exact verification, drafting checks proposals against the target model. Kee
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `parallel` | entry | 1..8 | 1 | Serve N requests at once. Sets the engine's `batch`. With `kv-resident`, each slot keeps at most those cells in VRAM. |
+| `parallel` | entry | 1..8 | 1 | Serve N requests at once. Sets the engine's `batch`. With `kv-resident`, each slot keeps at most those cells in VRAM; with `auto` the slots share what is free. |
 | `slot-full-context` | entry | switch | off | Give every slot the whole `max-context`, at N times the KV. |
 
 ## Conversation cache

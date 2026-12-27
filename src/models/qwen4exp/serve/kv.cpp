@@ -295,6 +295,52 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
     return true;
 }
 
+// The experts come first: the pools share what the expert cache's full size leaves.  When every conversation fits there
+// whole, it is kept whole.  Else an idle one keeps the minimum, and the working ones the same most, as large as fits and
+// at least the minimum, which displaces experts if it must (kv_fit).  The rest of a conversation streams from RAM.
+// `draft`: bytes the drafter's prefix grows by.
+std::vector<QfnRuntime::KvShare> QfnRuntime::kv_share(qwada::core::SessionState& s, int64_t cells, int64_t draft) {
+    const int64_t grid = kv_floor, least = (qwada::core::qsa_kv_resident_min() + grid - 1) / grid * grid;
+    std::vector<KvShare> all;
+    std::vector<bool> works;
+    auto add = [&](qwada::core::SessionState& u, bool active) {
+        for (size_t i = 0; i < all.size(); ++i)
+            if (all[i].s->qsa_states == u.qsa_states) { works[i] = works[i] || active; return; }
+        all.push_back({&u, qwada::core::session_kv_cells(u), qwada::core::session_kv_pool(u)});
+        works.push_back(active);
+    };
+    add(s, true);
+    all[0].cells = std::max(all[0].cells, cells);
+    if (rsp != nullptr && (solo_busy || rsp->qsa_states != ss.qsa_states)) add(*rsp, true);
+    add(ss, false);
+    if (!bslot_ss.empty())
+        for (size_t b = 0; b < bslot_ss[0].size(); ++b) add(*bslot_ss[0][b], b < bs.size() && bs[b].active);
+    int64_t room = kv_room() - draft - std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes());
+    for (const KvShare& u : all) room += (int64_t) qwada::core::session_kv_mapped_bytes(*u.s);
+    auto pool = [&](size_t i, int64_t level) { return works[i] ? level : std::min(all[i].pool, level); };
+    auto fits = [&](int64_t level, int64_t idle) {
+        int64_t need = 0;
+        for (size_t i = 0; i < all.size(); ++i)
+            need += (int64_t) qwada::core::session_kv_bytes_for(*all[i].s, all[i].cells,
+                                                                 pool(i, works[i] ? level : std::min(idle, level)));
+        return need <= room;
+    };
+    const int64_t whole = (s.max_cells + grid - 1) / grid * grid;
+    int64_t level = whole, idle = whole;
+    if (!fits(whole, whole)) {
+        idle = least;
+        int64_t lo = least / grid, hi = whole / grid;   // the largest that fits, or the least
+        while (lo < hi) {
+            const int64_t mid = (lo + hi + 1) / 2;
+            if (fits(mid * grid, idle)) lo = mid;
+            else hi = mid - 1;
+        }
+        level = lo * grid;
+    }
+    for (size_t i = 0; i < all.size(); ++i) all[i].pool = pool(i, works[i] ? level : idle);
+    return all;
+}
+
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
 // cache's last slots) - false with `e` empty when that is not enough
 // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
@@ -308,11 +354,54 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     auto draft_growth = [&] {
         return dflash2 ? (int64_t) dflash2->prefix_bytes(cells, store) - prefix : 0;
     };
-    if (add <= 0 && draft_growth() <= previous_grant - prefix) return true;
+    // a streamed conversation whose pool does not hold it all may have a larger share by now
+    const bool share = kv_auto() && (add > 0 || qwada::core::session_kv_pool(s) < cells);
+    if (!share && add <= 0 && draft_growth() <= previous_grant - prefix) return true;
     const auto t0 = Clock::now();
     const int64_t had = qwada::core::session_kv_cells(s);
+    std::vector<KvShare> shares;
+    if (share) {
+        shares = kv_share(s, cells, std::max<int64_t>(0, draft_growth() - (previous_grant - prefix)));
+        if (idle_prompt && shares[0].pool < cells) {   // the kept prompt buffers go before any cell
+            idle_prompt.reset();
+            shares = kv_share(s, cells, std::max<int64_t>(0, draft_growth() - (previous_grant - prefix)));
+        }
+        if (!shrink) {   // beside a prompt read nothing is given back, and this pool grows by what is free now
+            shares.resize(1);
+            const int64_t most = kv_room() + (int64_t) qwada::core::session_kv_mapped_bytes(s);
+            int64_t& p = shares[0].pool;
+            p = std::min(p, (cells + kv_floor - 1) / kv_floor * kv_floor);
+            while (p - kv_floor >= qwada::core::qsa_kv_resident_min() &&
+                   (int64_t) qwada::core::session_kv_bytes_for(s, cells, p) > most) p -= kv_floor;
+        }
+        // the others only shrink here: each grows with its own cells
+        std::erase_if(shares, [&](const KvShare& u) {
+            return u.s != &s && u.pool >= std::min(u.cells, qwada::core::session_kv_pool(*u.s));
+        });
+        const int64_t now = qwada::core::session_kv_pool(s);
+        const bool same = add <= 0 && shares.size() == 1 && std::min(now, cells) == std::min(shares[0].pool, cells);
+        if (same && draft_growth() <= previous_grant - prefix) return true;
+    }
     if (shrink && !kv_drain(e)) return false;
     const int64_t before = xcache.slots(), cache_had = xcache.mapped_bytes();
+    // A refused growth leaves the pool as it was.
+    struct PoolBack {
+        qwada::core::SessionState& s;
+        int64_t pool;
+        bool kept = false;
+        ~PoolBack() { if (!kept) qwada::core::session_kv_set_pool(s, pool); }
+    } back{s, qwada::core::session_kv_pool(s)};
+    int64_t shared = 0;   // bytes the pools gave up
+    for (const KvShare& u : shares) {
+        const int64_t now = qwada::core::session_kv_pool(*u.s);
+        const int64_t mapped = (int64_t) qwada::core::session_kv_mapped_bytes(*u.s), at = qwada::core::session_kv_cells(*u.s);
+        qwada::core::session_kv_set_pool(*u.s, u.pool);
+        if (u.pool >= now || !shrink) continue;
+        if (!qwada::core::session_kv_unmap(*u.s, at, e)) { e = "elastic KV: " + e; return false; }
+        if (&u == &shares.front()) back.pool = u.pool;
+        shared += mapped - (int64_t) qwada::core::session_kv_mapped_bytes(*u.s);
+    }
+    if (share) add = (int64_t) qwada::core::session_kv_grow_bytes(s, cells);
     const uint64_t kv_had = qwada::core::session_kv_mapped_bytes(s);
     // Replan the optional prefix after prepare_request has trimmed it.
     grant_prefix(prefix, store);
@@ -433,17 +522,20 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
             return false;
         }
     }
+    back.kept = true;
     grant_prefix(prefix + draft, store);
     // the rest of what they held is the cache's again: what they gave back and the cache gave up, less these cells
     const int64_t kv_took = (int64_t) qwada::core::session_kv_mapped_bytes(s) - (int64_t) kv_had;
-    const int64_t returned = parked + previous_grant - (prefix + draft);
+    const int64_t returned = parked + shared + previous_grant - (prefix + draft);
     if (returned > 0 && !cache_regrow(returned + (cache_had - xcache.mapped_bytes()) - kv_took, e)) return false;
     if (pages.reused()) qwada::log::info("qwada serve", "elastic KV: reused %lld MiB of backing",
                                         (long long) (pages.reused() >> 20));
     ++kv_moves;
-    qwada::log::info("qwada serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
+    const std::string in_vram = qwada::core::session_kv_pool(s) < cells
+        ? " (" + std::to_string(qwada::core::session_kv_pool(s)) + " in VRAM)" : std::string();
+    qwada::log::info("qwada serve", "elastic KV: %lld cells backed%s (+%.0f MiB), the expert cache %lld -> %lld "
                          "slots, %lld experts displaced (%lld with a RAM copy, %lld routed of the rest), in %.1f ms",
-                 (long long) qwada::core::session_kv_cells(s), (double) add / 1048576.0, (long long) before,
+                 (long long) qwada::core::session_kv_cells(s), in_vram.c_str(), (double) add / 1048576.0, (long long) before,
                  (long long) xcache.slots(), (long long) displaced, (long long) with_home,
                  (long long) routed_no_home, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;

@@ -174,7 +174,8 @@ int sessions(Context& context) {
     // ---- THE ELASTIC KV.  A server on one GPU backs only the first kKvElasticFloor cells of each session's K/V pools at
     // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
     // them back from that tail (kv_fit below), so a short request decodes with the larger cache.  With KV streaming
-    // the pools stop growing at --kv-resident cells.  Not with --vram-elastic (that resizes the same tail).
+    // the pools stop growing at --kv-resident cells, or where the sessions' share ends (auto: QfnRuntime::kv_share, which
+    // is the elastic KV's).  Not with --vram-elastic (that resizes the same tail).
     // With --batch a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     constexpr int64_t kKvElasticFloor = 32768, kKvElasticFloorBatch = 4096;
@@ -182,6 +183,10 @@ int sessions(Context& context) {
     const int64_t kv_floor = o.serve && !multi_gpu && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
     qwada::core::qsa_set_kv_elastic(kv_floor);
+    if (o.kv_resident == kKvResidentAuto && kv_floor == 0) {
+        qwada::core::qsa_set_kv_resident(0);
+        qwada::log::info("qwada generate", "--kv-resident auto: no elastic KV here, every cell in VRAM");
+    }
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
@@ -199,8 +204,9 @@ int sessions(Context& context) {
             return 1;
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            qwada::log::info("qwada generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+            qwada::log::info("qwada generate", "KV streaming: %s%lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM",
+                         o.kv_resident == kKvResidentAuto ? "up to " : "",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) qwada::core::qsa_kv_host_bytes() / 1073741824.0);
         // the PLE block above built everything but the history, which session_init has just carved

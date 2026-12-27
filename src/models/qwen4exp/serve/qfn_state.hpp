@@ -462,6 +462,14 @@ private:
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
     bool peer_due_apply(std::string& e);
     bool kv_fit(qwada::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1, int store = -1);
+    /// --kv-resident auto: how the sessions' pools share the VRAM no expert needs, when session `s` holds `cells` cells.
+    struct KvShare {
+        qwada::core::SessionState* s;
+        int64_t cells;
+        int64_t pool;     ///< the most cells its pools hold
+    };
+    bool kv_auto() const { return o.kv_resident == kKvResidentAuto && ss.qsa_states[ss.qsa_primary()].kv_mode == 1; }
+    std::vector<KvShare> kv_share(qwada::core::SessionState& s, int64_t cells, int64_t draft);
     int64_t kv_base(const qwada::core::SessionState& s) const { return s.lazy() ? 0 : kv_floor; }   ///< the cells an empty session backs
     bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store = -1);
     /// Whether `s` may go on backing more than `cells`: nothing in VRAM waits for them.

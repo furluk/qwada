@@ -198,11 +198,11 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
 }
 
 std::optional<int> validate_kv_streaming(const Options& o) {
-    if (o.kv_resident < 0) {
-        qwada::log::error("qwada generate", "--kv-resident must be >= 0");
+    if (o.kv_resident < 0 && o.kv_resident != kKvResidentAuto) {
+        qwada::log::error("qwada generate", "--kv-resident must be auto or >= 0");
         return 2;
     }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
+    if (o.kv == "k8v4" && o.kv_resident != 0) {
         qwada::log::error("qwada generate", "--kv k8v4 does not support --kv-resident streaming (yet)");
         return 2;
     }

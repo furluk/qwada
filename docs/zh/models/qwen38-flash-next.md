@@ -32,7 +32,8 @@ QwAda 基准测试使用 `Qwen3.8-FN-UD-IQ4_XS.basalt`。[上游模型包仓库]
   在启动时为它的前 32,768 个 cell 提供后端。请求需要更多 cell 时从专家缓存借，不需要时还回。被它们挤出的专家在 RAM
   中保有副本：出借槽位自己的副本，或在读 prompt 的同时从文件复制的一份。空闲会话的 KV 在 15 秒后移到 RAM。启动行
   `elastic KV: ...` 给出具体数字。使用 `--kv-resident N` 时，会话的 K/V 占用到 N 个 cell 后不再增加 VRAM，其余从 RAM
-  读取；索引键仍随会话增长。
+  读取；索引键仍随会话增长。`--kv-resident auto` 让 N 随负载变化：每个工作中的会话 20,480 个 cell，专家留有空闲 VRAM
+  时更多。VRAM 不足时最大的 K/V 先缩小，无需复制。全部 K/V 同时保存在 pinned RAM 中。
 
 ## 长提示词
 

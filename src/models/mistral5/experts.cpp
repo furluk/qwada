@@ -46,7 +46,7 @@ struct Experts::Impl {
     core::ExpertCache cache;
     bool placed = false;
     unsigned long long *d_tab = nullptr, *tab = nullptr;   // [layer][n_expert] VRAM addresses: the card's, and pinned
-    bool tab_old = false;                  // both lack changes
+    bool tab_old = false, d_old = false;   // both lack changes; the card's lacks the pinned one's
     std::vector<uint8_t> layer_off;        // [layer]
     Placement where;
     int64_t draft_slots = 0;               // the drafter's slots, the first ones
@@ -139,13 +139,14 @@ struct Experts::Impl {
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
+    void enter(int l, int e) {
+        const int32_t s = where.slot_of(l, e);
+        tab[(size_t) l * n_expert + e] = s < 0 ? 0 : (unsigned long long) cache.device_slot(s);
+    }
     void sync_table() {
         for (int l = 0; l < n_layers; ++l)
-            for (int e = 0; e < n_expert; ++e) {
-                const int32_t s = where.slot_of(l, e);
-                tab[(size_t) l * n_expert + e] = s < 0 ? 0 : (unsigned long long) cache.device_slot(s);
-            }
-        tab_old = false;
+            for (int e = 0; e < n_expert; ++e) enter(l, e);
+        tab_old = false, d_old = true;
     }
     bool moving() const { return pool && !opt.frozen; }
     void start(std::vector<Placement::Move> moves) {
@@ -155,10 +156,15 @@ struct Experts::Impl {
             cudaMemcpyAsync(cache.device_slot(m.slot), blob(m.layer, m.e), blob_bytes, cudaMemcpyHostToDevice, copy);
         cudaEventRecord(arrived, copy);
     }
+    // No window is running: the CPU's thread and the last upload are done with the pinned table.
     void land() {
         where.done(coming);
+        for (const Placement::Move& m : coming) {
+            enter(m.layer, m.e);
+            if (m.out >= 0) enter(m.layer, m.out);
+        }
         coming.clear();
-        tab_old = true;
+        d_old = true;
     }
 
     void fail(const std::string& why) {
@@ -438,10 +444,9 @@ void Experts::turn() {
 
 void Experts::ready(void* stream) {
     Impl& p = *impl_;
-    if (p.tab_old) {
-        p.sync_table();
+    if (p.tab_old) p.sync_table();
+    if (std::exchange(p.d_old, false))
         cudaMemcpyAsync(p.d_tab, p.tab, (size_t) p.n_layers * p.n_expert * 8, cudaMemcpyHostToDevice, (cudaStream_t) stream);
-    }
     if (!p.server.joinable()) return;
     p.wakes.fetch_add(1, std::memory_order_seq_cst);
     if (p.napping.load(std::memory_order_seq_cst)) {

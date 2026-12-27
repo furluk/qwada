@@ -158,8 +158,12 @@ Flow QfnRequest::make_room() {
     if (!kv_ok && runtime_.kv_short) {
         // declined: the engine stays up, the solo session and its bookkeeping as they were
         runtime_.slot_held = SlotHeld{};
-        qwada::log::warn("qwada serve", "prompt of %lld tokens refused: %s", (long long) n, runtime_.err.c_str());
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        // only the server knows whether another request will end and make room
+        const bool may_wait = runtime_.admit_slot >= 0 && !solo_req;
+        qwada::log::warn("qwada serve", "prompt of %lld tokens %s: %s", (long long) n,
+                          may_wait ? "has no room now" : "refused", runtime_.err.c_str());
+        if (may_wait) std::printf("BWAIT %d %s\n", slot_b, runtime_.err.c_str());
+        else std::printf("ERR %s\n", runtime_.err.c_str());
         std::fflush(stdout);
         if (in_slot) {
             if (solo_req && !runtime_.ver.bind_session(&runtime_.ss, runtime_.err)) {

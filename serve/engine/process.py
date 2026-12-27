@@ -12,6 +12,8 @@ Protocol (one line each):
     `BSTOP <slot>`; `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`).
   * `BREAD <slot>:<ids> <slot>:<ids> ...` reads several prompts together, each but its last token into its slot ->
     `BREAD <ms> <slot>:<reused>:<held> ...`; each one's BGEN follows.
+  * `BWAIT <slot> <reason>` answers a BGEN whose K/V has no room: nothing was read. The server sends it again once
+    another request has ended, or refuses it when there is none.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
   * where a line holds `<ids>` it may say `^<to>:<from>:<keep>:<ids>` (INFO id_pages=N): the first `keep` ids of page
@@ -792,6 +794,9 @@ class ProcessEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
+            elif line.startswith("BWAIT "):              # no room for its K/V: neither DONE nor BADM follows
+                self._ctl_result = ("wait", False, line.split(" ", 2)[2].strip())
+                return
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # the engine refused it and is idle: no DONE follows
                 raise request_err(line[4:].strip())
@@ -1205,6 +1210,7 @@ class ProcessEngine:
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()
                     head = f"BGENI {slot} {left}{gen_keys()} {embeddings}" if embeddings else f"BGEN {slot} {left}{gen_keys()}"
+                    others = [b for b, x in enumerate(self.slot_busy) if x and b != slot]
                     self._send(f"{head} ", prompt)
                     self.slot_held[slot] = array("i")       # admission overwrites the slot
                     phase = "admit"
@@ -1226,6 +1232,19 @@ class ProcessEngine:
                         if x is None:
                             ask_yield()
                             yield None
+                    if self._ctl_result and self._ctl_result[0] == "wait":
+                        phase = "none"
+                        if not others:                      # nobody will make room
+                            raise request_err(self._ctl_result[2])
+                        holding = False
+                        self.ctl.release()
+                        with self.slot_cv:                  # its slot is free again; a request that ends makes room
+                            self.slot_busy[slot] = False
+                            self.slot_cv.notify_all()
+                            slot = None
+                        if (yield from self._wait_for_one_of(others, cancel)):
+                            return
+                        continue
                     self._note_first_reused(first, last0)
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     phase = "slot" if cont else "none"
@@ -1339,6 +1358,22 @@ class ProcessEngine:
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_cv.notify_all()
+
+    def _wait_for_one_of(self, slots: list[int], cancel):
+        """Until one of the busy `slots` is free, yielding None as heartbeat; returns whether the request was cancelled."""
+        beat = time.monotonic()
+        while True:
+            with self.slot_cv:
+                if not self.alive():
+                    raise EngineDied("the engine stopped unexpectedly")
+                if not all(self.slot_busy[b] for b in slots if b < len(self.slot_busy)):
+                    return cancel.is_set()
+                self.slot_cv.wait(timeout=0.5)
+            if cancel.is_set():
+                return True
+            if time.monotonic() - beat >= 10.0:
+                beat = time.monotonic()
+                yield None
 
     def _solo_kept(self, slot, prompt: array, gen: array) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt and every token it fed (all but the last) there."""

@@ -117,6 +117,15 @@ while True:
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # refused up front, then idle (no DONE)
             print("ERR refused: images are not enabled", flush=True)
             continue
+        if bslot is None and bytes(int(x) & 255 for x in ids).find(b"NEVERFITS") >= 0:
+            print("ERR elastic KV: no room", flush=True)
+            continue
+        text = bytes(int(x) & 255 for x in ids)
+        if bslot is not None and (text.find(b"NOROOM") >= 0 and active or text.find(b"NEVERFITS") >= 0):
+            print(f"BWAIT {slot} elastic KV: no room", flush=True)
+            if log:
+                log.write(f"BWAIT {slot}\n"); log.flush()
+            continue
         if log:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         toks = reply(ids)
@@ -332,6 +341,54 @@ class ParallelService(unittest.TestCase):
         go(second)
         a.join(30)
         return res
+
+    def test_a_request_without_room_waits_for_another_to_end(self):
+        self.start(3)
+        texts = ["first question LONGREPLY", "NOROOM while another decodes"]
+        out, errors = {}, []
+
+        def go(t):
+            try:
+                out[t] = self.chat(t)
+            except Exception as e:   # noqa: BLE001 - reported below
+                errors.append(e)
+
+        threads = [threading.Thread(target=go, args=(t,)) for t in texts]
+        for th in threads:
+            th.start()
+            time.sleep(0.1)
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(out[texts[1]]["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(out[texts[0]]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        log = self.log.read_text().splitlines()
+        self.assertEqual(sum(x.startswith("BWAIT") for x in log), 1)   # asked once, then only after the other's end
+        self.assertEqual(self.get("/metrics")["live"].get("queue_depth", 0), 0)
+
+    def test_a_request_that_never_fits_is_refused_once_the_others_ended(self):
+        self.start(3)
+        res = {}
+
+        def go(t):
+            t0 = time.monotonic()
+            try:
+                res[t] = (self.chat(t)["choices"][0]["message"]["content"], time.monotonic() - t0)
+            except urllib.error.HTTPError as e:
+                res[t] = (e.code, time.monotonic() - t0)
+
+        texts = ["first question LONGREPLY", "NEVERFITS while another decodes", "NEVERFITS too"]
+        threads = [threading.Thread(target=go, args=(t,)) for t in texts]
+        for th in threads:
+            th.start()
+            time.sleep(0.05)
+        for th in threads:
+            th.join(timeout=60)
+        self.assertEqual(res[texts[0]][0], "ok, " + "la " * 15 + "done.")
+        for t in texts[1:]:
+            self.assertEqual(res[t][0], 500, res)
+            self.assertLess(res[t][1], 20, res)
+        self.assertEqual(self.get("/metrics")["live"].get("queue_depth", 0), 0)
 
     def test_a_long_prompt_gives_way_to_a_short_one(self):
         """A long solo prompt read gives way at a chunk boundary to a short request, then continues and is answered."""

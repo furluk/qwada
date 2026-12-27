@@ -17,6 +17,7 @@ beside `bin/`. Use `--expert-profile` to set a different expert profile. [Suppor
 `--parallel N` (1 to 8) serves N requests at once in batch slots. Further requests wait in arrival order. `--max-context` is shared:
 each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gives four slots of 65,536). A request longer than its slot
 is refused with a 400 that names the length. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
+A request whose K/V has no room beside the running ones waits until one of them ends.
 
 Every slot drafts for its own request, and the slots' tokens and drafts share windows of up to eight rows, or 16 on
 Qwen4 while one GPU holds every expert. One graph drafts for all slots. With DFlash2, each slot keeps its own drafter context (11 MiB on

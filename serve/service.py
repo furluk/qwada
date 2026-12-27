@@ -748,9 +748,9 @@ class Service:
             return kwargs
         return dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
 
-    def _may_think(self, kwargs: dict, force) -> bool:
-        """Whether the reply may hold thinking; not when it starts inside a forced call."""
-        return kwargs.get("enable_thinking", True) is not False or (self.dialect.always_thinks and not force)
+    def _may_think(self, kwargs: dict) -> bool:
+        """Whether the reply may hold thinking. A forced call opens after it, else at the prompt's end."""
+        return self.dialect.always_thinks or kwargs.get("enable_thinking", True) is not False
 
     def render_prompt(self, messages, tools, kwargs) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
@@ -812,7 +812,7 @@ class Service:
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
         text, plain = self.render_text(messages, tools, kwargs)
-        tail = force if force and kwargs.get("enable_thinking", True) is False else ""
+        tail = force if force and not self._may_think(kwargs) else ""
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):
@@ -825,7 +825,7 @@ class Service:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens)
         prompt.max_new = max_new
-        return prompt, self._may_think(kwargs, force), max_new
+        return prompt, self._may_think(kwargs), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -843,7 +843,7 @@ class Service:
         elif getattr(self.engine, "takes_text", False) and not getattr(self.engine, "batch", 0):
             return self._prepare_text(messages, tools, kwargs, max_new, force)
         ids = self.encode_prompt(messages, tools, kwargs)
-        if force and kwargs.get("enable_thinking", True) is False:
+        if force and not self._may_think(kwargs):
             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         if images:
             pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
@@ -908,7 +908,7 @@ class Service:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, self._may_think(kwargs, force), max_new
+        return ids, self._may_think(kwargs), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:

@@ -17,7 +17,7 @@ class Dialect:
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     strict_literals = False                 # message text never keeps a control tag (an encoder that reads it all as data)
     call_newlines = 2                       # newlines the template puts between the thinking's end and a call
-    always_thinks = False                   # thinking off only turns it down: the reply may still open with a block
+    always_thinks = False                   # thinking off only turns it down: a reply, a forced call too, may open with a block
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
 
     def effort_level(self, level):

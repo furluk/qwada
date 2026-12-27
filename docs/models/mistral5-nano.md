@@ -32,8 +32,10 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **System RAM:** all experts stay in page-locked RAM, 46.2 GiB with the drafter's. The start is refused when that much is not free
   above `--ram-reserve-mib`.
 - **VRAM:** 4.3 GiB of dense weights and the conversation, then copies of the most-routed experts in what is left.
-  `--expert-cache N` sets their number, and `--vram-reserve-mib` leaves more or less free. The copies are chosen at the start and stay.
-  The CPU computes the experts without a copy.
+  `--expert-cache N` sets their number, and `--vram-reserve-mib` leaves more or less free. The CPU computes the experts without a copy.
+- **The copies follow the conversation:** a read of up to 4,096 tokens leaves the experts it copied in where unused ones were, and up to
+  16 experts are exchanged beside each decode window. An expert's worth is its recent use, with the shipped ranking as a start. The
+  drafter's experts always stay.
 - **Context:** 528 bytes of attention cache and 132 bytes of indexer keys a position in each attention layer. `--kv` takes `fp8`
   (default) or `int8`, the same size.
 
@@ -44,7 +46,7 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
   few tokens chose in the meantime.
 - **Longer ones** are read on the GPU alone, in chunks of up to 4,096 tokens and passes of up to eight chunks. Each pass copies every
   expert without a VRAM copy over PCIe once, about 32 GiB, so the time of that copy is the least such a read takes.
-- **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 5 GiB for a long one, and fills them again before the reply.
+- **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 5 GiB for a long one. They are filled again during the reply.
   With too few copies to borrow from (`--expert-cache`), every prompt runs as decode windows.
 
 ## Chat format

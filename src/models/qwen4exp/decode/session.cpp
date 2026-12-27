@@ -191,6 +191,44 @@ void session_kv_stage(const SessionState& s, int64_t pages) {
         if (KvHome* h = s.qsa_states[s.qsa_ord0 + j].home) h->staged = pages;
 }
 
+void session_kv_forget(const SessionState& s) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) qsa_kv_forget(s.qsa_states[s.qsa_ord0 + j]);
+}
+
+bool session_kv_in_ram(const SessionState& s) {
+    return s.qsa_states != nullptr && s.qsa_alloc > 0 && qsa_kv_in_ram(s.qsa_states[s.qsa_ord0]);
+}
+
+int64_t session_kv_ram_cells(const SessionState& s) {
+    return s.qsa_states != nullptr && s.qsa_alloc > 0 ? qsa_kv_ram_cells(s.qsa_states[s.qsa_ord0]) : 0;
+}
+
+uint64_t session_kv_ram_bytes(const SessionState& s, int64_t cells) {
+    uint64_t n = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        n += qsa_kv_ram_bytes(s.qsa_states[s.qsa_ord0 + j], cells);
+    return n;
+}
+
+uint64_t session_kv_ram_held(const SessionState& s) {
+    uint64_t n = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) n += qsa_kv_ram_held(s.qsa_states[s.qsa_ord0 + j]);
+    return n;
+}
+
+bool session_kv_ram_resize(const SessionState& s, const ModelGeometry& g, int64_t cells, std::string& err) {
+    const RamPool* pool = qsa_kv_ram();
+    const uint64_t want = session_kv_ram_bytes(s, cells), had = session_kv_ram_held(s);
+    if (pool == nullptr || (want == had && (cells > 0) == (session_kv_ram_cells(s) > 0))) return true;
+    if (want > had && want - had > pool->free_bytes()) { err = "the shared RAM is full"; return false; }
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        if (!qsa_kv_ram_resize(s.qsa_states[s.qsa_ord0 + j], g, cells, nullptr, err)) return false;
+    const cudaError_t status = cudaStreamSynchronize(nullptr);
+    if (status == cudaSuccess) return true;
+    err = std::string("copying K/V to the shared RAM failed: ") + cudaGetErrorString(status);
+    return false;
+}
+
 int64_t session_kv_pool(const SessionState& s) {
     if (s.qsa_states == nullptr || s.qsa_alloc <= 0) return s.max_cells;
     const QsaState& st = s.qsa_states[s.qsa_ord0];
@@ -212,7 +250,8 @@ int64_t session_kv_cells(const SessionState& s) {
         c = c < 0 ? a->cells() : std::min(c, a->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
-    return c;
+    const int64_t ram = session_kv_ram_cells(s);
+    return ram > 0 ? std::min(c, ram) : c;
 }
 
 uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells) {

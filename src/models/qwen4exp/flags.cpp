@@ -44,6 +44,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         const std::string v = args.next("--kv-resident");
         o.kv_resident = v == "auto" ? kKvResidentAuto : std::atoll(v.c_str());
     }
+    else if (a == "--kv-ram-mib") o.kv_ram_mib = std::atoll(args.next("--kv-ram-mib"));
     else if (a == "--no-capture") o.no_capture = true;
     else if (a == "--no-pool") o.no_pool = true;
     else if (a == "--stage-timing") o.stage_timing = true;

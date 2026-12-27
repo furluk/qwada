@@ -467,9 +467,13 @@ private:
         qwada::core::SessionState* s;
         int64_t cells;
         int64_t pool;     ///< the most cells its pools hold
+        bool no_ram = false;   ///< it works and holds all its cells in VRAM because the shared RAM has no room for them
     };
     bool kv_auto() const { return o.kv_resident == kKvResidentAuto && ss.qsa_states[ss.qsa_primary()].kv_mode == 1; }
     std::vector<KvShare> kv_share(qwada::core::SessionState& s, int64_t cells, int64_t draft);
+    bool kv_ram_make_room(const std::vector<KvShare>& shares, std::string& e);
+    bool kv_ram_settle(qwada::core::SessionState& s, int64_t cells, std::string& e);
+    bool kv_ram_drop(qwada::core::SessionState& s, std::string& e);
     int64_t kv_base(const qwada::core::SessionState& s) const { return s.lazy() ? 0 : kv_floor; }   ///< the cells an empty session backs
     bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store = -1);
     /// Whether `s` may go on backing more than `cells`: nothing in VRAM waits for them.
@@ -478,7 +482,7 @@ private:
     uint64_t row_hash(int t);
     bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e, int64_t pad = 0);
     std::vector<std::pair<double, int>> idle_list(const qwada::core::SessionState* s, bool any);
-    int64_t park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e);
+    int64_t park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e, bool in_shared_ram = false);
     bool park_one(int b, std::string& e);
     bool park_idle_engine(std::string& e) override;
     void enc_command(const std::string& cmd) override;

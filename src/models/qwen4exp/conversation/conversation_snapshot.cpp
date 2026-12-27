@@ -73,7 +73,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
-    const bool host = st.kv_mode != 0 && !resident;
+    const bool host = qsa_kv_in_ram(st) && !resident;
     if (st.kv_hybrid) return {st.k_q, st.v_q4, st.k_scale, nullptr, st.idx_pooled};
     if (st.kv_q4)
         return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled};
@@ -108,8 +108,14 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
     return true;
 }
 
-// An elastic state backs only a prefix of its cells; a copy past it would fault inside the driver.
+// An elastic state backs only a prefix of its cells; a copy past it would fault inside the driver.  So does the shared
+// RAM, and past that a copy would be lost.
 bool backed(const QsaState& st, const Layout& l, std::string& error) {
+    if (st.ram != nullptr && (qsa_kv_in_ram(st) ? qsa_kv_ram_cells(st) < l.cells : !qsa_kv_pool_covers(st, l.cells))) {
+        error = "conversation snapshot: " + std::to_string((long long) l.cells) + " cells to copy, neither in VRAM nor "
+                "backed by RAM";
+        return false;
+    }
     if (!st.kv_arena || st.kv_arena->cells() >= l.cells) return true;
     error = "conversation snapshot: " + std::to_string((long long) l.cells) + " cells to copy, " +
             std::to_string((long long) st.kv_arena->cells()) + " backed";
@@ -195,7 +201,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 for (size_t m; n; p += m, at += m, n -= m) {
                     m = std::min(n, block - at % block);
                     pieces->push_back({int64_t(at / unit) * unit_cells, p, static_cast<const uint8_t*>(src[i]) + at, m,
-                                       st.kv_mode != 0 && i != 4});
+                                       qsa_kv_in_ram(st) && i != 4});
                 }
                 return true;
             });

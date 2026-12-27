@@ -254,7 +254,7 @@ The two-pass scorer, its validation and its measurements: [two-pass.md](two-pass
 - **Glue-path formats** (Q5_K/Q6_K gate/up rows, IQ4_XS gate/up rows, (IQ3_S|IQ4_XS)/Q8_0 pairs). Same row dots and
   accumulation order, fused launches only; `dec_moe_parity --kq` and `native_grouped_parity --glue` pass bitwise on sm_89.
 - **K/V streaming** (`kv_stream`, `--kv-resident`). The same bytes from VRAM or RAM, in solo and batch windows;
-  `kv_stream_parity` passes on sm_89, also while the pool grows, shrinks or holds the whole K/V.
+  `kv_stream_parity` passes on sm_89, also while the pool grows, shrinks or holds the whole K/V. `prompt_split_state_test` covers RAM shared by `--kv-ram-mib`.
 
 On the deployed IQ4_XS pack, 64 greedy tokens (prose ids, int8 KV, expert cache 700, swaps 0, one RTX 4090 at 450 W) are
 identical between the pre-merge build and this one.

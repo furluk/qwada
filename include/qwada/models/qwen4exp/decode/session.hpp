@@ -113,6 +113,7 @@ void session_release(SessionState& s);
 /// The elastic KV of a session's QSA layers (qsa_set_kv_elastic).  `session_kv_cells`: the cells every layer has
 /// backed (-1: not elastic, every cell is).  `session_kv_grow_bytes`: the VRAM backing `cells` would add.  `map`
 /// backs at least `cells` cells in every layer (zeroed); `unmap` gives back what lies past `cells`.
+/// With the shared RAM behind a session, no more cells than it backs.
 int64_t session_kv_cells(const SessionState& s);
 /// Streamed layers of an elastic session: the most cells their VRAM pools may hold (every other session: the context).
 /// Setting it maps nothing: `session_kv_map` / `session_kv_unmap` with the session's cells follow it.
@@ -127,6 +128,17 @@ bool session_kv_pool_covers(const SessionState& s, int64_t cells);
 bool session_kv_bring_home(const SessionState& s, const ModelGeometry& g, int64_t cells);
 /// The pages the session's next prompt read stages from the host copy (KvHome::staged).
 void session_kv_stage(const SessionState& s, int64_t pages);
+/// qsa_kv_forget for every layer.
+void session_kv_forget(const SessionState& s);
+/// The shared RAM (qsa_set_kv_ram) over the session's layers: whether their host copies hold the cells, the cells it
+/// backs, and the bytes backing the first `cells` takes of it (0 for a session that pins its own).
+bool session_kv_in_ram(const SessionState& s);
+int64_t session_kv_ram_cells(const SessionState& s);
+uint64_t session_kv_ram_bytes(const SessionState& s, int64_t cells);
+uint64_t session_kv_ram_held(const SessionState& s);   ///< the bytes it holds now
+/// qsa_kv_ram_resize for every layer; waits for the copies.  False with `err` before anything changed when the pool has
+/// too little left.
+bool session_kv_ram_resize(const SessionState& s, const ModelGeometry& g, int64_t cells, std::string& err);
 uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells);
 uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 /// ... with pools of at most `pool` cells (session_kv_set_pool).

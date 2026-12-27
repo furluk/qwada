@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 #include "qwada/log.hpp"
 namespace qwada::core {
@@ -413,6 +414,9 @@ uint64_t g_kv_host_bytes = 0;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
 
+// the RAM the streamed states share (null: each pins its own)
+RamPool* g_kv_ram = nullptr;
+
 /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
 struct KvPlan {
     int mode = 0;
@@ -464,12 +468,64 @@ void kv_home_reset(const QsaState& st, void* stream) {
 }
 }  // namespace
 
+/// One address range per array of the host copy, each page-major, so the first cells are a prefix of every one.
+struct KvRam {
+    std::vector<std::unique_ptr<RamPool::Range>> arrays;
+    std::vector<uint64_t> page_bytes;
+    int64_t cells = 0;   // what the pieces hold, at least what was asked for
+};
+
+void qsa_set_kv_ram(RamPool* pool) { g_kv_ram = pool; }
+RamPool* qsa_kv_ram() { return g_kv_ram; }
+
+bool qsa_kv_in_ram(const QsaState& st) { return st.kv_mode != 0 && (st.ram == nullptr || st.ram->cells > 0); }
+
+int64_t qsa_kv_ram_cells(const QsaState& st) { return st.ram != nullptr ? st.ram->cells : 0; }
+
+uint64_t qsa_kv_ram_bytes(const QsaState& st, int64_t cells) {
+    uint64_t n = 0;
+    if (st.ram != nullptr)
+        for (size_t i = 0; i < st.ram->arrays.size(); ++i)
+            n += st.ram->arrays[i]->need((uint64_t) kv_pages(cells) * st.ram->page_bytes[i]);
+    return n;
+}
+
+uint64_t qsa_kv_ram_held(const QsaState& st) {
+    uint64_t n = 0;
+    if (st.ram != nullptr)
+        for (const auto& a : st.ram->arrays) n += a->backed();
+    return n;
+}
+
+bool qsa_kv_ram_resize(const QsaState& st, const ModelGeometry& g, int64_t cells, void* stream, std::string& err) {
+    if (st.ram == nullptr) return true;
+    KvRam& r = *st.ram;
+    const int64_t pages = kv_pages(cells);
+    const uint64_t want = qsa_kv_ram_bytes(st, cells), had = qsa_kv_ram_held(st);
+    if (want > had && want - had > g_kv_ram->free_bytes()) { err = "the shared RAM is full"; return false; }
+    for (size_t i = 0; i < r.arrays.size(); ++i)
+        if (!r.arrays[i]->resize((uint64_t) pages * r.page_bytes[i], err)) return false;
+    const bool fresh = r.cells == 0;
+    int64_t held = pages > 0 ? INT64_MAX : 0;
+    for (size_t i = 0; pages > 0 && i < r.arrays.size(); ++i)
+        held = std::min(held, (int64_t) (r.arrays[i]->backed() / r.page_bytes[i]));
+    r.cells = held * kv_page_cells();
+    if (fresh && held > 0)
+        qwada::kernels::kv_stage_to_host(qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                          std::min(held, st.home->pages), qsa_shapes(g), stream);
+    return true;
+}
+
 bool qsa_kv_at_home(const QsaState& st, int64_t cells) {
     return st.kv_mode == 0 || (st.home != nullptr && kv_pages(cells) <= st.home->pages);
 }
 
 bool qsa_kv_pool_covers(const QsaState& st, int64_t cells) {
     return st.kv_mode == 0 || (st.home != nullptr && kv_pages(cells) <= st.home->live);
+}
+
+void qsa_kv_forget(const QsaState& st) {
+    if (st.kv_mode == 1) kv_home_reset(st, nullptr);
 }
 
 void qsa_kv_wrote(const QsaState& st, int64_t cells) {
@@ -479,13 +535,20 @@ void qsa_kv_wrote(const QsaState& st, int64_t cells) {
 bool qsa_kv_window(const QsaState& st, int64_t cells) {
     qsa_kv_wrote(st, cells);
     if (qsa_kv_at_home(st, cells)) return true;
+    if (!qsa_kv_in_ram(st)) {   // the slots are the only copy: a resolve would evict them
+        qwada::log::error("qwada", "a conversation whole in VRAM was asked for %lld cells, past its pool",
+                           (long long) cells);
+        std::exit(1);
+    }
     if (st.home != nullptr) st.home->pages = 0;
     return false;
 }
 
 void qsa_kv_reload(const QsaState& st, const ModelGeometry& g, int64_t cells, void* stream, const QsaState* from) {
     if (st.kv_mode != 1) return;
-    if (qsa_kv_pool_covers(st, cells)) {
+    if (!qsa_kv_in_ram(st)) {   // the slots were written themselves
+        kv_home_reset(st, stream);
+    } else if (qsa_kv_pool_covers(st, cells)) {
         kv_home_reset(st, stream);
         qwada::kernels::KvHostPools src = st.host;
         if (from != nullptr)
@@ -666,7 +729,32 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = qwada::kernels::KvHostPools{};
-    if (p.mode != 0) {
+    if (p.mode == 1 && g_kv_ram != nullptr) {
+        const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
+        const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / qwada::kernels::KV_Q8_GROUP) * 2;
+        st.ram = new KvRam();
+        if (st.kv_q4) st.ram->page_bytes = {pr * q4_row, pr * q4_row};
+        else if (st.kv_int8) st.ram->page_bytes = {code, code, scale, scale};
+        else st.ram->page_bytes = {code * 2, code * 2};
+        std::vector<uint8_t*> a;
+        for (const uint64_t b : st.ram->page_bytes) {
+            std::string err;
+            st.ram->arrays.push_back(std::make_unique<RamPool::Range>());
+            if (!st.ram->arrays.back()->open(*g_kv_ram, (uint64_t) pages * b, err)) {
+                qwada::log::error("qwada", "KV streaming: %s", err.c_str());
+                return 0;
+            }
+            a.push_back(st.ram->arrays.back()->data());
+        }
+        if (st.kv_q4) {
+            st.host.k_q4 = a[0]; st.host.v_q4 = a[1];
+        } else if (st.kv_int8) {
+            st.host.k_q = (int8_t*) a[0]; st.host.v_q = (int8_t*) a[1];
+            st.host.k_scale = (uint16_t*) a[2]; st.host.v_scale = (uint16_t*) a[3];
+        } else {
+            st.host.k_pool = (uint16_t*) a[0]; st.host.v_pool = (uint16_t*) a[1];
+        }
+    } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * qwada::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -720,10 +808,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else if (p.mode == 1) {
         st.home = new KvHome();
         qwada::kernels::kv_stream_reset(st.map, nullptr);
-        const auto resize = [map = st.map, home = st.home](int64_t held) {
+        const auto resize = [map = st.map, home = st.home, ram = st.ram](int64_t held) {
             const int64_t live = std::min(held, map.n_slots), was = home->live;
             qwada::kernels::kv_stream_resize(map, live, nullptr);
             home->live = live;
+            // without a RAM copy a pool only leaves cells that nothing reads again
+            if (ram != nullptr && ram->cells == 0) home->written = std::min(home->written, std::min(was, live) * kv_page_cells());
             // new slots join the row while nothing was written past it: their cells are still to come
             if (home->pages == was && live > was && kv_pages(home->written) <= was) {
                 qwada::kernels::kv_stream_claim(map, was, live, nullptr);
@@ -748,6 +838,8 @@ void qsa_state_release(QsaState& st) {
     st.kv_arena = nullptr;
     delete st.home;
     st.home = nullptr;
+    delete st.ram;
+    st.ram = nullptr;
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, bool keep_cells) {
@@ -868,8 +960,9 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
     const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / qwada::kernels::KV_Q8_GROUP) * 2;
     const uint64_t q4 = pr * qwada::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-    // a streamed state's cells are its host copy, which has the identity layout of a whole pool
-    const bool dh = dst.kv_mode == 1, sh = src.kv_mode == 1;
+    // a streamed state's cells are its host copy, which has the identity layout of a whole pool (as its slots have
+    // when they are the only copy)
+    const bool dh = qsa_kv_in_ram(dst), sh = qsa_kv_in_ram(src);
     struct Arr { void* d; const void* s; uint64_t page; };
     std::vector<Arr> arrs;
     if (src.kv_hybrid) arrs = {{dst.k_q, src.k_q, code}, {dst.k_scale, src.k_scale, scale}, {dst.v_q4, src.v_q4, q4}};

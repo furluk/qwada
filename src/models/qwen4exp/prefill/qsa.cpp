@@ -175,7 +175,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     // a long chunk at home writes its slots, and the link's own engine takes the cells to the host copy from there while
     // the next layers run; a later stage reads its layers' host copies itself, so there the append writes them
-    bool ship = st.kv_mode == 1 && !staged && T >= kKvShipRows && LB == 0 && LE == g.n_layers && remote_device < 0 && !m.pp;
+    bool ship = core::qsa_kv_in_ram(st) && !staged && T >= kKvShipRows && LB == 0 && LE == g.n_layers && remote_device < 0 && !m.pp;
     if (ship) {
         cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
         ship = cudaStreamIsCapturing(m.cs, &capturing) == cudaSuccess && capturing == cudaStreamCaptureStatusNone &&
@@ -202,7 +202,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         core::qsa_kv_wrote(to, r.p0 + r.n);
         const float *keys = m.Kc + r.at * 512, *values = m.Vc + r.at * 512;
         const qwada::kernels::KvHostPools* stage = staged ? &m.stage : nullptr;
-        const qwada::kernels::KvHostPools* host = ship ? nullptr : &to.host;
+        const qwada::kernels::KvHostPools* host = ship || !core::qsa_kv_in_ram(to) ? nullptr : &to.host;
         if (to.kv_hybrid) {
             kv_append(keys, keys, r.n, r.p0, to.page_table, s.page_size, nullptr, nullptr,
                       to.k_q, to.k_q, to.k_scale, to.k_scale, m.cs, nullptr,   // mode 0: no host mirror
@@ -221,6 +221,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         cudaStreamWaitEvent(m.kv_out, m.kv_ev, 0);
         for (const Segment& r : segments) {
             const core::QsaState& to = state_of(r);
+            if (!core::qsa_kv_in_ram(to)) continue;
             qwada::kernels::kv_stage_to_host(core::qsa_attn_pools(to), to.host, core::qsa_kv_format(to),
                                               (r.p0 + r.n + s.page_size - 1) / s.page_size, s, m.kv_out, r.p0 / s.page_size);
         }

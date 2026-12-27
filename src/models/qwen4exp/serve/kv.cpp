@@ -297,7 +297,9 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
 
 // The experts come first: the pools share what the expert cache's full size leaves.  When every conversation fits there
 // whole, it is kept whole.  Else an idle one keeps the minimum, and the working ones the same most, as large as fits and
-// at least the minimum, which displaces experts if it must (kv_fit).  The rest of a conversation streams from RAM.
+// at least the minimum, which displaces experts if it must (kv_fit).  The rest of a conversation streams from RAM.  When
+// the RAM is a shared pool, those it has no room for stay whole in VRAM: it goes to the conversations that stream
+// already, then to `s`, then to idle ones, then to the longest.
 // `draft`: bytes the drafter's prefix grows by.
 std::vector<QfnRuntime::KvShare> QfnRuntime::kv_share(qwada::core::SessionState& s, int64_t cells, int64_t draft) {
     const int64_t grid = kv_floor, least = (qwada::core::qsa_kv_resident_min() + grid - 1) / grid * grid;
@@ -317,7 +319,33 @@ std::vector<QfnRuntime::KvShare> QfnRuntime::kv_share(qwada::core::SessionState&
         for (size_t b = 0; b < bslot_ss[0].size(); ++b) add(*bslot_ss[0][b], b < bs.size() && bs[b].active);
     int64_t room = kv_room() - draft - std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes());
     for (const KvShare& u : all) room += (int64_t) qwada::core::session_kv_mapped_bytes(*u.s);
-    auto pool = [&](size_t i, int64_t level) { return works[i] ? level : std::min(all[i].pool, level); };
+    const int64_t whole = (s.max_cells + grid - 1) / grid * grid;
+    std::vector<uint8_t> streams(all.size(), 1);
+    if (const qwada::core::RamPool* ram = qwada::core::qsa_kv_ram()) {
+        std::vector<int> rank(all.size());
+        std::vector<size_t> order(all.size());
+        int64_t left = (int64_t) ram->free_bytes();
+        for (size_t i = 0; i < all.size(); ++i) {
+            const qwada::core::SessionState& u = *all[i].s;
+            const int64_t held = (int64_t) qwada::core::session_kv_ram_held(u);
+            order[i] = i;
+            rank[i] = i == 0 ? 1 : held > 0 && !qwada::core::session_kv_at_home(u, all[i].cells) ? 0 : works[i] ? 3 : 2;
+            if (rank[i] != 0) left += held;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return rank[a] != rank[b] ? rank[a] < rank[b] : all[a].cells > all[b].cells;
+        });
+        for (const size_t i : order) {
+            if (rank[i] == 0 || all[i].cells <= least) continue;
+            const int64_t need = (int64_t) qwada::core::session_kv_ram_bytes(*all[i].s, all[i].cells);
+            streams[i] = need <= left ? 1 : 0;
+            if (streams[i]) left -= need;
+        }
+    }
+    auto pool = [&](size_t i, int64_t level) {
+        if (!streams[i]) return works[i] ? whole : all[i].pool;
+        return works[i] ? level : std::min(all[i].pool, level);
+    };
     auto fits = [&](int64_t level, int64_t idle) {
         int64_t need = 0;
         for (size_t i = 0; i < all.size(); ++i)
@@ -325,7 +353,6 @@ std::vector<QfnRuntime::KvShare> QfnRuntime::kv_share(qwada::core::SessionState&
                                                                  pool(i, works[i] ? level : std::min(idle, level)));
         return need <= room;
     };
-    const int64_t whole = (s.max_cells + grid - 1) / grid * grid;
     int64_t level = whole, idle = whole;
     if (!fits(whole, whole)) {
         idle = least;
@@ -337,8 +364,60 @@ std::vector<QfnRuntime::KvShare> QfnRuntime::kv_share(qwada::core::SessionState&
         }
         level = lo * grid;
     }
-    for (size_t i = 0; i < all.size(); ++i) all[i].pool = pool(i, works[i] ? level : idle);
+    for (size_t i = 0; i < all.size(); ++i) {
+        all[i].pool = pool(i, works[i] ? level : idle);
+        all[i].no_ram = !streams[i] && works[i] && all[i].cells > level;
+    }
     return all;
+}
+
+// The shared RAM `shares` are about to take, from the sessions that hold some but are whole in VRAM anyway or empty
+bool QfnRuntime::kv_ram_make_room(const std::vector<KvShare>& shares, std::string& e) {
+    const qwada::core::RamPool* ram = qwada::core::qsa_kv_ram();
+    if (ram == nullptr) return true;
+    int64_t need = 0;
+    for (const KvShare& u : shares)
+        if (u.pool < u.cells)
+            need += std::max<int64_t>(0, (int64_t) qwada::core::session_kv_ram_bytes(*u.s, u.cells) -
+                    (int64_t) qwada::core::session_kv_ram_held(*u.s));
+    auto give = [&](qwada::core::SessionState& u) {
+        const bool takes = std::any_of(shares.begin(), shares.end(), [&](const KvShare& x) {
+            return x.s->qsa_states == u.qsa_states && x.pool < x.cells;
+        });
+        return need <= (int64_t) ram->free_bytes() || takes || qwada::core::session_kv_ram_cells(u) == 0 ||
+               !qwada::core::session_kv_at_home(u, qwada::core::session_kv_cells(u)) || kv_ram_drop(u, e);
+    };
+    if (!give(ss)) return false;
+    if (!bslot_ss.empty())
+        for (const auto& u : bslot_ss[0])
+            if (!give(*u)) return false;
+    return true;
+}
+
+// `s` goes on without the shared RAM: its cells are all in VRAM, or nobody needs them any more
+bool QfnRuntime::kv_ram_drop(qwada::core::SessionState& s, std::string& e) {
+    if (qwada::core::session_kv_ram_cells(s) == 0) return true;
+    if (kvd.holds(s)) kvd_finish();
+    if (qwada::core::session_kv_ram_resize(s, g, 0, e)) return true;
+    e = "elastic KV: " + e;
+    return false;
+}
+
+// The shared RAM behind `s` follows its cells.  When it has no room for them, they come home to the pool that holds
+// them all by now.
+bool QfnRuntime::kv_ram_settle(qwada::core::SessionState& s, int64_t cells, std::string& e) {
+    const int64_t held = qwada::core::session_kv_ram_cells(s);
+    if (held == 0 || held >= cells) return true;
+    if (qwada::core::session_kv_ram_bytes(s, cells) - qwada::core::session_kv_ram_held(s) <=
+        qwada::core::qsa_kv_ram()->free_bytes()) {
+        if (qwada::core::session_kv_ram_resize(s, g, cells, e)) return true;
+        e = "elastic KV: " + e;
+        return false;
+    }
+    if (qwada::core::session_kv_pool_covers(s, cells) && qwada::core::session_kv_bring_home(s, g, held))
+        return kv_ram_drop(s, e);
+    e = "elastic KV: the shared RAM is full";
+    return false;
 }
 
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
@@ -355,35 +434,62 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
         return dflash2 ? (int64_t) dflash2->prefix_bytes(cells, store) - prefix : 0;
     };
     // a streamed conversation whose pool does not hold it all may have a larger share by now
-    const bool share = kv_auto() && (add > 0 || qwada::core::session_kv_pool(s) < cells);
+    const auto ram_lags = [&] {
+        const int64_t held = qwada::core::session_kv_ram_cells(s);
+        return held > 0 && held < cells;
+    };
+    const bool share = kv_auto() && (add > 0 || qwada::core::session_kv_pool(s) < cells || ram_lags());
     if (!share && add <= 0 && draft_growth() <= previous_grant - prefix) return true;
     const auto t0 = Clock::now();
     const int64_t had = qwada::core::session_kv_cells(s);
     std::vector<KvShare> shares;
-    if (share) {
+    bool no_ram = false;   // a working conversation stays whole in VRAM for want of shared RAM
+    auto plan = [&] {
         shares = kv_share(s, cells, std::max<int64_t>(0, draft_growth() - (previous_grant - prefix)));
+        no_ram = std::any_of(shares.begin(), shares.end(), [](const KvShare& u) { return u.no_ram; });
+    };
+    // the others only shrink here: each grows with its own cells
+    auto only_shrinking = [&] {
+        std::erase_if(shares, [&](const KvShare& u) {
+            return u.s != &s && u.pool >= std::min(u.cells, qwada::core::session_kv_pool(*u.s));
+        });
+    };
+    if (share) {
+        plan();
         if (idle_prompt && shares[0].pool < cells) {   // the kept prompt buffers go before any cell
             idle_prompt.reset();
-            shares = kv_share(s, cells, std::max<int64_t>(0, draft_growth() - (previous_grant - prefix)));
+            plan();
         }
         if (!shrink) {   // beside a prompt read nothing is given back, and this pool grows by what is free now
             shares.resize(1);
             const int64_t most = kv_room() + (int64_t) qwada::core::session_kv_mapped_bytes(s);
             int64_t& p = shares[0].pool;
-            p = std::min(p, (cells + kv_floor - 1) / kv_floor * kv_floor);
-            while (p - kv_floor >= qwada::core::qsa_kv_resident_min() &&
+            const int64_t all = (cells + kv_floor - 1) / kv_floor * kv_floor;
+            const bool fixed = !qwada::core::session_kv_in_ram(s) ||   // the slots are its only copy
+                (qwada::core::session_kv_ram_cells(s) > 0 &&
+                 qwada::core::session_kv_ram_bytes(s, cells) >
+                     qwada::core::session_kv_ram_held(s) + qwada::core::qsa_kv_ram()->free_bytes());
+            p = fixed ? all : std::min(p, all);
+            while (!fixed && p - kv_floor >= qwada::core::qsa_kv_resident_min() &&
                    (int64_t) qwada::core::session_kv_bytes_for(s, cells, p) > most) p -= kv_floor;
         }
-        // the others only shrink here: each grows with its own cells
-        std::erase_if(shares, [&](const KvShare& u) {
-            return u.s != &s && u.pool >= std::min(u.cells, qwada::core::session_kv_pool(*u.s));
-        });
+        only_shrinking();
         const int64_t now = qwada::core::session_kv_pool(s);
-        const bool same = add <= 0 && shares.size() == 1 && std::min(now, cells) == std::min(shares[0].pool, cells);
+        const bool same = add <= 0 && !ram_lags() && shares.size() == 1 && std::min(now, cells) == std::min(shares[0].pool, cells);
         if (same && draft_growth() <= previous_grant - prefix) return true;
     }
     if (shrink && !kv_drain(e)) return false;
     const int64_t before = xcache.slots(), cache_had = xcache.mapped_bytes();
+    int64_t parked = 0;   // bytes the idle conversations gave up
+    while (shrink && no_ram) {   // their share of the RAM goes to a working one first
+        const int64_t got = park_idle(&s, 1, true, e, true);
+        if (got < 0) return false;
+        if (got == 0) break;
+        parked += got;
+        plan();
+        only_shrinking();
+    }
+    if (shrink && !kv_ram_make_room(shares, e)) return false;
     // A refused growth leaves the pool as it was.
     struct PoolBack {
         qwada::core::SessionState& s;
@@ -395,6 +501,11 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     for (const KvShare& u : shares) {
         const int64_t now = qwada::core::session_kv_pool(*u.s);
         const int64_t mapped = (int64_t) qwada::core::session_kv_mapped_bytes(*u.s), at = qwada::core::session_kv_cells(*u.s);
+        if (u.pool < u.cells && qwada::core::qsa_kv_ram() != nullptr && qwada::core::session_kv_ram_cells(*u.s) < u.cells) {
+            // it streams from now on: every cell is in RAM before one leaves the slots
+            if (!qwada::core::session_kv_ram_resize(*u.s, g, u.cells, e)) { e = "elastic KV: " + e; return false; }
+        }
+        if (u.pool < now && kvd.holds(*u.s)) kvd_finish();
         qwada::core::session_kv_set_pool(*u.s, u.pool);
         if (u.pool >= now || !shrink) continue;
         if (!qwada::core::session_kv_unmap(*u.s, at, e)) { e = "elastic KV: " + e; return false; }
@@ -413,7 +524,6 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     if (!shrink && add > room) { e.clear(); return false; }
     // the KV of idle conversations whose time is up goes before the expert cache's slots, any idle one's before
     // a refusal
-    int64_t parked = 0;
     auto park = [&](bool any) {
         const int64_t got = add > room ? park_idle(&s, add - room, any, e) : 0;
         if (got > 0) {
@@ -522,6 +632,7 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
             return false;
         }
     }
+    if (!kv_ram_settle(s, cells, e)) return false;
     back.kept = true;
     grant_prefix(prefix + draft, store);
     // the rest of what they held is the cache's again: what they gave back and the cache gave up, less these cells
@@ -543,7 +654,8 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
 
 bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store) {
     if (kv_floor <= 0) return true;
-    cells = cells <= 0 ? kv_base(s) : std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
+    const bool empty = cells <= 0;
+    cells = empty ? kv_base(s) : std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
     const bool drafts = dflash2 && store != kNoStore;
     const int64_t granted = drafts ? (int64_t) dflash2->prefix_grant(store) : 0;
     const int64_t prefix = drafts ? std::min(granted, (int64_t) dflash2->prefix_bytes(cells, store)) : 0;
@@ -560,6 +672,12 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     qwada::core::vmm::Transfer pages(xcache.segment_bytes(), gap ? gap + xcache.segment_bytes() - 1 : 0);
     if (kvd.holds(s)) kvd_finish();
     if (!qwada::core::session_kv_unmap(s, cells, e, &pages)) { e = "elastic KV: " + e; return false; }
+    if (empty) {   // its shared RAM stays behind it until another conversation needs it (kv_ram_make_room)
+        qwada::core::session_kv_forget(s);
+    } else if (qwada::core::session_kv_ram_cells(s) > cells && !qwada::core::session_kv_ram_resize(s, g, cells, e)) {
+        e = "elastic KV: " + e;
+        return false;
+    }
     // the arenas give back whole extents, so a cut inside one frees nothing
     grant_prefix(prefix, store);
     if (!cache_regrow(returned + (int64_t) (mapped - qwada::core::session_kv_mapped_bytes(s)), e, &pages)) return false;

@@ -38,6 +38,7 @@ struct Options : CommonOptions {
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM; kKvResidentAuto)
+    int64_t kv_ram_mib = 0;            ///< --kv-resident auto: the pinned RAM the sessions share (0: a whole copy for each)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the large GEMV does not.

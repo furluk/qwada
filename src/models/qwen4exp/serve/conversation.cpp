@@ -536,13 +536,15 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const qwada::core::Ses
 
 // The VRAM session `s` is `need` bytes short of comes first from the KV idle conversations hold (idle_list), each
 // moved out whole by park_one.  Returns the bytes given back, -1 when cells could not be given back.  The device is
-// idle.
-int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e) {
+// idle.  `in_shared_ram`: only those that hold some of it.
+int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e,
+                              bool in_shared_ram) {
     int64_t given = 0;
     for (const auto& idle : idle_list(s, any)) {
         if (given >= need) break;
         const int b = idle.second;
         const qwada::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
+        if (in_shared_ram && qwada::core::session_kv_ram_cells(u) == 0) continue;
         const uint64_t had = qwada::core::session_kv_mapped_bytes(u);
         const int64_t granted = draft_budget;
         if (!park_one(b, e)) {
@@ -653,6 +655,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     imgs.clear();
     cks.clear();
     if (!qwada::core::session_kv_unmap(u, kv_base(u), e)) { e = "elastic KV: " + e; return false; }
+    qwada::core::session_kv_forget(u);   // its shared RAM stays behind it until another conversation needs it
     if (batch_spec && (b >= 0 || solo_out == nullptr || solo_draft_in0)) drop_draft(store);
     ++kv_moves;
     char where[64];

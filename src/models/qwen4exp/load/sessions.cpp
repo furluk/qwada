@@ -187,6 +187,12 @@ int sessions(Context& context) {
         qwada::core::qsa_set_kv_resident(0);
         qwada::log::info("qwada generate", "--kv-resident auto: no elastic KV here, every cell in VRAM");
     }
+    // the shared RAM of --kv-ram-mib, before the first session reserves its ranges over it
+    qwada::core::RamPool kv_ram;
+    if (o.kv_ram_mib > 0 && o.kv_resident == kKvResidentAuto && kv_floor > 0) {
+        if (!kv_ram.open((uint64_t) o.kv_ram_mib << 20, err)) return fatal_start_error("--kv-ram-mib: " + err);
+        qwada::core::qsa_set_kv_ram(&kv_ram);
+    }
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
@@ -205,10 +211,12 @@ int sessions(Context& context) {
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             qwada::log::info("qwada generate", "KV streaming: %s%lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM",
+                                 "%.2f GiB of pinned RAM%s",
                          o.kv_resident == kKvResidentAuto ? "up to " : "",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) qwada::core::qsa_kv_host_bytes() / 1073741824.0);
+                         (long long) o.max_context,
+                         (double) (qwada::core::qsa_kv_host_bytes() + kv_ram.bytes()) / 1073741824.0,
+                         kv_ram.valid() ? " shared by the conversations" : "");
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "qwada/models/qwen4exp/decode/layout.hpp"
+#include "qwada/core/ram_pool.hpp"
 #include "qwada/core/weights.hpp"
 
 #include "qwada/models/qwen4exp/kernels/gr.hpp"
@@ -191,6 +192,7 @@ void layer_set_shared_early(bool enabled);
 
 /// What the VRAM slots of a streamed state hold, on the host; every copy of the state shares it.  The pool starts with
 /// each block at the slot of its own number, and stays that way until a resolve has to make room.
+struct KvRam;   // a streamed state's RAM copy when it comes from the shared pool
 struct KvHome {
     int64_t live = 0;      ///< the pool's pages now
     int64_t pages = 0;     ///< blocks [0, pages) are in the slots of their own numbers, with every cell written so far
@@ -240,6 +242,7 @@ struct QsaState {
     qwada::kernels::KvHostPools host;
     qwada::kernels::KvStreamMap map;
     KvHome* home = nullptr;          ///< a streamed state's record of what its slots hold (qsa_kv_at_home)
+    KvRam* ram = nullptr;            ///< `host` backed from the shared RAM (qsa_set_kv_ram); null: all of it, always
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
@@ -284,8 +287,24 @@ void qsa_set_kv_resident(int64_t cells);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
-/// Pinned host bytes the streamed states hold (their host copies).
+/// Pinned host bytes the streamed states hold (their host copies, without the shared RAM).
 uint64_t qsa_kv_host_bytes();
+
+/// THE SHARED RAM: streamed states (not rings) initialized while a pool is set hold no RAM of their own.  Such a state
+/// is either whole in VRAM, at home, its `host` a placeholder nothing reads - or backed: `host` has every cell
+/// below its backed ones, and it streams like any other.  Null (the default): every state pins its whole copy.
+void qsa_set_kv_ram(RamPool* pool);
+RamPool* qsa_kv_ram();
+/// Whether `host` holds the state's cells (else the slots do, all of them).
+bool qsa_kv_in_ram(const QsaState& st);
+/// The cells the shared RAM backs now, and what backing the first `cells` cells takes of it.
+int64_t qsa_kv_ram_cells(const QsaState& st);
+uint64_t qsa_kv_ram_bytes(const QsaState& st, int64_t cells);
+uint64_t qsa_kv_ram_held(const QsaState& st);   ///< the bytes it holds now
+/// Backs exactly the first `cells` cells.  A state that had no RAM copies what its slots hold there, queued on `stream`
+/// (0 cells: the state must be at home, or hold nothing anyone still reads).  The device must not use the state, and
+/// nothing changes when the pool has too little left.
+bool qsa_kv_ram_resize(const QsaState& st, const ModelGeometry& g, int64_t cells, void* stream, std::string& err);
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
@@ -322,6 +341,8 @@ bool qsa_kv_at_home(const QsaState& st, int64_t cells);
 bool qsa_kv_pool_covers(const QsaState& st, int64_t cells);
 /// Cells below `cells` are written now.
 void qsa_kv_wrote(const QsaState& st, int64_t cells);
+/// The conversation is gone: nobody reads its cells again, and what the pool holds counts as at home.
+void qsa_kv_forget(const QsaState& st);
 /// A window writes and reads cells below `cells`; false when it needs the resolve, which may move any block.
 bool qsa_kv_window(const QsaState& st, int64_t cells);
 /// The host copy was rewritten behind the slots, its first `cells` cells valid: the pool takes them when it can hold

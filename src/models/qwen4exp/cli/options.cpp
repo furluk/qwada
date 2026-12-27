@@ -202,6 +202,10 @@ std::optional<int> validate_kv_streaming(const Options& o) {
         qwada::log::error("qwada generate", "--kv-resident must be auto or >= 0");
         return 2;
     }
+    if (o.kv_ram_mib < 0 || (o.kv_ram_mib > 0 && o.kv_resident != kKvResidentAuto)) {
+        qwada::log::error("qwada generate", "--kv-ram-mib must be >= 0 and needs --kv-resident auto");
+        return 2;
+    }
     if (o.kv == "k8v4" && o.kv_resident != 0) {
         qwada::log::error("qwada generate", "--kv k8v4 does not support --kv-resident streaming (yet)");
         return 2;

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -322,6 +323,112 @@ void run_pool() {
     cudaFree(ab);
     cudaFree(bb);
 }
+
+// Sessions that share RAM: whole in VRAM without any, then streamed from it, home again, with every held cell as it was
+// in each place, and saves, restores and copies between sessions in either state.
+void run_shared_ram() {
+    qsa_set_kv_int8(true);
+    qsa_set_kv_q4(false);
+    qsa_set_kv_hybrid(false);
+    const ModelGeometry g;
+    const int64_t K = 10, floor = 4096, cells = 32768, held = 13001;
+    std::string err;
+    RamPool pool;
+    if (!pool.open(uint64_t{420} << 20, err)) {
+        std::printf("prompt_split_state_test: shared RAM: %s, skipped\n", err.c_str());
+        return;
+    }
+    qsa_set_kv_ram(&pool);
+    qsa_set_kv_resident(-1);
+    qsa_set_kv_elastic(floor);
+    SessionState a, b;
+    void *ab = nullptr, *bb = nullptr;
+    const uint64_t bytes = session_bytes(g, cells, K);
+    CHECK(cudaMalloc(&ab, bytes) == cudaSuccess && session_init(g, cells, K, ab, a) > 0);
+    CHECK(cudaMalloc(&bb, bytes) == cudaSuccess && session_init(g, cells, K, bb, b) > 0);
+    qsa_set_kv_elastic(0);
+    qsa_set_kv_resident(0);
+    const size_t codes = (size_t) held * g.n_head_kv * g.head_dim, scales = codes / qwada::kernels::KV_Q8_GROUP * 2;
+    using Bytes = std::vector<std::vector<uint8_t>>;
+    auto slots = [&](const SessionState& x) {
+        Bytes r;
+        for (int64_t j = 0; j < x.qsa_alloc; ++j) {
+            const QsaState& q = x.qsa_states[j];
+            r.push_back(get(q.k_q, codes)); r.push_back(get(q.v_q, codes));
+            r.push_back(get(q.k_scale, scales)); r.push_back(get(q.v_scale, scales));
+        }
+        return r;
+    };
+    auto ram = [&](const SessionState& x) {
+        Bytes r;
+        for (int64_t j = 0; j < x.qsa_alloc; ++j) {
+            const auto& q = x.qsa_states[j].host;
+            r.push_back(get(q.k_q, codes)); r.push_back(get(q.v_q, codes));
+            r.push_back(get(q.k_scale, scales)); r.push_back(get(q.v_scale, scales));
+        }
+        return r;
+    };
+    session_zero(a, g, nullptr, nullptr);
+    session_zero(b, g, nullptr, nullptr);
+    CHECK(!session_kv_in_ram(a) && pool.free_bytes() == pool.bytes());
+    CHECK(session_kv_window(a, floor) && session_kv_map(a, held, err) && session_kv_window(a, held));
+    for (int64_t j = 0; j < a.qsa_alloc; ++j) {
+        const QsaState& q = a.qsa_states[j];
+        fill(q.k_q, codes); fill(q.v_q, codes); fill(q.k_scale, scales); fill(q.v_scale, scales);
+        cudaMemset(q.host.k_q, 0x7f, codes);   // what a window writes for a RAM copy that is not there
+    }
+    const Bytes want = slots(a);
+    // more than the pool holds changes nothing; the held cells fit
+    CHECK(!session_kv_ram_resize(a, g, cells, err) && !session_kv_in_ram(a) && pool.free_bytes() == pool.bytes());
+    const uint64_t need = session_kv_ram_bytes(a, held);
+    CHECK(session_kv_ram_resize(a, g, held, err) && session_kv_in_ram(a) && session_kv_ram_cells(a) >= held &&
+          pool.bytes() - pool.free_bytes() == need && ram(a) == want && session_kv_at_home(a, held));
+    CHECK(session_kv_cells(a) >= held && session_kv_cells(a) <= session_kv_ram_cells(a));
+    CHECK(!session_kv_ram_resize(b, g, held, err) && !session_kv_in_ram(b));
+    // it counts every cell its pieces hold, so growing into them takes nothing
+    CHECK(session_kv_ram_held(a) == need && session_kv_ram_bytes(a, session_kv_ram_cells(a) + 1) > need);
+    // a smaller pool: the RAM has every cell, and they come home from there
+    session_kv_set_pool(a, 2 * floor);
+    CHECK(session_kv_unmap(a, session_kv_cells(a), err) && !session_kv_window(a, held) && ram(a) == want);
+    // saved, restored and copied while it streams, into a session without RAM
+    CHECK(session_kv_map(b, held, err) && !session_kv_in_ram(b));
+    for (int64_t j = 0; j < a.qsa_alloc; ++j) {
+        ConversationKv image;
+        uint64_t print = 0;
+        CHECK(conversation_kv_save(image, a.qsa_states[j], g, held, true, err));
+        CHECK(conversation_kv_restore(image, b.qsa_states[j], g, held, true, err));
+        CHECK(conversation_kv_verify(image, b.qsa_states[j], g, held, true, print, err));
+    }
+    CHECK(session_kv_at_home(b, held) && slots(b) == want);
+    for (int64_t j = 0; j < a.qsa_alloc; ++j) {
+        cudaMemset(b.qsa_states[j].k_q, 0x7f, codes);
+        CHECK(conversation_kv_copy(a.qsa_states[j], b.qsa_states[j], g, held, true, err));
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess && session_kv_at_home(b, held) && slots(b) == want);
+    // home again without the RAM, which the other session then takes
+    session_kv_set_pool(a, 4 * floor);
+    CHECK(session_kv_map(a, held, err) && session_kv_bring_home(a, g, held) && session_kv_ram_resize(a, g, 0, err));
+    CHECK(!session_kv_in_ram(a) && pool.free_bytes() == pool.bytes() && session_kv_at_home(a, held) && slots(a) == want);
+    CHECK(session_kv_ram_resize(b, g, held, err) && ram(b) == want && slots(a) == want);
+    // and back from a session without RAM into the one that has some
+    for (int64_t j = 0; j < a.qsa_alloc; ++j) {
+        const QsaState& q = b.qsa_states[j];
+        cudaMemset(q.k_q, 0x7f, codes);
+        std::memset(q.host.k_q, 0x7f, codes);
+        CHECK(conversation_kv_copy(a.qsa_states[j], q, g, held, true, err));
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess && ram(b) == want && slots(b) == want);
+    // a copy past what a session without RAM has in VRAM is refused
+    session_kv_set_pool(a, 2 * floor);
+    CHECK(session_kv_unmap(a, session_kv_cells(a), err));
+    CHECK(!conversation_kv_copy(b.qsa_states[0], a.qsa_states[0], g, held, true, err));
+    std::printf("prompt_split_state_test: sessions sharing RAM: %s\n", g_fail ? "FAILED" : "ok");
+    for (SessionState* x : {&a, &b}) session_release(*x);
+    CHECK(pool.free_bytes() == pool.bytes());
+    qsa_set_kv_ram(nullptr);
+    cudaFree(ab);
+    cudaFree(bb);
+}
 }  // namespace
 
 int main() {
@@ -343,6 +450,7 @@ int main() {
     run_lazy(false);
     run_lazy(true);
     run_pool();
+    run_shared_ram();
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }
     std::printf("prompt_split_state_test: ok\n");
     return 0;

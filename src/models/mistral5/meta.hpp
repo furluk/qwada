@@ -27,6 +27,11 @@ inline std::string validate_meta(const GgufFile& g) {
     return {};
 }
 
+/// The model a pack's shape makes it; empty for another shape.
+inline std::string model_name_meta(const GgufFile& g) {
+    return key_u(g, "block_count") == 72 && key_u(g, "expert_count") == 512 ? "Mistral-5-Nano" : "";
+}
+
 inline model::ModelDesc describe_meta(const GgufFile& g) {
     model::ModelDesc d;
     d.arch = kArch;

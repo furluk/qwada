@@ -1,0 +1,51 @@
+# Mistral 5 Nano
+
+[English](../../models/mistral5-nano.md)
+
+Mistral 的 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) 与任何模型一样用同一条命令运行：
+`qwada serve PACK`。它支持什么：[模型](index.md)。舍入：[精度](../precision/mistral5-nano.md)。
+
+目前仍是早期支持：提示词由解码路径读取，因此长提示词的读取时间远长于 Qwen 模型。
+
+## Pack
+
+引擎直接读取 Basalt 发布的模型包，大小为 55.15 GiB：[jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)。
+QwAda 没有该模型的转换器。
+
+```sh
+hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+```
+
+权重采用 Mistral 修改版 MIT 许可证。商业使用条款请阅读检查点中的 `LICENSE.md`。
+
+## 架构
+
+架构 id 为 `mistral5`；代码位于 `src/models/mistral5`，改编自 Basalt。
+
+- **残差：** 三个流，宽 3,072。每个子层读取它们归一化后的混合，再把更新写回。
+- **子层：** 共 72 个，其中 32 个 DeltaProduct 混合层、8 个稀疏注意力层、28 个专家层和 4 个稠密 MLP。
+- **DeltaProduct：** 线性注意力，每个 token 三次 Householder 步。其状态不随上下文增长。
+- **稀疏注意力：** 索引器为之前的每个位置评分，注意力读取得分最高的 2,048 个。
+- **专家：** 每层 512 个，top-10，没有 gate 矩阵，在 768 维的潜空间中计算。
+- **草稿模型：** 官方发布的 MTP 块，最多连续生成三个草稿 token。
+
+## 内存
+
+- **系统内存：** 所有专家都留在锁页内存中，连同草稿模型的专家共 46.2 GiB。若 `--ram-reserve-mib` 之上没有这么多空闲内存，引擎会拒绝启动。
+- **显存：** 先放 4.3 GiB 稠密权重和对话状态，剩余空间存放路由次数最多的专家的副本。`--expert-cache N` 设置副本数量，
+  `--vram-reserve-mib` 调整留空的显存。副本在启动时选定，之后不再更换。没有副本的专家由 CPU 计算。
+- **上下文：** 每个注意力层每个位置占 528 字节注意力缓存和 132 字节索引键。`--kv` 可取 `fp8`（默认）或 `int8`，两者大小相同。
+
+## Chat 格式
+
+服务器自行生成 Mistral 的 v15 instruct 格式（`serve/models/mistral5.py`）；模型包中没有聊天模板。
+
+- **思考：** 模型总是以 `[THINK]` 块开头。推理力度为 `low`、`high`（默认）或 `max`；`medium` 等同于 `high`，`none` 等同于 `low`。
+  以 `reasoning_content` 传回的推理内容会保留在提示词中。
+- **工具：** 调用格式为 `[TOOL_CALLS]name[ARGS]{json}`，一次回复可包含多个。强制的 `tool_choice` 会在思考结束后打开调用。
+- **结构化输出：** `json_schema` 响应格式也会写入提示词的设置部分。
+
+## 尚未实现
+
+- 图像输入和第二块 GPU。
+- 使用 `--parallel` 时，若请求重复或修改了之前的对话，而该对话由另一个槽位持有，则会重新读取。

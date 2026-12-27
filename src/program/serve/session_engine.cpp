@@ -134,6 +134,8 @@ public:
     }
     bool windows_in_flight() override { return false; }
     bool next_batch_window() override;
+    /// Inside a prompt read, `done` of it since `from`: a window of the active slots when their last one is long enough ago.
+    bool windows_beside(double done, Clock::time_point& from, Clock::time_point& last);
     bool drain_windows() override { return true; }
     void script_command(const std::string&) override {
         std::printf("ERR BSCRIPT: this model's slots take no scripts\n");
@@ -332,6 +334,9 @@ private:
         const char* fin = nullptr;
     };
     bool run_group(std::vector<SlotWindow>& group, std::string& e);
+    static constexpr double kReadPerWindow = 4;   // the reading between two windows, in window lengths
+    double window_ms_ = 0;                        // the active slots' windows, drafts included (smoothed)
+    bool in_read_ = false;
     std::vector<int> window_widths() const;
     bool memory_reply(long long reserve, int64_t slots, std::string* reply) {
         size_t free_b = 0, total_b = 0;
@@ -580,6 +585,21 @@ bool SessionRuntime::next_batch_window() {
     return run();
 }
 
+// None shortly before the read ends: the slots go on right after it.
+bool SessionRuntime::windows_beside(double done, Clock::time_point& from, Clock::time_point& last) {
+    if (!batch_on()) return true;
+    const Clock::time_point now = Clock::now();
+    const auto ms = [&](Clock::time_point since) { return std::chrono::duration<double, std::milli>(now - since).count(); };
+    const double pace = kReadPerWindow * window_ms_;
+    if (ms(last) < pace || ms(from) * (1 - done) < done * pace / 2) return true;
+    in_read_ = true;
+    const bool ok = next_batch_window();
+    in_read_ = false;
+    last = Clock::now();
+    from += last - now;   // the windows' own time is not the read's
+    return ok;
+}
+
 // Each active slot's rows. A lone slot's drafts stay as a solo window takes them; several slots share their rows out by the
 // drafts' chances and what the windows of each size cost.
 std::vector<int> SessionRuntime::window_widths() const {
@@ -710,7 +730,10 @@ bool SessionRuntime::run_group(std::vector<SlotWindow>& group, std::string& e) {
         }
     }
     std::fflush(stdout);
-    window_rows_.observe(rows, tokens, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (in_read_) return true;   // slower than the windows these times are for
+    window_ms_ += (ms - window_ms_) * (window_ms_ > 0 ? 0.25 : 1);
+    window_rows_.observe(rows, tokens, ms);
     return true;
 }
 
@@ -788,6 +811,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 progress_line("PL", base + k);
             };
             pr.stop = [this] { return runtime_.halted(); };
+            pr.between = [this, from = Clock::now(), last = Clock::now()](double done) mutable { return rt_.windows_beside(done, from, last); };
             r = rt_.session().prefill_chunk(pr);
             at = end;
         }

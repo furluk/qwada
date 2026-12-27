@@ -67,6 +67,8 @@ private:
 
     // session_prompt.cpp
     model::Result read(const model::PrefillRequest& r, const float* embeddings);
+    /// The request's rows, `share` of them done: other sessions' windows may run now.
+    bool between(const model::PrefillRequest& r, double share, std::string& err) const;
     bool read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
     bool read_windows(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
 

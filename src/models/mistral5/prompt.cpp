@@ -227,7 +227,7 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
 }
 
 bool PromptPath::end(std::string& err) {
-    if (!open_) return true;
+    if (!open_ || passing_) return true;
     open_ = false;
     if (cudaStreamSynchronize(st_) != cudaSuccess || cudaStreamSynchronize(copy_) != cudaSuccess) {
         err = "the prompt path's streams failed";

@@ -60,7 +60,7 @@ public:
     /// Waits for the copies on their way.
     bool settle(std::string& err);
     /// Lends the last `slots` slots, one range from the address returned; their experts lose their copies. Until restore() no
-    /// window may run. The slots are filled again beside the next windows.
+    /// expert moves, and a window may run only when has_cpu(). The slots are filled again beside the next windows.
     uint8_t* lend(int64_t slots);
     bool restore(std::string& err);
     /// Expert e's blob: its VRAM copy (null without one or while it is lent), and its place in RAM.

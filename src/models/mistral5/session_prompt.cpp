@@ -12,6 +12,12 @@ constexpr int kReportRows = 512;   // rows read as windows between two progress 
 constexpr int kPassFrom = 33;      // rows from which a pass beats windows
 }  // namespace
 
+bool Session::between(const model::PrefillRequest& r, double share, std::string& err) const {
+    if (!r.between || !m_.experts().has_cpu() || r.between(share)) return true;
+    err = "a window beside the read failed";
+    return false;
+}
+
 // The rows in passes, spread evenly.
 bool Session::read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err) {
     PromptPath& path = win_.prompt();
@@ -32,9 +38,9 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
         p.follows = i + 1 < passes;
         p.step = [&](double share) {
             if (r.live) r.live(at + (int) (share * p.rows));
-            return !(r.stop && r.stop());
+            return between(r, (at + share * p.rows) / r.n_tokens, err) && !(r.stop && r.stop());
         };
-        if (!path.pass(p, st, stopped, err)) return false;
+        if (!path.pass(p, st, stopped, err) || !err.empty()) return false;
         if (stopped) return true;
         at = to;
         st_.mtp_next = m_.mtp() ? r.pos + at - 1 : 0;
@@ -52,6 +58,7 @@ bool Session::read_windows(const model::PrefillRequest& r, const float* embeddin
         const int n = std::min(kRows, r.n_tokens - t0);
         const Lane lane{&st_, r.tokens + t0, n, r.pos + t0, embeddings ? embeddings + (size_t) t0 * g_.n_embd : nullptr};
         if (!win_.settle(&lane, 1, err) || !win_.forward(&lane, 1, 0, err)) return false;
+        if (t0 + n < r.n_tokens && !between(r, (double) (t0 + n) / r.n_tokens, err)) return false;
         if (r.live) r.live(t0);
         if (r.progress && t0 + n - reported >= kReportRows) r.progress(reported = t0 + n);
     }

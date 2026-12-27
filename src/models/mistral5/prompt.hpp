@@ -39,7 +39,8 @@ struct PromptPass {
     int64_t pos = 0;
     bool before = false;                     ///< the MTP's caches still lack the row before `pos`
     bool follows = false;                    ///< another pass comes right after this one
-    /// Between blocks, with the share of the pass the card has finished; false stops the pass (its rows are not in).
+    /// Between blocks, with the share of the pass the card has finished; false stops the pass (its rows are not in). Windows
+    /// of other conversations may run there when the CPU has experts of its own.
     std::function<bool(double)> step;
 };
 
@@ -55,7 +56,7 @@ public:
 
     /// Opens the buffers for a read of `rows` rows unless they are open. `room` false: the copies cannot lend enough.
     bool begin(int64_t rows, bool& room, std::string& err);
-    /// Gives the slots back: before anything decodes.
+    /// Gives the slots back: before anything decodes. Inside a pass (a window of another conversation in step()) they stay lent.
     bool end(std::string& err);
     bool open() const { return open_; }
     int chunk_rows() const { return R_; }
@@ -130,7 +131,7 @@ private:
     void* blas_ = nullptr;                   // cublasHandle_t
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, ran_[2] = {};
     int32_t* io_h_ = nullptr;                // pinned: a pass's tokens and positions
-    bool open_ = false, ahead_ = false;      // ahead_: the next pass's first two layers are being copied in
+    bool open_ = false, passing_ = false, ahead_ = false;      // ahead_: the next pass's first two layers are being copied in
     int R_ = 0, S_ = 0;
     Chunk chunks_[kMaxPass];
     float *xa_ = nullptr, *xr_ = nullptr, *routed_ = nullptr, *upd_ = nullptr;   // [R][E], upd_ with a row before it

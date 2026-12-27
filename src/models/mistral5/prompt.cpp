@@ -88,8 +88,8 @@ void PromptPath::lay(SdsaBuf& b, Bump& a, int64_t R) const {
     a.take(b.qw, (uint64_t) R * kIdxMaxHeads);
     a.take(b.att, (uint64_t) R * qd);
     a.take(b.sel, (uint64_t) R * g_.top_k);
-    a.bytes(b.top, idx_topk_scratch_bytes((int) R, g_.top_k, m_.context()));
-    a.take(b.scores, (uint64_t) kScoreRows * m_.context());
+    a.bytes(b.top, idx_topk_scratch_bytes((int) R, g_.top_k, last_));
+    a.take(b.scores, (uint64_t) kScoreRows * last_);
 }
 
 void PromptPath::lay(MoeBuf& b, Bump& a, int64_t R) const {
@@ -163,9 +163,26 @@ void PromptPath::lay_all(Bump& a, int R, int S, int stage) {
 // The experts a layer's staging holds: every one off the card, or about what a read of one chunk copies in at once.
 int PromptPath::stage_of(int rows, int most) const { return chosen_ ? std::min(most, std::max(64, 48 + rows / 24)) : most; }
 
-bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
+// What the buffers of S chunks of R rows take when a layer has at most `off` experts off the card.
+int64_t PromptPath::bytes(int R, int S, int off) {
+    chosen_ = S == 1;
+    Bump n;
+    lay_all(n, R, S, stage_of(R, off));
+    return (int64_t) n.at;
+}
+
+int64_t PromptPath::least_slots() {
+    if (least_ > 0) return least_;
+    last_ = m_.context();
+    const int64_t blob = m_.experts().blob_bytes();
+    return least_ = m_.experts().slots() - m_.experts().lendable() + (bytes(kMaxChunk, 1, g_.n_expert) + blob - 1) / blob;
+}
+
+bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err) {
     room = true;
-    if (open_) return true;
+    if (open_ && last <= last_) return true;
+    if (!end(err)) return false;
+    last_ = std::min((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
     Experts& ex = m_.experts();
     if (cudaStreamSynchronize(st_) != cudaSuccess) {
         err = "the stream failed";
@@ -178,13 +195,8 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
     int S = (int) std::min<int64_t>(kMaxPass, (rows + R - 1) / R);
     int64_t lent = 0;
     for (;;) {
-        chosen_ = S == 1;
         // lending slots leaves more experts to stage
-        const auto need = [&](int64_t l) {
-            Bump n;
-            lay_all(n, R, S, stage_of(R, ex.most_off(l)));
-            return (int64_t) n.at;
-        };
+        const auto need = [&](int64_t l) { return bytes(R, S, ex.most_off(l)); };
         for (lent = 0; lent <= most && lent * blob < need(lent);) lent = (need(lent) + blob - 1) / blob;
         if (lent <= most) break;
         if (S > 1) S = (S + 1) / 2;

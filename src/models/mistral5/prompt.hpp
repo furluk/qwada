@@ -47,6 +47,7 @@ struct PromptPass {
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 4096, kMinChunk = 512, kMaxPass = 8;
+    static constexpr int64_t kKeyStep = 1024;   ///< the keys' bound of a chunk is a multiple of it
 
     explicit PromptPath(const Mistral5Model& m) : m_(m), g_(m.geo()) {}
     ~PromptPath();
@@ -54,8 +55,11 @@ public:
     PromptPath& operator=(const PromptPath&) = delete;
     bool init(cudaStream_t stream, std::string& err);
 
-    /// Opens the buffers for a read of `rows` rows unless they are open. `room` false: the copies cannot lend enough.
-    bool begin(int64_t rows, bool& room, std::string& err);
+    /// Opens the buffers for a read of `rows` rows that ends at position `last`, unless they are open and serve it. `room`
+    /// false: the copies cannot lend enough.
+    bool begin(int64_t rows, int64_t last, bool& room, std::string& err);
+    /// The experts' slots a read of one chunk needs at any position.
+    int64_t least_slots();
     /// Gives the slots back: before anything decodes. Inside a pass (a window of another conversation in step()) they stay lent.
     bool end(std::string& err);
     bool open() const { return open_; }
@@ -100,6 +104,7 @@ private:
     void lay(MoeBuf& b, Bump& a, int64_t R) const;
     void lay(MlpBuf& b, Bump& a, int64_t R) const;
     void lay_all(Bump& a, int R, int S, int stage);
+    int64_t bytes(int R, int S, int off);
 
     // prompt.cpp: the products and the staging
     const uint16_t* widened(const Mx8& m);
@@ -133,6 +138,7 @@ private:
     int32_t* io_h_ = nullptr;                // pinned: a pass's tokens and positions
     bool open_ = false, passing_ = false, ahead_ = false;      // ahead_: the next pass's first two layers are being copied in
     int R_ = 0, S_ = 0;
+    int64_t last_ = 0, least_ = 0;           // the positions the scores have room for
     Chunk chunks_[kMaxPass];
     float *xa_ = nullptr, *xr_ = nullptr, *routed_ = nullptr, *upd_ = nullptr;   // [R][E], upd_ with a row before it
     uint16_t* wide_ = nullptr;               // a block's MXFP8 matrices widened

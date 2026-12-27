@@ -10,10 +10,11 @@ namespace qwada::models::mistral5 {
 namespace {
 constexpr int kReportRows = 512;   // rows read as windows between two progress reports
 constexpr int kPassFrom = 33;      // rows from which a pass beats windows
+constexpr int kBeside = 1024, kBesideShare = 64;   // positions another slot may take beside a read: these, and one a so many rows
 }  // namespace
 
 bool Session::between(const model::PrefillRequest& r, double share, std::string& err) const {
-    if (!r.between || !m_.experts().has_cpu() || r.between(share)) return true;
+    if (!r.between || !m_.experts().has_cpu() || !win_.beside(st_.id) || r.between(share)) return true;
     err = "a window beside the read failed";
     return false;
 }
@@ -88,7 +89,12 @@ model::Result Session::read(const model::PrefillRequest& r, const float* embeddi
     st_.stale = true;   // until the rows are in: a stopped read leaves it set, nothing continues from there
     head_rows_ = 0;
     bool room = r.n_tokens >= kPassFrom, stopped = false;
-    if (room && (!settle(r.pos, err) || !win_.prompt().begin(std::max(r.n_tokens, r.total_tokens), room, err))) return fail(err);
+    const int rows = std::max(r.n_tokens, r.total_tokens);
+    const int64_t end = std::min(r.pos + rows, m_.context());
+    if (!win_.hold(st_.id, end, err)) return fail(err);
+    if (room && (!settle(r.pos, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
+                 !win_.prompt().begin(rows, end, room, err)))
+        return fail(err);
     if (!(room ? read_passes(r, embeddings, stopped, err) : read_windows(r, embeddings, stopped, err))) return fail(err);
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the prompt failed");
     if (m_.experts().failed(err)) return fail(err);

@@ -228,6 +228,7 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     o.profile = req.expert_profile;
     o.slots = req.expert_cache;
     o.frozen = req.diag_tier_frozen;
+    o.elastic = core::vmm::supported();
     o.reserve_bytes = kGraphRoom + ((int64_t) req.vram_reserve_mib << 20);
     if (!experts_.load(path, pack_, o, err)) return fail(err);
     windows_ = std::make_unique<Windows>(*this);

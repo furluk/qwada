@@ -378,11 +378,12 @@ bool Experts::place(int draft_layer, std::string& err) {
     p.draft_slots = draft_layer >= 0 ? std::min<int64_t>(slots, p.n_expert) : 0;
     std::vector<std::pair<int32_t, int32_t>> order;
     if (!p.order(draft_layer, order, err)) return false;
-    const bool off = slots < (int64_t) n;
+    const bool off = slots < (int64_t) n || (p.opt.elastic && slots > 0);
     const int64_t spare = off && !p.opt.frozen && slots - p.draft_slots > kSwaps * p.n_layers ? kSwaps : 0, filled = slots - spare;
     p.where.init(p.n_layers, p.n_expert, order, slots, p.draft_slots, spare);
     if (slots > 0) {
         p.cache.allow_past_free(-p.opt.reserve_bytes);
+        if (p.opt.elastic) p.cache.set_elastic_tail((slots - p.draft_slots) * (int64_t) p.blob_bytes);
         if (!p.cache.open(slots, p.n_layers, p.n_expert, (int64_t) p.blob_bytes, err)) return false;
         int device = 0;
         cudaGetDevice(&device);
@@ -484,6 +485,33 @@ bool Experts::settle(std::string& err) {
     }
     p.land();
     return true;
+}
+
+bool Experts::give_up(uint64_t bytes, int64_t least, core::vmm::Transfer& pages, std::string& err) {
+    Impl& p = *impl_;
+    if (bytes == 0 || !p.cache.valid()) return true;   // before place(): the driver still has it
+    const int64_t keep = p.cache.shrink_limit(p.cache.mapped_bytes() - (int64_t) bytes), n = p.cache.slots_after_shrink(keep);
+    if ((int64_t) bytes > p.cache.elastic_bytes() || n < std::max(least, p.draft_slots)) {
+        err = "no VRAM for more context: the experts' copies are down to " + std::to_string(slots());
+        return false;
+    }
+    if (!settle(err)) return false;
+    for (const Placement::Carry& c : p.where.resize(n))
+        cudaMemcpyAsync(p.cache.device_slot(c.to), p.cache.device_slot(c.from), p.blob_bytes, cudaMemcpyDeviceToDevice, p.copy);
+    p.tab_old = true;
+    if (cudaStreamSynchronize(p.copy) != cudaSuccess) {
+        err = "moving the experts' copies failed";
+        return false;
+    }
+    return p.cache.shrink(keep, err, &pages);
+}
+
+bool Experts::take_back(core::vmm::Transfer& pages, std::string& err) {
+    Impl& p = *impl_;
+    if (!p.cache.valid() || p.cache.mapped_bytes() >= p.cache.full_bytes() || pages.bytes() == 0) return true;
+    const bool ok = p.cache.grow(p.cache.mapped_bytes() + (int64_t) pages.bytes(), err, &pages);
+    p.where.resize(p.cache.slots());
+    return ok;
 }
 
 uint8_t* Experts::lend(int64_t slots) {

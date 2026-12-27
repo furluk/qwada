@@ -192,12 +192,11 @@ struct SdsaCache {
     uint8_t* kv = nullptr;       ///< position p's row at kv + p * kv_stride()
     uint8_t* idx = nullptr;      ///< position p's indexer key at idx + p * idx_stride()
     KvFmt fmt = KvFmt::Fp8;
-    /// The cell stride: a position's cells of every cache side by side in one range (the session), each
-    /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
-    int64_t cs = 0;
+    /// The bytes between two positions' rows, and between their indexer keys, when several caches lie side by side; 0: packed.
+    int64_t kv_cs = 0, idx_cs = 0;
 };
-constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
-constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
+constexpr int64_t kv_stride(const SdsaCache& c) { return c.kv_cs ? c.kv_cs : (int64_t) kv_row_bytes(c.fmt); }
+constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (int64_t) kIdxRowBytes; }
 
 /// The conversations of a call's rows when the caches' range holds several, on the card.
 struct RowCells {

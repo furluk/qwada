@@ -118,6 +118,10 @@ void PromptPath::moe_ahead(const MoeWeights& mw, int rows, bool last, bool follo
     const int half = mw.layer & 1;
     if (stage_n_ > 0) cudaStreamWaitEvent(st_, copied_[half], 0);
     moe_experts(w, blobs_ + (size_t) mw.layer * g_.n_expert, (int64_t) rows * g_.n_used);
+    if (last) {   // its counts start the grouping's tables
+        cudaMemcpyAsync(counts_h_ + (size_t) mw.layer * g_.n_expert, w.group, (size_t) g_.n_expert * 4, cudaMemcpyDeviceToHost, st_);
+        counted_[(size_t) mw.layer] = rows;
+    }
     if (stage_n_ > 0 && last) {
         cudaEventRecord(done_[half], st_);
         if (mw.layer + 2 < g_.n_moe) issue(mw.layer + 2);
@@ -139,13 +143,15 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
         copy_ms_ += 0.3 * ((double) ms / timed_copies_ - copy_ms_);
     timed_copies_ = 0;
 
-    std::vector<int> count((size_t) E, 0), missing;
+    std::vector<int32_t> count((size_t) E, 0);
+    std::vector<int> missing;
     for (int p = 0; p < pairs; ++p) ++count[(size_t) ids_h_[p]];
     unsigned long long* own = blobs_h_;
     for (int e = 0; e < E; ++e) {
         own[e] = (unsigned long long) ex.copy(mw.layer, e);
         if (!own[e] && count[(size_t) e] > 0) missing.push_back(e);
     }
+    ex.saw(mw.layer, count.data(), rows);
     std::stable_sort(missing.begin(), missing.end(), [&](int a, int b) { return count[(size_t) a] < count[(size_t) b]; });
     std::vector<Experts::Share> shares;
     std::vector<int> share_of((size_t) E, -1);
@@ -161,6 +167,13 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
         work += more;
     }
     missing.erase(missing.begin(), missing.begin() + (std::ptrdiff_t) shares.size());
+    // the most chosen first into slots they keep, the others through the staging
+    std::vector<std::pair<int, uint8_t*>> kept;
+    for (; !missing.empty(); missing.pop_back()) {
+        uint8_t* slot = ex.claim(mw.layer, missing.back(), count.data());
+        if (!slot) break;
+        kept.emplace_back(missing.back(), slot);
+    }
     std::sort(missing.begin(), missing.end());
 
     const auto run = [&](const unsigned long long* blobs) {
@@ -168,7 +181,9 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
         moe_experts(w, round_blobs_, pairs);
     };
     const size_t blob = (size_t) ex.blob_bytes();
-    if (!missing.empty()) cudaEventRecord(copy_from_, copy_);
+    const bool copies = !kept.empty() || !missing.empty();
+    if (copies) cudaEventRecord(copy_from_, copy_);
+    for (const auto& [e, slot] : kept) cudaMemcpyAsync(slot, ex.host(mw.layer, e), blob, cudaMemcpyHostToDevice, copy_);
     const auto copy_in = [&](size_t from, size_t to) {
         for (size_t i = from, n; i < to; i += n) {   // neighbours in RAM in one copy
             for (n = 1; i + n < to && missing[i + n] == missing[i] + (int) n;) ++n;
@@ -177,10 +192,10 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
     };
     const size_t first = std::min(missing.size(), (size_t) stage_n_);
     copy_in(0, first);
-    if (first > 0) cudaEventRecord(copy_to_, copy_), cudaEventRecord(copied_[0], copy_), timed_copies_ = (int) first;
+    if (copies) cudaEventRecord(copy_to_, copy_), cudaEventRecord(copied_[0], copy_), timed_copies_ = (int) (kept.size() + first);
     run(own);
     int round = 1;
-    for (size_t from = 0; from < missing.size(); ++round) {
+    for (size_t from = 0; from < missing.size() || (round == 1 && copies); ++round) {
         const size_t to = std::min(missing.size(), from + (size_t) stage_n_);
         if (round >= kRounds) throw std::runtime_error("the prompt path's staging is too small");
         if (from > 0) {   // over the round before
@@ -191,6 +206,8 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
         }
         unsigned long long* blobs = blobs_h_ + (size_t) round * E;
         std::fill(blobs, blobs + E, 0ull);
+        if (round == 1)
+            for (const auto& [e, slot] : kept) blobs[e] = (unsigned long long) slot;
         for (size_t i = from; i < to; ++i) blobs[missing[i]] = (unsigned long long) (staging_ + (i - from) * blob);
         cudaStreamWaitEvent(st_, copied_[0], 0);
         run(blobs);

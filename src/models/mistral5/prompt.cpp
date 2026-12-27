@@ -44,6 +44,7 @@ bool PromptPath::init(cudaStream_t stream, std::string& err) {
         b.take(cpu_pair_, kCpuPairs);
         b.take(cpu_rows_, (uint64_t) kCpuPairs * g_.n_latent);
         b.take(blobs_h_, (uint64_t) kRounds * g_.n_expert);
+        b.take(counts_h_, (uint64_t) g_.n_moe * g_.n_expert);
     };
     Bump host;
     lay_host(host);
@@ -166,6 +167,12 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
     room = true;
     if (open_) return true;
     Experts& ex = m_.experts();
+    if (cudaStreamSynchronize(st_) != cudaSuccess) {
+        err = "the stream failed";
+        return false;
+    }
+    ex.turn();
+    if (!ex.settle(err)) return false;
     const int64_t blob = ex.blob_bytes(), most = ex.lendable();
     int R = (int) std::min<int64_t>(kMaxChunk, (rows + kMinChunk - 1) / kMinChunk * kMinChunk);
     int S = (int) std::min<int64_t>(kMaxPass, (rows + R - 1) / R);
@@ -183,10 +190,6 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
         if (S > 1) S = (S + 1) / 2;
         else if (R > kMinChunk) R /= 2;
         else return room = false, true;
-    }
-    if (cudaStreamSynchronize(st_) != cudaSuccess) {
-        err = "the stream failed";
-        return false;
     }
     Bump a{ex.lend(lent), 0};
     R_ = R, S_ = S;
@@ -210,6 +213,7 @@ bool PromptPath::begin(int64_t rows, bool& room, std::string& err) {
     }
     open_ = true;
     ahead_ = false;
+    counted_.assign((size_t) g_.n_moe, 0);
     wide_at_.clear();
     wide_used_ = 0;
     if (cudaMemcpy(blobs_, at.data(), at.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -229,6 +233,7 @@ bool PromptPath::end(std::string& err) {
         err = "the prompt path's streams failed";
         return false;
     }
+    for (int l = 0; l < g_.n_moe; ++l) m_.experts().saw(l, counts_h_ + (size_t) l * g_.n_expert, counted_[(size_t) l]);
     return m_.experts().restore(err);
 }
 

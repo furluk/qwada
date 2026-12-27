@@ -14,6 +14,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return fail("the window runs past --max-context");
     if (!m_.place_experts(err)) return fail(err);
     stale_ = true;   // until the window is in
+    m_.experts().turn();
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
         const int n = std::min(kRows, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
@@ -21,6 +22,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         if (!settle(r.pos + t0, err) || !forward(r.tokens + t0, n, r.pos + t0, head, err)) return fail(err);
         head_rows_ = head;
+        if (t0 == 0) m_.experts().bring_in();
         if (!want) continue;
         const int32_t* p = draw(r, t0, r.row_tokens ? n : 1, err);
         if (!p) return fail(err);

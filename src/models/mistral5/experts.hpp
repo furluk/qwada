@@ -1,5 +1,5 @@
-// src/models/mistral5/experts.hpp - the routed experts: every one in page-locked RAM, copies of the most used in VRAM, and
-// the thread that computes the others on the CPU when a decode window rings for them.
+// src/models/mistral5/experts.hpp - the routed experts: every one in page-locked RAM, copies of those the recent rows used most
+// in VRAM, and the thread that computes the others on the CPU when a decode window rings for them.
 #pragma once
 
 #include "models/mistral5/pack.hpp"
@@ -15,9 +15,10 @@ namespace qwada::models::mistral5 {
 struct ExpertOptions {
     int pool_workers = 0;             ///< 0: the machine's cores less the serving thread's
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
-    std::string profile;              ///< the routing order that decides which experts get a VRAM copy (empty: by index)
+    std::string profile;              ///< the routing order that decides which experts start with a VRAM copy (empty: by index)
     int slots = 0;                    ///< VRAM copies over all layers (0 or less: what the free memory holds)
     int64_t reserve_bytes = 0;        ///< VRAM left free beside them (negative: as much past the free figure)
+    bool frozen = false;              ///< diagnostic: the experts that start with a copy keep it
 };
 
 class Experts {
@@ -39,12 +40,27 @@ public:
     /// The layer's table on the card: each expert's VRAM address, 0 without a copy.
     const unsigned long long* table(int layer) const;
 
-    // ---- the slots a long prompt borrows: the last ones, which hold the least used experts; the streams idle
+    // ---- the copies follow the routing. Between calls, the streams idle:
+    /// Counts the rows of the windows since the last call; the copies that arrived meanwhile take their places.
+    void turn();
+    /// Before a window's launches: the CPU's thread stops napping, and the card's table is brought up to date on `stream`.
+    void ready(void* stream);
+    /// Beside a window: starts copying in the next experts, unless copies are still on their way.
+    void bring_in();
+    /// A prompt's rows chose expert e counts[e] times.
+    void saw(int layer, const int32_t* counts, int rows);
+    /// The VRAM slot of a copy worth less than expert e and not among counts[], for the caller to copy e into; null without one.
+    uint8_t* claim(int layer, int e, const int32_t* counts);
+
+    // ---- the slots a prompt borrows, the last ones; the streams idle
     int64_t blob_bytes() const;
     /// The slots that can be lent (not the drafter's), and the most experts of a layer without a copy while `slots` are.
     int64_t lendable() const;
     int most_off(int64_t slots) const;
-    /// Lends the last `slots` slots, one range from the address returned. Until restore() no window may run.
+    /// Waits for the copies on their way.
+    bool settle(std::string& err);
+    /// Lends the last `slots` slots, one range from the address returned; their experts lose their copies. Until restore() no
+    /// window may run. The slots are filled again beside the next windows.
     uint8_t* lend(int64_t slots);
     bool restore(std::string& err);
     /// Expert e's blob: its VRAM copy (null without one or while it is lent), and its place in RAM.
@@ -63,8 +79,6 @@ public:
     /// of `out` in merge(). `wait` false (the drafter): nothing was rung and those pairs are zero.
     void ring(int layer, int rows, const float* x, const int32_t* ids, void* stream);
     void merge(int layer, int rows, const int32_t* ids, float* out, bool wait, void* stream);
-    /// Before a window's launches: the CPU's thread stops napping.
-    void wake();
     /// Whether the CPU's thread failed; its reason in `err`.
     bool failed(std::string& err) const;
     /// The pairs the CPU computed so far.

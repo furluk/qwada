@@ -49,6 +49,7 @@ public:
         else if (name == "--spec") o.spec = std::atoi(args.next("--spec")), o.spec_given = true;
         else if (name == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
         else if (name == "--diag-teacher") o.diag_teacher = true;
+        else if (name == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else return false;
         return true;
     }

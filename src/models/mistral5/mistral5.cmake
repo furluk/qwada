@@ -14,6 +14,7 @@ add_library(model_mistral5 STATIC
   src/models/mistral5/experts.cpp
   src/models/mistral5/model.cpp
   src/models/mistral5/pack.cpp
+  src/models/mistral5/placement.cpp
   src/models/mistral5/prompt.cpp
   src/models/mistral5/prompt_blocks.cpp
   src/models/mistral5/session.cpp
@@ -34,6 +35,9 @@ if(BUILD_TESTING)
                  src/program/tokenizer/unicode_flags.cpp)
   target_include_directories(mistral5_pretok_test PRIVATE include src)
   add_test(NAME mistral5_pretok_test COMMAND mistral5_pretok_test)
+  add_executable(mistral5_placement_test tests/models/mistral5/placement_test.cpp src/models/mistral5/placement.cpp)
+  target_include_directories(mistral5_placement_test PRIVATE include src)
+  add_test(NAME mistral5_placement_test COMMAND mistral5_placement_test)
   add_executable(mistral5_kernels_parity tests/models/mistral5/kernels_parity.cpp)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE model_mistral5_kernels ${_gpu_runtime_target})

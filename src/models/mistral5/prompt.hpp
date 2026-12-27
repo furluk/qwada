@@ -1,8 +1,11 @@
 // src/models/mistral5/prompt.hpp - long reads: a pass runs up to kMaxPass chunks of up to kMaxChunk rows block by block, the
 // products on the tensor cores, so every chunk of the pass shares a layer's experts. Those without a VRAM copy are copied in
 // two layers ahead. A read of one chunk waits for each layer's routing instead: the experts it chose and the card lacks are
-// copied in, or computed by the CPU when few rows chose them. The buffers and that staging lie in slots the experts' VRAM copies lend while prompts are read. The scheme
-// is Basalt's.
+// copied in, or computed by the CPU when few rows chose them. The buffers and that staging lie in slots the experts' VRAM
+// copies lend while prompts are read. The scheme is Basalt's.
+//
+// What a prompt chose decides which experts hold the VRAM copies after it: a read of one chunk copies an expert right into the
+// slot of one worth less.
 //
 // The dense products take their MXFP8 weights widened to BF16 (exact) and the inputs rounded to BF16; the BF16 matrices take
 // the inputs as two BF16 halves; the routed experts round as the decode path's do.
@@ -51,7 +54,7 @@ public:
 
     /// Opens the buffers for a read of `rows` rows unless they are open. `room` false: the copies cannot lend enough.
     bool begin(int64_t rows, bool& room, std::string& err);
-    /// Gives the slots back, their experts copied in again: before anything decodes.
+    /// Gives the slots back: before anything decodes.
     bool end(std::string& err);
     bool open() const { return open_; }
     int chunk_rows() const { return R_; }
@@ -142,6 +145,8 @@ private:
     void* pinned_ = nullptr;
     int32_t *ids_h_ = nullptr, *cpu_pair_ = nullptr;   // [kMaxChunk * k], [kCpuPairs]
     float *lat_h_ = nullptr, *cpu_rows_ = nullptr;     // [kMaxChunk][n_latent], [kCpuPairs][n_latent]
+    int32_t* counts_h_ = nullptr;            // [n_moe][n_expert] how often a longer read's last chunk chose each expert
+    std::vector<int> counted_;               // [n_moe] that chunk's rows
     unsigned long long* blobs_h_ = nullptr;  // [kRounds][n_expert]
     cudaEvent_t chose_ = nullptr, copy_from_ = nullptr, copy_to_ = nullptr;
     int timed_copies_ = 0;                   // the copies between copy_from_ and copy_to_

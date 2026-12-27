@@ -150,7 +150,11 @@ void parity(int rows, int E, int blobs) {
         ok = ok && pair[i] >= 0 && pair[i] < n && !seen[(size_t) pair[i]]++ && tok[i] == pair[i] / kK;
         ok = ok && (i == 0 || ids[(size_t) pair[i]] >= ids[(size_t) pair[i - 1]]);
     }
-    check(ok, s + "every pair once, by expert");
+    std::vector<int32_t> want((size_t) E, 0), got((size_t) E);
+    for (const int32_t e : ids) ++want[(size_t) e];
+    const auto head = r.scratch.host((size_t) E * 4);
+    std::memcpy(got.data(), head.data(), head.size());
+    check(ok && got == want, s + "every pair once, by expert, and their counts");
     const auto y = out.host((size_t) n * kEmbd);
 
     double num = 0, den = 0;

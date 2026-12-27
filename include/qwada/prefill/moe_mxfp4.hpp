@@ -26,7 +26,8 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* act, void* s
 /// Bytes of the grouping's tables for `pairs` (row, slot) pairs over `n_expert` experts (at most 1024).
 size_t group_bytes(int64_t pairs, int n_expert);
 /// The pairs of the choices ids [pairs = rows k] listed by expert: entry i of the list is pair `pair[i]` of token `tok[i]`.
-/// The order inside an expert is not fixed; no result depends on it.
+/// The order inside an expert is not fixed; no result depends on it. `scratch` starts with each expert's number of pairs
+/// (int32 [n_expert]).
 void group(const int32_t* ids, int64_t pairs, int k, int n_expert, void* scratch, int32_t* pair, int32_t* tok, void* stream);
 
 /// The experts of one layer over the pairs `group` listed: blobs [n_expert] (device table of device addresses, 16-byte

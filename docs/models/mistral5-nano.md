@@ -32,6 +32,9 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 
 - **System RAM:** all experts stay in page-locked RAM, 46.2 GiB with the drafter's. The start is refused when that much is not free
   above `--ram-reserve-mib`.
+- **Copy for the CPU:** if another 22.3 GiB of RAM is free at the start, the CPU gets a second copy of the experts' output matrices, stored
+  by columns. Most hidden values are zero, so it then reads only the columns it needs. Without the room it reads the rows, which is slower
+  but gives the same result.
 - **VRAM:** 4.3 GiB of dense weights and the conversation, then copies of the most-routed experts in what is left.
   `--expert-cache N` sets their number, and `--vram-reserve-mib` leaves more or less free. The CPU computes the experts without a copy.
 - **The copies follow the conversation:** a read of up to 4,096 tokens leaves the experts it copied in where unused ones were, and up to

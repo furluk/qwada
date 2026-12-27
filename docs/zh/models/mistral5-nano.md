@@ -25,7 +25,8 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 - **DeltaProduct：** 线性注意力，每个 token 三次 Householder 步。其状态不随上下文增长。
 - **稀疏注意力：** 索引器为之前的每个位置评分，注意力读取得分最高的 2,048 个。
 - **专家：** 每层 512 个，top-10，没有 gate 矩阵，在 768 维的潜空间中计算。
-- **草稿模型：** 官方发布的 MTP 块，最多连续生成三个草稿 token。
+- **草稿模型：** 官方发布的 MTP 块，最多连续生成三个草稿 token。它从编号最小的 65,536 个 token 以及对话最近用到的 4,096 个其他 token 中选择。
+  每个草稿都由模型在整个词表上校验。
 
 ## 内存
 

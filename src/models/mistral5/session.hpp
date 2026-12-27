@@ -7,6 +7,7 @@
 // many rows were kept, moves the kept state on by those rows (settle).
 #pragma once
 
+#include "models/mistral5/draft_vocab.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "qwada/core/graph.hpp"
@@ -58,6 +59,7 @@ struct Shared {
     Work dw;
     float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *logits = nullptr;
     void* pick_scr = nullptr;
+    DraftVocab vocab;
     void* block = nullptr;   // the scratch's memory
     std::unique_ptr<PromptPath> prompt;
     ~Shared();

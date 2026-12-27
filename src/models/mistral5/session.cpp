@@ -104,6 +104,10 @@ bool Shared::init(const Mistral5Model& m, std::string& err) {
         err = "out of device memory for the sessions' scratch";
         return false;
     }
+    if (m.mtp() && !vocab.init(m.head())) {
+        err = "out of device memory for the drafter's tokens";
+        return false;
+    }
     prompt = std::make_unique<PromptPath>(m);
     return prompt->init(stream, err);
 }

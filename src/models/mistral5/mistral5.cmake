@@ -11,6 +11,7 @@ target_link_libraries(model_mistral5_kernels PUBLIC kernels)
 
 add_library(model_mistral5 STATIC
   src/models/mistral5/adapter.cpp
+  src/models/mistral5/draft_vocab.cpp
   src/models/mistral5/experts.cpp
   src/models/mistral5/model.cpp
   src/models/mistral5/pack.cpp

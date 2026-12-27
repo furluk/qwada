@@ -60,9 +60,14 @@ void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
-/// The drafter's greedy pick of a row of logits (the lowest token wins a tie) and its probability under their softmax.
-void draft_pick(const float* logits, int n_vocab, int32_t* id, float* prob, void* scratch, void* stream);
-size_t draft_pick_scratch_bytes(int n_vocab);
+/// The drafter's greedy pick of `n` logits and its probability under their softmax. Logit i < base is token i's, a later one
+/// token more[i - base]'s, or nobody's (-1). The lowest i wins a tie.
+void draft_pick(const float* logits, int n, int base, const int32_t* more, int32_t* id, float* prob, void* scratch, void* stream);
+size_t draft_pick_scratch_bytes(int n);
+/// Row slot[i] of `rows` takes row token[i] of `head` (`row_bytes` each, a multiple of 16), and ids[slot[i]] that token, i < n
+/// (`token` and `slot` mapped host memory, the slots distinct).
+void head_rows(const uint8_t* head, int64_t row_bytes, const int32_t* token, const int32_t* slot, int n, uint8_t* rows,
+               int32_t* ids, void* stream);
 
 // ---- the experts off the card: a decode window's hand-off to the host through mapped memory
 

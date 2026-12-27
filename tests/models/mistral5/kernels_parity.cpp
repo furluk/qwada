@@ -545,19 +545,50 @@ void draft_picks() {
             std::vector<float> x((size_t) V);
             for (float& v : x) v = nd(rng) - 40.f * (float) (round % 2);
             if (round % 3 == 2) x[(size_t) V / 3] = x[(size_t) V - 1] = 25.f;   // a tie: the lower token
+            // the last logits belong to other tokens, some to none
+            const int base = round < 3 ? V : V / 3 + 1;
+            std::vector<int32_t> more((size_t) (V - base) + 1);
+            for (size_t i = 0; i < more.size(); ++i) more[i] = (rng() & 1) ? (int32_t) (1000000 + i) : -1;
             Dev<float> dx(x);
-            draft_pick(dx.p, V, id.p, prob.p, scr.p, stream);
-            const int best = (int) (std::max_element(x.begin(), x.end()) - x.begin());
+            Dev<int32_t> dm(more);
+            draft_pick(dx.p, V, base, dm.p, id.p, prob.p, scr.p, stream);
+            const auto owned = [&](int i) { return i < base || more[(size_t) (i - base)] >= 0; };
+            int best = 0;
+            for (int i = 1; i < V; ++i)
+                if (owned(i) && x[(size_t) i] > x[(size_t) best]) best = i;
             double sum = 0;
-            for (const float v : x) sum += std::exp((double) v - (double) x[(size_t) best]);
-            id_ok = id_ok && id.host()[0] == best;
+            for (int i = 0; i < V; ++i)
+                if (owned(i)) sum += std::exp((double) x[(size_t) i] - (double) x[(size_t) best]);
+            id_ok = id_ok && id.host()[0] == (best < base ? best : more[(size_t) (best - base)]);
             worst = std::max(worst, std::abs(prob.host()[0] * sum - 1.0));
             if (V == 262144 && round == 0)
-                bench("draft_pick", [&](int) { draft_pick(dx.p, V, id.p, prob.p, scr.p, stream); });
+                bench("draft_pick", [&](int) { draft_pick(dx.p, V, V, nullptr, id.p, prob.p, scr.p, stream); });
         }
     }
     check(id_ok, "draft_pick: the row's lowest best token");
     check(worst < 1e-5, "draft_pick: its probability, relative error " + std::to_string(worst));
+
+    constexpr int kRowBytes = 3168, kAll = 5000, kSlots = 4096, kNew = 700;
+    std::vector<uint8_t> head((size_t) kAll * kRowBytes);
+    for (uint8_t& b : head) b = (uint8_t) rng();
+    std::vector<int32_t> slot((size_t) kSlots), ids((size_t) kSlots, -1);
+    for (int i = 0; i < kSlots; ++i) slot[(size_t) i] = i;
+    std::shuffle(slot.begin(), slot.end(), rng);
+    int32_t* put = nullptr;
+    ck(cudaHostAlloc(&put, (size_t) 2 * kSlots * 4, cudaHostAllocMapped), "host tokens");
+    std::vector<uint8_t> want((size_t) kSlots * kRowBytes, 7);
+    const Dev<uint8_t> dh(head), dr(want);
+    const Dev<int32_t> di(ids);
+    for (int i = 0; i < kSlots; ++i) put[i] = (int32_t) (rng() % kAll), put[kSlots + i] = slot[(size_t) i];
+    for (int i = 0; i < kNew; ++i) {
+        std::memcpy(want.data() + (size_t) slot[(size_t) i] * kRowBytes, head.data() + (size_t) put[i] * kRowBytes, kRowBytes);
+        ids[(size_t) slot[(size_t) i]] = put[i];
+    }
+    head_rows(dh.p, kRowBytes, put, put + kSlots, kNew, dr.p, di.p, stream);
+    ck(cudaStreamSynchronize(stream), "sync");
+    check(same(dr.host(), want) && same(di.host(), ids), "head_rows: the tokens' rows and ids, the others untouched");
+    if (timed) std::printf("    %d rows: head_rows %.1f us\n", kSlots, median_us([&] { head_rows(dh.p, kRowBytes, put, put + kSlots, kSlots, dr.p, di.p, stream); }));
+    cudaFreeHost(put);
 }
 
 void doorbell() {

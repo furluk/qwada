@@ -19,14 +19,17 @@ struct Part {
 
 __device__ __forceinline__ bool above(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
 
-__global__ void part_kernel(const float* __restrict__ logits, int n, Part* __restrict__ parts) {
+// A logit nobody owns takes no part.
+__device__ __forceinline__ bool owned(int i, int base, const int32_t* more) { return i < base || more[i - base] >= 0; }
+
+__global__ void part_kernel(const float* __restrict__ logits, int n, int base, const int32_t* __restrict__ more, Part* __restrict__ parts) {
     __shared__ float best[kThreads];
     __shared__ int id[kThreads];
     const int t = threadIdx.x, lo = blockIdx.x * kSpan, hi = min(lo + kSpan, n);
     float b = -FLT_MAX;
     int bi = 0x7fffffff;
     for (int i = lo + t; i < hi; i += kThreads)
-        if (above(logits[i], i, b, bi)) b = logits[i], bi = i;
+        if (owned(i, base, more) && above(logits[i], i, b, bi)) b = logits[i], bi = i;
     best[t] = b, id[t] = bi;
     __syncthreads();
     for (int w = kThreads / 2; w; w >>= 1) {
@@ -36,7 +39,8 @@ __global__ void part_kernel(const float* __restrict__ logits, int n, Part* __res
     b = best[0], bi = id[0];
     __syncthreads();
     float s = 0.f;
-    for (int i = lo + t; i < hi; i += kThreads) s += expf(logits[i] - b);
+    for (int i = lo + t; i < hi; i += kThreads)
+        if (owned(i, base, more)) s += expf(logits[i] - b);
     best[t] = s;
     __syncthreads();
     for (int w = kThreads / 2; w; w >>= 1) {
@@ -46,26 +50,43 @@ __global__ void part_kernel(const float* __restrict__ logits, int n, Part* __res
     if (t == 0) parts[blockIdx.x] = {b, bi, best[0]};
 }
 
-__global__ void merge_kernel(const Part* __restrict__ parts, int n, int32_t* __restrict__ id, float* __restrict__ prob) {
+__global__ void merge_kernel(const Part* __restrict__ parts, int n, int base, const int32_t* __restrict__ more, int32_t* __restrict__ id, float* __restrict__ prob) {
     Part m = parts[0];
     for (int i = 1; i < n; ++i)
         if (above(parts[i].best, parts[i].id, m.best, m.id)) m.best = parts[i].best, m.id = parts[i].id;
     float s = 0.f;
     for (int i = 0; i < n; ++i) s += parts[i].sum * expf(parts[i].best - m.best);
-    *id = m.id;
+    *id = m.id < base ? m.id : more[m.id - base];
     *prob = 1.0f / s;
+}
+
+__global__ void rows_kernel(const uint8_t* __restrict__ head, int64_t row_bytes, const int32_t* __restrict__ token,
+                            const int32_t* __restrict__ slot, uint8_t* __restrict__ rows, int32_t* __restrict__ ids) {
+    const int t = token[blockIdx.x], s = slot[blockIdx.x];
+    const uint4* from = reinterpret_cast<const uint4*>(head + (int64_t) t * row_bytes);
+    uint4* to = reinterpret_cast<uint4*>(rows + (int64_t) s * row_bytes);
+    for (int i = threadIdx.x; i < (int) (row_bytes / 16); i += blockDim.x) to[i] = from[i];
+    if (threadIdx.x == 0) ids[s] = t;
 }
 
 }  // namespace
 
-size_t draft_pick_scratch_bytes(int n_vocab) { return (size_t) ((n_vocab + kSpan - 1) / kSpan) * sizeof(Part); }
+size_t draft_pick_scratch_bytes(int n) { return (size_t) ((n + kSpan - 1) / kSpan) * sizeof(Part); }
 
-void draft_pick(const float* logits, int n_vocab, int32_t* id, float* prob, void* scratch, void* stream) {
-    const int blocks = (n_vocab + kSpan - 1) / kSpan;
+void draft_pick(const float* logits, int n, int base, const int32_t* more, int32_t* id, float* prob, void* scratch, void* stream) {
+    const int blocks = (n + kSpan - 1) / kSpan;
     Part* parts = static_cast<Part*>(scratch);
-    launch(part_kernel, dim3(blocks), dim3(kThreads), 0, (cudaStream_t) stream, logits, n_vocab, parts);
-    launch(merge_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, (const Part*) parts, blocks, id, prob);
+    launch(part_kernel, dim3(blocks), dim3(kThreads), 0, (cudaStream_t) stream, logits, n, base, more, parts);
+    launch(merge_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, (const Part*) parts, blocks, base, more, id, prob);
     check("draft_pick");
+}
+
+void head_rows(const uint8_t* head, int64_t row_bytes, const int32_t* token, const int32_t* slot, int n, uint8_t* rows,
+               int32_t* ids, void* stream) {
+    if (n <= 0) return;
+    if (row_bytes % 16) throw std::runtime_error("mistral5 head_rows: a multiple of 16 bytes");
+    launch(rows_kernel, dim3(n), dim3(64), 0, (cudaStream_t) stream, head, row_bytes, token, slot, rows, ids);
+    check("head_rows");
 }
 
 }  // namespace qwada::models::mistral5

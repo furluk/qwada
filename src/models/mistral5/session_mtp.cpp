@@ -28,6 +28,7 @@ bool Session::mtp_history(int64_t pos0, int rows, const int32_t* next, const flo
 void Session::draft_chain(int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp();
     Work& w = sh_.dw;
+    const DraftVocab& v = sh_.vocab;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     for (int j = 0; j < n; ++j) {
@@ -52,8 +53,9 @@ void Session::draft_chain(int n, int64_t keys) {
         add(w.routed, w.upd, w.upd, E, cur_);
         add(w.upd, sh_.res, w.upd, E, cur_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, cur_);
-        mx8(w, m_.head(), w.hn, 1, sh_.logits);
-        draft_pick(sh_.logits, g_.n_vocab, dio_ + kMaxDrafts + 1 + j, dprob_ + j, sh_.pick_scr, cur_);
+        mx8(w, {m_.head().w, v.base(), E}, w.hn, 1, sh_.logits);
+        if (v.more() > 0) mx8(w, {v.rows(), v.more(), E}, nullptr, 1, sh_.logits + v.base(), true);
+        draft_pick(sh_.logits, v.base() + v.more(), v.base(), v.tokens(), dio_ + kMaxDrafts + 1 + j, dprob_ + j, sh_.pick_scr, cur_);
     }
 }
 
@@ -72,6 +74,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos) {
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     try {
+        sh_.vocab.note(&anchor, 1);
+        sh_.vocab.bring(stream_);
         if (const auto it = draft_graphs_.find(key); it != draft_graphs_.end()) {
             if (!it->second.launch(stream_, err)) return fail("the drafter: " + err);
         } else if (draft_direct_.insert(key).second) {

@@ -25,7 +25,8 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **DeltaProduct:** linear attention with three Householder steps a token. Its state does not grow with the context.
 - **Sparse attention:** an indexer scores every earlier position and the attention reads the best 2,048.
 - **Experts:** 512 a layer, top-10, without a gate matrix, in a latent of 768 values.
-- **Drafter:** the release's MTP block, up to three chained drafts.
+- **Drafter:** the release's MTP block, up to three chained drafts. It chooses among the 65,536 lowest token ids and the latest 4,096
+  others that conversations used. The model checks every draft over the whole vocabulary.
 
 ## Memory
 

@@ -60,6 +60,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return fail("a failed call left the conversation's state unknown: start it over");
     if (r.pos + r.n_tokens > m_.context()) return fail("the prompt runs past --max-context");
     if (!m_.place_experts(err)) return fail(err);
+    if (m_.mtp()) sh_.vocab.note(r.tokens, r.n_tokens);
     stale_ = true;   // until the rows are in: a stopped read leaves it set, nothing continues from there
     head_rows_ = 0;
     bool room = r.n_tokens >= kPassFrom, stopped = false;

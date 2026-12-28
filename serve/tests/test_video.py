@@ -18,8 +18,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from serve.api import responses
 from serve.engine import image_source, video
 from serve.engine.image_source import ImageRefused, ImageSources
+from serve.engine.video import WHOLE, Section, section_of
 from serve.engine.vision import Vision
 from serve.engine.workdir import WorkDir
 from serve.frontend import VideoSource, anthropic_to_messages, images_of, openai_to_messages
@@ -103,6 +105,45 @@ class Parts(unittest.TestCase):
         self.assertEqual(images_of(messages), ["data:video/mp4;base64,AAAA", "http://h/c.webm"])
         self.assertTrue(all(isinstance(x, VideoSource) for x in images_of(messages)))
 
+    def test_a_section_goes_with_its_video_in_every_api(self):
+        settings = {"start_seconds": 1, "end_seconds": 3, "modalities": ["frames"],
+                    "frames": {"fps": 4, "size": {"width": 768, "height": 432}}}
+        want = Section(1.0, 3.0, 4.0, (768, 432))
+        openai = [{"type": "video_url", "video_url": {"url": "b.mp4"}, **settings}]
+        for messages in (openai_to_messages({"messages": [{"role": "user", "content": openai}]})[0],
+                         responses.input_messages({"input": [{"role": "user", "content": openai}]}),
+                         anthropic_to_messages({"messages": [{"role": "user", "content": [
+                             {"type": "video", "source": {"type": "url", "url": "b.mp4"}, **settings}]}]})[0]):
+            self.assertEqual([(x, x.section) for x in images_of(messages)], [("b.mp4", want)])
+
+    def test_the_settings_of_a_section(self):
+        self.assertEqual(section_of({}), WHOLE)
+        self.assertEqual(section_of({"start_seconds": None, "frames": None, "modalities": None}), WHOLE)
+        self.assertEqual(section_of({"frames": {"crop": {"y": 2, "x": 1, "width": 30, "height": 40}, "size": None}}),
+                         Section(crop=(1, 2, 30, 40)))
+        size = {"width": 64, "height": 64}
+        for part, message in (
+                ({"modalities": ["frames", "audio"]}, "does not hear"), ({"modalities": ["audio"]}, "does not hear"),
+                ({"modalities": []}, "modalities must be"), ({"modalities": "frames"}, "modalities must be"),
+                ({"start_seconds": -1}, "start_seconds must be a number of at least 0"),
+                ({"start_seconds": "1"}, "start_seconds must"), ({"start_seconds": True}, "start_seconds must"),
+                ({"end_seconds": float("nan")}, "end_seconds must"), ({"end_seconds": 0}, "greater than start_seconds"),
+                ({"start_seconds": 3, "end_seconds": 3}, "greater than start_seconds"),
+                ({"frames": []}, "frames takes"), ({"frames": {"rate": 2}}, "frames takes"),
+                ({"frames": {"fps": 0}}, "frames.fps must be a number above 0"),
+                ({"frames": {"size": {"width": 64}}}, "frames.size must hold width, height"),
+                ({"frames": {"size": {**size, "height": 0}}}, "frames.size"),
+                ({"frames": {"size": {**size, "height": 64.0}}}, "frames.size"),
+                ({"frames": {"crop": {**size, "x": -1, "y": 0}}}, "frames.crop")):
+            with self.assertRaisesRegex(ValueError, message, msg=part):
+                section_of(part)
+
+    def test_audio_is_a_400_in_the_responses_format(self):
+        with self.assertRaisesRegex(responses.ResponsesError, "does not hear") as e:
+            responses.input_messages({"input": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": "b.mp4", "modalities": ["frames", "audio"]}]}]})
+        self.assertEqual(e.exception.status, 400)
+
 
 class Prompt(unittest.TestCase):
     """The pads of a prompt, with `<` standing for vision_start, `>` for vision_end, `I` and `V` for the pads."""
@@ -138,7 +179,7 @@ class Prompt(unittest.TestCase):
     def test_a_model_without_video_refuses(self):
         for dialect, refused in ((Mistral5(), True), (Dialect(), False)):
             svc = SimpleNamespace(vision=object(), dialect=dialect)
-            messages = [{"role": "user", "content": [{"type": "video", "source": "x.mp4"}]}]
+            messages = [{"role": "user", "content": [{"type": "video", "source": "x.mp4", "section": WHOLE}]}]
             with contextlib.redirect_stdout(io.StringIO()):
                 if refused:
                     with self.assertRaisesRegex(ValueError, "reads no video"):
@@ -198,10 +239,10 @@ class Ffmpeg(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def decode(self, path):
+    def decode(self, path, section=WHOLE, **limits):
         """The video's times and the engine's file."""
         out = self.dir / "out.frames"
-        times, tokens = video.decode(str(path), out)
+        times, tokens = video.decode(str(path), out, section=section, **limits)
         data = out.read_bytes()
         _, pairs, w, h = struct.unpack("<4i", data[:16])
         self.assertEqual((tokens, len(data)), (pairs * w * h // 1024, 16 + pairs * 2 * w * h * 3))
@@ -214,7 +255,7 @@ class Ffmpeg(unittest.TestCase):
         return [(data[16 + i * size + size // 2] - 16) / 2 for i in range(pairs * 2)]
 
     def test_the_chosen_frames_come_out(self):
-        self.assertEqual(video.probe(str(self.clip)), (90, 10.0, 64, 64))
+        self.assertEqual(video.probe(str(self.clip)), (90, 10.0, 64, 64, True))
         times, data = self.decode(self.clip)
         want = video.frame_indices(90, 10.0)
         self.assertEqual(len(want), 18)
@@ -231,6 +272,61 @@ class Ffmpeg(unittest.TestCase):
                                   "-pix_fmt", "gray", "pipe:1"], capture_output=True, check=True)
             got = [(run.stdout[i] - 16) // 2 for i in range(0, len(run.stdout), 64 * 64)]
             self.assertEqual(got, want, (total, count))
+
+    def test_a_section_has_its_own_frames_and_the_videos_times(self):
+        for section, want in ((Section(2.0, 4.0), [20, 26, 33, 39]), (Section(2.0, 4.0, 1.0), [20, 39]),
+                              (Section(0.0, 1.0, 10.0), list(range(10))), (Section(8.5, 60.0, 10.0), list(range(85, 90))),
+                              (Section(0.3, 0.6, 100.0), [3, 4, 5]), (Section(4.01, 4.02), [41]), (Section(8.9), [89])):
+            times, data = self.decode(self.clip, section)
+            self.assertEqual(times, video.pair_times(want, 10.0), section)
+            for got, index in zip(self.levels(data), want + want[-1:] * (len(want) % 2), strict=True):
+                self.assertAlmostEqual(got, index, delta=0.6, msg=section)
+        for start in (9.0, 60.0):
+            with self.assertRaisesRegex(ValueError, "the video is 9.0 s long"):
+                self.decode(self.clip, Section(start))
+
+    def test_a_section_starts_at_its_frame_between_keyframes(self):
+        x264 = ["libx264", "-bf", "3", "-g", "60"]
+        for name, codec in (("b.mp4", x264), ("b.ts", x264), ("b.mkv", x264), ("b.flv", x264), ("b.webm", ["libvpx", "-g", "60"]),
+                            ("b.avi", ["mpeg4", "-bf", "2", "-g", "60"]),
+                            ("parts.mp4", [*x264, "-movflags", "frag_keyframe+empty_moov"]),
+                            ("live.mkv", [*x264, "-live", "1"])):
+            path = self.dir / name
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", f"file:{self.clip}", "-c:v", *codec, "-b:v", "2M",
+                            "-pix_fmt", "yuv420p", str(path)], check=True)
+            for start in (0.3, 1.7, 5.9, 6.1):
+                times, data = self.decode(path, Section(start, start + 0.4, 10.0))
+                first = round(start * 10)
+                self.assertEqual(times, video.pair_times(list(range(first, first + 4)), 10.0), name)
+                for got, index in zip(self.levels(data), range(first, first + 4)):
+                    self.assertAlmostEqual(got, index, delta=1, msg=(name, start))
+
+    def test_crop_and_size(self):
+        path = self.dir / "sides.mkv"                                           # white from x = 100 on
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=200x100:r=10:d=1,"
+                        "drawbox=x=100:w=100:h=100:color=white:t=fill", "-c:v", "ffv1", str(path)], check=True)
+        for x, size, shape in ((0, None, (96, 96)), (100, (128, 64), (128, 64)), (100, (100, 50), (96, 64))):
+            _, data = self.decode(path, Section(size=size, crop=(x, 0, 100, 100)))
+            self.assertEqual(struct.unpack("<4i", data[:16])[2:], shape)
+            self.assertEqual(set(data[16:]) <= set(range(0, 5)), x == 0)
+            self.assertEqual(set(data[16:]) <= set(range(250, 256)), x == 100)
+        with self.assertRaisesRegex(ValueError, "past the video's frame of 200x100"):
+            self.decode(path, Section(crop=(101, 0, 100, 100)))
+
+    def test_a_size_is_met_up_to_the_limit(self):
+        def shape(**limits):
+            return struct.unpack("<4i", self.decode(self.clip, Section(size=(640, 640)), **limits)[1][:16])[2:]
+        self.assertEqual(shape(), (640, 640))
+        w, h = shape(limit=2048)
+        self.assertLessEqual(9 * w * h, 2048 * 1024)
+
+    def test_sections_are_cached_apart(self):
+        vision = FakeEncoder(None)
+        self.addCleanup(vision.close)
+        sources = [VideoSource(str(self.clip), s) for s in (WHOLE, Section(1.0, 3.0), Section(1.0, 3.0, crop=(0, 0, 32, 32)))]
+        for _ in range(2):
+            self.assertEqual(vision.encode(vision.read([*sources, sources[1]], LOCAL))[1], [9, 2, 2, 2])
+        self.assertEqual(len(vision.sent), 3)
 
     def test_a_video_is_decoded_once(self):
         vision = FakeEncoder(None)
@@ -265,7 +361,7 @@ class Ffmpeg(unittest.TestCase):
         [small] = vision.read([VideoSource(str(self.clip))], LOCAL)
         self.assertLessEqual(small.tokens, 9 * 4)
         vision.video_tokens = video.MAX_TOKENS
-        with mock.patch.object(video, "decode", side_effect=lambda p, out, px, limit: ([0.5], limit)):
+        with mock.patch.object(video, "decode", side_effect=lambda p, out, px, limit, section: ([0.5], limit)):
             self.assertEqual(vision.read([VideoSource(str(self.clip))], LOCAL, 1000)[0].tokens, 750)
             copy = self.dir / "copy.mkv"
             copy.write_bytes(b"x")
@@ -300,7 +396,7 @@ class Ffmpeg(unittest.TestCase):
                         "mpeg4", str(self.dir / "flat.mp4")], check=True)
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-display_rotation", "90", "-i", str(self.dir / "flat.mp4"),
                         "-c", "copy", str(self.dir / "turned.mp4")], check=True)
-        self.assertEqual(video.probe(str(self.dir / "turned.mp4"))[2:], (64, 128))
+        self.assertEqual(video.probe(str(self.dir / "turned.mp4"))[2:4], (64, 128))
         self.assertEqual(struct.unpack("<4i", self.decode(self.dir / "turned.mp4")[1][:16])[2:], (64, 128))
 
     def test_a_slow_decode_ends(self):
@@ -344,7 +440,7 @@ class Downloads(unittest.TestCase):
         self.addCleanup(self.vision.close)
         self.decoded = []
 
-        def decode(path, frames, frame_pixels, limit):
+        def decode(path, frames, frame_pixels, limit, section):
             self.decoded.append(hashlib.sha256(Path(path).read_bytes()).hexdigest())
             Path(frames).write_bytes(struct.pack("<4i", video.MAGIC, 1, 32, 32) + bytes(6144))
             return [0.5], 1

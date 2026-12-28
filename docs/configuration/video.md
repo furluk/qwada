@@ -30,6 +30,27 @@ a `data:` URL, an `http(s)` URL or a path, under the [rules for images](image-so
 A URL's video is saved to the temporary folder while it is decoded, then deleted; 2 GiB of that disk stay free. A follow-up asks the
 site again and downloads nothing if the `ETag` (or date and size) is the same. Without either, it is downloaded each time.
 
+## A part of a video
+
+Settings beside `type`, in every API, named as in OpenAI's `video_read_call`. All are optional:
+
+```json
+{"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"},
+ "start_seconds": 60, "end_seconds": 75, "modalities": ["frames"],
+ "frames": {"fps": 4, "size": {"width": 768, "height": 432}, "crop": {"x": 0, "y": 0, "width": 960, "height": 540}}}
+```
+
+| Setting | |
+|---|---|
+| `start_seconds`, `end_seconds` | The section, without the end itself. Times in the prompt stay those of the whole video. |
+| `frames.fps` | Frames a second, at most the video's own; default 2. |
+| `frames.crop` | A rectangle of the frame as shown, in the video's pixels, cut out before scaling. |
+| `frames.size` | Size of a frame, rounded to multiples of 32; smaller if it would pass 768 tokens a pair or `--video-max-tokens`. |
+| `modalities` | Only `["frames"]`. `audio` is refused with a 400: the models do not hear. |
+
+A short section gets the tokens of a whole minute, so its frames are larger than in the full video. Another section of a URL's video
+downloads the video again.
+
 ## What the model sees
 
 The rules of the publisher's video processor, except that a video over a minute gets more tokens:
@@ -37,7 +58,7 @@ The rules of the publisher's video processor, except that a video over a minute 
 - **Frames:** two a second, spread evenly over the video, at least 4 and at most 768 (more with a limit above 78,000 tokens).
 - **Pairs:** two neighbouring frames are encoded as one picture. The prompt gives the time between them (`<2.3 seconds>`) before each.
 - **Size:** up to 768 tokens a pair. A video gets the publisher's 12,288 tokens for each minute, one minute at least, up to
-  `--video-max-tokens` (default 64,000). Times and markers, about 10 tokens a pair, come on top.
+  `--video-max-tokens` (default 64,000); a higher `fps` counts like a longer video. Times and markers, about 10 tokens a pair, come on top.
 - **Past the limit** (a little over 5 minutes) frames get smaller, and past 384 s they are also further apart.
 
 | Video, 16:9 | Pairs | Frame | Tokens |

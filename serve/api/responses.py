@@ -78,7 +78,10 @@ def _content(content, param):
         else:
             raise ResponsesError(f"content parts of type {kind!r} are not supported (text, images and videos are)",
                                  f"{param}[{j}].type", "unsupported_parameter")
-    return _parts_of(parts)
+    try:
+        return _parts_of(parts)
+    except ValueError as e:                             # a video's settings
+        raise ResponsesError(str(e), param) from None
 
 
 def _reasoning_text(item, param) -> str:

@@ -156,7 +156,7 @@ class Vision:
         seen: dict = {}
         out, total, tokens = [], 0, 0
         for source in sources:
-            name = (isinstance(source, VideoSource), source)
+            name = (getattr(source, "section", None), source)               # None: a picture
             if not isinstance(source, str) or name not in seen:
                 data = self._clip(source, allowed, context) if name[0] else self.normalize(load_image(source, allowed))
                 total += 0 if name[0] else len(data)
@@ -169,26 +169,28 @@ class Vision:
                 raise ValueError(f"the request's videos take more than the context's {context} tokens")
         return out
 
-    def _clip(self, source: str, allowed: ImageSources | None, context: int) -> video.Clip:
+    def _clip(self, source: VideoSource, allowed: ImageSources | None, context: int) -> video.Clip:
         """A video's frames; nothing is decoded, or read again, while its embeddings are cached. A local client's own file is
         decoded where it lies, whatever its size; any other source is saved to a file first."""
         if not video.available():
             raise ValueError(video.NEEDS_FFMPEG)
         limit = min(self.video_tokens, context * 3 // 4) if context else self.video_tokens
+        section = source.section
+        variant = f"-{limit}{section.key()}"
 
         def cut(path: str):
             frames = self._new_file(".frames")
             try:
-                return *video.decode(path, frames, self.frame_pixels, limit), frames
+                return *video.decode(path, frames, self.frame_pixels, limit, section), frames
             except BaseException:
                 frames.unlink(missing_ok=True)
                 raise
 
         def cached(key: str) -> bool:                   # without the lock: another request may be encoding
-            return f"{key}-{limit}" in self.cache and f"{key}-{limit}" in self.times
+            return key + variant in self.cache and key + variant in self.times
 
         def clip(key: str, load) -> video.Clip:
-            key = f"{key}-{limit}"
+            key += variant
             times, rows = self.times.get(key), self.cache.get(key)
             return video.Clip(key, times, rows[1], None, load) if times and rows else video.Clip(key, *load(), load)
 

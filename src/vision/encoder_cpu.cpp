@@ -69,7 +69,7 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     const int64_t E = h.embd, F = h.ffn;
     auto f32 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 0, e, err); return t ? (const float*) t->data : nullptr; };
     auto b16 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 30, e, err); return t ? (const uint16_t*) t->data : nullptr; };
-    const float *w0 = f32("v.patch_embd.weight", E * 768), *w1 = f32("v.patch_embd.weight.1", E * 768);
+    const float *w0 = wframe_[0] = f32("v.patch_embd.weight", E * 768), *w1 = wframe_[1] = f32("v.patch_embd.weight.1", E * 768);
     bpatch_ = f32("v.patch_embd.bias", E);
     pos_ = f32("v.position_embd.weight", E * 2304);
     postw_ = f32("v.post_ln.weight", E);
@@ -104,11 +104,12 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     return true;
 }
 
-bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
+bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap,
+                        const std::vector<float>* second) {
     const Hparams& hp = mp_->hp();
     const int E = hp.embd, F = hp.ffn, H = hp.heads, D = E / H, gx = canvas.w / 16, gy = canvas.h / 16;
     const int n = gx * gy;
-    if (n % 4 != 0 || (int) patches.size() != n * 768) return false;
+    if (n % 4 != 0 || (int) patches.size() != n * 768 || (second && second->size() != patches.size())) return false;
     std::vector<float> x((size_t) n * E), h((size_t) n * E), qkv((size_t) n * 3 * E), att((size_t) n * E),
         tmp((size_t) n * E), ffn((size_t) n * F), attk((size_t) H * n * D), attv((size_t) H * D * n);
     const int T = threads_;
@@ -116,7 +117,13 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
     // patch embedding + bilinear position embedding, rows in merge order
     std::vector<float> p16(patches);
     if (f16_) for (float& v : p16) v = f16_round(v);
-    gemm_f32w(p16.data(), wpatch_.data(), x.data(), n, E, 768, T);
+    gemm_f32w(p16.data(), second ? wframe_[0] : wpatch_.data(), x.data(), n, E, 768, T);
+    if (second) {
+        p16 = *second;
+        if (f16_) for (float& v : p16) v = f16_round(v);
+        gemm_f32w(p16.data(), wframe_[1], tmp.data(), n, E, 768, T);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += tmp[i];
+    }
     {
         const int S = 48;
         auto src = [&](int axis_out, int axis_in, int i, int& i0, int& i1, float& d) {

@@ -130,10 +130,24 @@ int main(int argc, char** argv) {
 #ifdef QWADA_VISION_CUDA
         if (gpu) return cuda.encode(canvas, out);
 #endif
-        std::vector<float> planar, patches;
-        normalize_planar(canvas, planar);
-        patchify(planar, {canvas.w, canvas.h}, geo, patches);
-        return cpu.encode(patches, {canvas.w, canvas.h}, out);
+        const int frames = std::max(1, canvas.pairs * 2);
+        const size_t bytes = canvas.rgb.size() / (size_t) frames;
+        const auto patches = [&](int frame) {
+            const auto from = canvas.rgb.begin() + (ptrdiff_t) ((size_t) frame * bytes);
+            std::vector<float> planar, cut;
+            normalize_planar({canvas.w, canvas.h, {from, from + (ptrdiff_t) bytes}}, planar);
+            patchify(planar, {canvas.w, canvas.h}, geo, cut);
+            return cut;
+        };
+        if (frames == 1) return cpu.encode(patches(0), {canvas.w, canvas.h}, out);
+        out.clear();
+        for (int f = 0; f < frames; f += 2) {
+            const std::vector<float> second = patches(f + 1);
+            std::vector<float> rows;
+            if (!cpu.encode(patches(f), {canvas.w, canvas.h}, rows, {}, &second)) return false;
+            out.insert(out.end(), rows.begin(), rows.end());
+        }
+        return true;
     };
     std::fprintf(stderr, "qwada-vision: model files loaded in %.1f s\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count());
@@ -159,24 +173,16 @@ int main(int argc, char** argv) {
         std::string img_path, out_path;
         if (!parse_enc(line, img_path, out_path)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = std::chrono::steady_clock::now();
-        const std::vector<uint8_t> bytes = read_picture(img_path);
-        Image img;
-        if (bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
-            std::printf("ERR cannot read the image %s\n", img_path.c_str());
+        Image canvas;
+        if (!read_canvas(img_path, geo, canvas, err)) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+        std::vector<float> out;
+        if (!encode(canvas, out)) { std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue; }
+        const int nx = canvas.w / 32, ny = canvas.h / 32, n = nx * ny * std::max(canvas.pairs, 1);
+        if (const std::string we = write_embeddings(out_path, canvas, out, n_embd); !we.empty()) {
+            std::printf("ERR %s\n", we.c_str());
             std::fflush(stdout);
             continue;
         }
-        const Size sz = fit_size(img.w, img.h, geo);
-        std::vector<float> out;
-        if (!encode(to_canvas(std::move(img), sz), out)) { std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue; }
-        const int nx = sz.w / 32, ny = sz.h / 32, n = nx * ny;
-        FILE* o = std::fopen(out_path.c_str(), "wb");
-        if (!o) { std::printf("ERR cannot write %s\n", out_path.c_str()); std::fflush(stdout); continue; }
-        const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
-        const bool ok = std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
-                        std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) n, o) == (size_t) n;
-        std::fclose(o);
-        if (!ok) { std::printf("ERR short write to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
         std::fflush(stdout);

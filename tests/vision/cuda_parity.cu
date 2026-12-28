@@ -94,6 +94,41 @@ double time_ms(F fn, int iters = 20) {
 
 __half to_half(float f) { return __float2half_rn(f); }
 
+// pictures that go through the layers together attend to themselves only, with the bits each has alone
+void test_attention_pictures() {
+    const int n = 200, pictures = 3, N = n * pictures;
+    const float scale_log2 = (1.0f / std::sqrt((float) D)) * 1.4426950408889634f;
+    const std::vector<float> r = randn(3 * (size_t) H * N * D, 1.5f);
+    std::vector<__half> all[3], one[3];
+    for (int m = 0; m < 3; ++m) {
+        all[m].resize((size_t) H * N * D);
+        for (size_t i = 0; i < all[m].size(); ++i) all[m][i] = to_half(r[(size_t) m * all[m].size() + i]);
+    }
+    __half *dq = dev(all[0]), *dk = dev(all[1]), *dv = dev(all[2]);
+    __nv_bfloat16* dout = dev_empty<__nv_bfloat16>((size_t) N * E);
+    launch_attention(dq, dk, dv, dout, n, pictures, scale_log2, 0);
+    CHECK(cudaDeviceSynchronize());
+    const auto together = host(dout, (size_t) N * E);
+    bool same = true;
+    for (int i = 0; i < pictures; ++i) {
+        for (int m = 0; m < 3; ++m) {
+            one[m].clear();
+            for (int h = 0; h < H; ++h) {
+                const auto from = all[m].begin() + (ptrdiff_t) (((size_t) h * N + (size_t) i * n) * D);
+                one[m].insert(one[m].end(), from, from + n * D);
+            }
+        }
+        __half *q1 = dev(one[0]), *k1 = dev(one[1]), *v1 = dev(one[2]);
+        launch_attention(q1, k1, v1, dout, n, 1, scale_log2, 0);
+        CHECK(cudaDeviceSynchronize());
+        same = same && std::memcmp(together.data() + (size_t) i * n * E, host(dout, (size_t) n * E).data(), (size_t) n * E * 2) == 0;
+        cudaFree(q1); cudaFree(k1); cudaFree(v1);
+    }
+    std::printf("  %d pictures together equal each alone: %s\n", pictures, same ? "yes" : "NO");
+    if (!same) ++g_fail;
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
+}
+
 void test_attention() {
     std::printf("attention (fp16 q,k,v, 16 heads x 72, full, bf16 out)\n");
     const float scale_log2 = (1.0f / std::sqrt((float) D)) * 1.4426950408889634f;
@@ -110,10 +145,10 @@ void test_attention() {
                 }
         __half *dq = dev(q), *dk = dev(k), *dv = dev(v);
         __nv_bfloat16* dout = dev_empty<__nv_bfloat16>((size_t) n * E);
-        launch_attention(dq, dk, dv, dout, n, scale_log2, 0);
+        launch_attention(dq, dk, dv, dout, n, 1, scale_log2, 0);
         CHECK(cudaDeviceSynchronize());
         const auto o1 = host(dout, (size_t) n * E);
-        launch_attention(dq, dk, dv, dout, n, scale_log2, 0);
+        launch_attention(dq, dk, dv, dout, n, 1, scale_log2, 0);
         CHECK(cudaDeviceSynchronize());
         const bool same = std::memcmp(o1.data(), host(dout, (size_t) n * E).data(), o1.size() * 2) == 0;
         // host reference on a sample of rows (all rows up to 64, else 64 spread rows)
@@ -150,7 +185,7 @@ void test_attention() {
         std::vector<__half> z((size_t) H * n * D, to_half(0.5f));
         __half *dq = dev(z), *dk = dev(z), *dv = dev(z);
         __nv_bfloat16* dout = dev_empty<__nv_bfloat16>((size_t) n * E);
-        const double ms = time_ms([&] { launch_attention(dq, dk, dv, dout, n, scale_log2, 0); }, 5);
+        const double ms = time_ms([&] { launch_attention(dq, dk, dv, dout, n, 1, scale_log2, 0); }, 5);
         const double flops = 4.0 * n * (double) n * D * H;
         std::printf("  bench attention n=%-6d %9.1f us/call  %6.1f TFLOP/s (16 heads x 72)\n", n, ms * 1e3, flops / (ms * 1e-3) / 1e12);
         cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
@@ -351,6 +386,38 @@ void test_products() {
     for (void* q : {(void*) x, (void*) w, (void*) y, (void*) bias, (void*) rope, (void*) res, (void*) qkv, scratch}) cudaFree(q);
 }
 
+// three pairs of different frames, together in one pass, against the CPU encoder pair by pair
+void run_frame_pairs(const Image& img, CpuEncoder& cpu, CudaEncoder& gpu) {
+    const Size sz{320, 192};
+    const size_t bytes = (size_t) sz.w * sz.h * 3;
+    const Image base = to_canvas(img, sz);
+    Image clip{sz.w, sz.h, {}, 3};
+    std::vector<double> ref;
+    std::vector<float> first;
+    for (int f = 0; f < 6; ++f) {
+        Image frame = base;
+        std::rotate(frame.rgb.begin(), frame.rgb.begin() + f * 3 * 40, frame.rgb.end());
+        for (uint8_t& v : frame.rgb) v = (uint8_t) (v / (1 + f % 3));
+        clip.rgb.insert(clip.rgb.end(), frame.rgb.begin(), frame.rgb.end());
+        std::vector<float> planar, patches, rows;
+        normalize_planar(frame, planar);
+        patchify(planar, sz, Geometry{}, patches);
+        if (f % 2 == 0) { first = patches; continue; }
+        if (!cpu.encode(first, sz, rows, {}, &patches)) { ++g_fail; return; }
+        ref.insert(ref.end(), rows.begin(), rows.end());
+    }
+    std::vector<float> all, one;
+    if (!gpu.encode(clip, all)) { std::printf("encode: %s\n", gpu.last_error().c_str()); ++g_fail; return; }
+    verdict("three frame pairs vs CPU", rel_l2(std::vector<double>(all.begin(), all.end()), ref), 1e-1);
+    std::vector<double> alone;
+    for (int p = 0; p < 3; ++p) {
+        const auto from = clip.rgb.begin() + (ptrdiff_t) ((size_t) p * 2 * bytes);
+        if (!gpu.encode({sz.w, sz.h, {from, from + (ptrdiff_t) (2 * bytes)}, 1}, one)) { ++g_fail; return; }
+        alone.insert(alone.end(), one.begin(), one.end());
+    }
+    verdict("three frame pairs vs each alone", rel_l2(std::vector<double>(all.begin(), all.end()), alone), 1e-1);
+}
+
 int run_encoder(const char* mmproj, const char* image) {
     std::string err;
     Mmproj mp;
@@ -373,7 +440,7 @@ int run_encoder(const char* mmproj, const char* image) {
     std::vector<float> ref_out;
     if (!cpu.encode(patches, sz, ref_out, [&](const std::string& n, const float* d, size_t c) { ref.push_back({n, std::vector<float>(d, d + c)}); })) return 2;
     CudaEncoder gpu;
-    if (!gpu.init(mp, std::max(tokens, 8), err)) { std::printf("cuda init: %s\n", err.c_str()); return 2; }
+    if (!gpu.init(mp, std::max(tokens, 180), err)) { std::printf("cuda init: %s\n", err.c_str()); return 2; }
     std::printf("  device memory: %.0f MiB\n", gpu.device_bytes() / 1048576.0);
     std::vector<float> out;
     size_t k = 0;
@@ -408,6 +475,7 @@ int run_encoder(const char* mmproj, const char* image) {
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 5; ++i) gpu.encode(canvas, out);
     std::printf("  encode (warm) %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5);
+    run_frame_pairs(img, cpu, gpu);
     return 0;
 }
 
@@ -420,6 +488,7 @@ int main(int argc, char** argv) {
         test_patches();
         test_products();
         test_attention();
+        test_attention_pictures();
     } else if (argc >= 4 && !std::strcmp(argv[1], "encoder")) {
         run_encoder(argv[2], argv[3]);
     } else {

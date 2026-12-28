@@ -19,8 +19,9 @@ void launch_embed_finish(float* x, const float* bias, const float* pos_table, in
 void launch_rope_table(float* tab, int n, int gx, cudaStream_t s);
 /// y[t] = (x[t] - mean) / sqrt(var + eps) * w + b, as bf16; rows of 1152.
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, float eps, cudaStream_t s);
-/// Full attention over n tokens, 16 heads of 72: out [n][1152] bf16 (head h at columns h * 72).
-void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, float scale_log2,
-                      cudaStream_t s);
+/// Full attention within each of `pictures` runs of n tokens, 16 heads of 72 (q, k, v [16][pictures * n][72]): out
+/// [pictures * n][1152] bf16 (head h at columns h * 72).
+void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int pictures,
+                      float scale_log2, cudaStream_t s);
 
 }  // namespace qwada::vision

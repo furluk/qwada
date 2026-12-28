@@ -24,7 +24,8 @@ public:
 
     /// patches: [n_patches][768] in merge order (patchify); canvas: the image size in pixels.
     /// out: [n_patches / 4][proj] floats.
-    bool encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap = {});
+    bool encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap = {},
+                const std::vector<float>* second = nullptr);
 
 private:
     struct Layer {
@@ -35,6 +36,7 @@ private:
     int threads_ = 1;
     bool round_ = false, f16_ = false;
     std::vector<Layer> layers_;
+    const float* wframe_[2] = {};   // each frame's patch weights of a pair; wpatch_ is their sum
     std::vector<float> wpatch_;               // [embd][768]: the two temporal taps summed
     const float *bpatch_ = nullptr, *pos_ = nullptr, *postw_ = nullptr, *postb_ = nullptr;
     const float *bm0_ = nullptr, *bm2_ = nullptr;

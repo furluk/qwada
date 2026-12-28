@@ -72,12 +72,12 @@ bool Windows::draft_begin(const Lane* lanes, int n_lanes, int n, std::string& er
         last = std::max(last, l.pos + n - 2);
         vocab_.note(l.tokens, 1);
     }
-    cudaMemcpyAsync(dt_, dt_h_, sizeof(DraftTable), cudaMemcpyHostToDevice, stream_);
+    mapped_copy(dt_h_, dt_, sizeof(DraftTable), stream_);
     vocab_.bring(stream_);
     const int64_t keys = keys_of(last);
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) n_lanes << 8) | (uint64_t) n;
     if (!run(drafts_, key, [&](const auto&) { draft_chain(n, n_lanes, keys); }, err)) return false;
-    cudaMemcpyAsync(dt_h_, dt_, sizeof(DraftTable), cudaMemcpyDeviceToHost, stream_);
+    mapped_copy(dt_, dt_h_, sizeof(DraftTable), stream_);
     return check(err);
 }
 

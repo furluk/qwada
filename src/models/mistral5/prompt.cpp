@@ -23,21 +23,23 @@ constexpr const char* kArea = "qwada mistral5";
 }  // namespace
 
 PromptPath::~PromptPath() {
-    if (copy_) cudaStreamSynchronize(copy_);
+    for (cudaStream_t s : {own_, copy_})
+        if (s) cudaStreamSynchronize(s);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, ran_[0], ran_[1], chose_, copy_from_, copy_to_, guess_used_[0],
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, ran_[0], ran_[1], ran_[2], before_, chose_, copy_from_, copy_to_, guess_used_[0],
                           guess_used_[1]})
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : guessed_)
         if (e) cudaEventDestroy(e);
     if (pinned_) cudaFreeHost(pinned_);
-    if (copy_) cudaStreamDestroy(copy_);
+    for (cudaStream_t s : {own_, copy_})
+        if (s) cudaStreamDestroy(s);
 }
 
-bool PromptPath::init(cudaStream_t stream, std::string& err) {
-    st_ = stream;
-    bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess;
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1], &chose_, &guess_used_[0], &guess_used_[1]})
+bool PromptPath::init(cudaStream_t windows, std::string& err) {
+    st_ = windows_ = windows;
+    bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) == cudaSuccess;
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1], &ran_[2], &before_, &chose_, &guess_used_[0], &guess_used_[1]})
         ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
     for (cudaEvent_t& e : guessed_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     for (cudaEvent_t* e : {&copy_from_, &copy_to_}) ok = ok && cudaEventCreate(e) == cudaSuccess;
@@ -191,7 +193,7 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     if (!end(err)) return false;
     last_ = std::min((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
     Experts& ex = m_.experts();
-    if (cudaStreamSynchronize(st_) != cudaSuccess) {
+    if (cudaStreamSynchronize(windows_) != cudaSuccess || !wait()) {
         err = "the stream failed";
         return false;
     }
@@ -240,10 +242,12 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     }
     open_ = true;
     ahead_ = false;
+    st_ = chosen_ ? windows_ : own_;
     counted_.assign((size_t) g_.n_moe, 0);
     wide_at_.clear();
     wide_used_ = 0;
     if (cudaMemcpy(blobs_, at.data(), at.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cublasSetStream((cublasHandle_t) blas_, st_) != CUBLAS_STATUS_SUCCESS ||
         cublasSetWorkspace((cublasHandle_t) blas_, blas_ws_, kBlasWorkspace) != CUBLAS_STATUS_SUCCESS) {
         err = "cannot write the prompt path's tables";
         return false;
@@ -253,10 +257,14 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     return true;
 }
 
+bool PromptPath::follow() {
+    return st_ == windows_ || (cudaEventRecord(before_, windows_) == cudaSuccess && cudaStreamWaitEvent(st_, before_, 0) == cudaSuccess);
+}
+
 bool PromptPath::end(std::string& err) {
     if (!open_ || passing_) return true;
     open_ = false;
-    if (cudaStreamSynchronize(st_) != cudaSuccess || cudaStreamSynchronize(copy_) != cudaSuccess) {
+    if (cudaStreamSynchronize(windows_) != cudaSuccess || !wait() || cudaStreamSynchronize(copy_) != cudaSuccess) {
         err = "the prompt path's streams failed";
         return false;
     }

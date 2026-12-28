@@ -3,7 +3,8 @@
 // two layers ahead. A read of one chunk waits for each layer's routing instead: the experts it chose and the card lacks are
 // copied in, or computed by the CPU when few rows chose them. Until the routing is known, the experts it will most likely
 // choose are copied in. The buffers and that staging lie in slots the experts' VRAM
-// copies lend while prompts are read. The scheme is Basalt's.
+// copies lend while prompts are read. The scheme is Basalt's. A pass that copies every expert in works on a stream of its own, so
+// windows of other conversations run beside it.
 //
 // What a prompt chose decides which experts hold the VRAM copies after it: a read of one chunk copies an expert right into the
 // slot of one worth less.
@@ -40,9 +41,9 @@ struct PromptPass {
     int64_t pos = 0;
     bool before = false;                     ///< the MTP's caches still lack the row before `pos`
     bool follows = false;                    ///< another pass comes right after this one
-    /// Between blocks, with the share of the pass the card has finished; false stops the pass (its rows are not in). Windows
-    /// of other conversations may run there when the CPU has experts of its own.
-    std::function<bool(double)> step;
+    /// Between blocks, with the share of the pass the card has finished; `failed` stops the pass (its rows are not in). Windows
+    /// of other conversations may run there when the CPU has experts of its own; `waiting`: while the card goes on with the pass.
+    std::function<model::Beside(double, bool waiting)> step;
 };
 
 class PromptPath {
@@ -51,13 +52,14 @@ public:
     static constexpr int kMaxChosen = 8192;     ///< the longest read that takes only the experts it chose
     static constexpr int kLeastChunk = 4096;    ///< a pass is shortened before its chunks get shorter than this
     static constexpr int kMaxPass = kPassRows / kLeastChunk;
+    static constexpr int kAhead = 3;            ///< the blocks launched ahead of the card at most
     static constexpr int64_t kKeyStep = 1024;   ///< the keys' bound of a chunk is a multiple of it
 
     explicit PromptPath(const Mistral5Model& m) : m_(m), g_(m.geo()) {}
     ~PromptPath();
     PromptPath(const PromptPath&) = delete;
     PromptPath& operator=(const PromptPath&) = delete;
-    bool init(cudaStream_t stream, std::string& err);
+    bool init(cudaStream_t windows, std::string& err);
 
     /// Opens the buffers for a read of `rows` rows of a prompt that ends at position `last`, unless they are open and serve it.
     /// `room` false: the copies cannot lend enough.
@@ -69,6 +71,11 @@ public:
     bool open() const { return open_; }
     int chunk_rows() const { return R_; }
     int pass_chunks() const { return S_; }
+
+    /// The passes from here on come after what the windows' stream holds now.
+    bool follow();
+    /// Waits for the passes.
+    bool wait() { return cudaStreamSynchronize(st_) == cudaSuccess; }
 
     /// Reads a pass of at most pass_chunks() chunks of at most chunk_rows() rows. `stopped`: step() ended it.
     bool pass(const PromptPass& p, const PromptState& st, bool& stopped, std::string& err);
@@ -139,9 +146,11 @@ private:
 
     const Mistral5Model& m_;
     const Geometry& g_;
-    cudaStream_t st_ = nullptr, copy_ = nullptr;
+    // A read that takes only the experts it chose (chosen_) works on the windows' stream: it copies experts into slots they may
+    // use, and shares the CPU's threads with them. Any other has its own, and the windows run beside it.
+    cudaStream_t windows_ = nullptr, own_ = nullptr, st_ = nullptr, copy_ = nullptr;
     void* blas_ = nullptr;                   // cublasHandle_t
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, ran_[2] = {};
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, ran_[kAhead] = {}, before_ = nullptr;
     int32_t* io_h_ = nullptr;                // pinned: a pass's tokens and positions
     bool open_ = false, passing_ = false, ahead_ = false;      // ahead_: the next pass's first two layers are being copied in
     int R_ = 0, S_ = 0;

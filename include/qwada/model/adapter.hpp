@@ -114,6 +114,9 @@ struct DecodeRequest {
     int history_len = 0;
 };
 
+/// What a call for a window of the model's other sessions, inside a read, came to: `failed` ends the read.
+enum class Beside { none, ran, failed };
+
 struct PrefillRequest {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
@@ -128,8 +131,8 @@ struct PrefillRequest {
     /// it there, with those tokens in.
     std::function<bool(int)> pause;
     /// optional: called between two layers with the share of these tokens done, for windows of the model's other sessions.
-    /// False: one failed, and the read with it.
-    std::function<bool(double)> between;
+    /// `waiting`: the card goes on with the read meanwhile, so a window hardly holds it up.
+    std::function<Beside(double, bool waiting)> between;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
 };
@@ -199,7 +202,7 @@ public:
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block). Rows with no
     /// vision support leave the default. `between` as PrefillRequest's, or empty.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
-                                const std::function<bool(double)>& between) {
+                                const std::function<Beside(double, bool)>& between) {
         (void) data; (void) bytes; (void) rows; (void) n_rows; (void) between;
         return {Status::NotImplemented, "this model takes no images"};
     }

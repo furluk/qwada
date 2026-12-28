@@ -904,10 +904,7 @@ Flow SessionRequest::prepare_image() {
         b.n_rows = hdr[1];
         b.rows.resize((size_t) hdr[1] * (size_t) hdr[4]);
         if (!ef.read((char*) b.rows.data(), (std::streamsize) (b.rows.size() * sizeof(float)))) { bad = "short embeddings file"; break; }
-        const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
-        uint64_t h = fnv1a(grid, sizeof grid);
-        h = fnv1a(b.rows.data(), b.rows.size() * sizeof(float), h);
-        runtime_.req_imgs.push_back({i, h});
+        runtime_.req_imgs.push_back({i, picture_hash(hdr[1], hdr[2], hdr[3], b.rows.data(), b.rows.size())});
         blocks_.push_back(std::move(b));
         i += run;
     }

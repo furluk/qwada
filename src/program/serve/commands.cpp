@@ -21,9 +21,24 @@ struct BusyClock {
 };
 }  // namespace
 
-uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
-    const uint8_t* p = (const uint8_t*) data;
-    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+uint64_t picture_hash(int64_t n, int64_t nx, int64_t ny, const float* rows, size_t count) {
+    // four lanes, so a step does not wait for the last one's product
+    constexpr uint64_t kPrime = 0x9E3779B185EBCA87ull;
+    const auto mix = [](uint64_t h, uint64_t w) { h = (h ^ w) * kPrime; return h ^ (h >> 32); };
+    uint64_t lane[4] = {(uint64_t) n, (uint64_t) nx, (uint64_t) ny, (uint64_t) count};
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        uint64_t w[4];
+        std::memcpy(w, rows + i, sizeof w);
+        for (int k = 0; k < 4; ++k) lane[k] = mix(lane[k], w[k]);
+    }
+    for (; i < count; ++i) {
+        uint32_t w;
+        std::memcpy(&w, rows + i, sizeof w);
+        lane[0] = mix(lane[0], w);
+    }
+    uint64_t h = kPrime;
+    for (const uint64_t l : lane) h = mix(h, l);
     return h;
 }
 

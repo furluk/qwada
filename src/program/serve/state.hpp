@@ -60,7 +60,8 @@ using Clock = std::chrono::steady_clock;
 using ImgKey = qwada::core::ConversationImageKey;
 using ConvCheckpoint = qwada::core::ConversationCheckpoint;
 
-uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
+/// What the conversation cache compares a picture by: its grid and its embedding rows.
+uint64_t picture_hash(int64_t n, int64_t nx, int64_t ny, const float* rows, size_t count);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
 

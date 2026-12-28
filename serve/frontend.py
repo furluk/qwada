@@ -21,6 +21,8 @@ from jinja2 import nodes
 from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from serve.engine.video import WHOLE, Section, section_of
+
 
 # ------------------------------------------------------------------------------------------------ template
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
@@ -153,19 +155,27 @@ def _parts_of(content):
         if not isinstance(part, dict):
             continue
         if part.get("type") in SEEN_PARTS:
-            items.append({"type": "video" if part["type"] in VIDEO_PARTS else "image", "source": _image_source(part)})
+            if part["type"] in VIDEO_PARTS:
+                items.append({"type": "video", "source": _image_source(part), "section": section_of(part)})
+            else:
+                items.append({"type": "image", "source": _image_source(part)})
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
 
 
 class VideoSource(str):
-    """The source of a video among a prompt's image sources."""
+    """The source of a video among a prompt's image sources, and the section of it that was asked for."""
+
+    def __new__(cls, source: str, section: Section = WHOLE):
+        self = super().__new__(cls, source)
+        self.section = section
+        return self
 
 
 def images_of(messages: list[dict]) -> list[str]:
     """The image and video sources of the conversation in prompt order."""
-    return [VideoSource(item["source"]) if item["type"] == "video" else item["source"]
+    return [VideoSource(item["source"], item["section"]) if item["type"] == "video" else item["source"]
             for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") in ("image", "video")]
 

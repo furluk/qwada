@@ -4,7 +4,7 @@ A request becomes the chat path's template messages and tools; Service.run's eve
 typed SSE events.
   * Stateless: the client resends the whole conversation in `input` (`store: false`).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped.
+  * Function, `namespace`, `custom` and client `video_read` tools are supported; hosted tools are dropped.
   * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
     not encrypted); either form sent back is restored into the prompt.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
@@ -20,6 +20,7 @@ import json
 import time
 import uuid
 
+from serve.api import video_read
 from serve.frontend import IMAGE_PARTS, SEEN_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
 
 ENCRYPTED_PREFIX = "qwada.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -47,6 +48,14 @@ def new_id(prefix: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ request -> chat
+def _checked(read, value, param):
+    """`read(value)`, its ValueError in this API's format."""
+    try:
+        return read(value)
+    except ValueError as e:
+        raise ResponsesError(str(e), param) from None
+
+
 def _content(content, param):
     """A message's (or a tool output's) content -> the template's form: a string, or text and image parts."""
     if content is None:
@@ -75,10 +84,12 @@ def _content(content, param):
             parts.append({"type": "input_image", "image_url": part["image_url"]})
         elif kind in SEEN_PARTS:
             parts.append(part)
+        elif video_read.is_reference(part):
+            parts.append({"type": "text", "text": _checked(video_read.reference_text, part, f"{param}[{j}]")})
         else:
             raise ResponsesError(f"content parts of type {kind!r} are not supported (text, images and videos are)",
                                  f"{param}[{j}].type", "unsupported_parameter")
-    return _parts_of(parts)
+    return _checked(_parts_of, parts, param)
 
 
 def _reasoning_text(item, param) -> str:
@@ -169,21 +180,25 @@ def input_messages(req: dict) -> list[dict]:
                 if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
                     open_turn = None                 # thinking starts a new model turn
                 thinking.append(text)
-        elif kind in ("function_call", "custom_tool_call"):
-            name = item.get("name")
+        elif kind in ("function_call", "custom_tool_call", *video_read.CALLS):
+            name = video_read.CALLS.get(kind) or item.get("name")
             if not isinstance(name, str) or not name:
                 raise ResponsesError("a function_call needs a name", param + ".name")
             if item.get("namespace"):
                 name = f"{item['namespace']}.{name}"
-            if kind == "function_call":
+            if kind in video_read.CALLS:
+                args = _checked(video_read.arguments_of, item, param)
+            elif kind == "function_call":
                 args = _arguments(item.get("arguments"), param + ".arguments")
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
             target = open_turn if open_turn is not None and not thinking else turn()
             target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
                                                         "_call_id": item.get("call_id")})
-        elif kind in ("function_call_output", "custom_tool_call_output"):
-            messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": item.get("call_id")})
+        elif kind in ("function_call_output", "custom_tool_call_output", *video_read.OUTPUTS):
+            content = _tool_output(item, param) if kind not in video_read.OUTPUTS else \
+                _content(_checked(video_read.output_parts, item, param), param + ".output")
+            messages.append({"role": "tool", "content": content, "_call_id": item.get("call_id")})
             open_turn = None
             thinking.clear()
         elif kind == "item_reference":
@@ -225,7 +240,7 @@ def _order_tool_results(messages):
 
 def request_tools(req: dict):
     """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
-    tools, names, skipped = [], {}, []
+    tools, names, skipped, videos = [], {}, [], False
     given = req.get("tools") or []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
@@ -267,10 +282,21 @@ def request_tools(req: dict):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 add({"type": "function", **member}, f"{param}.tools[{j}]", tool.get("name"),
                     tool.get("description") or "")
+        elif kind == "video_read":
+            _checked(video_read.check_execution, tool, param + ".execution")
+            videos = True
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
+    if videos:
+        for tool in video_read.TOOLS:
+            if tool["name"] in names:
+                raise ResponsesError(f"the video_read tool takes the name {tool['name']!r}: rename the function", "tools")
+            tools.append(tool)
+            names[tool["name"]] = (None, tool["name"], tool["name"])
+    elif video_read.has_reference(req):
+        raise ResponsesError("an input_video_reference needs the video_read tool in tools", "tools")
     choice = req.get("tool_choice")
     if choice == "none":
         return None, names, skipped
@@ -339,6 +365,7 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self.videos = video_read.shapes(req)
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
         self.response = {
             "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
@@ -390,7 +417,8 @@ class Assembler:
         if item is None:
             return []
         at, out = self.response["output"].index(item), []
-        item["status"] = status
+        if item["type"] != "video_metadata_call":       # it has none
+            item["status"] = status
         if item["type"] == "message":
             part = item["content"][0]
             out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
@@ -462,6 +490,10 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
+            elif item["type"] == "video_metadata_call":
+                item["video_id"] = ev.call.arguments.get("video_id")
+            elif item["type"] == "video_read_call":
+                item.update(video_read.read_request(ev.call.arguments, self.videos))
             out += self.close()
         return out
 
@@ -470,6 +502,13 @@ class Assembler:
         if kind == "custom":
             item = {"id": new_id("ctc"), "type": "custom_tool_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "input": ""}
+        elif kind == video_read.METADATA:
+            item = {"id": new_id("vmc"), "type": "video_metadata_call", "call_id": ev.call.id, "execution": "client",
+                    "video_id": None}
+        elif kind == video_read.READ:
+            item = {"id": new_id("vrc"), "type": "video_read_call", "status": "in_progress", "call_id": ev.call.id,
+                    "execution": "client", "video_id": None, "start_seconds": None, "end_seconds": None,
+                    "modalities": None, "frames": None, "compression": None}
         else:
             item = {"id": new_id("fc"), "type": "function_call", "status": "in_progress", "call_id": ev.call.id,
                     "name": name, "arguments": ""}
@@ -481,7 +520,8 @@ class Assembler:
         """Close open items, then response.completed (or .incomplete on length)."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
+        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
+                                                                          "video_read_call")
         out = self.close("incomplete" if length or unfinished else "completed")
         n = done.get("completion_tokens", 0)
         prompt = done.get("prompt_tokens", self.prompt_tokens)

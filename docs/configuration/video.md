@@ -51,6 +51,27 @@ Settings beside `type`, in every API, named as in OpenAI's `video_read_call`. Al
 A short section gets the tokens of a whole minute, so its frames are larger than in the full video. Another section of a URL's video
 downloads the video again.
 
+## The model picks the parts: `video_read`
+
+`/v1/responses` takes OpenAI's [`video_read`](https://developers.openai.com/api/docs/guides/tools-video-understanding) tool with
+`"execution": "client"`. The client keeps the video and sends only a reference:
+
+```json
+{"tools": [{"type": "video_read", "execution": "client"}],
+ "input": [{"role": "user", "content": [
+   {"type": "input_video_reference", "execution": "client", "video_id": "checkout"},
+   {"type": "input_text", "text": "When does the sign change?"}]}]}
+```
+
+The model answers with a `video_metadata_call` or `video_read_call`. The client sends the whole conversation back with the matching
+`..._output` item, until the model answers in text. It needs `--vision` but no ffmpeg, and works on every model that reads images,
+Mistral 5 Nano included: the frames reach the model as images, each after its time.
+
+- `"execution": "server"` is refused with a 400: this server keeps no files.
+- The model never asks for `audio`. Calls and results that contain it are refused with a 400.
+- `compression` is accepted and ignored; calls carry `null`.
+- `frames.size` is missing when the model named none and the video's metadata was not sent.
+
 ## What the model sees
 
 The rules of the publisher's video processor, except that a video over a minute gets more tokens:

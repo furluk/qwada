@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from serve.api import responses as responses_api
+from serve.api import video_read
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
@@ -856,6 +857,9 @@ def make_handler(target: Service | Router):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
+            if self.svc.vision is None and any(kind == video_read.READ for *_, kind in names.values()):
+                raise ResponsesError("the video_read tool needs image input, and this server was started without --vision",
+                                     "tools")
             try:
                 tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
             except ValueError as e:

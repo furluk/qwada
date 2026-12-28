@@ -50,6 +50,26 @@ URL 的视频在解码期间保存到临时文件夹，随后删除；该磁盘�
 
 短片段得到一整分钟的 token，因此它的帧比完整视频中的更大。查看 URL 视频的另一个片段会重新下载该视频。
 
+## 由模型挑选片段：`video_read`
+
+`/v1/responses` 接受 OpenAI 的 [`video_read`](https://developers.openai.com/api/docs/guides/tools-video-understanding) 工具，需设
+`"execution": "client"`。视频留在客户端，只发送一个引用：
+
+```json
+{"tools": [{"type": "video_read", "execution": "client"}],
+ "input": [{"role": "user", "content": [
+   {"type": "input_video_reference", "execution": "client", "video_id": "checkout"},
+   {"type": "input_text", "text": "When does the sign change?"}]}]}
+```
+
+模型以 `video_metadata_call` 或 `video_read_call` 回应。客户端附上对应的 `..._output` 条目，把整个对话发回，直到模型以文本作答。
+它需要 `--vision`，但不需要 ffmpeg，并且适用于所有能读取图片的模型，包括 Mistral 5 Nano：帧以图片形式到达模型，每张图片前是它的时间。
+
+- `"execution": "server"` 以 400 拒绝：本服务器不保存文件。
+- 模型从不请求 `audio`。包含音频的调用和结果以 400 拒绝。
+- `compression` 会被接受但忽略；模型发出的调用中为 `null`。
+- 如果模型没有指定尺寸，且视频的元数据尚未发送，则没有 `frames.size`。
+
 ## 模型看到什么
 
 遵循发布者视频处理器的规则，但超过一分钟的视频会得到更多 token：

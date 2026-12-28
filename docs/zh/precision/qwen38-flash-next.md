@@ -133,7 +133,8 @@ CUTLASS 构建可在两种布局中[融合查询投影、归一化与旋转](qsa
 
 `--vision-max-tokens` 会改变图像缩放和送入 prefill 的图像 token。设置不同的上限可能改变生成文本。
 
-图像以参考处理器 `smart_resize` 的尺寸直接（双三次）缩放到画布，不加填充，且按处理器的 `shortest_edge` 至少为 65,536 像素（64 个图像 token）；`vision_resize_test` 将尺寸与 transformers、像素与 Pillow 对照检查。像素按 (v - 127.5) / 127.5 归一化，即处理器合并后的缩放与归一化。
+图像以参考处理器 `smart_resize` 的尺寸直接（双三次）缩放到画布，不加填充，且按处理器的 `shortest_edge` 至少为 65,536 像素（64 个图像 token）；`vision_resize_test` 将尺寸与 transformers、像素与 Pillow 对照检查。像素按 (v - 127.5) / 127.5 归一化。
+编码器的 BF16 乘积以 FP32 累加，在加上偏置、GELU 或残差之后只舍入一次；注意力使用 FP16 乘积和 FP32 softmax。没有 CUTLASS 头文件的构建求和顺序不同：其嵌入只有舍入差异，大小与两者各自和 CPU 编码器的差异相当（相对 L2 约 0.5–1%）。
 
 ## 实测成本
 

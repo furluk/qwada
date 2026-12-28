@@ -183,17 +183,18 @@ Control Panel > Manage 3D settings > CUDA - GPUs. Windows only.
 The server accepts still images with vision enabled. Video input is not implemented. This section describes the Qwen models;
 Mistral 5 Nano takes `dynamic` only ([its images](models/mistral5-nano.md#images)).
 
-`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in a model entry). The encoder is QwAda's own, and all modes give bitwise
-identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
+`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in a model entry). The encoder is QwAda's own. The GPU modes give
+bitwise identical embeddings and `cpu` differs from them by rounding. All of them read the projector in
+place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
 
 | Mode | Encoder runs | VRAM cost |
 | --- | --- | --- |
 | `off` | none | none |
-| GPU number | sidecar `bin/qwada-vision` on that card | about 2.2 GiB of its expert cache |
+| GPU number | sidecar `bin/qwada-vision` on that card | about 1.5 GiB of its expert cache |
 | `dynamic` | inside the engine, on the main GPU | none at rest (0.85 GiB pinned RAM) |
 | `cpu` | sidecar on the CPU | none |
 
-`dynamic` borrows the cache's last slots per image and refills them afterwards (about 70 ms), so the cache is identical after. Which
-images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
+`dynamic` borrows the cache's last slots per image and refills them, most of them while the encoder's later layers still run, so
+the cache is identical after. Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.

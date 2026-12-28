@@ -35,29 +35,24 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     }
     if (words.empty() || words.size() % 2 != 0) { reply_err("expected: ENC <image> <output> [<image> <output> ...]"); return; }
     const auto t0 = Clock::now();
-    struct Job { std::string out; qwada::vision::Size sz; std::vector<float> patches; };
+    struct Job { std::string out; qwada::vision::Image canvas; };
     std::vector<Job> jobs;
     qwada::vision::Geometry geo;
     if (o.vision_max_tokens > 0) geo.max_tokens = o.vision_max_tokens;
     int max_patches = 0;
     for (size_t i = 0; i < words.size(); i += 2) {
-        std::ifstream f(words[i], std::ios::binary);
-        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        const bool read_ok = (bool) f;
-        f.close();
+        const std::vector<uint8_t> bytes = qwada::vision::read_picture(words[i]);
         qwada::vision::Image img;
         std::string ierr;
-        if (!read_ok || bytes.empty() || !qwada::vision::decode_image(bytes.data(), bytes.size(), img, ierr)) {
+        if (bytes.empty() || !qwada::vision::decode_image(bytes.data(), bytes.size(), img, ierr)) {
             reply_err("cannot read the image " + words[i]);
             return;
         }
         Job j;
         j.out = words[i + 1];
-        j.sz = qwada::vision::fit_size(img.w, img.h, geo);
-        std::vector<float> planar;
-        qwada::vision::normalize_planar(qwada::vision::to_canvas(img, j.sz), planar);
-        qwada::vision::patchify(planar, j.sz, geo, j.patches);
-        max_patches = std::max(max_patches, j.sz.w / 16 * (j.sz.h / 16));
+        const qwada::vision::Size sz = qwada::vision::fit_size(img.w, img.h, geo);
+        j.canvas = qwada::vision::to_canvas(std::move(img), sz);
+        max_patches = std::max(max_patches, sz.w / 16 * (sz.h / 16));
         jobs.push_back(std::move(j));
     }
     const int tokens = std::max(max_patches / 4, geo.min_tokens);
@@ -120,6 +115,25 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     const auto t_lent = Clock::now();
     std::vector<std::array<double, 4>> done;   // n, nx, ny, ms
     std::string eerr;
+    // the slots get their experts back from RAM, in the same slots: those under the encoder's weights while its later
+    // layers still run on the last image, the rest after it
+    std::sort(p.lent.begin(), p.lent.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    const size_t total = part_bytes(p, first);
+    size_t refilled = 0;
+    const auto refill_to = [&](size_t bytes, cudaEvent_t after) -> bool {
+        const auto ends = [&](int32_t slot) { return total - (slot + 1 < p.cache->slots() ? (size_t) part_bytes(p, slot + 1) : 0); };
+        if (refilled == p.lent.size() || ends(p.lent[refilled].second) > bytes) return true;
+        if (after && cudaStreamWaitEvent((cudaStream_t) 0, after, 0) != cudaSuccess) { e = "the refill cannot wait for the encoder"; return false; }
+        for (; refilled < p.lent.size() && ends(p.lent[refilled].second) <= bytes; ++refilled) {
+            const auto& [i, slot] = p.lent[refilled];
+            const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
+            const int64_t nb = (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+            if (b == nullptr) e = "an expert has no RAM copy";
+            if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) return false;
+            host_res[(size_t) i] = slot;
+        }
+        return true;
+    };
     bool ok = vis_enc.attach(p.cache->device_slot(first), part_bytes(p, first), tokens, eerr);
     if (!ok && eerr.empty()) eerr = "the encoder could not be placed";
     const auto t_up = Clock::now();
@@ -127,8 +141,10 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         const Job& j = jobs[i];
         const auto ti = Clock::now();
         std::vector<float> out;
-        if (!vis_enc.encode(j.patches, j.sz, out)) { ok = false; eerr = "the vision encoder failed: " + vis_enc.last_error(); break; }
-        const int nx = j.sz.w / 32, ny = j.sz.h / 32, n = nx * ny, n_embd = (int) g.n_embd;
+        qwada::vision::CudaEncoder::PassedFn passed;
+        if (i + 1 == jobs.size()) passed = refill_to;
+        if (!vis_enc.encode(j.canvas, out, {}, passed)) { ok = false; eerr = "the vision encoder failed: " + vis_enc.last_error(); break; }
+        const int nx = j.canvas.w / 32, ny = j.canvas.h / 32, n = nx * ny, n_embd = (int) g.n_embd;
         std::FILE* fo = std::fopen(j.out.c_str(), "wb");
         if (!fo) { ok = false; eerr = "cannot write " + j.out; break; }
         const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
@@ -141,18 +157,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     }
     vis_enc.detach();
     const auto t_enc = Clock::now();
-    // the slots get their experts back from RAM, in the same slots, then the table goes up again
-    for (const auto& [i, slot] : p.lent) {
-        const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) qwada::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
-        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            qwada::log::error("qwada serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            reply_err("refilling the expert cache failed: " + e, true);
-            return;
-        }
-        host_res[(size_t) i] = slot;
-    }
-    if (!p.cache->sync_queued(e)) {
+    if (!refill_to(SIZE_MAX, nullptr) || !p.cache->sync_queued(e)) {
         qwada::log::error("qwada serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         reply_err("refilling the expert cache failed: " + e, true);
         return;

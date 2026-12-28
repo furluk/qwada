@@ -112,9 +112,8 @@ and tokens/s. Flash combine waits on CPU experts and lazy commits overlap.
 A shorter GPU kernel may improve capacity under concurrency even if one
 slot stays flat. That remains untested.
 
-For large images compare tiled QK and PV with online softmax against the
-custom encoder. Preserve the 72-wide head and its 80-wide padded layout.
-Check small images separately, where the library products dominate.
+The vision measurement predates the encoder's [fused products and unpadded
+heads](cutlass-coverage.md#custom-cuda-and-fusion-boundaries).
 
 ## Placement and validation · RTX 4090 at 450 W
 

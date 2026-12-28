@@ -145,19 +145,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
 
-option(QWADA_CUTLASS "Build fused prefill kernels when CUTLASS headers are available" ON)
-set(QWADA_CUTLASS_ROOT "" CACHE PATH "CUTLASS source directory for fused prefill")
-if(QWADA_CUTLASS)
-  if(QWADA_CUTLASS_ROOT)
-    set(_cutlass_include "${QWADA_CUTLASS_ROOT}/include")
-    if(NOT EXISTS "${_cutlass_include}/cutlass/gemm/device/gemm.h")
-      message(FATAL_ERROR "QWADA_CUTLASS_ROOT must contain include/cutlass/gemm/device/gemm.h")
-    endif()
-  else()
-    find_path(_cutlass_include cutlass/gemm/device/gemm.h NO_CACHE
-      HINTS ENV CUTLASS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass" PATH_SUFFIXES include)
-  endif()
-endif()
+include(${CMAKE_CURRENT_LIST_DIR}/../../../cmake/cutlass.cmake)
 if(QWADA_CUTLASS AND _cutlass_include)
   message(STATUS "Fused prefill: CUTLASS (${_cutlass_include})")
   set(_prefill_cutlass src/models/qwen4exp/prefill/gdn_cutlass.cu src/models/qwen4exp/prefill/shared_cutlass.cu

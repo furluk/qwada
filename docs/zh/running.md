@@ -160,17 +160,17 @@ CUDA - GPUs 也可以。仅 Windows。
 
 本节描述 Qwen 模型；Mistral 5 Nano 只支持 `dynamic`（[图像](models/mistral5-nano.md#图像)）。
 
-`--vision off | dynamic | cpu | <GPU 编号>`（配置：模型条目中的 `"vision"`）。编码器是 QwAda 自己的，所有模式给出的嵌入
-逐位相同。所有模式都就地读取模型文件 `vision/mmproj` section 中的 projector。文本仍可能因模式而不同：sidecar 的 VRAM
+`--vision off | dynamic | cpu | <GPU 编号>`（配置：模型条目中的 `"vision"`）。编码器是 QwAda 自己的。各 GPU 模式给出的
+嵌入逐位相同，`cpu` 与它们只有舍入差异。所有模式都就地读取模型文件 `vision/mmproj` section 中的 projector。文本仍可能因模式而不同：sidecar 的 VRAM
 开销会缩小专家缓存，而哪些专家在 GPU 或 CPU 上运行会改变 logits 的最后几位，所以贪心答案可能在某些 token 后分叉
 （`dynamic` 以不同的缓存大小也是如此）。
 
 | 模式 | 编码器运行在 | VRAM 开销 |
 | --- | --- | --- |
 | `off` | 不运行 | 无 |
-| GPU 编号 | 那张卡上的 sidecar `bin/qwada-vision` | 约 2.2 GiB 的专家缓存 |
+| GPU 编号 | 那张卡上的 sidecar `bin/qwada-vision` | 约 1.5 GiB 的专家缓存 |
 | `dynamic` | 引擎内，主 GPU 上 | 静息时不占（0.85 GiB pinned RAM） |
 | `cpu` | CPU 上的 sidecar | 无 |
 
-`dynamic` 为每张图借用缓存的最后几个槽位，之后再填回（约 70 ms），所以之后缓存完全一致。请求可以命名哪些图像：
+`dynamic` 为每张图借用缓存的最后几个槽位并填回，其中大部分在编码器后面的层仍在运行时就已填回，所以之后缓存完全一致。请求可以命名哪些图像：
 [图像来源](configuration/image-sources.md)。图像不能放在系统提示词里。

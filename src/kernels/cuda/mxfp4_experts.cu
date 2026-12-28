@@ -30,7 +30,7 @@ constexpr int kMaxFF = 4096;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mxfp4_expert_grouped ") + what + ": " + cudaGetErrorString(e));
+        throw std::runtime_error(std::string("mxfp4 experts: ") + what + ": " + cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ void copy16(void* smem, const void* global) {
@@ -112,7 +112,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* row, const Q81* xs, int b
 
 // kWarps kUpRows up rows of one group's blob: a warp's four rows are a whole number of 16-byte copies.
 template <int NC>
-__global__ void __launch_bounds__(kWarps * 32) up_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(kWarps * 32) up_kernel(const unsigned long long* __restrict__ grp_up,
                                                          const int32_t* __restrict__ grp_start,
                                                          const int32_t* __restrict__ n_groups,
                                                          const int32_t* __restrict__ ent_tok, const Q81* __restrict__ xq,
@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(kWarps * 32) up_kernel(const unsigned long lon
     uint8_t* mine = sw + warp * kWarpBytes;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         __syncthreads();
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + (size_t) r0 * kRow;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_up[g]) + (size_t) r0 * kRow;
         for (int u = lane; u < kWarpBytes / 16; u += 32) copy16(mine + 16 * u, src + 16 * u);
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += NC) {
@@ -173,7 +173,7 @@ __global__ void act_kernel(const float* __restrict__ up, const int32_t* __restri
 
 // kWarps down rows of one group's blob, a warp a row.
 template <int NC>
-__global__ void __launch_bounds__(kWarps * 32) down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(kWarps * 32) down_kernel(const unsigned long long* __restrict__ grp_down,
                                                            const int32_t* __restrict__ grp_start,
                                                            const int32_t* __restrict__ n_groups,
                                                            const int32_t* __restrict__ ent_dst, const Q81* __restrict__ hq,
@@ -185,8 +185,9 @@ __global__ void __launch_bounds__(kWarps * 32) down_kernel(const unsigned long l
     uint8_t* mine = smem + warp * row;
     uint8_t* sx = smem + kWarps * row;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        if (!grp_down[g]) continue;
         __syncthreads();
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) r * row;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_down[g]) + (size_t) r * row;
         for (int u = lane; u < row / 16; u += 32) copy16(mine + 16 * u, src + 16 * u);
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += NC) {
@@ -206,24 +207,31 @@ __global__ void __launch_bounds__(kWarps * 32) down_kernel(const unsigned long l
 }
 
 template <int NC>
-void launch(const Mxfp4ExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-            const int32_t* ent_dst, const int32_t* ent_tok, int64_t entries, const Q81* xq, float* up, Q81* hq, float* out,
-            unsigned gy, cudaStream_t s) {
+void launch_up(const Mxfp4ExpertLayout& L, const unsigned long long* grp_up, const int32_t* grp_start, const int32_t* n_groups,
+               const int32_t* ent_tok, int64_t entries, const Q81* xq, float* up, Q81* hq, unsigned gy, cudaStream_t s) {
     const int blocks = L.n_ff / 32;
-    up_kernel<NC><<<dim3((unsigned) (L.n_ff / (kWarps * kUpRows)), gy), kWarps * 32, 0, s>>>(grp_ptr, grp_start, n_groups,
-                                                                                            ent_tok, xq, L.n_ff, up);
+    up_kernel<NC><<<dim3((unsigned) (L.n_ff / (kWarps * kUpRows)), gy), kWarps * 32, 0, s>>>(grp_up, grp_start, n_groups, ent_tok,
+                                                                                            xq, L.n_ff, up);
     check("up");
     act_kernel<<<(unsigned) std::min<int64_t>((entries * blocks + 7) / 8, 2048), 256, 0, s>>>(up, grp_start, n_groups, blocks,
                                                                                               L.cap, hq);
     check("activation");
+}
+
+template <int NC>
+void launch_down(const Mxfp4ExpertLayout& L, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+                 const int32_t* ent_dst, const Q81* hq, float* out, unsigned gy, cudaStream_t s) {
+    const int blocks = L.n_ff / 32;
     constexpr int kMostSmem = kMaxFF / 32 * (kWarps * kBlk + NC * 36);
     static const bool roomy = cudaFuncSetAttribute(down_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMostSmem) == cudaSuccess;
-    if (!roomy) throw std::runtime_error("mxfp4_expert_grouped: the down rows' shared memory");
+    if (!roomy) throw std::runtime_error("mxfp4 experts: the down rows' shared memory");
     const size_t smem = (size_t) blocks * (kWarps * kBlk + NC * 36);
-    down_kernel<NC><<<dim3((unsigned) (L.n_embd / kWarps), gy), kWarps * 32, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+    down_kernel<NC><<<dim3((unsigned) (L.n_embd / kWarps), gy), kWarps * 32, smem, s>>>(grp_down, grp_start, n_groups, ent_dst,
                                                                                         hq, L, out);
     check("down");
 }
+
+unsigned grid(int64_t grid_groups, int64_t cap_groups) { return (unsigned) (grid_groups > 0 ? std::min(grid_groups, cap_groups) : cap_groups); }
 
 }  // namespace
 
@@ -245,19 +253,34 @@ size_t mxfp4_expert_scratch_bytes(const Mxfp4ExpertLayout& L, int64_t cap_entrie
     return (size_t) cap_entries * ((size_t) L.n_ff * sizeof(float) + (size_t) L.n_ff / 32 * sizeof(Q81));
 }
 
-void mxfp4_expert_grouped(const Mxfp4ExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
-                          int64_t cap_entries, int group_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                          int64_t grid_groups) {
+const void* mxfp4_expert_hidden(const Mxfp4ExpertLayout& L, int64_t cap_entries, const void* scratch) {
+    return static_cast<const float*>(scratch) + (size_t) cap_entries * L.n_ff;
+}
+
+void mxfp4_expert_up(const Mxfp4ExpertLayout& L, const unsigned long long* grp_up, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, int group_entries, const void* x_q8_1,
+                     void* scratch, void* stream, int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     float* up = static_cast<float*>(scratch);
     Q81* hq = reinterpret_cast<Q81*>(up + (size_t) cap_entries * L.n_ff);
     const auto* xq = static_cast<const Q81*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const unsigned gy = (unsigned) (grid_groups > 0 ? std::min(grid_groups, cap_groups) : cap_groups);
-    if (group_entries == 1) launch<1>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_entries, xq, up, hq, out, gy, s);
-    else if (group_entries <= 4) launch<4>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_entries, xq, up, hq, out, gy, s);
-    else launch<8>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_entries, xq, up, hq, out, gy, s);
+    const unsigned gy = grid(grid_groups, cap_groups);
+    if (group_entries == 1) launch_up<1>(L, grp_up, grp_start, n_groups, ent_tok, cap_entries, xq, up, hq, gy, s);
+    else if (group_entries <= 4) launch_up<4>(L, grp_up, grp_start, n_groups, ent_tok, cap_entries, xq, up, hq, gy, s);
+    else launch_up<8>(L, grp_up, grp_start, n_groups, ent_tok, cap_entries, xq, up, hq, gy, s);
+}
+
+void mxfp4_expert_down(const Mxfp4ExpertLayout& L, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+                       const int32_t* ent_dst, int64_t cap_groups, int64_t cap_entries, int group_entries, const void* scratch,
+                       float* out, void* stream, int64_t grid_groups) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    const auto* hq = static_cast<const Q81*>(mxfp4_expert_hidden(L, cap_entries, scratch));
+    const auto s = static_cast<cudaStream_t>(stream);
+    const unsigned gy = grid(grid_groups, cap_groups);
+    if (group_entries == 1) launch_down<1>(L, grp_down, grp_start, n_groups, ent_dst, hq, out, gy, s);
+    else if (group_entries <= 4) launch_down<4>(L, grp_down, grp_start, n_groups, ent_dst, hq, out, gy, s);
+    else launch_down<8>(L, grp_down, grp_start, n_groups, ent_dst, hq, out, gy, s);
 }
 
 }  // namespace qwada::kernels

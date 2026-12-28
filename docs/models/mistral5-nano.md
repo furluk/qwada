@@ -34,11 +34,15 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
   above `--ram-reserve-mib`.
 - **Copy for the CPU:** if another 22.3 GiB of RAM is free at the start, the CPU gets a second copy of the experts' output matrices, stored
   by columns. Most hidden values are zero, so it then reads only the columns it needs. Without the room it reads the rows, which is slower
-  but gives the same result.
+  and adds the products up in another order.
 - **VRAM:** 4.3 GiB of dense weights and the conversation, then copies of the most-routed experts in what is left.
-  `--expert-cache N` sets their number, and `--vram-reserve-mib` leaves more or less free. The CPU computes the experts without a copy.
+  `--expert-cache N` limits them to the size of N experts, and `--vram-reserve-mib` leaves more or less free. The CPU computes the experts
+  without a copy.
+- **Two copies an expert:** its input and output matrices are copied separately. The CPU computes an output matrix quickly from its own
+  copy by columns, so VRAM goes first to the input matrices of more experts. The GPU computes those and hands the hidden values to the
+  CPU for the rest.
 - **The copies follow the conversation:** a read of up to 4,096 tokens leaves the experts it copied in where unused ones were, and up to
-  16 experts are exchanged beside each decode window. An expert's worth is its recent use, with the shipped ranking as a start. The
+  32 matrices are exchanged beside each decode window. An expert's worth is its recent use, with the shipped ranking as a start. The
   drafter's experts always stay.
 - **Context:** up to 1,048,576 tokens. A position takes 6.4 KiB over all layers: 5.1 KiB of attention rows and 1.3 KiB of indexer keys.
   `--kv` takes `fp8` (default) or `int8`, the same size.

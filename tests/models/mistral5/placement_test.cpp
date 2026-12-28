@@ -154,6 +154,47 @@ int main() {
     full = true;
     for (int l = 0; l < kLayers; ++l) full = full && std::abs(held(p, l) - start[(size_t) l]) <= 1;
     check(full, "all slots again: the layers' first shares");
+
+    // experts in two parts, the second worth less: it is never in without the first, loans aside
+    constexpr int kHalves = 2 * kExperts;
+    Placement h;
+    h.init(kLayers, kExperts, ranking(), 2 * kSlots, 2 * kFixed, kSpare, 2, 0.3f);
+    const auto pairs = [&] {
+        for (int l = 0; l < kLayers; ++l)
+            for (int e = 0; e < kExperts; ++e)
+                if (h.slot_of(l, 2 * e + 1) >= 0 && h.slot_of(l, 2 * e) < 0) return false;
+        return true;
+    };
+    const auto count = [&](int layer, int part) {
+        int all = 0;
+        for (int e = 0; e < kExperts; ++e) all += h.slot_of(layer, 2 * e + part) >= 0;
+        return all;
+    };
+    bool first = true;
+    for (int i = 0; i < 2 * kFixed; ++i) first = first && h.slot_of(4, i) == i;
+    check(first && pairs() && count(0, 0) > count(0, 1), "two parts: the fixed slots by expert, elsewhere more first parts than second ones");
+    std::fill(c.begin(), c.end(), 0);
+    c[0] = 40;
+    h.saw(0, c.data(), 40);
+    m = h.swaps(100);
+    check(m.size() == 2 && m[0].e == 0 && m[1].e == 1, "two parts: both of an expert chosen often come in, the first one first");
+    h.done(m);
+    ok = pairs();
+    for (int i = 0; i < 3000 && ok; ++i) {
+        const int l = (int) (rng() % 5), e = (int) (rng() % kExperts);
+        for (int32_t& v : c) v = rng() % 8 == 0 ? (int32_t) (rng() % 9) : 0;
+        h.saw(l, c.data(), 1 + (int) (rng() % 30));
+        if (rng() % 3 == 0 && h.slot_of(l, 2 * e) < 0) h.claim(l, 2 * e, c.data());
+        if (rng() % 3 == 0 && h.slot_of(l, 2 * e) >= 0 && h.slot_of(l, 2 * e + 1) < 0) h.claim(l, 2 * e + 1, c.data());
+        const auto f = h.fills((int) (rng() % 40));
+        h.done(f.empty() ? h.swaps(1 + (int) (rng() % 6)) : f);
+        std::set<int32_t> slots;
+        for (int k = 0; k < kLayers; ++k)
+            for (int j = 0; j < kHalves; ++j)
+                if (const int32_t at = h.slot_of(k, j); at >= 0) ok = ok && slots.insert(at).second;
+        ok = ok && pairs();
+    }
+    check(ok, "two parts, 3,000 random steps: one holder a slot, no second part without its first");
     std::printf("mistral5_placement_test: %d failures\n", failures);
     return failures != 0;
 }

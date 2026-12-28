@@ -8,7 +8,8 @@
 //    column of a call bitwise equal to its single-column call.
 // 2. router_bf16 against a CPU router: the same experts, the weights within rounding; a token's bits alone and in a window.
 // 3. rms_norm_rows and layernorm_rows against double precision.
-// 4. moe_plan against a CPU grouping, then mxfp4_expert_grouped over it against a double-precision expert; an entry's bits
+// 4. moe_plan against a CPU grouping, then mxfp4_expert_up and mxfp4_expert_down over it against a double-precision expert, also
+//    with some experts' down rows missing; an entry's bits
 //    alone and in a group.
 // --bench: the time of each at the model's shapes.
 #include "qwada/kernels/expert_plan.hpp"
@@ -271,19 +272,27 @@ struct Experts {
 struct Plan {
     Dev<unsigned long long> ptr;
     Dev<int32_t> start, ng, dst, tok;
-    explicit Plan(int n) : ptr(n), start(n + 2), ng(1), dst(n), tok(n) {}
+    explicit Plan(int n) : ptr(2 * (size_t) n), start(n + 2), ng(1), dst(n), tok(n) {}
 };
+
+// The groups of `cap` rows' plan through both halves.
+void grouped(const Experts& x, const Plan& p, int cap, const uint8_t* q, uint8_t* scratch, float* out, int64_t grid = 0) {
+    const int n = cap * kK;
+    bk::mxfp4_expert_up(x.L, p.ptr.p, p.start.p, p.ng.p, p.tok.p, n, n, cap, q, scratch, stream, grid);
+    bk::mxfp4_expert_down(x.L, p.ptr.p + n, p.start.p, p.ng.p, p.dst.p, n, n, cap, scratch, out, stream, grid);
+}
 
 void experts(const Experts& x) {
     constexpr int T = 11;
     std::mt19937 rng(10);
     std::vector<int32_t> ids((size_t) T * kK);
-    std::vector<unsigned long long> blobs(kE, 0);
+    std::vector<unsigned long long> blobs(2 * kE, 0);
     std::vector<int> of(kE, -1);
     for (int i = 0; i < x.n; ++i) {   // the experts on the card, spread over the layer
         const int e = i * 37 % kE;
         of[(size_t) e] = i;
         blobs[(size_t) e] = (unsigned long long) (x.d.p + (size_t) i * x.L.bytes);
+        blobs[(size_t) kE + e] = blobs[(size_t) e] + x.L.down_off;
     }
     for (int t = 0; t < T; ++t)   // distinct a row; the first slot shared by every row, a few off the card
         for (int j = 0; j < kK; ++j) ids[(size_t) t * kK + j] = j == 0 ? 0 : (j < 8 ? ((int) (rng() % 2) + 2 * j) * 37 % kE : 5 + j);
@@ -296,10 +305,10 @@ void experts(const Experts& x) {
     Dev<uint8_t> dq(T * col), scratch(bk::mxfp4_expert_scratch_bytes(x.L, n));
     quantize(dx.p, dq.p, kEmbd, T);
     Plan p(n);
-    bk::moe_plan(di.p, T, kK, kE, db.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream);
+    bk::moe_plan(di.p, T, kK, kE, db.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream, 2);
     const int ng = p.ng.host(1)[0];
     const auto start = p.start.host((size_t) ng + 1), dst = p.dst.host(n), tok = p.tok.host(n);
-    const auto ptr = p.ptr.host((size_t) ng);
+    const auto ptr = p.ptr.host(2 * (size_t) n);
     std::vector<std::vector<int>> want(kE);
     for (int i = 0; i < n; ++i)
         if (blobs[(size_t) ids[(size_t) i]]) want[(size_t) ids[(size_t) i]].push_back(i);
@@ -307,7 +316,7 @@ void experts(const Experts& x) {
     int g = 0;
     for (int e = 0; e < kE; ++e) {
         if (want[(size_t) e].empty()) continue;
-        ok = ok && g < ng && ptr[(size_t) g] == blobs[(size_t) e] && start[(size_t) g + 1] - start[(size_t) g] == (int) want[(size_t) e].size();
+        ok = ok && g < ng && ptr[(size_t) g] == blobs[(size_t) e] && ptr[(size_t) n + g] == blobs[(size_t) kE + e] && start[(size_t) g + 1] - start[(size_t) g] == (int) want[(size_t) e].size();
         for (size_t i = 0; ok && i < want[(size_t) e].size(); ++i) {
             const size_t at = (size_t) start[(size_t) g] + i;
             ok = dst[at] == want[(size_t) e][i] && tok[at] == dst[at] / kK;
@@ -318,7 +327,7 @@ void experts(const Experts& x) {
 
     const auto run = [&](float* o, int64_t grid) {
         ck(cudaMemset(o, 0, (size_t) n * kEmbd * 4), "memset");
-        bk::mxfp4_expert_grouped(x.L, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, n, n, T, dq.p, scratch.p, o, stream, grid);
+        grouped(x, p, T, dq.p, scratch.p, o, grid);
     };
     run(out.p, 0);
     const auto y = out.host((size_t) n * kEmbd);
@@ -328,13 +337,24 @@ void experts(const Experts& x) {
     ck(cudaMemset(alone.p, 0, (size_t) n * kEmbd * 4), "memset");
     for (int cap : {1, 4})
         for (int t = 0; t + cap <= T; t += cap) {   // the rows alone and in fours, on the narrower kernels
-            bk::moe_plan(di.p + t * kK, cap, kK, kE, db.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream);
-            bk::mxfp4_expert_grouped(x.L, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, cap * kK, cap * kK, cap, dq.p + t * col, scratch.p,
-                                     alone.p + (size_t) t * kK * kEmbd, stream);
+            bk::moe_plan(di.p + t * kK, cap, kK, kE, db.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream, 2);
+            grouped(x, p, cap, dq.p + t * col, scratch.p, alone.p + (size_t) t * kK * kEmbd);
             const size_t at = (size_t) t * kK * kEmbd, len = (size_t) cap * kK * kEmbd;
             same = same && std::memcmp(alone.host(len, at).data(), y.data() + at, len * 4) == 0;
         }
     check(same, "experts: a row alone and in fours has its window's bits");
+
+    std::vector<unsigned long long> some = blobs;
+    for (int e = 0; e < kE; e += 2) some[(size_t) kE + e] = 0;
+    const Dev<unsigned long long> ds(some);
+    bk::moe_plan(di.p, T, kK, kE, ds.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream, 2);
+    run(out.p, 0);
+    const auto part = out.host(y.size());
+    const std::vector<float> none(kEmbd, 0.f);
+    same = true;
+    for (int i = 0; i < n; ++i)
+        same = same && std::memcmp(part.data() + (size_t) i * kEmbd, some[(size_t) kE + ids[(size_t) i]] ? y.data() + (size_t) i * kEmbd : none.data(), kEmbd * 4) == 0;
+    check(same, "experts: without some experts' down rows, the others' bits and those rows untouched");
 
     const auto xv = q8_1_values(dq.host(T * col), (size_t) T * kEmbd);
     double num = 0, den = 0;
@@ -373,8 +393,11 @@ void bench(const Experts& x) {
         std::printf("   (%.2f TB/s at T=1)\n", (double) o * i / 128 * 132 / median_us([&] { bk::native_mxfp8_mmvq(w.p, q.p, y.p, i, o, 1, stream); }) / 1e6);
     }
     std::mt19937 rng(12);
-    std::vector<unsigned long long> blobs(kE);
-    for (int e = 0; e < kE; ++e) blobs[(size_t) e] = (unsigned long long) (x.d.p + (size_t) (e % x.n) * x.L.bytes);
+    std::vector<unsigned long long> blobs(2 * kE);
+    for (int e = 0; e < kE; ++e) {
+        blobs[(size_t) e] = (unsigned long long) (x.d.p + (size_t) (e % x.n) * x.L.bytes);
+        blobs[(size_t) kE + e] = blobs[(size_t) e] + x.L.down_off;
+    }
     Dev<unsigned long long> db(blobs);
     Dev<uint16_t> gate(bf16s(normals((size_t) kE * 3072, 0.02f, 3)));
     for (int t : {1, 4, 8, 16}) {
@@ -390,10 +413,8 @@ void bench(const Experts& x) {
         Plan p(n);
         bk::RouterArgs a;
         a.n_embd = 3072;
-        const double pl = median_us([&] { bk::moe_plan(di.p, t, kK, kE, db.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream); });
-        const double ex = median_us([&] {
-            bk::mxfp4_expert_grouped(x.L, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, n, n, t, q.p, scratch.p, out.p, stream);
-        });
+        const double pl = median_us([&] { bk::moe_plan(di.p, t, kK, kE, db.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream, 2); });
+        const double ex = median_us([&] { grouped(x, p, t, q.p, scratch.p, out.p); });
         const double ro = median_us([&] { bk::router_bf16(f.p, gate.p, nullptr, t, a, lg.p, pick.p, wt.p, stream); });
         const double no = median_us([&] { bk::rms_norm_rows(f.p, f.p, t, 3072, 1e-5f, nr.p, stream); });
         const int groups = p.ng.host(1)[0];

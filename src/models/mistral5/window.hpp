@@ -37,7 +37,7 @@ struct Work {
     float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
     int32_t* ids = nullptr;
     void* exq = nullptr;
-    unsigned long long* ex_ptr = nullptr;
+    unsigned long long* ex_ptr = nullptr;   // [2][pairs]: the groups' up rows and down rows
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
     void* ex_scr = nullptr;
     float* scores = nullptr;                                    // [R][context]
@@ -204,7 +204,7 @@ private:
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, const RowCells& at,
               int64_t keys, float* out, bool quantized);
     void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void moe_own(Work& w, const MoeWeights& mw, int rows);
+    void moe_own(Work& w, const MoeWeights& mw, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
     void shared_expert(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* out, bool quantized);
 

@@ -96,13 +96,17 @@ void Windows::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     if (ring && m_.experts().off_card(mw.layer)) m_.experts().ring(mw.layer, rows, w.lat, w.ids, cur_);
 }
 
-// The chosen experts with a VRAM copy.
-void Windows::moe_own(Work& w, const MoeWeights& mw, int rows) {
-    const int k = g_.n_used, pairs = rows * k;
+// The chosen experts with a VRAM copy; the host gets the hidden rows of those without their down half (`ring`).
+void Windows::moe_own(Work& w, const MoeWeights& mw, int rows, bool ring) {
+    Experts& ex = m_.experts();
+    const int k = g_.n_used, pairs = rows * k, groups = std::min(pairs, g_.n_expert);
+    const bk::Mxfp4ExpertLayout L = bk::mxfp4_expert_layout(g_.n_latent, g_.n_ff_exp, g_.clamp);
+    const unsigned long long* down = w.ex_ptr + pairs;
     quantize(w.lat, w.exq, g_.n_latent, rows);
-    bk::moe_plan(w.ids, rows, k, g_.n_expert, m_.experts().table(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cur_);
-    bk::mxfp4_expert_grouped(bk::mxfp4_expert_layout(g_.n_latent, g_.n_ff_exp, g_.clamp), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
-                             w.ex_tok, std::min(pairs, g_.n_expert), pairs, rows, w.exq, w.ex_scr, w.ex_rows, cur_);
+    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.table(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cur_, Experts::kParts);
+    bk::mxfp4_expert_up(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, groups, pairs, rows, w.exq, w.ex_scr, cur_);
+    if (ring && ex.off_card(mw.layer)) ex.hidden(down, w.ex_start, w.ex_ng, w.ex_dst, bk::mxfp4_expert_hidden(L, pairs, w.ex_scr), cur_);
+    bk::mxfp4_expert_down(L, down, w.ex_start, w.ex_ng, w.ex_dst, groups, pairs, rows, w.ex_scr, w.ex_rows, cur_);
 }
 
 // The CPU's rows beside the card's, their weighted sum's norm and the projection back.
@@ -152,7 +156,7 @@ void Windows::window(const Shape& s, int head, const std::function<void()>& cut)
             cudaEventRecord(fork_, stream_);
             cudaStreamWaitEvent(side_, fork_, 0);
             cur_ = side_;
-            moe_own(w, b.moe, rows);
+            moe_own(w, b.moe, rows, true);
             cur_ = stream_;
             cudaEventRecord(join_, side_);
         } else {

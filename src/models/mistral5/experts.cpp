@@ -31,21 +31,22 @@ namespace {
 // The thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 constexpr int kReadThreads = 8;
-constexpr int kFills = 64, kSwaps = 16;   // the copies started beside a window: into free slots, and in exchange
+constexpr int kFills = 128, kSwaps = 32;   // the copies started beside a window: into free slots, and in exchange
+constexpr float kDownWorth = 0.3f;   // what a down half's copy saves the CPU by columns, of what an up half's does
 constexpr const char* kArea = "qwada mistral5";
 }  // namespace
 
 struct Experts::Impl {
     ExpertOptions opt;
     int n_layers = 0, n_expert = 0, k = 0, width = 0;
-    uint64_t blob_bytes = 0;
+    uint64_t blob_bytes = 0, half = 0;
     uint8_t* ram = nullptr;
     core::RamPin pin;
     uint8_t* cols = nullptr;       // [layer][n_expert] the down rows by columns for the CPU (null: no room), not the drafter's
     size_t cols_bytes = 0;         // an expert's
     core::ExpertCache cache;
     bool placed = false;
-    unsigned long long *d_tab = nullptr, *tab = nullptr;   // [layer][n_expert] VRAM addresses: the card's, and pinned
+    unsigned long long *d_tab = nullptr, *tab = nullptr;   // [layer][kParts][n_expert] VRAM addresses: the card's, and pinned
     bool tab_old = false, d_old = false;   // both lack changes; the card's lacks the pinned one's
     std::vector<uint8_t> layer_off;        // [layer]
     Placement where;
@@ -60,15 +61,17 @@ struct Experts::Impl {
     cpu::NativeFmt fmt;
     std::unique_ptr<cpu::ExpertPool> pool;
 
-    // mapped: the bell, the rows' inputs [kRows][width], the choices [pairs], the CPU's rows [pairs][width]
+    // mapped: the bell, the rows' inputs [kRows][width], the choices [pairs], the pairs' hidden rows, the CPU's rows [pairs][width]
     MoeBell* bell = nullptr;
-    uint32_t* seq = nullptr;   // device
+    uint32_t* seq = nullptr;   // device: the tickets' number and, a cache line on, moe_hidden's count
     float* x_m = nullptr;
     int32_t* ids_m = nullptr;
+    uint8_t* hidden_m = nullptr;
     float* out_m = nullptr;
     uint8_t* acts = nullptr;   // [act_rows][kNativeActBytes]
     int act_rows = 0;
-    std::vector<cpu::ExpertJobMulti> jobs;
+    size_t hidden_bytes = 0;   // a pair's row of hidden_m
+    std::vector<cpu::ExpertJobMulti> jobs, down_jobs;   // whole experts, and those whose hidden rows the card hands over
     std::vector<int> job_of;
 
     std::thread server;
@@ -98,7 +101,7 @@ struct Experts::Impl {
         cache.close();
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
-        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m, (void*) tab})
+        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) hidden_m, (void*) out_m, (void*) tab})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
         if (cols) platform::free_aligned(cols);
@@ -141,9 +144,14 @@ struct Experts::Impl {
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
+    const uint8_t* half_of(int layer, int item) const { return blob(layer, item / kParts) + (size_t) (item % kParts) * half; }
+    unsigned long long* table(int layer) const { return tab + (size_t) layer * kParts * n_expert; }
     void enter(int l, int e) {
-        const int32_t s = where.slot_of(l, e);
-        tab[(size_t) l * n_expert + e] = s < 0 ? 0 : (unsigned long long) cache.device_slot(s);
+        unsigned long long* t = table(l) + e;
+        for (int i = 0; i < kParts; ++i) {
+            const int32_t s = where.slot_of(l, e * kParts + i);
+            t[(size_t) i * n_expert] = s < 0 || (i > 0 && t[0] == 0) ? 0 : (unsigned long long) cache.device_slot(s);
+        }
     }
     void sync_table() {
         for (int l = 0; l < n_layers; ++l)
@@ -155,15 +163,15 @@ struct Experts::Impl {
         if (moves.empty()) return;
         coming = std::move(moves);
         for (const Placement::Move& m : coming)
-            cudaMemcpyAsync(cache.device_slot(m.slot), blob(m.layer, m.e), blob_bytes, cudaMemcpyHostToDevice, copy);
+            cudaMemcpyAsync(cache.device_slot(m.slot), half_of(m.layer, m.e), half, cudaMemcpyHostToDevice, copy);
         cudaEventRecord(arrived, copy);
     }
     // No window is running: the CPU's thread and the last upload are done with the pinned table.
     void land() {
         where.done(coming);
         for (const Placement::Move& m : coming) {
-            enter(m.layer, m.e);
-            if (m.out >= 0) enter(m.layer, m.out);
+            enter(m.layer, m.e / kParts);
+            if (m.out >= 0) enter(m.layer, m.out / kParts);
         }
         coming.clear();
         d_old = true;
@@ -178,37 +186,54 @@ struct Experts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
-    // The layer's pairs without a VRAM copy into their mapped rows, each expert's rows in jobs of up to cpu::MAXT.
-    void run(int layer, int rows) {
+    // The hidden rows of visit `visit` are in; false when the engine stops or gives up.
+    bool handed(uint32_t visit) const {
+        std::atomic_ref<uint32_t> hidden(bell->hidden), abort(bell->abort);
+        for (uint32_t spins = 0; hidden.load(std::memory_order_acquire) != visit; platform::cpu_relax())
+            if ((++spins & 255u) == 0 && (abort.load(std::memory_order_relaxed) || stop.load(std::memory_order_relaxed))) return false;
+        return true;
+    }
+
+    // The layer's pairs without a whole VRAM copy into their mapped rows, each expert's rows in jobs of up to cpu::MAXT.
+    void run(int layer, int rows, uint32_t visit) {
         if (layer >= n_layers || rows > kRows) {
             fail("a request outside the model");
             return;
         }
         const size_t base = (size_t) layer * n_expert;
+        const unsigned long long *up = table(layer), *down = up + n_expert;
         seen_rows[(size_t) layer] += rows;
         std::fill(job_of.begin(), job_of.end(), -1);
         bool quant[kRows] = {};
-        int nj = 0;
+        int nj = 0, nd = 0;
         int64_t done = 0;
         for (int p = 0; p < rows * k; ++p) {
             const int e = ids_m[p], r = p / k;
             if (e < 0 || e >= n_expert) continue;
             ++seen[base + e];
-            if (tab[base + e]) continue;
+            if (down[e]) continue;
+            const bool whole = !up[e];
+            std::vector<cpu::ExpertJobMulti>& to = whole ? jobs : down_jobs;
             int& j = job_of[(size_t) e];
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
-                j = nj++;
-                jobs[(size_t) j] = job(layer, e);
+            if (j < 0 || to[(size_t) j].nt == cpu::MAXT) {
+                j = whole ? nj++ : nd++;
+                to[(size_t) j] = this->job(layer, e);
             }
-            cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+            cpu::ExpertJobMulti& job = to[(size_t) j];
+            if (whole) job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+            else job.hidden[job.nt] = hidden_m + (size_t) p * hidden_bytes;
             job.out[job.nt++] = out_m + (size_t) p * width;
-            quant[r] = true;
-            ++done;
+            if (whole) quant[r] = true, ++done;
         }
         for (int r = 0; r < rows; ++r)
             if (quant[r]) cpu::native_quant_act(fmt, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj > 0) pool->run_split_multi_native(fmt, jobs.data(), nj);
+        std::copy_n(down_jobs.begin(), nd, jobs.begin() + nj);
+        struct Visit {
+            const Impl* self;
+            uint32_t ticket;
+        } wait{this, visit};
+        pool->run_split_multi_native(fmt, jobs.data(), nj + nd, false,
+                                     {[](void* at) { return static_cast<Visit*>(at)->self->handed(static_cast<Visit*>(at)->ticket); }, &wait});
         pairs_done.fetch_add(done, std::memory_order_relaxed);
     }
 
@@ -220,7 +245,7 @@ struct Experts::Impl {
             if (const uint32_t w = ring.load(std::memory_order_acquire)) {
                 const uint32_t visit = ticket.load(std::memory_order_relaxed);
                 ring.store(0, std::memory_order_relaxed);
-                run((int) (w >> 8 & 0xffu), (int) (w >> 16));
+                run((int) (w >> 8 & 0xffu), (int) (w >> 16), visit);
                 fin.store(visit, std::memory_order_release);
                 busy = std::chrono::steady_clock::now();
                 continue;
@@ -300,6 +325,11 @@ bool Experts::load(const std::string& path, const Pack& pack, const ExpertOption
         err = "experts.layout: a blob is not an [up | down] expert of the geometry";
         return false;
     }
+    p.half = p.blob_bytes / kParts;
+    if (p.fmt.down_off != p.half) {
+        err = "experts.layout: a blob's halves differ in size";
+        return false;
+    }
     const uint64_t layer_bytes = p.blob_bytes * p.n_expert, bytes = layer_bytes * p.n_layers;
     bool known = false;
     const uint64_t room = platform::ram_budget(&known);
@@ -351,15 +381,17 @@ bool Experts::place(int draft_layer, std::string& err) {
     const size_t n = (size_t) p.n_layers * p.n_expert, pairs = (size_t) kRows * p.k;
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     p.act_rows = kRows;
+    p.hidden_bytes = moe_hidden_row_bytes((int) p.fmt.n_ff);
     p.acts = static_cast<uint8_t*>(platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64));
-    if (!p.acts || cudaMalloc(&p.d_tab, n * sizeof(unsigned long long)) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.tab, n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
+    if (!p.acts || cudaMalloc(&p.d_tab, n * kParts * sizeof(unsigned long long)) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.tab, n * kParts * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
         cudaStreamCreateWithFlags(&p.copy, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.arrived, cudaEventDisableTiming) != cudaSuccess ||
-        cudaMalloc(&p.seq, 64) != cudaSuccess || cudaMemset(p.seq, 0, 64) != cudaSuccess ||
+        cudaMalloc(&p.seq, 128) != cudaSuccess || cudaMemset(p.seq, 0, 128) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), mapped) != cudaSuccess ||
         cudaHostAlloc((void**) &p.x_m, (size_t) kRows * p.width * 4, mapped) != cudaSuccess ||
         cudaHostAlloc((void**) &p.ids_m, pairs * 4, mapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.hidden_m, pairs * p.hidden_bytes, mapped) != cudaSuccess ||
         cudaHostAlloc((void**) &p.out_m, pairs * p.width * 4, mapped) != cudaSuccess) {
         cudaGetLastError();
         err = "no memory for the experts' tables";
@@ -367,66 +399,70 @@ bool Experts::place(int draft_layer, std::string& err) {
     }
     *p.bell = MoeBell{};
     p.jobs.resize(pairs);
+    p.down_jobs.resize(pairs);
     p.job_of.assign((size_t) p.n_expert, -1);
 
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    int64_t slots = std::max<int64_t>(0, ((int64_t) free_b - p.opt.reserve_bytes) / (int64_t) p.blob_bytes);
-    if (p.opt.slots > 0) slots = std::min<int64_t>(slots, p.opt.slots);
-    slots = std::min<int64_t>(slots, (int64_t) n);
+    int64_t slots = std::max<int64_t>(0, ((int64_t) free_b - p.opt.reserve_bytes) / (int64_t) p.half);
+    if (p.opt.slots > 0) slots = std::min<int64_t>(slots, (int64_t) p.opt.slots * kParts);
+    slots = std::min<int64_t>(slots, (int64_t) n * kParts);
     p.seen.assign(n, 0);
     p.seen_rows.assign((size_t) p.n_layers, 0);
-    p.draft_slots = draft_layer >= 0 ? std::min<int64_t>(slots, p.n_expert) : 0;
+    p.draft_slots = draft_layer >= 0 ? std::min<int64_t>(slots, (int64_t) p.n_expert * kParts) : 0;
     std::vector<std::pair<int32_t, int32_t>> order;
     if (!p.order(draft_layer, order, err)) return false;
-    const bool off = slots < (int64_t) n || (p.opt.elastic && slots > 0);
+    const bool off = slots < (int64_t) n * kParts || (p.opt.elastic && slots > 0);
     const int64_t spare = off && !p.opt.frozen && slots - p.draft_slots > kSwaps * p.n_layers ? kSwaps : 0, filled = slots - spare;
-    p.where.init(p.n_layers, p.n_expert, order, slots, p.draft_slots, spare);
-    if (slots > 0) {
-        p.cache.allow_past_free(-p.opt.reserve_bytes);
-        if (p.opt.elastic) p.cache.set_elastic_tail((slots - p.draft_slots) * (int64_t) p.blob_bytes);
-        if (!p.cache.open(slots, p.n_layers, p.n_expert, (int64_t) p.blob_bytes, err)) return false;
-        int device = 0;
-        cudaGetDevice(&device);
-        core::LoadProgress prog("cuda" + std::to_string(device), (uint64_t) filled * p.blob_bytes, true);
-        for (int64_t i = 0; i < filled; ++i) {
-            const auto [l, e] = order[(size_t) i];
-            if (!p.cache.fill_slot_queued((int32_t) i, p.blob(l, e), err)) return false;
-            prog.add(p.blob_bytes);
-        }
-        if (!p.cache.sync_queued(err)) return false;
-        prog.finish();
-        for (const int64_t s : {(int64_t) 0, filled - 1}) {
-            const auto [l, e] = order[(size_t) s];
-            if (!p.cache.verify_slot((int32_t) s, p.blob(l, e), err)) return false;
-        }
-    }
-    p.sync_table();
-    if (cudaMemcpy(p.d_tab, p.tab, n * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "writing the experts' table failed";
-        return false;
-    }
-    // a layer whose experts all have copies may lose some to a loan
-    p.layer_off.assign((size_t) p.n_layers, off);
-    if (draft_layer >= 0) p.layer_off[(size_t) draft_layer] = p.draft_slots < p.n_expert;
     if (off) {
         const int cores = (int) cpu::physical_cores(true, p.opt.pool_affinity).size();
         p.pool = std::make_unique<cpu::ExpertPool>(p.opt.pool_workers > 0 ? p.opt.pool_workers : std::max(1, cores - 1),
                                                    p.opt.pool_affinity);
         p.by_columns(draft_layer >= 0 ? draft_layer : p.n_layers, p.pool->workers());
+    }
+    p.where.init(p.n_layers, p.n_expert, order, slots, p.draft_slots, spare, kParts, p.cols ? kDownWorth : 1.0f);
+    if (slots > 0) {
+        p.cache.allow_past_free(-p.opt.reserve_bytes);
+        if (p.opt.elastic) p.cache.set_elastic_tail((slots - p.draft_slots) * (int64_t) p.half);
+        if (!p.cache.open(slots, p.n_layers, p.n_expert * kParts, (int64_t) p.half, err)) return false;
+        int device = 0;
+        cudaGetDevice(&device);
+        core::LoadProgress prog("cuda" + std::to_string(device), (uint64_t) filled * p.half, true);
+        std::vector<const uint8_t*> from((size_t) slots, nullptr);
+        for (int l = 0; l < p.n_layers; ++l)
+            for (int i = 0; i < p.n_expert * kParts; ++i)
+                if (const int32_t s = p.where.slot_of(l, i); s >= 0) from[(size_t) s] = p.half_of(l, i);
+        for (int64_t i = 0; i < filled; ++i) {
+            if (!p.cache.fill_slot_queued((int32_t) i, from[(size_t) i], err)) return false;
+            prog.add(p.half);
+        }
+        if (!p.cache.sync_queued(err)) return false;
+        prog.finish();
+        for (const int64_t s : {(int64_t) 0, filled - 1})
+            if (!p.cache.verify_slot((int32_t) s, from[(size_t) s], err)) return false;
+    }
+    p.sync_table();
+    if (cudaMemcpy(p.d_tab, p.tab, n * kParts * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "writing the experts' table failed";
+        return false;
+    }
+    // a layer whose experts all have copies may lose some to a loan
+    p.layer_off.assign((size_t) p.n_layers, off);
+    if (draft_layer >= 0) p.layer_off[(size_t) draft_layer] = p.draft_slots < (int64_t) p.n_expert * kParts;
+    if (off) {
         p.server = std::thread([&p] { p.serve(); });
     }
     p.placed = true;
-    log::info(kArea, "experts: %lld of %lld in VRAM (%.2f GiB), %d pool workers", (long long) filled, (long long) n,
-              (double) filled * (double) p.blob_bytes / 1073741824.0, p.pool ? p.pool->workers() : 0);
+    log::info(kArea, "experts: %lld of %lld halves in VRAM (%.2f GiB), %d pool workers", (long long) filled, (long long) n * kParts,
+              (double) filled * (double) p.half / 1073741824.0, p.pool ? p.pool->workers() : 0);
     return true;
 }
 
 int64_t Experts::slots() const { return impl_->cache.valid() ? impl_->cache.slots() : 0; }
 bool Experts::off_card(int layer) const { return impl_->layer_off[(size_t) layer] != 0; }
-const unsigned long long* Experts::table(int layer) const { return impl_->d_tab + (size_t) layer * impl_->n_expert; }
+const unsigned long long* Experts::table(int layer) const { return impl_->d_tab + (size_t) layer * kParts * impl_->n_expert; }
 
-int64_t Experts::blob_bytes() const { return (int64_t) impl_->blob_bytes; }
+int64_t Experts::slot_bytes() const { return (int64_t) impl_->half; }
 int64_t Experts::lendable() const { return slots() - impl_->draft_slots; }
 
 int Experts::most_off(int64_t slots) const { return impl_->where.most_off(slots); }
@@ -449,7 +485,7 @@ void Experts::ready(void* stream) {
     Impl& p = *impl_;
     if (p.tab_old) p.sync_table();
     if (std::exchange(p.d_old, false))
-        cudaMemcpyAsync(p.d_tab, p.tab, (size_t) p.n_layers * p.n_expert * 8, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        cudaMemcpyAsync(p.d_tab, p.tab, (size_t) p.n_layers * p.n_expert * kParts * 8, cudaMemcpyHostToDevice, (cudaStream_t) stream);
     if (!p.server.joinable()) return;
     p.wakes.fetch_add(1, std::memory_order_seq_cst);
     if (p.napping.load(std::memory_order_seq_cst)) {
@@ -469,9 +505,9 @@ void Experts::saw(int layer, const int32_t* counts, int rows) {
     if (impl_->moving()) impl_->where.saw(layer, counts, rows);
 }
 
-uint8_t* Experts::claim(int layer, int e, const int32_t* counts) {
+uint8_t* Experts::claim(int layer, int e, int part, const int32_t* counts) {
     Impl& p = *impl_;
-    const int32_t s = p.moving() ? p.where.claim(layer, e, counts) : -1;
+    const int32_t s = p.moving() ? p.where.claim(layer, e * kParts + part, counts) : -1;
     if (s < 0) return nullptr;
     p.tab_old = true;
     return p.cache.device_slot(s);
@@ -493,7 +529,7 @@ uint64_t Experts::spare(int64_t least) const {
     if (!p.cache.valid()) return UINT64_MAX;
     const int64_t granule = (int64_t) core::vmm::granularity(), mapped = p.cache.mapped_bytes();
     if (granule < 1) return 0;
-    const int64_t kept = std::max(std::max(least, p.draft_slots) * (int64_t) p.blob_bytes, p.cache.full_bytes() - p.cache.elastic_bytes());
+    const int64_t kept = std::max(std::max(least, p.draft_slots) * (int64_t) p.half, p.cache.full_bytes() - p.cache.elastic_bytes());
     return (uint64_t) std::max<int64_t>(mapped - kept - granule, 0) / granule * granule;
 }
 
@@ -502,12 +538,12 @@ bool Experts::give_up(uint64_t bytes, int64_t least, core::vmm::Transfer& pages,
     if (bytes == 0 || !p.cache.valid()) return true;   // before place(): the driver still has it
     const int64_t keep = p.cache.shrink_limit(p.cache.mapped_bytes() - (int64_t) bytes), n = p.cache.slots_after_shrink(keep);
     if ((int64_t) bytes > p.cache.elastic_bytes() || n < std::max(least, p.draft_slots)) {
-        err = "no VRAM for more context: the experts' copies are down to " + std::to_string(slots());
+        err = "no VRAM for more context: the experts' copies are down to " + std::to_string(slots() / kParts);
         return false;
     }
     if (!settle(err)) return false;
     for (const Placement::Carry& c : p.where.resize(n))
-        cudaMemcpyAsync(p.cache.device_slot(c.to), p.cache.device_slot(c.from), p.blob_bytes, cudaMemcpyDeviceToDevice, p.copy);
+        cudaMemcpyAsync(p.cache.device_slot(c.to), p.cache.device_slot(c.from), p.half, cudaMemcpyDeviceToDevice, p.copy);
     p.tab_old = true;
     if (cudaStreamSynchronize(p.copy) != cudaSuccess) {
         err = "moving the experts' copies failed";
@@ -545,9 +581,9 @@ bool Experts::restore(std::string& err) {
     }
 }
 
-const uint8_t* Experts::copy(int layer, int e) const {
+const uint8_t* Experts::copy(int layer, int e, int part) const {
     const Impl& p = *impl_;
-    const int32_t slot = p.where.slot_of(layer, e);
+    const int32_t slot = p.where.slot_of(layer, e * kParts + part);
     return slot < 0 ? nullptr : p.cache.device_slot(slot);
 }
 
@@ -587,12 +623,18 @@ void Experts::compute(int layer, const std::vector<Share>& shares, const int32_t
 
 void Experts::ring(int layer, int rows, const float* x, const int32_t* ids, void* stream) {
     Impl& p = *impl_;
-    moe_ring(ids, rows, p.k, table(layer), x, p.width, layer, p.x_m, p.ids_m, p.bell, p.seq, stream);
+    moe_ring(ids, rows, p.k, p.n_expert, table(layer), x, p.width, layer, p.x_m, p.ids_m, p.bell, p.seq, stream);
+}
+
+void Experts::hidden(const unsigned long long* down, const int32_t* start, const int32_t* n_groups, const int32_t* dst, const void* rows,
+                     void* stream) {
+    Impl& p = *impl_;
+    moe_hidden(down, start, n_groups, dst, rows, (int) p.fmt.n_ff, p.hidden_m, p.bell, p.seq, p.seq + 16, stream);
 }
 
 void Experts::merge(int layer, int rows, const int32_t* ids, float* out, bool wait, void* stream) {
     Impl& p = *impl_;
-    moe_merge(ids, rows, p.k, table(layer), p.out_m, out, p.width, p.bell, p.seq, wait, stream);
+    moe_merge(ids, rows, p.k, table(layer) + p.n_expert, p.out_m, out, p.width, p.bell, p.seq, wait, stream);
 }
 
 bool Experts::failed(std::string& err) const {

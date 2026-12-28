@@ -73,6 +73,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `min-free-vram-mib` | entry | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
 | `grammar` | entry | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
 | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
+| `video-max-mib` | server | MiB | `8192` | Largest video read from a URL or an `image-dir`. [video](video.md#in-a-request) |
 | `local-tool-review` | server | switch | off | Experimental [local tool review](tool-review.md) for Anthropic Messages. |
 | `permivox-backend` | server | choice | auto | Select the reviewer by environment (`auto`), use local preferences (`embedded`) or use the stateless reviewer (`classic`). |
 | `permivox-dashboard` | server | switch | off | Start or reuse the [desktop dashboard](tool-review.md#desktop-dashboard) with embedded review. |

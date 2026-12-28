@@ -1239,7 +1239,7 @@ class GpuChoice(unittest.TestCase):
             self.assertEqual(list(v.dir.glob("*.img")), [])             # the temporary images are removed
             self.assertTrue(v.alive())
         finally:
-            shutil.rmtree(v.dir, ignore_errors=True)
+            v.work.close()
 
     def test_process_engine_enc_replies(self):
         import queue as q

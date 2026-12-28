@@ -21,8 +21,7 @@ from pathlib import Path
 
 from serve.engine import lifeline
 
-VIDEO_MAX_BYTES = 512 << 20                     # one video that is not a local client's own file
-VIDEO_READ_S = 300.0                            # probing and decoding one video, together
+VIDEO_READ_S = 600.0                            # probing and decoding one video, together
 VIDEO_MAX_PIXELS = 64 << 20                     # one source frame
 FPS, MIN_FRAMES, MAX_FRAMES = 2, 4, 768
 CELL = 32                                       # pixels a side of one merged token
@@ -228,16 +227,6 @@ def decode(path: str, frames: Path, frame_pixels: int = FRAME_PIXELS, limit: int
             f.seek(0)
             f.write(HEADER.pack(MAGIC, len(times), w, h))
     return times, len(times) * (w * h // CELL ** 2)
-
-
-def decode_bytes(data: bytes, frames: Path, frame_pixels: int = FRAME_PIXELS,
-                 limit: int = MAX_TOKENS) -> tuple[list[float], int]:
-    source = frames.with_suffix(".src")
-    try:
-        source.write_bytes(data)
-        return decode(str(source), frames, frame_pixels, limit)
-    finally:
-        source.unlink(missing_ok=True)
 
 
 def file_key(path: str) -> str:

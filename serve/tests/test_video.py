@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
+import http.server
 import io
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from serve.engine import video
+from serve.engine import image_source, video
 from serve.engine.image_source import ImageRefused, ImageSources
 from serve.engine.vision import Vision
+from serve.engine.workdir import WorkDir
 from serve.frontend import VideoSource, anthropic_to_messages, images_of, openai_to_messages
 from serve.models import Dialect
 from serve.models.mistral5 import Mistral5
@@ -172,9 +178,9 @@ class Sources(unittest.TestCase):
                     vision.read([VideoSource(source)], ImageSources())
             with self.assertRaisesRegex(ImageRefused, "the video file does not exist"):
                 vision.read([VideoSource("no-such-clip.mp4")], LOCAL)
-            with mock.patch.object(video, "VIDEO_MAX_BYTES", 8):
-                with self.assertRaisesRegex(ValueError, "the video is larger than"):
-                    vision.read([VideoSource("data:video/mp4;base64," + "A" * 64)], LOCAL)
+            with self.assertRaisesRegex(ValueError, "the video is larger than"):
+                vision.read([VideoSource("data:video/mp4;base64," + "A" * 64)], replace(LOCAL, video_bytes=8))
+            self.assertEqual(list(vision.dir.iterdir()), [])
 
 
 @unittest.skipUnless(video.available(), "needs the ffmpeg and ffprobe commands")
@@ -301,6 +307,174 @@ class Ffmpeg(unittest.TestCase):
         with mock.patch.object(video, "VIDEO_READ_S", 0.0):
             with self.assertRaisesRegex(ValueError, "took longer than"):
                 self.decode(self.clip)
+
+
+class Clips(http.server.BaseHTTPRequestHandler):
+    """Serves the class's `body` with its `headers`; `sent` counts the bytes that went out, `asked` the requests."""
+    body, headers_, sent, asked, cut = b"", {}, 0, 0, None
+
+    def do_GET(self):
+        cls = type(self)
+        cls.asked += 1
+        self.send_response(200)
+        for k, v in {"Content-Length": str(len(self.body)), **self.headers_}.items():
+            if v is not None:
+                self.send_header(k, v)
+        self.end_headers()
+        with contextlib.suppress(OSError):
+            for i in range(0, len(self.body) if self.cut is None else self.cut, 1 << 16):
+                self.wfile.write(self.body[i:i + (1 << 16)])
+                cls.sent += 1 << 16
+
+    def log_message(self, *a):
+        pass
+
+
+class Downloads(unittest.TestCase):
+    """Videos from a URL or an allowed directory: through a file, once per version of the source."""
+
+    def setUp(self):
+        self.handler = type("Handler", (Clips,), {"body": bytes(range(256)) * (3 << 12), "headers_": {"ETag": '"one"'}})
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.handler)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        self.url = VideoSource(f"http://127.0.0.1:{web.server_port}/clip.mp4")
+        self.vision = FakeEncoder(None)
+        self.addCleanup(self.vision.close)
+        self.decoded = []
+
+        def decode(path, frames, frame_pixels, limit):
+            self.decoded.append(hashlib.sha256(Path(path).read_bytes()).hexdigest())
+            Path(frames).write_bytes(struct.pack("<4i", video.MAGIC, 1, 32, 32) + bytes(6144))
+            return [0.5], 1
+
+        for patch in (mock.patch.object(video, "decode", decode), mock.patch.object(video, "available", return_value=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def turn(self, source=None, allowed=LOCAL):
+        """One request with the video; what is left in the folder afterwards is the cache."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            clips = self.vision.read([source or self.url], allowed)
+            path, counts = self.vision.encode(clips)
+        path.unlink()
+        del clips
+        self.assertEqual({p.suffix for p in self.vision.dir.iterdir()}, {".sve"})
+        return counts
+
+    def test_the_bytes_reach_ffmpeg_whole_and_the_file_goes(self):
+        self.assertEqual(self.turn(), [1])
+        self.assertEqual(self.decoded, [hashlib.sha256(self.handler.body).hexdigest()])
+
+    def test_an_unchanged_video_is_not_downloaded_again(self):
+        self.handler.body *= 8                                                  # more than fits the socket's buffers
+        for headers in ({"ETag": '"one"'}, {"Last-Modified": "Mon, 28 Dec 2026 10:00:00 GMT"}):
+            self.handler.headers_, self.handler.sent = headers, 0
+            self.turn()
+            first, self.handler.sent, decoded = self.handler.sent, 0, len(self.decoded)
+            self.assertEqual(self.turn(), [1])
+            self.assertLess(self.handler.sent, first)
+            self.assertEqual(len(self.decoded), decoded)
+        self.assertEqual((self.handler.asked, len(self.decoded)), (4, 1))       # the site was asked every time
+
+    def test_a_changed_video_is(self):
+        self.turn()
+        self.handler.body, self.handler.headers_ = b"another", {"ETag": '"two"'}
+        self.turn()
+        self.assertEqual(len(self.decoded), 2)
+
+    def test_without_validators_the_bytes_decide(self):
+        self.handler.headers_ = {}
+        self.turn()
+        self.turn()
+        self.assertEqual(len(self.decoded), 1)
+        self.handler.body = self.handler.body[::-1]                             # the same size
+        self.turn()
+        self.assertEqual(len(self.decoded), 2)
+
+    def test_embeddings_gone_by_the_encode_are_made_again(self):
+        self.turn()
+        clips = self.vision.read([self.url], LOCAL)
+        self.vision.cache.clear()
+        self.assertEqual(self.vision.encode(clips)[1], [1])
+        self.vision.cache.clear()
+        clips = self.vision.read([self.url], LOCAL)
+        self.assertEqual(len(self.decoded), 3)
+        self.vision.cache.clear()
+
+    def refused(self, why, allowed=LOCAL):
+        with self.assertRaisesRegex(ValueError, why):
+            self.vision.read([self.url], allowed)
+        self.assertEqual(list(self.vision.dir.iterdir()), [])
+
+    def test_too_large_is_refused_by_the_header_or_on_the_way(self):
+        self.refused("the video is larger than", replace(LOCAL, video_bytes=1 << 20))
+        self.handler.headers_ = {"Content-Length": None}
+        self.refused("the video is larger than", replace(LOCAL, video_bytes=1 << 20))
+
+    def test_a_download_cut_short_is_refused(self):
+        self.handler.cut = 1 << 17
+        self.handler.protocol_version = "HTTP/1.0"
+        self.refused("the video URL could not be read")
+
+    def test_a_full_disk_is_refused(self):
+        with mock.patch.object(image_source.shutil, "disk_usage", return_value=SimpleNamespace(free=image_source.DISK_FREE)):
+            self.refused("no room for the video")
+
+    def test_a_download_past_its_time_leaves_nothing(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        begin = image_source.SavedVideo.begin
+
+        def late(save, *a):
+            gate.wait(5)
+            return begin(save, *a)
+
+        with mock.patch.object(image_source, "VIDEO_READ_S", 0.2), mock.patch.object(image_source.SavedVideo, "begin", late):
+            self.refused("the video source did not answer within")
+            gate.set()
+            for t in threading.enumerate():
+                if t.name == "image-read":
+                    t.join(5)
+        self.assertEqual(list(self.vision.dir.iterdir()), [])
+
+    def test_a_remote_clients_file_is_saved_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d).resolve() / "clip.mp4"
+            path.write_bytes(b"video one")
+            allowed = image_source.image_sources_of(dirs=(d,))
+            source = VideoSource(str(path))
+            self.turn(source, allowed)
+            with mock.patch.object(image_source.SavedVideo, "write", side_effect=AssertionError("read again")):
+                self.turn(source, allowed)
+            path.write_bytes(b"video number two")
+            self.turn(source, allowed)
+            self.assertEqual(self.decoded, [hashlib.sha256(x).hexdigest() for x in (b"video one", b"video number two")])
+
+
+class Folders(unittest.TestCase):
+    def test_a_killed_servers_folder_goes_and_a_running_ones_stays(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp):
+            code = ("import os, sys, tempfile; sys.path.insert(0, sys.argv[1]); tempfile.tempdir = sys.argv[2];"
+                    "from serve.engine.workdir import WorkDir; w = WorkDir('qwada-test-');"
+                    "(w.path / 'x').write_text('x'); print(w.path, flush=True); sys.stdin.read(); os._exit(1)")
+            root = str(Path(__file__).resolve().parents[2])
+            with subprocess.Popen([sys.executable, "-c", code, root, tmp], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True) as other:
+                theirs = Path(other.stdout.readline().strip())
+                unknown = Path(tmp, "qwada-test-unknown")
+                unknown.mkdir()
+                mine = WorkDir("qwada-test-")
+                self.assertTrue((theirs / "x").exists())
+                other.stdin.close()                             # it ends without a word to its folder
+                other.wait()
+            again = WorkDir("qwada-test-")
+            self.assertFalse(theirs.exists())
+            self.assertTrue(mine.path.exists() and unknown.exists())
+            mine.close()
+            again.close()
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], [unknown.name])
 
 
 if __name__ == "__main__":

@@ -572,6 +572,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also answer to this Host name (repeatable; \"*\" turns the check off)")
     ap.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN",
                     help="let web pages from this origin use /v1/* (repeatable)")
+    ap.add_argument("--video-max-mib", type=int, default=8192, metavar="MIB",
+                    help="the largest video read from a URL or from an --image-dir (default 8192). It is saved to the "
+                         "temporary folder while it is decoded. A path from this machine has no limit")
     ap.add_argument("--max-payload-mib", type=int, default=256, metavar="MIB",
                     help="the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)")
     ap.add_argument("--local-tool-review", action="store_true",

@@ -1,12 +1,12 @@
 """The encoded-image cache on the sidecar and `--vision dynamic` paths."""
 import hashlib
-import shutil
 import threading
 import unittest
 from unittest import mock
 
 from serve.engine import vision
 from serve.engine.vision import EngineVision, Vision
+from serve.engine.workdir import WorkDir
 
 SVE = b"sve"
 BUDGET = 64 * len(SVE)
@@ -21,7 +21,8 @@ class Eng:
 
 def sidecar():
     v = Vision.__new__(Vision)
-    v.dir = EngineVision({}).dir
+    v.work = WorkDir("qwada-vision-")
+    v.dir = v.work.path
     v.lock, v.cache, v.cache_bytes, v.pinned, v.times = threading.Lock(), {}, 0, {}, {}
 
     def enc(img, out):
@@ -61,7 +62,7 @@ class VisionCache(unittest.TestCase):
                 try:
                     yield v
                 finally:
-                    shutil.rmtree(v.dir, ignore_errors=True)
+                    v.work.close()
 
     def readable(self, v, names):
         combined, counts = v.encode(blobs(names))

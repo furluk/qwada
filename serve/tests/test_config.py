@@ -118,6 +118,13 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaises(SystemExit):
             model_settings(build_parser(), ["--config", p, "--vision-max-tokens", "7"])
 
+    def test_video_token_limit_is_a_model_setting(self):
+        p = conf({"models": [{"model": "m.basalt", "vision": "dynamic", "video-max-tokens": 128000}]})
+        [(a, _, _, _)] = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.video_max_tokens, 128000)
+        with self.assertRaises(SystemExit):
+            model_settings(build_parser(), ["--config", p, "--video-max-tokens", "2047"])
+
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())
@@ -522,6 +529,8 @@ class EveryOption(unittest.TestCase):
             return 7
         if act.dest == "vision_max_tokens":
             return 1024
+        if act.dest == "video_max_tokens":
+            return 32000
         if act.type is vision_setting:                      # --vision: a GPU number is a valid sample
             return "1"
         if act.type is float:

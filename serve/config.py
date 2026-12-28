@@ -23,8 +23,8 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "vision", "vision-max-tokens", "parallel", "slot-full-context", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
-    "grammar", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
+    "gpu", "vision", "vision-max-tokens", "video-max-tokens", "parallel", "slot-full-context", "idle-sleep", "idle-unload",
+    "min-free-vram-mib", "fit-max-tokens", "grammar", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "max-tokens",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -494,6 +494,14 @@ def vision_token_count(text: str) -> int:
     return n
 
 
+def video_token_count(text: str) -> int:
+    """argparse type: a video token budget that leaves every frame a few tokens."""
+    n = budget_count(text)
+    if n < 2048:
+        raise argparse.ArgumentTypeError(f"expected at least 2048 video tokens, not {n}")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
@@ -521,6 +529,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
     ap.add_argument("--vision-max-tokens", type=vision_token_count, default=None, metavar="N",
                     help="maximum image tokens per image for the in-engine encoder or a sidecar (default 4096)")
+    ap.add_argument("--video-max-tokens", type=video_token_count, default=None, metavar="N",
+                    help="maximum image tokens per video (default 64000). A video gets 12288 for each minute up to "
+                         "this; past it, its frames get smaller")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "

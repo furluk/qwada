@@ -896,14 +896,15 @@ class Service:
             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         if images:
             try:                                        # before the fifo: a slow source must not hold the turn
-                images = self.vision.read(images, image_access)
+                images = self.vision.read(images, image_access,
+                                          self.engine.max_context or getattr(self.engine, "known_ctx", 0))
             except ImageRefused as e:
                 print(f"[server] error: {e.log_line}", flush=True)
                 raise
             except ValueError as e:
                 print(f"[server] error: {e}", flush=True)
                 raise
-            held = sum(len(i) for i in {id(i): i for i in images}.values())
+            held = sum({id(i): len(i) for i in images if not isinstance(i, video.Clip)}.values())
             with self.images_lock:
                 if self.images_waiting + held > IMAGE_WAITING_BYTES:
                     raise ModelBusy("too many images are waiting to be encoded; try again shortly")

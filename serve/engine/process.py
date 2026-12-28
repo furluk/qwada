@@ -994,8 +994,8 @@ class ProcessEngine:
         if rows <= 0:
             return None
 
-        def unread(p, b):
-            return len(p) - 1 - (len(self.slot_held[b]) if self._resumes(b, p) else 0)
+        def unread(p):          # a follow-up goes on from its last turn's checkpoint, just before the two part
+            return max(1, len(p) - 1 - max(common_start(h, p) for h in self.slot_held))
 
         def place(p):
             b = self.pick_slot(p) if len(p) < self.max_context - SLOT_MARGIN else None
@@ -1005,9 +1005,9 @@ class ProcessEngine:
 
             def back():
                 self.slot_busy[b] = False
-            return b, unread(p, b), back
+            return b, unread(p), back
         with self.slot_cv:
-            group = [] if len(self.admission) else joint_group(unread(prompt, slot), self.turns.turns, rows, place)
+            group = [] if len(self.admission) else joint_group(unread(prompt), self.turns.turns, rows, place)
         if not group:
             return None
         members = [(slot, prompt)] + [(t.slot, t.prompt) for t in group]

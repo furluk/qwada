@@ -475,6 +475,14 @@ class JointReads(unittest.TestCase):
         self.assertEqual(e.sent[0].split(":")[0], "BREAD 0")
         self.assertEqual(e.slot_busy, [True, True, True, False])
 
+    def test_a_follow_up_counts_only_what_its_conversation_lacks(self):
+        e = self.engine("BREAD 500.0 0:1500:1599 1:1500:1599")
+        e.slot_held[3] = [1] * 1500 + [2] * 300                     # its last turn, then a reply it is not sent back with
+        e.slot_held[2] = [5] * 1500 + [2] * 300
+        t = e.turns.join(e.turns.arrive(), 1600, prompt=[5] * 1600, wants_slot=True)
+        self.assertEqual(e._read_joint(0, [1] * 1600), (1500, 500.0))
+        self.assertEqual((t.slot, t.read), (1, (1500, 500.0)))
+
     def test_an_engine_without_joint_reads_gets_no_command(self):
         e = self.engine("")
         e.info = {}

@@ -159,10 +159,8 @@ int vision(Context& context) {
         qwada::vision::Geometry geo;
         geo.max_tokens = vis_max_tokens;
         const qwada::vision::Size sz = qwada::vision::fit_size(gray.w, gray.h, geo);
-        std::vector<float> planar, patches, out;
-        qwada::vision::normalize_planar(qwada::vision::to_canvas(gray, sz), planar);
-        qwada::vision::patchify(planar, sz, geo, patches);
-        const bool warm = vis_enc.encode(patches, sz, out);
+        std::vector<float> out;
+        const bool warm = vis_enc.encode(qwada::vision::to_canvas(gray, sz), out);
         vis_enc.detach();
         cudaFree(tmp);
         if (!warm) {

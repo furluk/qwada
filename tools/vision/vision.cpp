@@ -126,11 +126,14 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         return 1;
     }
-    auto encode = [&](const std::vector<float>& patches, Size sz, std::vector<float>& out) {
+    auto encode = [&](const Image& canvas, std::vector<float>& out) {
 #ifdef QWADA_VISION_CUDA
-        if (gpu) return cuda.encode(patches, sz, out);
+        if (gpu) return cuda.encode(canvas, out);
 #endif
-        return cpu.encode(patches, sz, out);
+        std::vector<float> planar, patches;
+        normalize_planar(canvas, planar);
+        patchify(planar, {canvas.w, canvas.h}, geo, patches);
+        return cpu.encode(patches, {canvas.w, canvas.h}, out);
     };
     std::fprintf(stderr, "qwada-vision: model files loaded in %.1f s\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count());
@@ -138,10 +141,8 @@ int main(int argc, char** argv) {
         const auto warm_t0 = std::chrono::steady_clock::now();
         const Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const Size sz = fit_size(gray.w, gray.h, geo);
-        std::vector<float> planar, patches, out;
-        normalize_planar(to_canvas(gray, sz), planar);
-        patchify(planar, sz, geo, patches);
-        const bool ok = encode(patches, sz, out);
+        std::vector<float> out;
+        const bool ok = encode(to_canvas(gray, sz), out);
         std::fprintf(stderr, "qwada-vision: warmed up at %d image tokens%s in %.1f s\n", sz.w / 32 * (sz.h / 32), ok ? "" : " (failed)",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
     } else {
@@ -158,21 +159,16 @@ int main(int argc, char** argv) {
         std::string img_path, out_path;
         if (!parse_enc(line, img_path, out_path)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = std::chrono::steady_clock::now();
-        std::ifstream f(img_path, std::ios::binary);
-        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        const bool read_ok = (bool) f;
-        f.close();
+        const std::vector<uint8_t> bytes = read_picture(img_path);
         Image img;
-        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
+        if (bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
             std::printf("ERR cannot read the image %s\n", img_path.c_str());
             std::fflush(stdout);
             continue;
         }
         const Size sz = fit_size(img.w, img.h, geo);
-        std::vector<float> planar, patches, out;
-        normalize_planar(to_canvas(img, sz), planar);
-        patchify(planar, sz, geo, patches);
-        if (!encode(patches, sz, out)) { std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue; }
+        std::vector<float> out;
+        if (!encode(to_canvas(std::move(img), sz), out)) { std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue; }
         const int nx = sz.w / 32, ny = sz.h / 32, n = nx * ny;
         FILE* o = std::fopen(out_path.c_str(), "wb");
         if (!o) { std::printf("ERR cannot write %s\n", out_path.c_str()); std::fflush(stdout); continue; }

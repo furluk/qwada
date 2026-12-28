@@ -54,6 +54,14 @@ target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
 add_library(vision_cuda STATIC
   ${VISION_ROOT}/src/vision/encoder_cuda.cu
   ${VISION_ROOT}/src/vision/vision_kernels.cu)
+include(${VISION_ROOT}/cmake/cutlass.cmake)
+if(QWADA_CUTLASS AND _cutlass_include)
+  target_sources(vision_cuda PRIVATE ${VISION_ROOT}/src/vision/products_cutlass.cu)
+  set_source_files_properties(${VISION_ROOT}/src/vision/products_cutlass.cu PROPERTIES
+    INCLUDE_DIRECTORIES "${_cutlass_include}" COMPILE_OPTIONS "--expt-relaxed-constexpr")
+else()
+  target_sources(vision_cuda PRIVATE ${VISION_ROOT}/src/vision/products_cublas.cu)
+endif()
 target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
 target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart CUDA::cublas)
 

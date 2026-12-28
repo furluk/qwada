@@ -26,8 +26,9 @@ to disambiguate them. The other 221 source names have no measured timing here.
 
 ## All direct library paths
 
-There are two text and two vision `cublasGemmEx` call sites and one explicit
-`cublasLtMatmul` call site. A CUDA symbol containing “cutlass” can also be an internal
+There are two text and one vision `cublasGemmEx` call sites (the patch embedding) and one explicit
+`cublasLtMatmul` call site. The other vision products are fused CUTLASS kernels, or cuBLAS in a
+build without the headers. A CUDA symbol containing “cutlass” can also be an internal
 library implementation. Attribute it using the host call and adjacent kernels.
 
 For the text path, a row of width K times transposed weights [N,K] produces N FP32
@@ -53,7 +54,7 @@ The table uses K → N.
 | Routed expert fallback | Per-expert FP16 H → 2F, SwiGLU, F → H | Compare against resident and streamed quantized paths including unpack and gather costs |
 | Native MTP prompt | BF16 HC, Q8 projections use MMQ where supported and FP16 GEMM otherwise | Measure feature and embedding projections and K/V separately |
 | DMTP features | Final HC down and mix, layer taps, sidecar projection | Include feature-buffer lifetime and the reduction in available expert slots |
-| Vision | FP32 768 → 1,152 patch. BF16 QKV, output, MLP 1,152 ↔ 4,304 and merged projector | Include full 16-pixel patch grid, then a quarter as many merged rows. Compare bias, GELU and residual epilogues |
+| Vision | FP32 768 → 1,152 patch. BF16 QKV, output, MLP 1,152 ↔ 4,304 and merged projector | BF16 products fused with bias, GELU, residual and the QKV rotation |
 
 Both models use [fused GDN QKV](gdn-reductions.md) for 4,095–32,768 rows.
 The full chunk height selects the FP32 reduction order. The [GDN gate](gdn-gate.md)
@@ -74,7 +75,7 @@ has separate eligibility rules. Scratch, build and projection requirements still
 | Native MTP, DFlash2 and DMTP | Draft steps, projection and convolution, context capture, attention, Q4_K and BF16 products, shortlist | Separate proposal costs from target verification. Report accepted rows per window and context storage |
 | Logit head, proxy and sampler | Q6_K target on both packs, alternative Q5_K/Q8 heads, candidate scoring, row selection and sampling | Test reuse across rows. Include shortlist misses and full-head fallbacks |
 | Verification and graph helpers | Rollback, commit, capture, row maps, staging, cvec, copies, fences and progress | Account for serialized work and graph launch count. No independent GEMM |
-| Vision custom stages | Patch finishing, position tables, norms, attention, merge and bias operations | Compare head padding and memory traffic, including the attention join |
+| Vision custom stages | Patch finishing, position tables, norms, attention, merge and bias operations | Heads are unpadded, 72 wide |
 
 Single-GPU IQ4_XS measurements cannot establish performance for peer execution,
 other pack formats, alternate KV types, every experimental dispatch or Ampere.

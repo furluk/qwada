@@ -35,6 +35,9 @@ struct Size {
 /// camera's full-resolution photo.
 inline constexpr int64_t kMaxImagePixels = 64ll << 20;
 
+/// The file's bytes; empty when it cannot be read.
+std::vector<uint8_t> read_picture(const std::string& path);
+
 /// JPEG, PNG, BMP or GIF (first frame) from memory, three channels (alpha dropped, or kept in `alpha`, w * h values, when the
 /// file has one).  False on a bad image, or on
 /// one whose header claims more than `max_pixels` - checked before any pixel buffer is allocated.
@@ -48,7 +51,7 @@ Image resize_bicubic_to(const Image& src, int w, int h);
 Size fit_size(int w, int h, const Geometry& g);
 
 /// The picture resized to the `target` canvas, each side on its own (no padding).
-Image to_canvas(const Image& src, Size target);
+Image to_canvas(Image src, Size target);
 
 /// The canvas as planar float [3][h][w], (v - 127.5) / 127.5: the processor's fused rescale and normalise (mean and
 /// std 0.5).

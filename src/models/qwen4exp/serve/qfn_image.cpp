@@ -53,12 +53,8 @@ Flow QfnRequest::prepare_image() {
                 if (ids[(size_t) i] != runtime_.o.image_pad_id) { put(i, p, p, p); ++p; ++i; continue; }
                 if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
                 const Img& im = imgs[k++];
-                {   // what the conversation cache compares: a picture is its grid and its embeddings
-                    const int64_t grid[3] = {im.n, im.nx, im.ny};
-                    uint64_t h = fnv1a(grid, sizeof grid);
-                    h = fnv1a(runtime_.img_rows.data() + im.off, (size_t) im.n * (size_t) runtime_.g.n_embd * sizeof(float), h);
-                    runtime_.req_imgs.push_back({i, h});
-                }
+                runtime_.req_imgs.push_back({i, picture_hash(im.n, im.nx, im.ny, runtime_.img_rows.data() + im.off,
+                                                             (size_t) im.n * (size_t) runtime_.g.n_embd)});
                 for (int64_t j = 0; j < im.n && ve.empty(); ++j)
                     if (i + j >= n || ids[(size_t) (i + j)] != runtime_.o.image_pad_id)
                         ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +

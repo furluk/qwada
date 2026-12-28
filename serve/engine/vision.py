@@ -226,6 +226,12 @@ class Vision:
         try:
             encoded = self._encode_pinned(images, pins)
             combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
+            if len(encoded) == 1:                       # one image: the cached file under a second name
+                try:
+                    os.link(encoded[0][0], combined)
+                    return combined, [encoded[0][1]]
+                except OSError:                         # a file system without hard links
+                    pass
             try:
                 with open(combined, "wb") as f:
                     for path, _, _ in encoded:

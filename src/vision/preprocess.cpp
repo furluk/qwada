@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -14,6 +17,14 @@
 #include "stb_image.h"
 
 namespace qwada::vision {
+
+std::vector<uint8_t> read_picture(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    const std::streamoff n = f ? (std::streamoff) f.tellg() : 0;
+    std::vector<uint8_t> bytes((size_t) std::max<std::streamoff>(n, 0));
+    if (!f.seekg(0) || !f.read((char*) bytes.data(), (std::streamsize) bytes.size())) bytes.clear();
+    return bytes;
+}
 
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
@@ -135,28 +146,40 @@ Taps make_taps(int in, int out) {
     return t;
 }
 
+// body(first, last) over the rows [0, n), on several threads when there are enough of them.
+template <class Body>
+void over_rows(int n, const Body& body) {
+    const int parts = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, std::clamp(n / 64, 1, 8));
+    std::vector<std::thread> threads;
+    for (int i = 1; i < parts; ++i) threads.emplace_back([&, i] { body((int) ((int64_t) n * i / parts), (int) ((int64_t) n * (i + 1) / parts)); });
+    body(0, n / parts);
+    for (std::thread& t : threads) t.join();
+}
+
 uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
 
 std::vector<uint8_t> resample_x(const uint8_t* src, int iw, int ih, int ow, const Taps& t) {
     constexpr int kBits = 22;
     std::vector<uint8_t> dst((size_t) ow * ih * 3);
-    for (int y = 0; y < ih; ++y) {
-        const uint8_t* row = src + (size_t) y * iw * 3;
-        uint8_t* d = dst.data() + (size_t) y * ow * 3;
-        for (int x = 0; x < ow; ++x) {
-            const int32_t* k = &t.w[(size_t) x * t.ksize];
-            const uint8_t* p = row + (size_t) t.start[x] * 3;
-            int32_t s0 = 1 << (kBits - 1), s1 = s0, s2 = s0;
-            for (int i = 0; i < t.count[x]; ++i, p += 3) {
-                s0 += p[0] * k[i];
-                s1 += p[1] * k[i];
-                s2 += p[2] * k[i];
+    over_rows(ih, [&](int first, int last) {
+        for (int y = first; y < last; ++y) {
+            const uint8_t* row = src + (size_t) y * iw * 3;
+            uint8_t* d = dst.data() + (size_t) y * ow * 3;
+            for (int x = 0; x < ow; ++x) {
+                const int32_t* k = &t.w[(size_t) x * t.ksize];
+                const uint8_t* p = row + (size_t) t.start[x] * 3;
+                int32_t s0 = 1 << (kBits - 1), s1 = s0, s2 = s0;
+                for (int i = 0; i < t.count[x]; ++i, p += 3) {
+                    s0 += p[0] * k[i];
+                    s1 += p[1] * k[i];
+                    s2 += p[2] * k[i];
+                }
+                d[x * 3] = clip8(s0 >> kBits);
+                d[x * 3 + 1] = clip8(s1 >> kBits);
+                d[x * 3 + 2] = clip8(s2 >> kBits);
             }
-            d[x * 3] = clip8(s0 >> kBits);
-            d[x * 3 + 1] = clip8(s1 >> kBits);
-            d[x * 3 + 2] = clip8(s2 >> kBits);
         }
-    }
+    });
     return dst;
 }
 
@@ -164,16 +187,18 @@ std::vector<uint8_t> resample_y(const uint8_t* src, int iw, int oh, const Taps& 
     constexpr int kBits = 22;
     const size_t row = (size_t) iw * 3;
     std::vector<uint8_t> dst(row * oh);
-    std::vector<int32_t> acc(row);
-    for (int y = 0; y < oh; ++y) {
-        std::fill(acc.begin(), acc.end(), 1 << (kBits - 1));
-        const int32_t* k = &t.w[(size_t) y * t.ksize];
-        for (int i = 0; i < t.count[y]; ++i) {
-            const uint8_t* s = src + (size_t) (t.start[y] + i) * row;
-            for (size_t j = 0; j < row; ++j) acc[j] += s[j] * k[i];
+    over_rows(oh, [&](int first, int last) {
+        std::vector<int32_t> acc(row);
+        for (int y = first; y < last; ++y) {
+            std::fill(acc.begin(), acc.end(), 1 << (kBits - 1));
+            const int32_t* k = &t.w[(size_t) y * t.ksize];
+            for (int i = 0; i < t.count[y]; ++i) {
+                const uint8_t* s = src + (size_t) (t.start[y] + i) * row;
+                for (size_t j = 0; j < row; ++j) acc[j] += s[j] * k[i];
+            }
+            for (size_t j = 0; j < row; ++j) dst[(size_t) y * row + j] = clip8(acc[j] >> kBits);
         }
-        for (size_t j = 0; j < row; ++j) dst[(size_t) y * row + j] = clip8(acc[j] >> kBits);
-    }
+    });
     return dst;
 }
 
@@ -200,8 +225,8 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
 
 Image resize_bicubic_to(const Image& src, int w, int h) { return resize_bicubic(src, w, h); }
 
-Image to_canvas(const Image& src, Size target) {
-    return resize_bicubic(src, target.w, target.h);
+Image to_canvas(Image src, Size target) {
+    return Size{src.w, src.h} == target ? std::move(src) : resize_bicubic(src, target.w, target.h);
 }
 
 void normalize_planar(const Image& c, std::vector<float>& out) {

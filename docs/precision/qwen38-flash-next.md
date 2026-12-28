@@ -134,13 +134,13 @@ Recheck on other devices and libraries.
 
 ### Vision
 
-`--vision-max-tokens` changes image resizing and the image tokens fed to prefill.
-A different limit can change the generated text.
+`--vision-max-tokens` changes image resizing and the image tokens fed to prefill, which can change the generated text.
 
 An image is resized (bicubic) straight to its canvas, without padding, at the sizes of the reference processor's
 `smart_resize`, at least 65,536 pixels (64 image tokens) as the processor's `shortest_edge` sets; `vision_resize_test` checks
-the sizes against transformers and the pixels against Pillow. Pixels are normalised as (v - 127.5) / 127.5, the processor's fused
-rescale and normalise.
+the sizes against transformers and the pixels against Pillow. Pixels are normalised as (v - 127.5) / 127.5.
+The encoder's BF16 products accumulate in FP32 and round once, after the bias, GELU or residual; attention is FP16 products with
+FP32 softmax. Builds without CUTLASS headers sum in another order, a rounding difference as to the CPU encoder (rel. L2 0.5–1%).
 
 ## Measured costs
 

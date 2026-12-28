@@ -22,13 +22,14 @@
 
 #include "qwada/vision/encoder_cpu.hpp"
 #include "qwada/vision/encoder_cuda.hpp"
+#include "products.hpp"
 #include "vision_kernels.cuh"
 
 using namespace qwada::vision;
 
 namespace {
 
-constexpr int E = 1152, H = 16, D = 72, DP = 80;
+constexpr int E = 1152, H = 16, D = 72;
 int g_fail = 0;
 std::mt19937 rng(7);
 
@@ -97,13 +98,13 @@ void test_attention() {
     std::printf("attention (fp16 q,k,v, 16 heads x 72, full, bf16 out)\n");
     const float scale_log2 = (1.0f / std::sqrt((float) D)) * 1.4426950408889634f;
     for (int n : {1, 5, 64, 100, 1000, 4096}) {
-        std::vector<__half> q((size_t) H * n * DP, to_half(0)), k = q, v = q;
+        std::vector<__half> q((size_t) H * n * D, to_half(0)), k = q, v = q;
         std::vector<double> qd((size_t) H * n * D), kd = qd, vd = qd;
         const std::vector<float> r = randn(3 * (size_t) H * n * D, 1.5f);
         for (int h = 0; h < H; ++h)
             for (int t = 0; t < n; ++t)
                 for (int d = 0; d < D; ++d) {
-                    const size_t s = ((size_t) h * n + t) * D + d, p = ((size_t) h * n + t) * DP + d;
+                    const size_t s = ((size_t) h * n + t) * D + d, p = ((size_t) h * n + t) * D + d;
                     q[p] = to_half(r[s]); k[p] = to_half(r[(size_t) H * n * D + s]); v[p] = to_half(r[2 * (size_t) H * n * D + s]);
                     qd[s] = __half2float(q[p]); kd[s] = __half2float(k[p]); vd[s] = __half2float(v[p]);
                 }
@@ -146,7 +147,7 @@ void test_attention() {
         cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
     }
     for (int n : {1024, 4096, 16384}) {
-        std::vector<__half> z((size_t) H * n * DP, to_half(0.5f));
+        std::vector<__half> z((size_t) H * n * D, to_half(0.5f));
         __half *dq = dev(z), *dk = dev(z), *dv = dev(z);
         __nv_bfloat16* dout = dev_empty<__nv_bfloat16>((size_t) n * E);
         const double ms = time_ms([&] { launch_attention(dq, dk, dv, dout, n, scale_log2, 0); }, 5);
@@ -196,8 +197,8 @@ void test_layernorm() {
     cudaFree(dxb); cudaFree(dyb); cudaFree(d1); cudaFree(dy); cudaFree(dx); cudaFree(dw); cudaFree(db);
 }
 
-void test_embed_rope_qkv() {
-    std::printf("embed finish, rope table, qkv epilogue\n");
+void test_embed_rope() {
+    std::printf("embed finish, rope table\n");
     for (auto grid : {std::pair<int, int>{8, 6}, {48, 48}, {30, 40}}) {
         const int gx = grid.first, gy = grid.second, n = gx * gy;
         std::vector<float> pos = randn(48 * 48 * (size_t) E, 1.f), bias = randn(E, 1.f), x0 = randn((size_t) n * E, 1.f);
@@ -244,70 +245,110 @@ void test_embed_rope_qkv() {
         verdict(name, rel_l2(got, ref), 1e-6);
         std::snprintf(name, sizeof name, "rope table %dx%d", gx, gy);
         verdict(name, rel_l2(gt, rt), 1e-6);
-        // qkv epilogue
-        std::vector<float> gm = randn((size_t) n * 3 * E, 1.f), bq = randn(3 * E, 0.3f);
-        float *dg = dev(gm), *dbq = dev(bq);
-        __half *q = dev_empty<__half>((size_t) H * n * DP), *k = dev_empty<__half>((size_t) H * n * DP), *v = dev_empty<__half>((size_t) H * n * DP);
-        launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0);
-        CHECK(cudaDeviceSynchronize());
-        const auto qh = host(q, (size_t) H * n * DP), kh = host(k, (size_t) H * n * DP), vh = host(v, (size_t) H * n * DP);
-        std::vector<double> g2, r2;
-        bool pad_zero = true;
-        for (int t = 0; t < n; t += std::max(1, n / 20))
-            for (int h = 0; h < H; ++h) {
-                for (int d = 72; d < 80; ++d) pad_zero &= __half2float(qh[((size_t) h * n + t) * DP + d]) == 0.f && __half2float(vh[((size_t) h * n + t) * DP + d]) == 0.f;
-                for (int j = 0; j < 36; ++j) {
-                    const double c = tb[((size_t) t * 36 + j) * 2], s = tb[((size_t) t * 36 + j) * 2 + 1];
-                    for (int part = 0; part < 2; ++part) {
-                        const int base = part * E + h * D;
-                        const double a = gm[(size_t) t * 3 * E + base + j] + bq[base + j], b = gm[(size_t) t * 3 * E + base + j + 36] + bq[base + j + 36];
-                        const auto& hv = part == 0 ? qh : kh;
-                        r2.push_back(a * c - b * s); g2.push_back(__half2float(hv[((size_t) h * n + t) * DP + j]));
-                        r2.push_back(a * s + b * c); g2.push_back(__half2float(hv[((size_t) h * n + t) * DP + j + 36]));
-                    }
-                }
-                for (int d = 0; d < D; ++d) {
-                    r2.push_back(gm[(size_t) t * 3 * E + 2 * E + h * D + d] + bq[2 * E + h * D + d]);
-                    g2.push_back(__half2float(vh[((size_t) h * n + t) * DP + d]));
-                }
-            }
-        std::snprintf(name, sizeof name, "qkv epilogue %dx%d", gx, gy);
-        verdict(name, rel_l2(g2, r2), 1e-3);
-        if (!pad_zero) { std::printf("  padding columns not zero  FAIL\n"); ++g_fail; }
-        if (gx == 48) {
-            const double ms = time_ms([&] { launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0); });
-            std::printf("  bench qkv epilogue n=%d %9.1f us/call  %6.0f GB/s\n", n, ms * 1e3, (double) n * 3 * E * (4 + 2) / 1e9 / (ms * 1e-3));
-        }
-        cudaFree(dp); cudaFree(db); cudaFree(dx); cudaFree(tab); cudaFree(dg); cudaFree(dbq); cudaFree(q); cudaFree(k); cudaFree(v);
+        cudaFree(dp); cudaFree(db); cudaFree(dx); cudaFree(tab);
     }
 }
 
-void test_elementwise() {
-    std::printf("bias + residual, bias + gelu\n");
-    const int n = 301, cols = 4304;
-    std::vector<float> g = randn((size_t) n * cols, 2.f), b = randn(cols, 1.f), x0 = randn((size_t) n * cols, 1.f);
-    float *dg = dev(g), *db = dev(b), *dx = dev(x0);
-    __nv_bfloat16* dy = dev_empty<__nv_bfloat16>((size_t) n * cols);
-    launch_bias_residual(dx, dg, db, n, cols, 0);
-    launch_bias_gelu(dg, db, dy, n, cols, 0);
+void test_patches() {
+    const int gx = 38, gy = 22, n = gx * gy;
+    Image canvas{gx * 16, gy * 16, std::vector<uint8_t>((size_t) n * 768)};
+    for (auto& v : canvas.rgb) v = (uint8_t) rng();
+    std::vector<float> planar, ref;
+    normalize_planar(canvas, planar);
+    patchify(planar, {canvas.w, canvas.h}, Geometry{}, ref);
+    uint8_t* rgb = dev(canvas.rgb);
+    float* out = dev_empty<float>(ref.size());
+    launch_patches(rgb, out, n, gx, 0);
     CHECK(cudaDeviceSynchronize());
-    const auto x = host(dx, (size_t) n * cols);
-    const auto y = host(dy, (size_t) n * cols);
-    std::vector<double> a1, r1, a2, r2;
-    for (size_t i = 0; i < x.size(); ++i) {
-        a1.push_back(x[i]); r1.push_back((double) x0[i] + g[i] + b[i % cols]);
-        const double v = g[i] + b[i % cols];
-        r2.push_back(0.5 * v * (1.0 + std::tanh(0.7978845608028654 * v * (1.0 + 0.044715 * v * v))));
-        a2.push_back(__bfloat162float(y[i]));
+    const bool same = std::memcmp(host(out, ref.size()).data(), ref.data(), ref.size() * 4) == 0;
+    std::printf("patches equal the host's normalize_planar + patchify: %s\n", same ? "yes" : "NO");
+    if (!same) ++g_fail;
+    const double ms = time_ms([&] { launch_patches(rgb, out, n, gx, 0); });
+    std::printf("  bench patches n=%d %9.1f us/call\n", n, ms * 1e3);
+    cudaFree(rgb); cudaFree(out);
+}
+
+double gelu(double v) { return 0.5 * v * (1.0 + std::tanh(0.7978845608028654 * v * (1.0 + 0.044715 * v * v))); }
+
+// Each product against a double precision reference on spread rows, and a row alone against the same row in the batch.
+void test_products() {
+    std::printf("products with bias and what follows (bf16 x bf16, fp32 sums)\n");
+    constexpr int F = 4304, W = 4 * E, big = 12544;
+    std::vector<__nv_bfloat16> hx((size_t) big * F), hw((size_t) W * W);
+    {
+        const std::vector<float> r = randn(1 << 20, 1.f);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2bfloat16(r[(i * 13 + i / 8191) & (r.size() - 1)]);
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = __float2bfloat16(r[(i * 7 + i / 4093 + 99) & (r.size() - 1)] * 0.05f);
     }
-    verdict("bias + residual", rel_l2(a1, r1), 1e-6);
-    verdict("bias + gelu (bf16 out)", rel_l2(a2, r2), 4e-3);
-    const int big = 16384;
-    std::vector<float> gb((size_t) big * cols, 1.f);
-    float* dgb = dev(gb);
-    __nv_bfloat16* dyb = dev_empty<__nv_bfloat16>((size_t) big * cols);
-    const double ms = time_ms([&] { launch_bias_gelu(dgb, db, dyb, big, cols, 0); });
-    std::printf("  bench bias+gelu n=%d x %d %9.1f us/call  %6.0f GB/s\n", big, cols, ms * 1e3, (double) big * cols * 6 / 1e9 / (ms * 1e-3));
+    const std::vector<float> hb = randn(W, 0.3f), hr = randn((size_t) big * 72, 1.f), hy = randn((size_t) 301 * E, 1.f);
+    __nv_bfloat16 *x = dev(hx), *w = dev(hw), *y = dev_empty<__nv_bfloat16>((size_t) big * F);
+    float *bias = dev(hb), *rope = dev(hr), *res = dev_empty<float>((size_t) big * E);
+    __half* qkv = dev_empty<__half>((size_t) big * 3 * E);
+    Products p;
+    void* scratch = nullptr;
+    CHECK(cudaMalloc(&scratch, Products::scratch_bytes(big) + 1));
+    if (cublasCreate(&p.blas) != CUBLAS_STATUS_SUCCESS) std::exit(2);
+    p.scratch = (float*) scratch;
+    const auto must = [](bool ok) { if (!ok) { std::printf("  a product did not launch  FAIL\n"); std::exit(2); } CHECK(cudaDeviceSynchronize()); };
+    const auto dot = [&](int r, int c, int k) {
+        double d = hb[c];
+        for (int i = 0; i < k; ++i) d += (double) __bfloat162float(hx[(size_t) r * k + i]) * __bfloat162float(hw[(size_t) c * k + i]);
+        return d;
+    };
+    const auto check = [&](const char* what, const auto* out, int n, int cols, int k, double gate, const auto& want) {
+        const auto o = host(out, (size_t) n * cols);
+        std::vector<double> got, ref;
+        for (int r = 0; r < n; r += 60)
+            for (int c = 0; c < cols; ++c) { got.push_back((double) (float) o[(size_t) r * cols + c]); ref.push_back(want(r, c, dot(r, c, k))); }
+        verdict(what, rel_l2(got, ref), gate);
+    };
+    const int n = 301, one = 137;
+    must(p.gelu(x, w, bias, y, n, F, E));
+    check("up 1152 -> 4304 + gelu", y, n, F, E, 4e-3, [](int, int, double d) { return gelu(d); });
+    const auto all = host(y, (size_t) n * F);
+    must(p.gelu(x + (size_t) one * E, w, bias, y, 1, F, E));
+    const bool same = std::memcmp(host(y, F).data(), &all[(size_t) one * F], F * 2) == 0;
+    std::printf("  a row alone equals the row in the batch: %s\n", same ? "yes" : "no");
+    CHECK(cudaMemcpy(res, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
+    must(p.residual(x, w, bias, res, n, E, F));
+    check("down 4304 -> 1152 + residual", res, n, E, F, 1e-5, [&](int r, int c, double d) { return d + hy[(size_t) r * E + c]; });
+    CHECK(cudaMemcpy(res, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
+    must(p.residual(x, w, bias, res, n, E, E));
+    check("out 1152 -> 1152 + residual", res, n, E, E, 1e-5, [&](int r, int c, double d) { return d + hy[(size_t) r * E + c]; });
+    must(p.plain(x, w, bias, res, n, 2560, W));
+    check("merger 4608 -> 2560", res, n, 2560, W, 1e-5, [](int, int, double d) { return d; });
+    // q, k, v: tokens [40, 40 + n) of 400
+    const int total = 400, first = 40;
+    const size_t part = (size_t) total * E;
+    CHECK(cudaMemset(qkv, 0, 3 * part * 2));
+    must(p.qkv(x, w, bias, rope, qkv, qkv + part, qkv + 2 * part, total, first, n));
+    const auto o = host(qkv, 3 * part);
+    std::vector<double> got, ref;
+    for (int r = 0; r < n; r += 60) {
+        std::vector<double> d(3 * E);
+        for (int c = 0; c < 3 * E; ++c) d[qkv_column(c)] = dot(r, c, E);
+        for (int c = 0; c < 3 * E; ++c) {
+            const int j = c % 36, a = c - c % D + j;
+            const double cs = hr[((size_t) (first + r) * 36 + j) * 2], sn = hr[((size_t) (first + r) * 36 + j) * 2 + 1];
+            ref.push_back(c >= 2 * E ? d[c] : c % D < 36 ? d[a] * cs - d[a + 36] * sn : d[a] * sn + d[a + 36] * cs);
+            got.push_back(__half2float(o[c / E * part + ((size_t) (c % E / D) * total + first + r) * D + c % D]));
+        }
+    }
+    verdict("q, k, v with the rotation", rel_l2(got, ref), 1e-3);
+    bool outside = false;
+    for (int h = 0; h < 3 * H; ++h)
+        for (int t = 0; t < total; ++t)
+            if (t < first || t >= first + n)
+                for (int c = 0; c < D; ++c) outside |= __half2float(o[((size_t) h * total + t) * D + c]) != 0.f;
+    if (outside) { std::printf("  wrote outside the group's tokens  FAIL\n"); ++g_fail; }
+    for (int m : {1200, 4096, big}) {
+        const double up = time_ms([&] { p.gelu(x, w, bias, y, m, F, E); }), down = time_ms([&] { p.residual(x, w, bias, res, m, E, F); }),
+                     out = time_ms([&] { p.residual(x, w, bias, res, m, E, E); }),
+                     in = time_ms([&] { p.qkv(x, w, bias, rope, qkv, qkv + (size_t) m * E, qkv + (size_t) 2 * m * E, m, 0, m); });
+        std::printf("  bench products n=%-6d up %7.1f  down %7.1f  out %6.1f  qkv %6.1f us\n", m, up * 1e3, down * 1e3, out * 1e3, in * 1e3);
+    }
+    cublasDestroy(p.blas);
+    for (void* q : {(void*) x, (void*) w, (void*) y, (void*) bias, (void*) rope, (void*) res, (void*) qkv, scratch}) cudaFree(q);
 }
 
 int run_encoder(const char* mmproj, const char* image) {
@@ -321,7 +362,8 @@ int run_encoder(const char* mmproj, const char* image) {
     const Geometry geo;
     const Size sz = fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
-    normalize_planar(to_canvas(img, sz), planar);
+    const Image canvas = to_canvas(img, sz);
+    normalize_planar(canvas, planar);
     patchify(planar, sz, geo, patches);
     const int tokens = sz.w / 32 * (sz.h / 32);
     std::printf("encoder: %dx%d -> %d tokens\n", img.w, img.h, tokens);
@@ -352,18 +394,19 @@ int run_encoder(const char* mmproj, const char* image) {
             if (k < ref.size()) { std::vector<double> a(d, d + c), r(ref[k].second.begin(), ref[k].second.end()); verdict(n.c_str(), rel_l2(a, r), 3e-2); ++k; }
         }
     };
-    if (!gpu.encode(patches, sz, out, tap)) { std::printf("encode: %s\n", gpu.last_error().c_str()); return 2; }
+    if (!gpu.encode(canvas, out, tap)) { std::printf("encode: %s\n", gpu.last_error().c_str()); return 2; }
     std::vector<double> a(out.begin(), out.end()), r(ref_out.begin(), ref_out.end());
     verdict("final embeddings vs CPU", rel_l2(a, r), 1e-1);
+    const int width = (int) (out.size() / tokens);
     double mn = 1;
     for (int t = 0; t < tokens; ++t) {
         double d = 0, na = 0, nb = 0;
-        for (int c = 0; c < 2560; ++c) { d += (double) out[(size_t) t * 2560 + c] * ref_out[(size_t) t * 2560 + c]; na += (double) out[(size_t) t * 2560 + c] * out[(size_t) t * 2560 + c]; nb += (double) ref_out[(size_t) t * 2560 + c] * ref_out[(size_t) t * 2560 + c]; }
+        for (int c = 0; c < width; ++c) { d += (double) out[(size_t) t * width + c] * ref_out[(size_t) t * width + c]; na += (double) out[(size_t) t * width + c] * out[(size_t) t * width + c]; nb += (double) ref_out[(size_t) t * width + c] * ref_out[(size_t) t * width + c]; }
         mn = std::min(mn, d / std::sqrt(na * nb));
     }
     std::printf("  min row cosine %.5f\n", mn);
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < 5; ++i) gpu.encode(patches, sz, out);
+    for (int i = 0; i < 5; ++i) gpu.encode(canvas, out);
     std::printf("  encode (warm) %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5);
     return 0;
 }
@@ -373,8 +416,9 @@ int run_encoder(const char* mmproj, const char* image) {
 int main(int argc, char** argv) {
     if (argc >= 2 && !std::strcmp(argv[1], "kernels")) {
         test_layernorm();
-        test_embed_rope_qkv();
-        test_elementwise();
+        test_embed_rope();
+        test_patches();
+        test_products();
         test_attention();
     } else if (argc >= 4 && !std::strcmp(argv[1], "encoder")) {
         run_encoder(argv[2], argv[3]);

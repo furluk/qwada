@@ -426,6 +426,22 @@ bool PromptPath::pass(const PromptPass& p, const PromptState& st, bool& stopped,
     cudaEventRecord(staged_, st_);
     const std::vector<BlockWeights>& blocks = m_.blocks();
     const auto fresh = [&] { wide_at_.clear(), wide_used_ = 0; };
+    // Until the block that recorded `e` is done, or a call for a window ends the pass.
+    const auto wait = [&](cudaEvent_t e, size_t done) {
+        const double share = (double) done / (double) blocks.size();
+        if (st_ == windows_) {
+            cudaEventSynchronize(e);
+            return !p.step || p.step(share, false) != model::Beside::failed;
+        }
+        while (p.step) {
+            const model::Beside b = p.step(share, true);
+            if (b == model::Beside::failed) return false;
+            if (b == model::Beside::none || cudaEventQuery(e) != cudaErrorNotReady) break;
+        }
+        cudaEventSynchronize(e);
+        return true;
+    };
+    const size_t ahead = st_ == windows_ ? 2 : kAhead;
     struct Passing {
         bool& on;
         ~Passing() { on = false; }
@@ -443,20 +459,21 @@ bool PromptPath::pass(const PromptPass& p, const PromptState& st, bool& stopped,
         }
         start();
         for (size_t b = 0; b < blocks.size(); ++b) {
-            if (b >= 2) {   // two blocks ahead of the card at most
-                cudaEventSynchronize(ran_[b & 1]);
-                if (p.step && !p.step((double) (b - 1) / (double) blocks.size())) {
-                    ahead_ = false;
-                    stopped = true;
-                    return true;
-                }
+            if (b >= ahead && !wait(ran_[b % ahead], b + 1 - ahead)) {
+                ahead_ = false;
+                stopped = true;
+                return true;
             }
             fresh();
             for (int s = 0; s < p.chunks; ++s) block(blocks[b], chunks_[s], st, s + 1 == p.chunks, p.follows);
-            cudaEventRecord(ran_[b & 1], st_);
+            cudaEventRecord(ran_[b % ahead], st_);
         }
         fresh();
         for (int s = 0; s < p.chunks; ++s) finish(chunks_[s], st, s > 0 || p.before);
+        if (st_ != windows_ && !p.follows) {
+            cudaEventRecord(ran_[0], st_);
+            if (!wait(ran_[0], blocks.size())) return stopped = true;
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;

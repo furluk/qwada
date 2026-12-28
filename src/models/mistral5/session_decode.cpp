@@ -129,8 +129,8 @@ bool Session::draw(Windows& win, const Head* heads, int n, std::string& err) {
         bk::sample_tokens(win.logits() + (size_t) h.row * V, take, (int) V, h.s->hist_len_ > 0 ? h.s->hist_ : nullptr, h.s->hist_len_,
                           h.s->sampling_, win.picks() + h.row, win.stream());
     }
-    if (cudaMemcpyAsync(win.picks_host(), win.picks(), (size_t) rows * 4, cudaMemcpyDeviceToHost, win.stream()) != cudaSuccess ||
-        cudaStreamSynchronize(win.stream()) != cudaSuccess) {
+    mapped_copy(win.picks(), win.picks_host(), (size_t) rows * 4, win.stream());
+    if (cudaStreamSynchronize(win.stream()) != cudaSuccess) {
         err = "the pick failed";
         return false;
     }

@@ -135,7 +135,7 @@ public:
     bool windows_in_flight() override { return false; }
     bool next_batch_window() override;
     /// Inside a prompt read, `done` of it since `from`: a window of the active slots when their last one is long enough ago.
-    bool windows_beside(double done, Clock::time_point& from, Clock::time_point& last);
+    qwada::model::Beside windows_beside(double done, bool waiting, Clock::time_point& from, Clock::time_point& last);
     bool drain_windows() override { return true; }
     void script_command(const std::string&) override {
         std::printf("ERR BSCRIPT: this model's slots take no scripts\n");
@@ -717,19 +717,20 @@ bool SessionRuntime::next_batch_window() {
     return run();
 }
 
-// None shortly before the read ends: the slots go on right after it.
-bool SessionRuntime::windows_beside(double done, Clock::time_point& from, Clock::time_point& last) {
-    if (!batch_on()) return true;
+// While the card goes on with the read (`waiting`), one after the other. Else none shortly before the read ends: the slots go on
+// right after it.
+qwada::model::Beside SessionRuntime::windows_beside(double done, bool waiting, Clock::time_point& from, Clock::time_point& last) {
+    if (!batch_on()) return qwada::model::Beside::none;
     const Clock::time_point now = Clock::now();
     const auto ms = [&](Clock::time_point since) { return std::chrono::duration<double, std::milli>(now - since).count(); };
     const double pace = kReadPerWindow * window_ms_;
-    if (ms(last) < pace || ms(from) * (1 - done) < done * pace / 2) return true;
+    if (!waiting && (ms(last) < pace || ms(from) * (1 - done) < done * pace / 2)) return qwada::model::Beside::none;
     in_read_ = true;
     const bool ok = next_batch_window();
     in_read_ = false;
     last = Clock::now();
     from += last - now;   // the windows' own time is not the read's
-    return ok;
+    return ok ? qwada::model::Beside::ran : qwada::model::Beside::failed;
 }
 
 // Each active slot's rows. A lone slot's drafts stay as a solo window takes them; several slots share their rows out by the
@@ -943,9 +944,9 @@ Flow SessionRequest::read_to(int64_t to) {
             progress_line("PL", base + k);
         };
         pr.stop = [this] { return runtime_.halted(); };
-        pr.between = [this, from = Clock::now(), last = Clock::now()](double done) mutable {
+        pr.between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable {
             rt_.take_read_commands();
-            return rt_.windows_beside(done, from, last);
+            return rt_.windows_beside(done, waiting, from, last);
         };
         int64_t paused = -1;
         pr.pause = [&](int k) {
@@ -988,8 +989,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     while (in >> word) words.push_back(word);
     std::vector<std::string> replies;
     std::string fail;
-    std::function<bool(double)> between;
-    if (batch_on()) between = [this, from = Clock::now(), last = Clock::now()](double done) mutable { return windows_beside(done, from, last); };
+    std::function<qwada::model::Beside(double, bool)> between;
+    if (batch_on()) between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable { return windows_beside(done, waiting, from, last); };
     for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
         std::ifstream f(words[i], std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

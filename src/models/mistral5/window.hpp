@@ -47,7 +47,7 @@ struct Work {
 };
 
 /// A call's rows, on the card.
-struct RowTable {
+struct alignas(16) RowTable {
     int32_t tok[kRows], pos[kRows];
     int32_t first[kRows];                 ///< the cell of position 0 of the row's slot
     int32_t at[kRows];                    ///< slot * kRows + the row's place in its slot's window
@@ -57,7 +57,7 @@ struct RowTable {
     RowTile tiles[kRows];
 };
 /// A chain of drafts for several slots, on the card.
-struct DraftTable {
+struct alignas(16) DraftTable {
     int32_t pos[kMaxDrafts][kRuns];
     int32_t tok[1 + kMaxDrafts][kRuns];   ///< the anchors, then the picks
     float prob[kMaxDrafts][kRuns];

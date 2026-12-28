@@ -16,10 +16,12 @@ constexpr int kNoReader = -1;      // the slot of a picture being encoded
 constexpr int kBeside = 1024, kBesideShare = 64;   // positions another slot may take beside a read: these, and one a so many rows
 }  // namespace
 
-bool Session::between(const std::function<bool(double)>& windows, int reader, double share, std::string& err) const {
-    if (!windows || !m_.experts().has_cpu() || !win_.beside(reader) || windows(share)) return true;
-    err = "a window beside the read failed";
-    return false;
+model::Beside Session::between(const std::function<model::Beside(double, bool)>& windows, int reader, double share, bool waiting,
+                               std::string& err) const {
+    if (!windows || !m_.experts().has_cpu() || !win_.beside(reader)) return model::Beside::none;
+    const model::Beside b = windows(share, waiting);
+    if (b == model::Beside::failed) err = "a window beside the read failed";
+    return b;
 }
 
 // The rows in passes, spread evenly.
@@ -40,9 +42,10 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
         p.pos = r.pos + at;
         p.before = p.pos > 0 && st_.mtp_next == p.pos - 1;
         p.follows = i + 1 < passes;
-        p.step = [&](double share) {
+        p.step = [&](double share, bool waiting) {
             if (r.live) r.live(at + (int) (share * p.rows));
-            return between(r.between, st_.id, (at + share * p.rows) / r.n_tokens, err) && !(r.stop && r.stop());
+            const model::Beside b = between(r.between, st_.id, (at + share * p.rows) / r.n_tokens, waiting, err);
+            return r.stop && r.stop() ? model::Beside::failed : b;
         };
         if (!path.pass(p, st, stopped, err) || !err.empty()) return false;
         if (stopped) return true;
@@ -63,7 +66,7 @@ bool Session::read_windows(const model::PrefillRequest& r, const float* embeddin
         const int n = std::min(kRows, r.n_tokens - t0);
         const Lane lane{&st_, r.tokens + t0, n, r.pos + t0, embeddings ? embeddings + (size_t) t0 * g_.n_embd : nullptr};
         if (!win_.settle(&lane, 1, err) || !win_.forward(&lane, 1, 0, err)) return false;
-        if (t0 + n < r.n_tokens && !between(r.between, st_.id, (double) (t0 + n) / r.n_tokens, err)) return false;
+        if (t0 + n < r.n_tokens && between(r.between, st_.id, (double) (t0 + n) / r.n_tokens, false, err) == model::Beside::failed) return false;
         if (r.live) r.live(t0);
         if (r.progress && t0 + n - reported >= kReportRows) r.progress(reported = t0 + n);
     }
@@ -96,8 +99,9 @@ model::Result Session::read(const model::PrefillRequest& r, const float* embeddi
     if (room && (!settle(r.pos, err) || !win_.bring(st_.id, r.pos, rows, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
                  !win_.prompt().begin(r.n_tokens, end, room, err)))
         return fail(err);
+    if (!win_.prompt().follow()) return fail("the prompt's stream failed");
     if (!(room ? read_passes(r, embeddings, stopped, err) : read_windows(r, embeddings, stopped, err))) return fail(err);
-    if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the prompt failed");
+    if (cudaStreamSynchronize(win_.stream()) != cudaSuccess || !win_.prompt().wait()) return fail("the prompt failed");
     if (m_.experts().failed(err)) return fail(err);
     if (!r.more && !win_.prompt().end(err)) return fail(err);
     st_.stale = stopped;
@@ -112,13 +116,13 @@ void Session::end_prompt() {
 // The picture's rows of the prompt: the encoder's cells, and after each line of them the break's or the end's embedding. The
 // encoder works in slots borrowed from the experts' copies.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
-                                    const std::function<bool(double)>& between) {
+                                    const std::function<model::Beside(double, bool)>& between) {
     const ImageEncoder& enc = m_.encoder();
     if (!enc.loaded()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
     std::string err;
     Picture pic;
     if (!m_.place_experts(err) || !win_.prompt().end(err)) return fail(err);
-    const auto beside = [&](double share, std::string& e) { return this->between(between, kNoReader, share, e); };
+    const auto beside = [&](double share, std::string& e) { return this->between(between, kNoReader, share, false, e) != model::Beside::failed; };
     {
         std::string bad;
         std::future<bool> opened = std::async(std::launch::async, [&] { return enc.open(data, bytes, pic, bad); });

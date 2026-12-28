@@ -149,7 +149,7 @@ bool Windows::init(int slots, std::string& err) {
     Bump device, host;
     lay(device), lay_host(host);
     if (cudaMalloc(&block_, device.at) != cudaSuccess || cudaMemset(block_, 0, device.at) != cudaSuccess ||
-        cudaHostAlloc(&pinned_, host.at, cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc(&pinned_, host.at, cudaHostAllocMapped) != cudaSuccess) {
         cudaGetLastError();
         err = "out of memory for the slots' states";
         return false;
@@ -232,9 +232,10 @@ RowTable& Windows::table() {
     return rt_h_[i] = RowTable{};
 }
 
+// By a kernel: a copy would queue behind the experts a read beside the window copies in.
 void Windows::stage() {
     const size_t i = (size_t) (stage_n_++ % kStage);
-    cudaMemcpyAsync(rt_, rt_h_ + i, sizeof(RowTable), cudaMemcpyHostToDevice, stream_);
+    mapped_copy(rt_h_ + i, rt_, sizeof(RowTable), stream_);
     cudaEventRecord(stage_ev_[i], stream_);
 }
 

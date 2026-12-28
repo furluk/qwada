@@ -44,7 +44,7 @@ bool PromptPath::init(cudaStream_t windows, std::string& err) {
     for (cudaEvent_t& e : guessed_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     for (cudaEvent_t* e : {&copy_from_, &copy_to_}) ok = ok && cudaEventCreate(e) == cudaSuccess;
     const auto lay_host = [&](Bump& b) {
-        b.take(io_h_, 2 * (uint64_t) kPassRows + kMaxPass);
+        b.take(io_h_, 2 * (uint64_t) kPassRows + std::max(kMaxPass, kMaxParts));
         b.take(ids_h_, (uint64_t) kMaxChosen * g_.n_used);
         b.take(lat_h_, (uint64_t) kMaxChosen * g_.n_latent);
         b.take(cpu_pair_, kCpuPairs);
@@ -132,7 +132,7 @@ void PromptPath::lay_all(Bump& a, int R, int S, int off) {
     for (int s = 0; s < S; ++s) {
         a.take(chunks_[s].streams, (uint64_t) R * kStreams * E);
         a.take(chunks_[s].tokens, (uint64_t) R);
-        a.take(chunks_[s].pos, (uint64_t) R + 1);
+        a.take(chunks_[s].pos, (uint64_t) R + kMaxParts);
     }
     a.take(xa_, R * E);
     a.take(xr_, R * E);

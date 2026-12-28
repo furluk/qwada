@@ -9,6 +9,9 @@
 // What a prompt chose decides which experts hold the VRAM copies after it: a read of one chunk copies an expert right into the
 // slot of one worth less.
 //
+// A chunk may hold the rows of several conversations: the products and the experts take them all at once, and what reads other
+// rows - the DeltaProduct, the attention, the MTP block - each conversation's in turn.
+//
 // The dense products take their MXFP8 weights widened to BF16 (exact) and the inputs rounded to BF16; the BF16 matrices take
 // the inputs as two BF16 halves; the routed experts round as the decode path's do.
 #pragma once
@@ -34,12 +37,20 @@ struct PromptState {
     float* h_last = nullptr;                 ///< [n_embd] the final state of the row before the pass, then of its last row
 };
 
-struct PromptPass {
+/// A conversation's rows of a pass.
+struct PromptPart {
+    const PromptState* st = nullptr;
     const int32_t* tokens = nullptr;
-    const float* embeddings = nullptr;       ///< [rows][n_embd] in place of the tokens' (null: theirs)
-    int rows = 0, chunks = 1;                ///< the chunks split the rows evenly
+    int rows = 0;
     int64_t pos = 0;
     bool before = false;                     ///< the MTP's caches still lack the row before `pos`
+};
+
+struct PromptPass {
+    const PromptPart* parts = nullptr;
+    int n_parts = 1;                         ///< more than one: a pass of one chunk, their rows one after another
+    const float* embeddings = nullptr;       ///< [rows][n_embd] in place of the tokens' (null: theirs)
+    int rows = 0, chunks = 1;                ///< of all parts; the chunks split the rows evenly
     bool follows = false;                    ///< another pass comes right after this one
     /// Between blocks, with the share of the pass the card has finished; `failed` stops the pass (its rows are not in). Windows
     /// of other conversations may run there when the CPU has experts of its own; `waiting`: while the card goes on with the pass.
@@ -52,6 +63,7 @@ public:
     static constexpr int kMaxChosen = 8192;     ///< the longest read that takes only the experts it chose
     static constexpr int kLeastChunk = 4096;    ///< a pass is shortened before its chunks get shorter than this
     static constexpr int kMaxPass = kPassRows / kLeastChunk;
+    static constexpr int kMaxParts = 16;
     static constexpr int kAhead = 3;            ///< the blocks launched ahead of the card at most
     static constexpr int64_t kKeyStep = 1024;   ///< the keys' bound of a chunk is a multiple of it
 
@@ -78,15 +90,23 @@ public:
     bool wait() { return cudaStreamSynchronize(st_) == cudaSuccess; }
 
     /// Reads a pass of at most pass_chunks() chunks of at most chunk_rows() rows. `stopped`: step() ended it.
-    bool pass(const PromptPass& p, const PromptState& st, bool& stopped, std::string& err);
+    bool pass(const PromptPass& p, bool& stopped, std::string& err);
 
 private:
+    /// A conversation's rows of a chunk: from `at` on, at the positions from pos0 on.
+    struct Run {
+        const PromptState* st = nullptr;
+        int at = 0, rows = 0;
+        int64_t pos0 = 0;
+        bool before = false;                 // PromptPart's, or a chunk of the pass came before
+        const int32_t* pos = nullptr;        // [1 + rows]: the position before the first row first
+    };
     /// A chunk's own buffers; everything else is shared by the chunks of a pass.
     struct Chunk {
         float* streams = nullptr;            // [R][kStreams][E]
-        int32_t *tokens = nullptr, *pos = nullptr;   // [R], [1 + R]: the position before the chunk first
-        int rows = 0;
-        int64_t pos0 = 0;
+        int32_t *tokens = nullptr, *pos = nullptr;   // [R], [R + kMaxParts]
+        int rows = 0, at = 0;                // at: its first row in the pass
+        std::vector<Run> runs;
     };
     // the sublayers' scratch, one range: a sublayer's own layout at a time
     struct GdpBuf {
@@ -127,10 +147,11 @@ private:
     void start();
 
     // prompt_blocks.cpp
-    void block(const BlockWeights& b, Chunk& c, const PromptState& st, bool last, bool follows);
-    void gdp(const BlockWeights& b, const Chunk& c, const PromptState& st);
-    void sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& b, const float* x, int rows, const int32_t* pos, bool keys_only);
-    void sdsa(const SdsaWeights& s, const SdsaCache& cache, const Chunk& c);
+    void block(const BlockWeights& b, Chunk& c, bool last, bool follows);
+    void gdp(const BlockWeights& b, const Chunk& c);
+    void sdsa_products(const SdsaWeights& s, const SdsaBuf& b, const float* x, int rows, bool keys_only);
+    void sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& b, int at, int rows, const int32_t* pos, bool keys_only);
+    void sdsa(const BlockWeights& b, const Chunk& c);
     MoeBuf moe_buf() const;
     void moe_route(const MoeWeights& mw, const MoeBuf& w, int rows);
     void moe_experts(const MoeBuf& w, const unsigned long long* blobs, int64_t pairs);
@@ -142,7 +163,7 @@ private:
     int guesses_due();
     void moe_chosen(const MoeWeights& mw, int rows);
     void mlp(const Mx8& up, const Mx8& down, int rows);
-    void finish(Chunk& c, const PromptState& st, bool before);
+    void finish(Chunk& c);
 
     const Mistral5Model& m_;
     const Geometry& g_;

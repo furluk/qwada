@@ -24,35 +24,42 @@ model::Beside Session::between(const std::function<model::Beside(double, bool)>&
     return b;
 }
 
+Session::Reading Session::reading() const {
+    Reading to;
+    to.caches = win_.caches(st_.id);
+    to.st = {win_.gs(st_.id), win_.gconv(st_.id), to.caches.data(), m_.mtp() ? &to.caches.back() : nullptr, win_.tap(st_.id)};
+    return to;
+}
+
+void Session::read_up_to(int64_t pos) {
+    st_.mtp_next = m_.mtp() ? pos - 1 : 0;
+    st_.win_pos = pos;
+    st_.win_rows = 0;
+}
+
 // The rows in passes, spread evenly.
 bool Session::read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err) {
     PromptPath& path = win_.prompt();
     const int R = path.chunk_rows(), chunks = (r.n_tokens + R - 1) / R, passes = (chunks + path.pass_chunks() - 1) / path.pass_chunks();
-    PromptState st;
-    const std::vector<SdsaCache> caches = win_.caches(st_.id);
-    st.gs = win_.gs(st_.id), st.gconv = win_.gconv(st_.id), st.caches = caches.data(), st.h_last = win_.tap(st_.id);
-    st.mtp = m_.mtp() ? &caches.back() : nullptr;
+    const Reading to_slot = reading();
     for (int i = 0, at = 0; i < passes; ++i) {
         const int to = (int) ((int64_t) r.n_tokens * (i + 1) / passes);
+        const PromptPart part{&to_slot.st, r.tokens + at, to - at, r.pos + at, r.pos + at > 0 && st_.mtp_next == r.pos + at - 1};
         PromptPass p;
-        p.tokens = r.tokens + at;
+        p.parts = &part;
         p.embeddings = embeddings ? embeddings + (size_t) at * g_.n_embd : nullptr;
-        p.rows = to - at;
+        p.rows = part.rows;
         p.chunks = (p.rows + R - 1) / R;
-        p.pos = r.pos + at;
-        p.before = p.pos > 0 && st_.mtp_next == p.pos - 1;
         p.follows = i + 1 < passes;
         p.step = [&](double share, bool waiting) {
             if (r.live) r.live(at + (int) (share * p.rows));
             const model::Beside b = between(r.between, st_.id, (at + share * p.rows) / r.n_tokens, waiting, err);
             return r.stop && r.stop() ? model::Beside::failed : b;
         };
-        if (!path.pass(p, st, stopped, err) || !err.empty()) return false;
+        if (!path.pass(p, stopped, err) || !err.empty()) return false;
         if (stopped) return true;
         at = to;
-        st_.mtp_next = m_.mtp() ? r.pos + at - 1 : 0;
-        st_.win_pos = r.pos + at;
-        st_.win_rows = 0;
+        read_up_to(r.pos + at);
         if (r.progress && p.follows) r.progress(at);
         if (p.follows && r.pause && r.pause(at)) return true;
     }
@@ -105,6 +112,62 @@ model::Result Session::read(const model::PrefillRequest& r, const float* embeddi
     if (m_.experts().failed(err)) return fail(err);
     if (!r.more && !win_.prompt().end(err)) return fail(err);
     st_.stale = stopped;
+    return {};
+}
+
+model::Result Session::read_joint(Session* const* s, const model::PrefillRequest* r, int n) {
+    const model::Result apart{model::Status::NotImplemented, "mistral5: the prompts do not fit in one read"};
+    const Mistral5Model& m = s[0]->m_;
+    Windows& win = s[0]->win_;
+    PromptPath& path = win.prompt();
+    std::string err;
+    int rows = 0;
+    int64_t last = 0;
+    if (n > PromptPath::kMaxParts) return apart;
+    for (int i = 0; i < n; ++i) {
+        const int64_t end = r[i].pos + r[i].n_tokens;
+        if (r[i].n_tokens < 1 || r[i].n_tokens > PromptPath::kMaxChosen - rows || end > m.context() || (s[i]->st_.stale && r[i].pos > 0)) return apart;
+        rows += r[i].n_tokens;
+        last = std::max(last, end);
+    }
+    if (rows < kPassFrom) return apart;
+    if (!m.place_experts(err) || (r[0].between && !win.ahead(kNoReader, kBeside, err))) return fail(err);
+    for (int i = 0; i < n; ++i)
+        if (!win.hold(s[i]->st_.id, r[i].pos + r[i].n_tokens, err)) return fail(err);
+    for (int i = 0; i < n; ++i)
+        if (!s[i]->settle(r[i].pos, err) || !win.bring(s[i]->st_.id, r[i].pos, r[i].n_tokens, err)) return fail(err);
+    bool room = false;
+    if (!path.begin(rows, last, room, err)) return fail(err);
+    if (!room || path.pass_chunks() > 1) return path.end(err) ? apart : fail(err);
+    if (!path.follow()) return fail("the prompt's stream failed");
+    std::vector<Reading> to;
+    std::vector<PromptPart> parts;
+    for (int i = 0; i < n; ++i) to.push_back(s[i]->reading());
+    for (int i = 0; i < n; ++i) {
+        Session& o = *s[i];
+        if (m.mtp()) win.vocab().note(r[i].tokens, r[i].n_tokens);
+        parts.push_back({&to[(size_t) i].st, r[i].tokens, r[i].n_tokens, r[i].pos, r[i].pos > 0 && o.st_.mtp_next == r[i].pos - 1});
+        o.st_.stale = true;   // until the rows are in
+        o.head_rows_ = 0;
+    }
+    PromptPass p;
+    p.parts = parts.data();
+    p.n_parts = n;
+    p.rows = rows;
+    p.step = [&](double share, bool waiting) {
+        if (r[0].live) r[0].live((int) (share * rows));
+        const model::Beside b = s[0]->between(r[0].between, kNoReader, share, waiting, err);
+        return r[0].stop && r[0].stop() ? model::Beside::failed : b;
+    };
+    bool stopped = false;
+    if (!path.pass(p, stopped, err) || !err.empty()) return fail(err);
+    if (cudaStreamSynchronize(win.stream()) != cudaSuccess || !path.wait()) return fail("the prompts failed");
+    if (m.experts().failed(err) || !path.end(err)) return fail(err);
+    if (stopped) return fail("the read was stopped");
+    for (int i = 0; i < n; ++i) {
+        s[i]->read_up_to(r[i].pos + r[i].n_tokens);
+        s[i]->st_.stale = false;
+    }
     return {};
 }
 

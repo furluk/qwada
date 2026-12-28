@@ -36,6 +36,8 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    /// The prompts of several sessions in one chunk (LoadedModel::prefill_joint).
+    static model::Result read_joint(Session* const* s, const model::PrefillRequest* r, int n);
     void end_prompt() override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                const std::function<model::Beside(double, bool)>& between) override;
@@ -75,6 +77,14 @@ private:
     bool set_draw(const Head& h, std::string& err);
 
     // session_prompt.cpp
+    /// The slot's memory as a pass reads into it.
+    struct Reading {
+        std::vector<SdsaCache> caches;
+        PromptState st;
+    };
+    Reading reading() const;
+    /// The rows before `pos` are in.
+    void read_up_to(int64_t pos);
     model::Result read(const model::PrefillRequest& r, const float* embeddings);
     /// The request's rows, `share` of them done: other sessions' windows may run now.
     model::Beside between(const std::function<model::Beside(double, bool)>& windows, int reader, double share, bool waiting, std::string& err) const;

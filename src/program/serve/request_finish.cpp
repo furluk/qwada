@@ -153,16 +153,18 @@ Flow Request::complete() {
             sl.cvec = runtime_.cvec_cached;
             sl.imgs = runtime_.live_imgs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
-            // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
+            // the slot keeps where its conversation's next turn goes on, where its last one did, and the shortest (the
             // system prompt, which other requests may share)
-            std::vector<int64_t> lengths;
-            for (const ConvCheckpoint& c : runtime_.checks)
-                lengths.push_back(c.ids.size() <= runtime_.live.size() &&
-                                  qwada::core::conversation_ids_equal(c.ids.data(), c.ids.size(), runtime_.live.data())
-                                      ? (int64_t) c.ids.size() : 0);
-            const auto ends = qwada::program::conv_cache::slot_ends(lengths.data(), lengths.size(), (int64_t) runtime_.live.size());
-            if (ends.root >= 0 && ends.root != ends.last) sl.checks.push_back(runtime_.checks[(size_t) ends.root]);
-            if (ends.last >= 0) sl.checks.push_back(runtime_.checks[(size_t) ends.last]);
+            std::vector<qwada::program::conv_cache::CheckLength> held;
+            for (const ConvCheckpoint& c : runtime_.checks) {
+                const bool ours = c.ids.size() <= runtime_.live.size() &&
+                                  qwada::core::conversation_ids_equal(c.ids.data(), c.ids.size(), runtime_.live.data());
+                held.push_back({ours ? (int64_t) c.ids.size() : 0, c.source == ConvCheckpoint::kPeriodic});
+            }
+            const auto keep = qwada::program::conv_cache::slot_checks(held.data(), held.size(), (int64_t) runtime_.live.size());
+            if (keep.root >= 0 && keep.root != keep.last) sl.checks.push_back(runtime_.checks[(size_t) keep.root]);
+            if (keep.before >= 0) sl.checks.push_back(runtime_.checks[(size_t) keep.before]);
+            if (keep.last >= 0) sl.checks.push_back(runtime_.checks[(size_t) keep.last]);
             qwada::log::info("qwada batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }

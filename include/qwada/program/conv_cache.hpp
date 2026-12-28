@@ -40,18 +40,33 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
-/// The two checkpoints a batch slot keeps, as indices in `lengths` (-1: none): the shortest, which other conversations
-/// may share, and the longest, where its next turn goes on. One at the slot's very end counts: a prompt read in its own
-/// slot ends at its turn's checkpoint. A length of 0 is not a checkpoint of this conversation.
-struct SlotEnds {
-    int root = -1, last = -1;
+/// A checkpoint as slot_checks sees it: its tokens (0: not one of this conversation), and whether it was taken at a stride
+/// inside a prompt instead of at a turn's end.
+struct CheckLength {
+    int64_t tokens = 0;
+    bool stride = false;
 };
-inline SlotEnds slot_ends(const int64_t* lengths, size_t n, int64_t held) {
-    SlotEnds e;
+
+/// The checkpoints a batch slot keeps, as indices in `checks` (-1: none): the shortest, which other conversations may share,
+/// the longest, where its next turn goes on, and the one before that, where the last turn goes on when it is sent again
+/// changed. A turn's end is worth more there than a longer stride, which the changed turn would not reach. One at the slot's
+/// very end counts: a prompt read in its own slot ends at its turn's checkpoint.
+struct SlotChecks {
+    int root = -1, before = -1, last = -1;
+};
+inline SlotChecks slot_checks(const CheckLength* checks, size_t n, int64_t held) {
+    SlotChecks e;
+    const auto ours = [&](size_t i) { return checks[i].tokens > 0 && checks[i].tokens <= held; };
     for (size_t i = 0; i < n; ++i) {
-        if (lengths[i] <= 0 || lengths[i] > held) continue;
-        if (e.last < 0 || lengths[i] > lengths[e.last]) e.last = (int) i;
-        if (e.root < 0 || lengths[i] < lengths[e.root]) e.root = (int) i;
+        if (!ours(i)) continue;
+        if (e.last < 0 || checks[i].tokens > checks[e.last].tokens) e.last = (int) i;
+        if (e.root < 0 || checks[i].tokens < checks[e.root].tokens) e.root = (int) i;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!ours(i) || (int) i == e.root || (int) i == e.last) continue;
+        const bool better = e.before < 0 || (checks[i].stride != checks[e.before].stride ? !checks[i].stride
+                                                                                         : checks[i].tokens > checks[e.before].tokens);
+        if (better) e.before = (int) i;
     }
     return e;
 }

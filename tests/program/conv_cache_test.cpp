@@ -21,7 +21,8 @@
 #include <vector>
 
 using qwada::program::conv_cache::eviction_victim;
-using qwada::program::conv_cache::slot_ends;
+using qwada::program::conv_cache::CheckLength;
+using qwada::program::conv_cache::slot_checks;
 
 namespace {
 int g_fail = 0;
@@ -65,15 +66,20 @@ int main() {
         check(a == 1 && b == 1, "ties among equally stale leaves: the earlier index, deterministically");
     }
     {
-        const std::vector<int64_t> lengths = {900, 100, 0, 500, 1200};
-        const auto at_end = slot_ends(lengths.data(), lengths.size(), 900);
+        const std::vector<CheckLength> c = {{900}, {100}, {0}, {500}, {1200}, {800, true}};
+        const auto at_end = slot_checks(c.data(), c.size(), 900);
         check(at_end.root == 1 && at_end.last == 0, "a slot keeps the checkpoint at its very end");
-        const auto past = slot_ends(lengths.data(), lengths.size(), 901);
-        check(past.root == 1 && past.last == 0, "and the one just before its end");
-        const auto one = slot_ends(lengths.data(), lengths.size(), 100);
-        check(one.root == 1 && one.last == 1, "a single one is both");
-        const auto none = slot_ends(lengths.data(), lengths.size(), 99);
-        check(none.root < 0 && none.last < 0, "none within what it holds: none kept");
+        check(at_end.before == 3, "and the turn's end before it, not a longer stride");
+        const auto past = slot_checks(c.data(), c.size(), 1300);
+        check(past.root == 1 && past.before == 0 && past.last == 4, "the last two turns' ends");
+        const auto stride = slot_checks(c.data() + 4, 2, 1300);
+        check(stride.root == 1 && stride.before < 0 && stride.last == 0, "two are the shortest and the longest");
+        const std::vector<CheckLength> strides = {{100}, {300, true}, {600, true}, {900}};
+        check(slot_checks(strides.data(), strides.size(), 900).before == 2, "without a turn's end between them, the longest stride");
+        const auto one = slot_checks(c.data(), c.size(), 100);
+        check(one.root == 1 && one.last == 1 && one.before < 0, "a single one is both");
+        const auto none = slot_checks(c.data(), c.size(), 99);
+        check(none.root < 0 && none.last < 0 && none.before < 0, "none within what it holds: none kept");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

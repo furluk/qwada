@@ -325,8 +325,10 @@ bool QfnRuntime::gpu_sync_ok() {
 }
 
 // a checkpoint of the state after `cur[0, L)`, taken for `source`; false only when the copy itself failed.  `parts`: the stages'
-// states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
-bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source) {
+// states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L).  `draft_store`: the
+// slot whose drafter context goes with it (-1: the main one)
+bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source,
+                               int draft_store) {
     ckpt_why.clear();
     ckd_state_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
@@ -363,8 +365,8 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
         }
     }
     if (dflash2 && source != ConvCheckpoint::kPeriodic &&
-        capture_admit(dflash2->context_bytes(L), conversation_floor()))
-        dflash2->save_context(c);
+        capture_admit(dflash2->context_bytes(L, nullptr, draft_store), conversation_floor()))
+        dflash2->save_context(c, draft_store);
     c.used = ++check_clock;
     checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {

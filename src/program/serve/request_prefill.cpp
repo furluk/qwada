@@ -3,6 +3,30 @@
 
 namespace qwada::program::serve {
 
+// The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
+// (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
+// chat renders the same history - but not always the same header or the thinking of this reply - so that
+// checkpoint is the one it reuses.
+int64_t Request::turn_end() const {
+    const auto& o = runtime_.o;
+    if (o.prompt_cache <= 0) return -1;
+    int64_t end = -1;
+    if (o.turn_token >= 0)
+        for (int64_t i = n - 1; i > resume; --i)
+            if (ids[(size_t) i] == o.turn_token) { end = i; break; }
+    if (turn_checkpoint_at_last_token() && n - 1 > resume) end = n - 1;
+    // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
+    // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
+    // next turn of the chat - finds the conversation without it
+    if (end > 0 && o.tail_role_token >= 0)
+        for (int64_t i = end - 1; i > resume; --i)
+            if (ids[(size_t) i] == o.turn_token) {
+                if (ids[(size_t) i + 1] == o.tail_role_token) end = i;
+                break;
+            }
+    return end;
+}
+
 Flow Request::read_prompt() {
     yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
     yielded_slot = -1;
@@ -26,24 +50,7 @@ Flow Request::read_prompt() {
     req_sp.counter = 0;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
-    // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
-    // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
-    // chat renders the same history - but not always the same header or the thinking of this reply - so that
-    // checkpoint is the one it reuses.
-    turn_at = -1;
-    if (runtime_.o.prompt_cache > 0 && runtime_.o.turn_token >= 0)
-        for (int64_t i = n - 1; i > resume; --i)
-            if (ids[(size_t) i] == runtime_.o.turn_token) { turn_at = i; break; }
-    if (runtime_.o.prompt_cache > 0 && turn_checkpoint_at_last_token() && n - 1 > resume) turn_at = n - 1;
-    // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
-    // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
-    // next turn of the chat - finds the conversation without it
-    if (turn_at > 0 && runtime_.o.tail_role_token >= 0)
-        for (int64_t i = turn_at - 1; i > resume; --i)
-            if (ids[(size_t) i] == runtime_.o.turn_token) {
-                if (ids[(size_t) i + 1] == runtime_.o.tail_role_token) turn_at = i;
-                break;
-            }
+    turn_at = turn_end();
     // A prompt read from token 0 also stops at its first turn boundary: the end of the system prompt (with the
     // tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root, which
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only

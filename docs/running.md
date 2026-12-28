@@ -29,7 +29,8 @@ stays in its slot until other requests have run for 15 seconds. It then moves to
 The start-up plan sets aside about 54 MiB per slot for window graphs, and 108 MiB for 16-row windows.
 
 Each slot keeps three checkpoints: the end of the system prompt, so requests that share a long one read it once, and the ends of the last two
-prompts, so a last message that is sent again changed is all that is read.
+prompts, so a last message that is sent again changed is all that is read. A follow-up reads only its new message, whether the earlier prompts
+were read alone, beside replies or together with others.
 
 ### Prompts beside decoding slots
 

@@ -23,6 +23,9 @@ Reply tokens can differ from a separate read, as with any change of chunk size. 
 reduction order. It also decides which experts run on the CPU, whose sums round differently from the GPU's. A prompt that is read alone
 takes the same path as before.
 
+On the Qwen models a joint read, and a prompt of up to 16,384 tokens read beside decoding slots, ends at the last turn boundary, where the
+checkpoint for the next turn is taken. The few tokens after it, the header of the reply, are read as in the next section.
+
 ## Short messages beside decoding slots
 
 A part of up to `short-read` new tokens is read as rows of the decoding slots' windows, with the decode kernels, in any slot. The state it

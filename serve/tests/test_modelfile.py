@@ -162,6 +162,16 @@ class Vision(Tmp):
         with self.assertRaisesRegex(ValueError, "needs --vision"):
             modelfile.model_config(modelfile.ModelSpec(path, vision=False, vision_max_tokens=1024), str(self.engine_bin))
 
+    def test_video_token_limit(self):
+        path = self.build(vision=True)
+        (self.engine_bin.parent / "qwada-vision").write_text("")
+        for vision in ("cpu", "dynamic"):
+            cfg = modelfile.model_config(modelfile.ModelSpec(path, vision=vision, video_max_tokens=32000), str(self.engine_bin))
+            self.assertEqual(cfg["vision"]["video_max_tokens"], 32000)
+            self.assertFalse([a for a in cfg["args"] if "video" in a])         # the server's own
+        with self.assertRaisesRegex(ValueError, "needs --vision"):
+            modelfile.model_config(modelfile.ModelSpec(path, video_max_tokens=32000), str(self.engine_bin))
+
     def test_image_token_limit_reaches_dynamic_encoder(self):
         path = self.build(vision=True)
         spec = modelfile.ModelSpec(path, vision="dynamic", vision_max_tokens=1024)

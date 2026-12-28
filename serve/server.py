@@ -122,7 +122,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         mode = a.vision
         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
                                    vision=False if a.mock_engine or mode == "off" else mode,
-                                   vision_max_tokens=a.vision_max_tokens,
+                                   vision_max_tokens=a.vision_max_tokens, video_max_tokens=a.video_max_tokens,
                                    engine_words=tuple(file_engine + cli_engine))
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))

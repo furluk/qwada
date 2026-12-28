@@ -90,6 +90,7 @@ class ModelSpec:
     gpu: object = None
     vision: bool | str = False
     vision_max_tokens: int | None = None
+    video_max_tokens: int | None = None
     engine_words: tuple[str, ...] = ()
 
 
@@ -100,6 +101,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     path, vision = spec.path, spec.vision
     if spec.vision_max_tokens is not None and not vision:
         raise ValueError("--vision-max-tokens needs --vision")
+    if spec.video_max_tokens is not None and not vision:
+        raise ValueError("--video-max-tokens needs --vision")
     mf = ModelFile(path)
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)
@@ -117,6 +120,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
         if not (meta.get("gguf_kv") or {}).get(f"{cfg['arch']}.vision.block_count"):
             raise ValueError("this model file has no image encoder; drop --vision")
+        if spec.video_max_tokens is not None:
+            raise ValueError("this model reads no video; drop --video-max-tokens")
         args.append("--vision")
         if spec.vision_max_tokens is not None:
             args += ["--vision-max-tokens", str(spec.vision_max_tokens)]
@@ -128,6 +133,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         v["gpu"] = vision != "cpu"
         if spec.vision_max_tokens is not None:
             v["max_tokens"] = spec.vision_max_tokens
+        if spec.video_max_tokens is not None:
+            v["video_max_tokens"] = spec.video_max_tokens
         cfg["vision"] = v
         # dynamic: the engine encodes, opening the projector inside the model file itself; else the sidecar's
         # embeddings come in with each image

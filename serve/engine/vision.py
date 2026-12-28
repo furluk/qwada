@@ -25,7 +25,7 @@ from serve.util.console import tagged
 # starts a fresh one.
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
-VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
+VISION_CACHE_BYTES = 4 << 30                    # on disk: about 250 images, or six videos at the default limit
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
@@ -86,12 +86,13 @@ class Vision:
             self._start()
         else:
             self.stopped = True
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()                   # held over an encode, which may have to decode a video again
         self.cache: dict[str, tuple[Path, int, int]] = {}  # LRU cache: file, image tokens, bytes
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.times: dict[str, list[float]] = {}         # each cached video's pair times
         self.frame_pixels = min(video.FRAME_PIXELS, (cfg.get("max_tokens") or 1 << 20) * video.CELL ** 2)
+        self.video_tokens = cfg.get("video_max_tokens") or (video.MAX_TOKENS if cfg.get("gpu") else video.TOKENS)
 
     def _start(self):
         args, log, env = self.spawn
@@ -148,44 +149,63 @@ class Vision:
             pass
         self._start()
 
-    def read(self, sources: list, allowed: ImageSources | None = None) -> list:
+    def read(self, sources: list, allowed: ImageSources | None = None, context: int = 0) -> list:
         """The request's images, read under its policy and normalized, and its videos as Clips, each source once. Called
-        outside the request turn, so a slow source holds up only its own request."""
+        outside the request turn, so a slow source holds up only its own request. `context`: the engine's, 0 while it is
+        not known; one video takes at most three quarters of it."""
         seen: dict = {}
-        out, total = [], 0
+        out, total, tokens = [], 0, 0
         for source in sources:
             name = (isinstance(source, VideoSource), source)
             if not isinstance(source, str) or name not in seen:
-                data = self._clip(source, allowed) if name[0] else self.normalize(load_image(source, allowed))
-                total += len(data)
+                data = self._clip(source, allowed, context) if name[0] else self.normalize(load_image(source, allowed))
+                total += 0 if name[0] else len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
                 seen[name] = data
             out.append(seen[name])
+            tokens += seen[name].tokens if name[0] else 0
+            if context and tokens > context:            # before the next one is decoded
+                raise ValueError(f"the request's videos take more than the context's {context} tokens")
         return out
 
-    def _clip(self, source: str, allowed: ImageSources | None) -> video.Clip:
+    def _clip(self, source: str, allowed: ImageSources | None, context: int) -> video.Clip:
         """A video's frames; none are decoded while its embeddings are cached. A local client's own file is decoded where
         it lies, whatever its size."""
         if not video.available():
             raise ValueError(video.NEEDS_FFMPEG)
+        limit = min(self.video_tokens, context * 3 // 4) if context else self.video_tokens
         allowed = replace(allowed or ImageSources(), what="video", max_bytes=video.VIDEO_MAX_BYTES)
         if allowed.local and not source[:8].lower().startswith(("data:", "http://", "https://")):
             path = local_path(source)
             check_local_file(path, allowed)
             key = video.file_key(path)
 
-            def load():
-                return video.decode(path, self.frame_pixels)
+            def cut(frames):
+                return video.decode(path, frames, self.frame_pixels, limit)
         else:
             data = load_image(source, allowed)
             key = hashlib.sha256(data).hexdigest()[:32]
 
-            def load():
-                return video.decode_bytes(data, self.frame_pixels)
-        with self.lock:
-            times = self.times.get(key) if key in self.cache else None
-        return video.Clip(key, times, None, load) if times else video.Clip(key, *load(), load)
+            def cut(frames):
+                return video.decode_bytes(data, frames, self.frame_pixels, limit)
+
+        def load():
+            if not self.dir.is_dir():
+                with self.lock:
+                    self._ensure_dir()
+            frames = self.dir / f"{uuid.uuid4().hex}.frames"
+            try:
+                return *cut(frames), frames
+            except BaseException:
+                frames.unlink(missing_ok=True)
+                raise
+
+        key = f"{key}-{limit}"
+        times, cached = self.times.get(key), self.cache.get(key)    # without the lock: another request may be encoding
+        if times and cached:
+            return video.Clip(key, times, cached[1], None, load)
+        return video.Clip(key, *load(), load)
 
     @staticmethod
     def _exif_rotated(data: bytes) -> bool:
@@ -253,9 +273,18 @@ class Vision:
     def _key(image) -> str:
         return image.key if isinstance(image, video.Clip) else hashlib.sha256(image).hexdigest()[:32]
 
+    def _file(self, image, key: str) -> Path:
+        """The image in a file for the encoder; the caller deletes an image's (_drop), a clip deletes its own."""
+        if isinstance(image, video.Clip):
+            return image.frames()
+        path = self.dir / f"{key}.img"
+        path.write_bytes(image)
+        return path
+
     @staticmethod
-    def _bytes(image) -> bytes:
-        return image.data() if isinstance(image, video.Clip) else image
+    def _drop(image, path: Path) -> None:
+        if not isinstance(image, video.Clip):
+            path.unlink(missing_ok=True)
 
     def encode(self, images: list) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
@@ -310,12 +339,11 @@ class Vision:
             self._pin(key, pins)
             if key in self.cache:
                 return self.cache[key]
-            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
-            img.write_bytes(self._bytes(image))
+            img, out = self._file(image, key), self.dir / f"{key}.sve"
             try:
                 line = self._enc(img, out)
             finally:                                                   # also when the pipe is gone
-                img.unlink(missing_ok=True)
+                self._drop(image, img)
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
@@ -379,12 +407,13 @@ class EngineVision(Vision):
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()                   # held over an encode, which may have to decode a video again
         self.cache: dict[str, tuple[Path, int, int]] = {}
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}
         self.times: dict[str, list[float]] = {}
         self.frame_pixels = video.FRAME_PIXELS
+        self.video_tokens = cfg.get("video_max_tokens") or video.MAX_TOKENS
 
     def attach(self, engine) -> None:
         self.engine = engine
@@ -413,17 +442,17 @@ class EngineVision(Vision):
             for k in keys:
                 self._pin(k, pins)
             todo = [k for k in dict.fromkeys(keys) if k not in self.cache]
-            jobs = [(self.dir / f"{k}.img", self.dir / f"{k}.sve") for k in todo]
+            jobs = []
             try:
-                for (img, _), k in zip(jobs, todo):
-                    img.write_bytes(self._bytes(datas[k]))
+                for k in todo:
+                    jobs.append((self._file(datas[k], k), self.dir / f"{k}.sve"))
                 if jobs:
                     lines = self.engine.encode_images(jobs)
                     for k, (_, out), line in zip(todo, jobs, lines):
                         self._remember(k, out, int(line.split()[1]), datas[k])
             finally:
-                for img, _ in jobs:
-                    img.unlink(missing_ok=True)
+                for (img, _), k in zip(jobs, todo):
+                    self._drop(datas[k], img)
             return [self.cache[k] for k in keys]
 
 

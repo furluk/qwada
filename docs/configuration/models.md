@@ -22,7 +22,7 @@ and starts the next.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
   `image-remote-only`, `lazy`, `open`, `debug`, `request-lines`.
-- A model entry can set engine flags and model-specific server options, including `gpu`, `vision`, `vision-max-tokens`,
+- A model entry can set engine flags and model-specific server options, including `gpu`, `vision`, `vision-max-tokens`, `video-max-tokens`,
   `parallel`, `max-tokens`, and the reasoning and sampling settings. [Configuration reference](index.md)
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - Command-line settings override every model's settings. `--model NAME` selects which configured model to load at startup.

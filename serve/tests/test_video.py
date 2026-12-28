@@ -57,11 +57,30 @@ class Rules(unittest.TestCase):
         with self.assertRaises(ValueError):
             video.frame_size(4, 8000, 32)
 
-    def test_no_video_has_more_tokens_than_the_model_reads(self):
-        for count in (4, 33, 34, 200, 767, 768):
-            for shape in ((1920, 1080), (640, 480), (3840, 2160)):
-                w, h = video.frame_size(count, *shape)
-                self.assertLessEqual(w * h * count, video.MAX_PIXELS * 1.06)
+    def test_no_video_has_more_tokens_than_its_budget(self):
+        for tokens in (2048, video.TOKENS, 64000, 200000):
+            for count in (4, 33, 34, 200, 767, 768):
+                for shape in ((1920, 1080), (640, 480), (3840, 2160)):
+                    w, h = video.frame_size(count, *shape, tokens=tokens)
+                    self.assertLessEqual(w * h * count, tokens * 2 * 1024 * 1.06)
+
+    def test_a_longer_video_keeps_the_frames_of_a_minute(self):
+        self.assertEqual([video.token_budget(s) for s in (0.5, 60, 90, 300, 3600)], [12288, 12288, 18432, 61440, 64000])
+        self.assertEqual(video.token_budget(20, 8000), 8000)
+        size = video.frame_size(120, 1920, 1080)
+        for minutes in (2, 5):
+            seconds = 60 * minutes
+            count = len(video.frame_indices(seconds * 30, 30.0, video.token_budget(seconds)))
+            self.assertEqual(count, 2 * seconds)
+            self.assertEqual(video.frame_size(count, 1920, 1080, tokens=video.token_budget(seconds)), size)
+
+    def test_past_the_limit_frames_get_smaller_then_rarer(self):
+        budget = video.token_budget(360)
+        self.assertEqual(len(video.frame_indices(360 * 30, 30.0, budget)), 720)
+        self.assertLess(video.frame_size(720, 1920, 1080, tokens=budget)[0], 608)
+        self.assertEqual(len(video.frame_indices(3600 * 30, 30.0, budget)), 768)
+        wide = video.token_budget(1200, 245760)                                  # a higher limit: two a second for longer
+        self.assertEqual(len(video.frame_indices(1200 * 30, 30.0, wide)), 2400)
 
 
 class Parts(unittest.TestCase):
@@ -90,7 +109,7 @@ class Prompt(unittest.TestCase):
         return "".join({1: "{", 2: "}", 3: "I", 4: "V"}.get(t, chr(t)) for t in out)
 
     def clip(self, *times):
-        return video.Clip("k", list(times), b"", None)
+        return video.Clip("k", list(times), 0, None, None)
 
     def test_flash_next_replaces_the_template_markers(self):
         self.assertEqual(self.expand(Qwen4Exp(), "a<V>b", [self.clip(0.25, 1.34)], [4]),
@@ -173,6 +192,15 @@ class Ffmpeg(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def decode(self, path):
+        """The video's times and the engine's file."""
+        out = self.dir / "out.frames"
+        times, tokens = video.decode(str(path), out)
+        data = out.read_bytes()
+        _, pairs, w, h = struct.unpack("<4i", data[:16])
+        self.assertEqual((tokens, len(data)), (pairs * w * h // 1024, 16 + pairs * 2 * w * h * 3))
+        return times, data
+
     def levels(self, data):
         _, pairs, w, h = struct.unpack("<4i", data[:16])
         size = w * h * 3
@@ -181,7 +209,7 @@ class Ffmpeg(unittest.TestCase):
 
     def test_the_chosen_frames_come_out(self):
         self.assertEqual(video.probe(str(self.clip)), (90, 10.0, 64, 64))
-        times, data = video.decode(str(self.clip))
+        times, data = self.decode(self.clip)
         want = video.frame_indices(90, 10.0)
         self.assertEqual(len(want), 18)
         for got, index in zip(self.levels(data), want):
@@ -208,11 +236,35 @@ class Ffmpeg(unittest.TestCase):
         self.assertEqual((counts, len(vision.sent), path.read_bytes()), ([9, 9], 1, b"rowsrows"))
         with mock.patch.object(video, "decode", side_effect=AssertionError("decoded again")):
             again = vision.read([source], LOCAL)
-            self.assertEqual((again[0].times, len(again[0])), (clips[0].times, 0))
+            self.assertEqual((again[0].times, again[0].tokens), (clips[0].times, 9))
             self.assertEqual(vision.encode(again)[1], [9])
         vision.cache.clear()                                                    # gone between the read and the encode
         self.assertEqual(vision.encode(again)[1], [9])
         self.assertEqual(len(vision.sent), 2)
+        self.assertTrue(list(vision.dir.glob("*.frames")))
+        del clips, again
+        self.assertEqual(list(vision.dir.glob("*.frames")), [])                 # they go with the request
+
+    def test_a_failed_decode_leaves_no_file(self):
+        vision = FakeEncoder(None)
+        self.addCleanup(vision.close)
+        with self.assertRaisesRegex(ValueError, "the video could not be read"):
+            vision.read([VideoSource("data:video/mp4;base64,AAAA")], LOCAL)
+        self.assertEqual(list(vision.dir.iterdir()), [])
+
+    def test_the_context_bounds_a_video_and_a_requests_videos(self):
+        vision = FakeEncoder(None)
+        self.addCleanup(vision.close)
+        vision.video_tokens = 6
+        [small] = vision.read([VideoSource(str(self.clip))], LOCAL)
+        self.assertLessEqual(small.tokens, 9 * 4)
+        vision.video_tokens = video.MAX_TOKENS
+        with mock.patch.object(video, "decode", side_effect=lambda p, out, px, limit: ([0.5], limit)):
+            self.assertEqual(vision.read([VideoSource(str(self.clip))], LOCAL, 1000)[0].tokens, 750)
+            copy = self.dir / "copy.mkv"
+            copy.write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "more than the context's 1000 tokens"):
+                vision.read([VideoSource(str(self.clip)), VideoSource(str(copy))], LOCAL, 1000)
 
     def test_a_data_url_needs_no_file_of_its_name(self):
         vision = FakeEncoder(None)
@@ -226,11 +278,13 @@ class Ffmpeg(unittest.TestCase):
                            ("clip.mp4", "not a video")):
             (self.dir / name).write_text(text)
             with self.assertRaisesRegex(ValueError, "the video could not be read"):
-                video.decode(str(self.dir / name))
+                self.decode(self.dir / name)
 
     def test_a_video_cut_short_keeps_the_frames_it_has(self):
         whole = self.clip.read_bytes()
-        times, data = video.decode_bytes(whole[:len(whole) * 6 // 10])
+        cut = self.dir / "cut.mkv"
+        cut.write_bytes(whole[:len(whole) * 6 // 10])
+        times, data = self.decode(cut)
         self.assertLess(len(times), 9)
         self.assertGreater(len(times), 2)
         self.assertEqual(len(self.levels(data)), 2 * len(times))
@@ -241,12 +295,12 @@ class Ffmpeg(unittest.TestCase):
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-display_rotation", "90", "-i", str(self.dir / "flat.mp4"),
                         "-c", "copy", str(self.dir / "turned.mp4")], check=True)
         self.assertEqual(video.probe(str(self.dir / "turned.mp4"))[2:], (64, 128))
-        self.assertEqual(struct.unpack("<4i", video.decode(str(self.dir / "turned.mp4"))[1][:16])[2:], (64, 128))
+        self.assertEqual(struct.unpack("<4i", self.decode(self.dir / "turned.mp4")[1][:16])[2:], (64, 128))
 
     def test_a_slow_decode_ends(self):
         with mock.patch.object(video, "VIDEO_READ_S", 0.0):
             with self.assertRaisesRegex(ValueError, "took longer than"):
-                video.decode(str(self.clip))
+                self.decode(self.clip)
 
 
 if __name__ == "__main__":

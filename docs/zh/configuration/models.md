@@ -21,7 +21,7 @@
 - `engine`：对所有接受它的模型生效。条目自己的值优先。
 - `server`：整个服务器共享：`host`、`port`、`allowed-host`、`cors-origin`、`image-url-host`、`image-dir`、
   `image-remote-only`、`lazy`、`open`、`debug`、`request-lines`。
-- 模型条目可设置引擎标志和针对该模型的服务器选项，包括 `gpu`、`vision`、`vision-max-tokens`、`parallel`、`max-tokens`、
+- 模型条目可设置引擎标志和针对该模型的服务器选项，包括 `gpu`、`vision`、`vision-max-tokens`、`video-max-tokens`、`parallel`、`max-tokens`、
   推理和采样设置。[配置参考](index.md)
 - `version` 是 `2`。旧形状的文件（没有 `models`）会被拒绝。
 - 命令行设置会覆盖每个模型的设置。`--model NAME` 选择启动时加载的模型。

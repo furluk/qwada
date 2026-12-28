@@ -187,6 +187,7 @@ These settings apply to images and [videos](video.md).
 | --- | --- | --- | --- | --- |
 | `vision` | entry | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (about 1.5 GiB of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
 | `vision-max-tokens` | entry | integer ≥ 8 | `4096` | Maximum image tokens per image for `dynamic`, `cpu` or a GPU sidecar. Lower values resize large images more. |
+| `video-max-tokens` | entry | integer ≥ 2048 | `64000` (`cpu`: `12288`) | Maximum image tokens per video. [video](video.md#what-the-model-sees) |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |

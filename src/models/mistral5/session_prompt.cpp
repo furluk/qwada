@@ -132,7 +132,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     ex.turn();
     if (!ex.settle(err)) return fail(err);
     const uint64_t need = enc.region_bytes(pic.plan);
-    const int64_t lent = (int64_t) ((need + (uint64_t) ex.blob_bytes() - 1) / (uint64_t) ex.blob_bytes());
+    const int64_t lent = (int64_t) ((need + (uint64_t) ex.slot_bytes() - 1) / (uint64_t) ex.slot_bytes());
     uint8_t* region = lent <= ex.lendable() ? ex.lend(lent) : nullptr;
     void* own = nullptr;
     if (!region && cudaMalloc(&own, need) != cudaSuccess) {

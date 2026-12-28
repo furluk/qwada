@@ -23,6 +23,7 @@
 #include "qwada/kernels/cpu/expert.hpp"
 #include "qwada/kernels/cpu/native_expert.hpp"
 #include "qwada/platform/cpu.hpp"
+#include "qwada/platform/memory.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -46,6 +47,16 @@ struct ExpertJobMulti {
     float* out[MAXT] = {};
     /// a native pack's activations (the layer's `vec_dot_type`), one per token.
     const void* nact[MAXT] = {};
+    /// The quantized intermediates (native_quant_h's), one per token, of an expert whose gate/up rows run elsewhere: only its
+    /// down rows run, once the batch's HiddenWait returns. Such jobs follow the batch's others.
+    const void* hidden[MAXT] = {};
+};
+
+/// Blocks until the `hidden` rows of a batch's jobs are filled; false: they never will be, and the jobs' outputs stay as
+/// they are. Any of the pool's threads calls it, also several at once.
+struct HiddenWait {
+    bool (*wait)(void* ctx) = nullptr;   // null: they are filled before the batch starts
+    void* ctx = nullptr;
 };
 
 /// The activations a native batch quantizes itself before its gate/up parts read them: token t's input row `x[t]` of
@@ -117,7 +128,7 @@ public:
     /// Finish quantizing all requested rows before publishing any expert jobs that read them.
     void quantize_prompt(const PromptInputs& inputs, bool parallel);
     /// Split experts by rows. With allow_whole, large batches can assign all rows of an expert to one thread.
-    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool allow_whole = false);
+    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool allow_whole = false, HiddenWait hidden = {});
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
     /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns. With `inputs` the
@@ -205,6 +216,9 @@ private:
     /// Quantize the batch's tokens no thread has taken yet; the last one done opens the gate/up parts.
     void quantize_inputs();
     void native_down_range(int e, int r0, int r1);
+    /// Part `part` of expert e's product by columns; the last one done adds the parts up.
+    void native_down_columns(int e, int part);
+    float* columns_acc(int e, int t, int part) const;
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
@@ -215,6 +229,8 @@ private:
     void wait_done(int n);
     /// The wait of a fused batch's down part for its expert's quantized intermediate, bounded the same way.
     void wait_ready(int e);
+    /// The batch's `hidden` rows are in; false: given up.
+    bool wait_hidden();
     /// After a stall was logged: release the GPU's waits, then stop the process.
     [[noreturn]] static void stalled();
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
@@ -280,10 +296,13 @@ private:
     struct alignas(64) FusedExpert {
         std::atomic<int> gu_left{0};
         std::atomic<int> ready{0};
+        std::atomic<int> down_left{0};   // parts of a product by columns
     };
     std::unique_ptr<FusedExpert[]> fused_;
     int whole_order_[kMaxSplitMulti];
-    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    HiddenWait hidden_;
+    std::atomic<int> hidden_in_{0};   // the batch's hidden rows: 0 awaited, 1 in, -1 given up
+    int fused_n_ = 0, fused_gu_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;
@@ -312,7 +331,7 @@ private:
     void take_marks();
     // `mk`: the calling thread's marks in a timed batch, or null
     void run_gu_task(int e, int r0, int r1, Mark* mk);
-    void run_down_task(int e, int r0, int r1, Mark* mk);
+    void run_down_task(int e, int part, int r0, int r1, Mark* mk);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
@@ -322,6 +341,11 @@ private:
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
+    struct FreeAligned {
+        void operator()(float* p) const { platform::free_aligned(p); }
+    };
+    std::unique_ptr<float[], FreeAligned> cols_acc_;   // [kMaxSplitMulti][MAXT][kMxfp4ColsParts][n_embd]: products by columns
+    size_t cols_acc_n_ = 0;
     // --decode-timing: per worker, then the host; whether timing is on and the started batch is timed (published with
     // it); its publish and setup
     std::unique_ptr<Mark[]> marks_;

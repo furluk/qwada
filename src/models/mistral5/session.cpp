@@ -33,7 +33,7 @@ model::Result Session::prepare() {
 
 std::string Session::info_words() const {
     return std::string("kv=") + (m_.kv_fmt() == KvFmt::Fp8 ? "fp8" : "int8") +
-           " expert_slots=" + std::to_string(m_.experts().slots());
+           " expert_slots=" + std::to_string(m_.experts().slots() / Experts::kParts);
 }
 
 Session::ExpertCounts Session::expert_counts() const {

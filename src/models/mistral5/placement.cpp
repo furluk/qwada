@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 
 namespace qwada::models::mistral5 {
 
@@ -11,14 +10,15 @@ namespace {
 constexpr double kHalfLife = 300;   // rows after which a choice counts half
 constexpr float kPriorRows = 300;   // the choices a layer's ranking stands for
 constexpr float kPriorFlat = 60;    // ranks over which the ranking's weight halves
-constexpr float kMargin = 2;        // choices an exchange must gain
+constexpr float kMargin = 2;        // choices the exchange of a whole expert must gain
 }  // namespace
 
 void Placement::init(int n_layers, int n_expert, const std::vector<std::pair<int32_t, int32_t>>& order, int64_t slots, int64_t fixed,
-                     int64_t spare) {
-    n_layers_ = n_layers, n_expert_ = n_expert;
+                     int64_t spare, int parts, float rest) {
+    n_layers_ = n_layers, n_expert_ = n_expert * parts;
+    parts_ = parts, rest_ = rest;
     fixed_ = fixed, lent_ = 0, spare_ = spare;
-    const size_t n = (size_t) n_layers * n_expert;
+    const size_t n = (size_t) n_layers * n_expert_;
     at_.assign(n, -1);
     held_.assign((size_t) slots, -1);
     on_.assign((size_t) n_layers, 0);
@@ -27,11 +27,19 @@ void Placement::init(int n_layers, int n_expert, const std::vector<std::pair<int
     float sum = 0;
     for (int r = 0; r < n_expert; ++r) sum += 1.0f / (kPriorFlat + (float) r);
     std::vector<int> rank((size_t) n_layers, 0);
-    for (size_t i = 0; i < order.size(); ++i) {
-        const auto [l, e] = order[i];
-        prior_[key(l, e)] = kPriorRows / sum / (kPriorFlat + (float) rank[(size_t) l]++);
-        if ((int64_t) i < slots - spare) put((int32_t) i, l, e);
+    std::vector<size_t> best;
+    for (const auto& [l, e] : order) {
+        const float worth = kPriorRows / sum / (kPriorFlat + (float) rank[(size_t) l]++);
+        for (int i = 0; i < parts; ++i) {
+            best.push_back(key(l, e * parts + i));
+            prior_[best.back()] = i == 0 ? worth : rest * worth;
+        }
     }
+    if (parts > 1)   // the later parts among the other experts' first ones
+        std::stable_sort(best.begin() + std::min<std::ptrdiff_t>((std::ptrdiff_t) fixed, (std::ptrdiff_t) best.size()), best.end(),
+                         [&](size_t a, size_t b) { return prior_[a] > prior_[b]; });
+    for (int64_t i = 0; i < std::min<int64_t>(slots - spare, (int64_t) best.size()); ++i)
+        put((int32_t) i, (int) (best[(size_t) i] / n_expert_), (int) (best[(size_t) i] % n_expert_));
     quota_ = on_;
 }
 
@@ -54,7 +62,8 @@ void Placement::saw(int layer, const int32_t* counts, int64_t n) {
     // the rows' order is not known: each weighs their mean
     const double keep = std::exp2(-(double) n / kHalfLife), each = (1 - keep) / ((double) n * (1 - std::exp2(-1 / kHalfLife)));
     float* r = recent_.data() + key(layer, 0);
-    for (int e = 0; e < n_expert_; ++e) r[e] = (float) keep * r[e] + (float) each * (float) counts[e];
+    for (int i = 0; i < n_expert_; ++i)
+        r[i] = (float) keep * r[i] + (float) each * (float) counts[i / parts_] * (i % parts_ == 0 ? 1.0f : rest_);
 }
 
 // The layers' numbers for `slots` slots: one fewer or more at a time where most or fewest are due. The layers of the
@@ -156,16 +165,21 @@ std::vector<Placement::Move> Placement::swaps(int most) const {
     const std::vector<int32_t> room = free_slots();
     std::vector<std::pair<float, Move>> found;
     if (room.empty()) return {};
+    std::vector<std::pair<float, int>> in, out;   // a layer's best items without a slot, its worst holders
     for (int l = 0; l < n_layers_; ++l) {
-        float in = -1, out = std::numeric_limits<float>::max();
-        Move m{0, l, -1, -1};
+        in.clear(), out.clear();
         for (int e = 0; e < n_expert_; ++e) {
             const float v = score(key(l, e));
             const int32_t s = slot_of(l, e);
-            if (s < 0 && v > in) in = v, m.e = e;
-            if (s >= fixed_ && v < out) out = v, m.out = e;
+            if (s < 0) in.emplace_back(-v, e);
+            else if (s >= fixed_) out.emplace_back(v, e);
         }
-        if (m.e >= 0 && m.out >= 0 && in > out + kMargin) found.emplace_back(in - out, m);
+        const auto n = (std::ptrdiff_t) std::min({in.size(), out.size(), (size_t) parts_});
+        std::partial_sort(in.begin(), in.begin() + n, in.end());
+        std::partial_sort(out.begin(), out.begin() + n, out.end());
+        for (size_t i = 0; i < (size_t) n; ++i)
+            if (const float gain = -in[i].first - out[i].first; gain > kMargin / (float) parts_)
+                found.emplace_back(gain, Move{0, l, in[i].second, out[i].second});
     }
     std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     std::vector<Move> moves;
@@ -187,7 +201,7 @@ int32_t Placement::claim(int layer, int e, const int32_t* counts) {
     int worst = -1;
     float low = score(key(layer, e));
     for (int i = 0; i < n_expert_; ++i)
-        if (counts[i] == 0 && slot_of(layer, i) >= fixed_ && score(key(layer, i)) < low) low = score(key(layer, i)), worst = i;
+        if (counts[i / parts_] == 0 && slot_of(layer, i) >= fixed_ && score(key(layer, i)) < low) low = score(key(layer, i)), worst = i;
     if (worst < 0) return -1;
     const int32_t s = slot_of(layer, worst);
     drop(s);

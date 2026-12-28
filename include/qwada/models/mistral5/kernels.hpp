@@ -90,23 +90,31 @@ void head_rows(const uint8_t* head, int64_t row_bytes, const int32_t* token, con
 // ---- the experts off the card: a decode window's hand-off to the host through mapped memory
 
 /// The hand-off's words (mapped host memory): `ring` is 1 | layer << 8 | rows << 16 once a layer's rows and choices are
-/// out, `ticket` its sequence number; the host sets `done` to the ticket once the rows of the pairs off the card are in;
-/// `abort` (non-zero) releases every wait.
+/// out, `ticket` its sequence number; the card sets `hidden` to the ticket once the hidden values the host needs are out; the
+/// host sets `done` to it once the rows of the pairs it finishes are in; `abort` (non-zero) releases every wait.
 struct MoeBell {
     alignas(64) uint32_t ring;
     uint32_t ticket;
+    alignas(64) uint32_t hidden;
     alignas(64) uint32_t done;
     uint32_t abort;
 };
 
-/// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
-/// experts' inputs x[r] of the rows with such a pair to x_m (`width` floats each, mapped), then the ticket and the ring.
-/// `rows` at most kRows, k at most 16.
-void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
+/// tab [2][n_expert]: the addresses of the experts' up rows and down rows on the card, 0 for those off it; without its up rows
+/// an expert has no down rows there either. When a pair's expert lacks some: advances `seq` (device), publishes the choices to
+/// ids_m and the experts' inputs x[r] of the rows with a pair off the card to x_m (`width` floats each, mapped), then the ticket
+/// and the ring. `rows` at most kRows, k at most 16.
+void moe_ring(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
-/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`. With
-/// `wait` false nobody computes those pairs: their rows are set to zero.
-void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
+/// After moe_ring and mxfp4_expert_up: the hidden rows (`width` q8_1 values each) of the groups without down rows on the card
+/// (down[g] == 0) as Q8_0 rows into hidden_m, entry i's into row dst[i] (mapped), then the bell's `hidden` = `seq`. `count`:
+/// a device word, zero on entry and on return.
+void moe_hidden(const unsigned long long* down, const int32_t* start, const int32_t* n_groups, const int32_t* dst, const void* hidden,
+                int width, uint8_t* hidden_m, MoeBell* bell, const uint32_t* seq, uint32_t* count, void* stream);
+constexpr size_t moe_hidden_row_bytes(int width) { return (size_t) width / 32 * 34; }
+/// Pair p whose expert has no down rows on the card (down [n_expert]) takes row p of `host_rows` (mapped) into row p of `out`
+/// once the bell's done matches `seq`. With `wait` false nobody computes those pairs: their rows are set to zero.
+void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* down, const float* host_rows, float* out,
                int width, const MoeBell* bell, const uint32_t* seq, bool wait, void* stream);
 
 /// Row pair[i] of `out` takes row i of `rows` (`width` floats a row; rows and pair mapped host memory), i < n: the pairs of a

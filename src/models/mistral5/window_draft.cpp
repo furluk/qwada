@@ -40,7 +40,7 @@ void Windows::draft_chain(int n, int rows, int64_t keys) {
         cudaStreamWaitEvent(side_, fork_, 0);
         cur_ = side_;
         moe_route(w, mt.moe, w.xr, rows, false);
-        moe_own(w, mt.moe, rows);
+        moe_own(w, mt.moe, rows, false);
         cur_ = stream_;
         cudaEventRecord(join_, side_);
         bk::rms_norm_rows(x_, mt.attn_norm, rows, E, eps, w.xa, cur_);

@@ -1,5 +1,9 @@
-// src/models/mistral5/experts.hpp - the routed experts: every one in page-locked RAM, copies of those the recent rows used most
-// in VRAM, and the thread that computes the others on the CPU when a decode window rings for them.
+// src/models/mistral5/experts.hpp - the routed experts: every one in page-locked RAM, copies of what the recent rows used most in
+// VRAM, and the thread that computes the rest on the CPU when a decode window rings for it.
+//
+// A blob's halves, its up rows and its down rows, have VRAM copies of their own, a slot each. Most hidden values are zero, so
+// the CPU reads few of an expert's down rows and VRAM serves better holding the up rows of more experts: without its down half
+// there, the card hands an expert's hidden values to the CPU.
 #pragma once
 
 #include "models/mistral5/pack.hpp"
@@ -17,7 +21,7 @@ struct ExpertOptions {
     int pool_workers = 0;             ///< 0: the machine's cores less the serving thread's
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     std::string profile;              ///< the routing order that decides which experts start with a VRAM copy (empty: by index)
-    int slots = 0;                    ///< VRAM copies over all layers (0 or less: what the free memory holds)
+    int slots = 0;                    ///< VRAM copies over all layers, in whole experts (0 or less: what the free memory holds)
     bool elastic = false;             ///< the slots' cells may take VRAM from the copies (give_up)
     int64_t reserve_bytes = 0;        ///< VRAM left free beside them (negative: as much past the free figure)
     bool frozen = false;              ///< diagnostic: the experts that start with a copy keep it
@@ -25,6 +29,8 @@ struct ExpertOptions {
 
 class Experts {
 public:
+    static constexpr int kParts = 2;   ///< a blob's halves: 0 the up rows, 1 the down rows
+
     Experts();
     ~Experts();
     Experts(const Experts&) = delete;
@@ -36,10 +42,13 @@ public:
     /// are all copied first (the drafter's, which never waits for the CPU), or -1.
     bool place(int draft_layer, std::string& err);
 
+    /// The VRAM slots, of slot_bytes() each: half an expert.
     int64_t slots() const;
-    /// Whether some expert of `layer` has no VRAM copy.
+    int64_t slot_bytes() const;
+    /// Whether some expert of `layer` lacks a VRAM copy.
     bool off_card(int layer) const;
-    /// The layer's table on the card: each expert's VRAM address, 0 without a copy.
+    /// The layer's table on the card [kParts][n_expert]: the halves' VRAM addresses, 0 without a copy; without its up half an
+    /// expert has no down half there.
     const unsigned long long* table(int layer) const;
 
     // ---- the copies follow the routing. Between calls, the streams idle:
@@ -51,8 +60,9 @@ public:
     void bring_in();
     /// A prompt's rows chose expert e counts[e] times.
     void saw(int layer, const int32_t* counts, int rows);
-    /// The VRAM slot of a copy worth less than expert e and not among counts[], for the caller to copy e into; null without one.
-    uint8_t* claim(int layer, int e, const int32_t* counts);
+    /// The VRAM slot of a copy worth less than half `part` of expert e and not among counts[], for the caller to copy it into;
+    /// null without one.
+    uint8_t* claim(int layer, int e, int part, const int32_t* counts);
 
     // ---- the VRAM the slots' cells take from the copies and give back, by granules; nothing is lent, no window is running
     /// What give_up() can take now (without copies yet, the driver has the VRAM: no limit).
@@ -64,8 +74,7 @@ public:
     bool take_back(core::vmm::Transfer& pages, std::string& err);
 
     // ---- the slots a prompt borrows, the last ones; the streams idle
-    int64_t blob_bytes() const;
-    /// The slots that can be lent (not the drafter's), and the most experts of a layer without a copy while `slots` are.
+    /// The slots that can be lent (not the drafter's), and the most halves of a layer without a copy while `slots` are.
     int64_t lendable() const;
     int most_off(int64_t slots) const;
     /// Waits for the copies on their way.
@@ -74,8 +83,8 @@ public:
     /// expert moves, and a window may run only when has_cpu(). The slots are filled again beside the next windows.
     uint8_t* lend(int64_t slots);
     bool restore(std::string& err);
-    /// Expert e's blob: its VRAM copy (null without one or while it is lent), and its place in RAM.
-    const uint8_t* copy(int layer, int e) const;
+    /// Expert e's VRAM copy of a half (null without one or while it is lent), and its blob in RAM.
+    const uint8_t* copy(int layer, int e, int part) const;
     const uint8_t* host(int layer, int e) const;
     /// Its down rows by columns for the CPU, null without that copy.
     const uint8_t* columns(int layer, int e) const;
@@ -91,13 +100,16 @@ public:
     /// On the CPU, between windows: pair i of `shares` takes row rows[i] of x [n_rows][width] into row i of `out`.
     void compute(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out);
 
-    /// On `stream`: the pairs without a VRAM copy go to the CPU (x: the rows' latent inputs), and come back into their rows
-    /// of `out` in merge(). `wait` false (the drafter): nothing was rung and those pairs are zero.
+    /// On `stream`: the pairs without a whole VRAM copy go to the CPU (x: the rows' latent inputs), and come back into their rows
+    /// of `out` in merge(). hidden(), after the card's up rows of the same pairs: what it hands over of those without a down
+    /// half (moe_hidden). `wait` false (the drafter): nothing was rung and those pairs are zero.
     void ring(int layer, int rows, const float* x, const int32_t* ids, void* stream);
+    void hidden(const unsigned long long* down, const int32_t* start, const int32_t* n_groups, const int32_t* dst, const void* rows,
+                void* stream);
     void merge(int layer, int rows, const int32_t* ids, float* out, bool wait, void* stream);
     /// Whether the CPU's thread failed; its reason in `err`.
     bool failed(std::string& err) const;
-    /// The pairs the CPU computed so far.
+    /// The pairs whose up rows the CPU computed so far.
     int64_t cpu_pairs() const;
 
 private:

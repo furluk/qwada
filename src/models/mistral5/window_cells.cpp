@@ -25,12 +25,12 @@ int64_t stepped(int64_t positions) { return (std::max<int64_t>(positions, 1) + k
 
 bool Windows::hold(int slot, int64_t positions, std::string& err) {
     want_[(size_t) slot] = positions;
-    const int64_t had = cells_.backed(slot), copies = m_.experts().slots();
+    const int64_t had = cells_.backed(slot), copies = m_.experts().slots() / Experts::kParts;
     if (!reach(slot, positions, err)) return false;
     used_[(size_t) slot] = serial_;
     if (cells_.backed(slot) > had && copies > 0)
         log::info(kArea, "slot %d: VRAM for %lld positions, %lld -> %lld experts' copies", slot, (long long) cells_.backed(slot),
-                  (long long) copies, (long long) m_.experts().slots());
+                  (long long) copies, (long long) m_.experts().slots() / Experts::kParts);
     return true;
 }
 

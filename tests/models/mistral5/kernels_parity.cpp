@@ -651,7 +651,6 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     });
 }
 
-// ---- the hand-off: a host thread answers each pair off the card with the row plus the expert's number
 // The drafter's pick against the row's argmax and softmax in double.
 void draft_picks() {
     std::mt19937 rng(11);
@@ -737,10 +736,14 @@ void draft_picks() {
     cudaFreeHost(put);
 }
 
+// The hand-off: a host thread answers each pair of an expert off the card with the row plus the expert's number, and each of
+// one without its down rows with the number alone.
 void doorbell() {
     constexpr int K = 10, E = 512, L = 768, LAYERS = 40;
-    std::vector<unsigned long long> tab(E, 1);
-    for (int e = 0; e < E; e += 3) tab[(size_t) e] = 0;
+    std::vector<unsigned long long> tab(2 * E, 1);   // up, then down rows
+    for (int e = 0; e < E; e += 3) tab[(size_t) e] = tab[(size_t) E + e] = 0;
+    for (int e = 1; e < E; e += 6) tab[(size_t) E + e] = 0;
+    const auto answer = [&](const float* row, int e, int layer, int i) { return (tab[(size_t) e] ? 0.f : row[i]) + (float) e + (float) layer; };
     std::mt19937 rng(31);
     std::vector<int32_t> ids((size_t) R * K);
     const auto x = normals((size_t) R * L, 1.f, 32);
@@ -761,8 +764,8 @@ void doorbell() {
             ring.store(0);
             const int rows = (int) (w >> 16);
             for (int p = 0; p < rows * K; ++p)
-                if (!tab[(size_t) im[p]])
-                    for (int i = 0; i < L; ++i) om[(size_t) p * L + i] = xm[(size_t) (p / K) * L + i] + (float) im[p] + (float) (w >> 8 & 0xff);
+                if (!tab[(size_t) E + im[p]])
+                    for (int i = 0; i < L; ++i) om[(size_t) p * L + i] = answer(xm + (size_t) (p / K) * L, im[p], (int) (w >> 8 & 0xff), i);
             ++rings;
             done.store(ticket, std::memory_order_release);
         }
@@ -776,19 +779,19 @@ void doorbell() {
         const int rows = 1 + l % R;
         bool off = false;
         for (int p = 0; p < rows * K; ++p) {
-            ids[(size_t) p] = (int32_t) (l % 5 == 4 ? 1 + 3 * (rng() % 170) : rng() % E);   // every fifth layer: all on the card
-            off = off || !tab[(size_t) ids[(size_t) p]];
+            ids[(size_t) p] = (int32_t) (l % 5 == 4 ? 2 + 3 * (rng() % 170) : rng() % E);   // every fifth layer: all on the card
+            off = off || !tab[(size_t) E + ids[(size_t) p]];
         }
         want += off;
         Dev<int32_t> di(ids);
         ck(cudaMemset(out.p, 0, out.n * 4), "memset");
-        moe_ring(di.p, rows, K, dt.p, dx.p, L, l, xm, im, bell, seq.p, stream);
-        moe_merge(di.p, rows, K, dt.p, om, out.p, L, bell, seq.p, true, stream);
+        moe_ring(di.p, rows, K, E, dt.p, dx.p, L, l, xm, im, bell, seq.p, stream);
+        moe_merge(di.p, rows, K, dt.p + E, om, out.p, L, bell, seq.p, true, stream);
         const auto o = out.host();
         for (int p = 0; p < rows * K; ++p)
             for (int i = 0; i < L; i += 97) {
                 const int e = ids[(size_t) p];
-                ok = ok && o[(size_t) p * L + i] == (tab[(size_t) e] ? 0.f : x[(size_t) (p / K) * L + i] + (float) e + (float) l);
+                ok = ok && o[(size_t) p * L + i] == (tab[(size_t) E + e] ? 0.f : answer(x.data() + (size_t) (p / K) * L, e, l, i));
             }
     }
     check(ok && rings.load() == want, "doorbell: " + std::to_string(want) + " of " + std::to_string(LAYERS) + " layers rung, every row back in its place");
@@ -797,10 +800,53 @@ void doorbell() {
     host.join();
     ids.assign(ids.size(), 0);
     Dev<int32_t> di(ids);
-    moe_ring(di.p, 1, K, dt.p, dx.p, L, 0, xm, im, bell, seq.p, stream);
-    moe_merge(di.p, 1, K, dt.p, om, out.p, L, bell, seq.p, true, stream);
+    moe_ring(di.p, 1, K, E, dt.p, dx.p, L, 0, xm, im, bell, seq.p, stream);
+    moe_merge(di.p, 1, K, dt.p + E, om, out.p, L, bell, seq.p, true, stream);
     check(cudaStreamSynchronize(stream) == cudaSuccess, "doorbell: the abort word releases a wait nobody answers");
     for (void* p : {(void*) bell, (void*) xm, (void*) om, (void*) im}) cudaFreeHost(p);
+}
+
+// The hidden rows handed to the host: each entry of a group without down rows in its pair's row as Q8_0, the others untouched.
+void hidden_rows() {
+    constexpr int W = 4096, B = W / 32, kGroups = 50;
+    std::mt19937 rng(33);
+    std::vector<int32_t> start{0}, dst;
+    std::vector<unsigned long long> down;
+    for (int g = 0; g < kGroups; ++g) {
+        start.push_back(start.back() + 1 + (int) (rng() % 5));
+        down.push_back(rng() % 3 ? 1 : 0);
+    }
+    const int n = start.back();
+    for (int i = 0; i < n; ++i) dst.push_back(i);
+    std::shuffle(dst.begin(), dst.end(), rng);
+    std::vector<uint8_t> h((size_t) n * B * 36);   // {scale, sum, codes}
+    for (uint8_t& b : h) b = (uint8_t) rng();
+    const size_t row = moe_hidden_row_bytes(W);
+    uint8_t* to = nullptr;
+    MoeBell* bell = nullptr;
+    ck(cudaHostAlloc(&to, n * row, cudaHostAllocMapped), "host rows");
+    ck(cudaHostAlloc(&bell, sizeof(MoeBell), cudaHostAllocMapped), "host bell");
+    *bell = MoeBell{};
+    std::memset(to, 0x5a, n * row);
+    std::vector<uint8_t> want((size_t) n * row, 0x5a);
+    for (int g = 0; g < kGroups; ++g)
+        for (int e = start[(size_t) g]; !down[(size_t) g] && e < start[(size_t) g + 1]; ++e)
+            for (int b = 0; b < B; ++b) {
+                const uint8_t* from = h.data() + ((size_t) e * B + b) * 36;
+                uint8_t* at = want.data() + (size_t) dst[(size_t) e] * row + (size_t) b * 34;
+                std::memcpy(at, from, 2), std::memcpy(at + 2, from + 4, 32);
+            }
+    const Dev<uint8_t> dh(h);
+    const Dev<int32_t> ds(start), dd(dst), ng(std::vector<int32_t>{kGroups});
+    const Dev<unsigned long long> dn(down);
+    const Dev<uint32_t> seq(std::vector<uint32_t>{41}), count(std::vector<uint32_t>{0});
+    const auto run = [&] { moe_hidden(dn.p, ds.p, ng.p, dd.p, dh.p, W, to, bell, seq.p, count.p, stream); };
+    run();
+    ck(cudaStreamSynchronize(stream), "sync");
+    check(row == (size_t) B * 34 && std::memcmp(to, want.data(), want.size()) == 0 && bell->hidden == 41 && count.host()[0] == 0,
+          "moe_hidden: the rows of the experts without down rows, the others untouched, then the ticket");
+    if (timed) std::printf("    %d rows of %d: moe_hidden %.1f us\n", n, W, median_us(run));
+    cudaFreeHost(to), cudaFreeHost(bell);
 }
 
 // The image encoder's steps at its widths, on a grid of 6 x 4 patches.
@@ -949,6 +995,7 @@ int main(int argc, char** argv) {
         draft_picks();
         vision();
         doorbell();
+        hidden_rows();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "mistral5_kernels_parity: %s\n", e.what());
         return 1;

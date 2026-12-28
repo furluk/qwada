@@ -21,13 +21,19 @@ Mxfp4ExpertLayout mxfp4_expert_layout(int n_embd, int n_ff, float cap);
 
 size_t mxfp4_expert_scratch_bytes(const Mxfp4ExpertLayout& L, int64_t cap_entries);
 
-/// Group g is the blob at device address grp_ptr[g] and its entries [grp_start[g], grp_start[g + 1]); entry e reads token
-/// ent_tok[e]'s q8_1 row of x_q8_1 and writes row ent_dst[e] of `out` (n_embd floats). The counts are read on the device.
+/// Group g is an expert, its up rows at device address grp_up[g] and its down rows at grp_down[g], and its entries
+/// [grp_start[g], grp_start[g + 1]). mxfp4_expert_up: entry e reads token ent_tok[e]'s q8_1 row of x_q8_1; its hidden values stay in
+/// `scratch`. mxfp4_expert_down, after it: entry e writes row ent_dst[e] of `out` (n_embd floats); a group whose grp_down[g] is 0
+/// is left out. The counts are read on the device.
 /// `group_entries`: the most entries one group can hold (a window's tokens). `grid_groups` groups run side by side, a
 /// block row striding over the rest (0 = cap_groups). The results depend on neither, nor on an entry's neighbours.
-void mxfp4_expert_grouped(const Mxfp4ExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
-                          int64_t cap_entries, int group_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                          int64_t grid_groups = 0);
+void mxfp4_expert_up(const Mxfp4ExpertLayout& L, const unsigned long long* grp_up, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, int group_entries, const void* x_q8_1,
+                     void* scratch, void* stream, int64_t grid_groups = 0);
+void mxfp4_expert_down(const Mxfp4ExpertLayout& L, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+                       const int32_t* ent_dst, int64_t cap_groups, int64_t cap_entries, int group_entries, const void* scratch,
+                       float* out, void* stream, int64_t grid_groups = 0);
+/// The entries' hidden values in `scratch`: q8_1 rows of n_ff.
+const void* mxfp4_expert_hidden(const Mxfp4ExpertLayout& L, int64_t cap_entries, const void* scratch);
 
 }  // namespace qwada::kernels

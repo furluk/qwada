@@ -42,7 +42,7 @@ void lay_work(Work& w, const Mistral5Model& m, int R, Bump& b) {
     b.take(w.ex_rows, (uint64_t) P * g.n_latent);
     b.take(w.ids, (uint64_t) P);
     b.bytes(w.exq, q8_bytes(R, g.n_latent));
-    b.take(w.ex_ptr, (uint64_t) P);
+    b.take(w.ex_ptr, (uint64_t) P * Experts::kParts);
     b.take(w.ex_start, (uint64_t) P + 2);
     b.take(w.ex_ng, 1);
     b.take(w.ex_dst, (uint64_t) P);

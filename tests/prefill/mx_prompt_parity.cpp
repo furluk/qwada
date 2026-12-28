@@ -116,6 +116,13 @@ std::vector<int32_t> choices(int rows, int n_expert, uint32_t seed) {
     return ids;
 }
 
+// The table of each expert's up and down rows in its blob.
+std::vector<unsigned long long> halves(int E, const std::function<const uint8_t*(int)>& blob) {
+    std::vector<unsigned long long> tab(2 * (size_t) E);
+    for (int e = 0; e < E; ++e) tab[(size_t) e] = (unsigned long long) blob(e), tab[(size_t) E + e] = tab[(size_t) e] + L.down_off;
+    return tab;
+}
+
 struct Run {
     Dev<uint8_t> scratch, lat, hidden;
     Dev<int32_t> pair, tok;
@@ -133,8 +140,7 @@ void parity(int rows, int E, int blobs) {
     const std::string s = std::to_string(rows) + " rows over " + std::to_string(E) + " experts: ";
     const auto h = make_blobs(blobs);
     const Dev<uint8_t> d(h);
-    std::vector<unsigned long long> tab((size_t) E);
-    for (int e = 0; e < E; ++e) tab[(size_t) e] = (unsigned long long) (d.p + (size_t) (e * 7 % blobs) * L.bytes);
+    auto tab = halves(E, [&](int e) { return d.p + (size_t) (e * 7 % blobs) * L.bytes; });
     const auto ids = choices(rows, E, 3);
     const auto x = normals((size_t) rows * kEmbd, 4);
     const int n = rows * kK;
@@ -184,11 +190,12 @@ void parity(int rows, int E, int blobs) {
     Dev<uint8_t> q((size_t) T * kEmbd / 32 * 36), scr(bk::mxfp4_expert_scratch_bytes(L, m));
     for (int t = 0; t < T; t += 8)
         bk::native_quantize_q8_1(dx.p + (size_t) (t0 + t) * kEmbd, q.p + (size_t) t * kEmbd / 32 * 36, kEmbd, std::min(8, T - t), stream);
-    Dev<unsigned long long> ptr(m);
+    Dev<unsigned long long> ptr(2 * (size_t) m);
     Dev<int32_t> start((size_t) m + 2), ng(1), dst(m), etok(m);
     Dev<float> o2((size_t) m * kEmbd);
-    bk::moe_plan(di.p + (size_t) t0 * kK, T, kK, E, dt.p, ptr.p, start.p, ng.p, dst.p, etok.p, stream);
-    bk::mxfp4_expert_grouped(L, ptr.p, start.p, ng.p, dst.p, etok.p, m, m, T, q.p, scr.p, o2.p, stream);
+    bk::moe_plan(di.p + (size_t) t0 * kK, T, kK, E, dt.p, ptr.p, start.p, ng.p, dst.p, etok.p, stream, 2);
+    bk::mxfp4_expert_up(L, ptr.p, start.p, ng.p, etok.p, m, m, T, q.p, scr.p, stream);
+    bk::mxfp4_expert_down(L, ptr.p + m, start.p, ng.p, dst.p, m, m, T, scr.p, o2.p, stream);
     const auto z = o2.host((size_t) m * kEmbd);
     num = den = 0;
     for (size_t i = 0; i < z.size(); ++i) {
@@ -203,9 +210,10 @@ void parity(int rows, int E, int blobs) {
     check(std::memcmp(alone.host((size_t) m * kEmbd).data(), y.data() + (size_t) t0 * kK * kEmbd, (size_t) m * kEmbd * 4) == 0,
           s + "the last rows alone have the same bits");
 
-    // two runs, each with the addresses of half the experts
+    // two runs, each with the down rows of half the experts, the second without some of the others' up rows either
     std::vector<unsigned long long> half[2] = {tab, tab};
-    for (int e = 0; e < E; ++e) half[e / 3 % 2][(size_t) e] = 0;
+    for (int e = 0; e < E; ++e) half[e / 3 % 2][(size_t) E + e] = 0;
+    for (int e = 3; e < E; e += 6) half[1][(size_t) e] = 0;
     const Dev<unsigned long long> d0(half[0]), d1(half[1]);
     const Dev<float> parts((size_t) n * kEmbd);
     ck(cudaMemset(parts.p, 0x5a, (size_t) n * kEmbd * 4), "memset");
@@ -214,7 +222,7 @@ void parity(int rows, int E, int blobs) {
     ok = true;
     for (int i = 0; i < n; ++i) {
         const float* row = first.data() + (size_t) i * kEmbd;
-        if (half[0][(size_t) ids[(size_t) i]]) ok = ok && std::memcmp(row, y.data() + (size_t) i * kEmbd, kEmbd * 4) == 0;
+        if (half[0][(size_t) E + ids[(size_t) i]]) ok = ok && std::memcmp(row, y.data() + (size_t) i * kEmbd, kEmbd * 4) == 0;
         else
             for (int c = 0; c < kEmbd * 4; ++c) ok = ok && reinterpret_cast<const uint8_t*>(row)[c] == 0x5a;
     }
@@ -277,8 +285,7 @@ void bench() {
     const Dev<uint8_t> d(L.bytes * E);
     const auto h = make_blobs(8);
     for (int e = 0; e < E; ++e) ck(cudaMemcpy(d.p + (size_t) e * L.bytes, h.data() + (size_t) (e % 8) * L.bytes, L.bytes, cudaMemcpyHostToDevice), "blob");
-    std::vector<unsigned long long> tab(E);
-    for (int e = 0; e < E; ++e) tab[(size_t) e] = (unsigned long long) (d.p + (size_t) e * L.bytes);
+    const auto tab = halves(E, [&](int e) { return d.p + (size_t) e * L.bytes; });
     const Dev<unsigned long long> dt(tab);
     for (int rows : {512, 2048, 4096}) {
         const int64_t n = (int64_t) rows * kK;

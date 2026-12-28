@@ -43,7 +43,7 @@ bool PromptPath::init(cudaStream_t stream, std::string& err) {
         b.take(lat_h_, (uint64_t) kMaxChunk * g_.n_latent);
         b.take(cpu_pair_, kCpuPairs);
         b.take(cpu_rows_, (uint64_t) kCpuPairs * g_.n_latent);
-        b.take(blobs_h_, (uint64_t) kRounds * g_.n_expert);
+        b.take(blobs_h_, (uint64_t) kRounds * Experts::kParts * g_.n_expert);
         b.take(counts_h_, (uint64_t) g_.n_moe * g_.n_expert);
     };
     Bump host;
@@ -140,8 +140,8 @@ void PromptPath::lay_all(Bump& a, int R, int S, int stage) {
     if (const MtpWeights* mt = m_.mtp()) wide_values_ = std::max(wide_values_, values(mt->eh) + values(mt->sdsa.qkv));
     a.take(wide_, wide_values_);
     a.bytes(blas_ws_, kBlasWorkspace);
-    a.take(blobs_, (uint64_t) g_.n_moe * g_.n_expert);
-    a.take(round_blobs_, (uint64_t) g_.n_expert);
+    a.take(blobs_, (uint64_t) g_.n_moe * Experts::kParts * g_.n_expert);
+    a.take(round_blobs_, (uint64_t) Experts::kParts * g_.n_expert);
     scratch_bytes_ = 0;
     const auto size = [&](auto buf) {
         Bump n;
@@ -157,13 +157,13 @@ void PromptPath::lay_all(Bump& a, int R, int S, int stage) {
         lay(b, n, R);
         a.take(moe_scratch_, n.at);
     }
-    a.take(staging_, (uint64_t) stage * (uint64_t) m_.experts().blob_bytes() * (chosen_ ? 1 : 2));
+    a.take(staging_, (uint64_t) stage * (uint64_t) m_.experts().slot_bytes() * (chosen_ ? 1 : 2));
 }
 
-// The experts a layer's staging holds: every one off the card, or about what a read of one chunk copies in at once.
-int PromptPath::stage_of(int rows, int most) const { return chosen_ ? std::min(most, std::max(64, 48 + rows / 24)) : most; }
+// The halves a layer's staging holds: every one off the card, or about what a read of one chunk copies in at once.
+int PromptPath::stage_of(int rows, int most) const { return chosen_ ? std::min(most, std::max(128, 96 + rows / 12)) : most; }
 
-// What the buffers of S chunks of R rows take when a layer has at most `off` experts off the card.
+// What the buffers of S chunks of R rows take when a layer has at most `off` halves off the card.
 int64_t PromptPath::bytes(int R, int S, int off) {
     chosen_ = S == 1;
     Bump n;
@@ -174,8 +174,8 @@ int64_t PromptPath::bytes(int R, int S, int off) {
 int64_t PromptPath::least_slots() {
     if (least_ > 0) return least_;
     last_ = m_.context();
-    const int64_t blob = m_.experts().blob_bytes();
-    return least_ = m_.experts().slots() - m_.experts().lendable() + (bytes(kMaxChunk, 1, g_.n_expert) + blob - 1) / blob;
+    const int64_t slot = m_.experts().slot_bytes();
+    return least_ = m_.experts().slots() - m_.experts().lendable() + (bytes(kMaxChunk, 1, g_.n_expert * Experts::kParts) + slot - 1) / slot;
 }
 
 bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err) {
@@ -190,14 +190,14 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     }
     ex.turn();
     if (!ex.settle(err)) return false;
-    const int64_t blob = ex.blob_bytes(), most = ex.lendable();
+    const int64_t slot = ex.slot_bytes(), most = ex.lendable();
     int R = (int) std::min<int64_t>(kMaxChunk, (rows + kMinChunk - 1) / kMinChunk * kMinChunk);
     int S = (int) std::min<int64_t>(kMaxPass, (rows + R - 1) / R);
     int64_t lent = 0;
     for (;;) {
         // lending slots leaves more experts to stage
         const auto need = [&](int64_t l) { return bytes(R, S, ex.most_off(l)); };
-        for (lent = 0; lent <= most && lent * blob < need(lent);) lent = (need(lent) + blob - 1) / blob;
+        for (lent = 0; lent <= most && lent * slot < need(lent);) lent = (need(lent) + slot - 1) / slot;
         if (lent <= most) break;
         if (S > 1) S = (S + 1) / 2;
         else if (R > kMinChunk) R /= 2;
@@ -207,20 +207,22 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     R_ = R, S_ = S;
     stage_n_ = stage_of(R, ex.most_off(lent));
     lay_all(a, R, S, stage_n_);
-    std::vector<unsigned long long> at((size_t) g_.n_moe * g_.n_expert);
+    const int E = g_.n_expert;
+    std::vector<unsigned long long> at((size_t) g_.n_moe * Experts::kParts * E);
     copies_.assign((size_t) g_.n_moe, {});
     for (int l = 0; l < g_.n_moe; ++l) {
         int k = 0, prev = -2;
-        for (int e = 0; e < g_.n_expert; ++e) {
-            const uint8_t* dev = ex.copy(l, e);
+        for (int i = 0; i < E * Experts::kParts; ++i) {
+            const int e = i / Experts::kParts, part = i % Experts::kParts;
+            const uint8_t* dev = ex.copy(l, e, part);
             if (!dev && !chosen_) {
                 std::vector<Copy>& c = copies_[(size_t) l];
-                if (prev == e - 1) ++c.back().n;   // neighbours in RAM and in the staging
-                else c.push_back({ex.host(l, e), k, 1});
-                prev = e;
-                dev = staging_ + ((size_t) (l & 1) * stage_n_ + k++) * blob;
+                if (prev == i - 1) ++c.back().n;   // neighbours in RAM and in the staging
+                else c.push_back({ex.host(l, e) + part * slot, k, 1});
+                prev = i;
+                dev = staging_ + ((size_t) (l & 1) * stage_n_ + k++) * slot;
             }
-            at[(size_t) l * g_.n_expert + e] = (unsigned long long) dev;
+            at[((size_t) l * Experts::kParts + part) * E + e] = (unsigned long long) dev;
         }
     }
     open_ = true;
@@ -234,7 +236,7 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
         return false;
     }
     log::info(kArea, "prompt path: chunks of %d rows, %d a pass, %.2f GiB lent by %lld experts, %s", R, S,
-              (double) (lent * blob) / 1073741824.0, (long long) lent, chosen_ ? "copying the chosen ones in" : "copying every one in");
+              (double) (lent * slot) / 1073741824.0, (long long) (lent + 1) / Experts::kParts, chosen_ ? "copying the chosen ones in" : "copying every one in");
     return true;
 }
 
@@ -286,13 +288,13 @@ void PromptPath::product(const Mx8& m, const uint16_t* x, int rows, float* y) {
     gemm(widened(m), m.rows, m.K, x, rows, y, m.rows, false);
 }
 
-// The layer's experts without a copy into its half of the staging, once the layer two before it is done with that half.
+// The layer's halves without a copy into its part of the staging, once the layer two before it is done with that part.
 void PromptPath::issue(int layer) {
     const int b = layer & 1;
-    const size_t blob = (size_t) m_.experts().blob_bytes();
+    const size_t slot = (size_t) m_.experts().slot_bytes();
     cudaStreamWaitEvent(copy_, done_[b], 0);
     for (const Copy& c : copies_[(size_t) layer])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + c.at) * blob, c.from, (size_t) c.n * blob, cudaMemcpyHostToDevice, copy_);
+        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + c.at) * slot, c.from, (size_t) c.n * slot, cudaMemcpyHostToDevice, copy_);
     cudaEventRecord(copied_[b], copy_);
 }
 

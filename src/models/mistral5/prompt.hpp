@@ -149,24 +149,24 @@ private:
     static constexpr int kCpuPairs = 4096, kRounds = 9;
     bool chosen_ = false;
     uint8_t* moe_scratch_ = nullptr;         // the experts' scratch, beside the mixer's
-    unsigned long long* round_blobs_ = nullptr;   // [n_expert]
+    unsigned long long* round_blobs_ = nullptr;   // [2][n_expert]: the experts' halves
     void* pinned_ = nullptr;
     int32_t *ids_h_ = nullptr, *cpu_pair_ = nullptr;   // [kMaxChunk * k], [kCpuPairs]
     float *lat_h_ = nullptr, *cpu_rows_ = nullptr;     // [kMaxChunk][n_latent], [kCpuPairs][n_latent]
     int32_t* counts_h_ = nullptr;            // [n_moe][n_expert] how often a longer read's last chunk chose each expert
     std::vector<int> counted_;               // [n_moe] that chunk's rows
-    unsigned long long* blobs_h_ = nullptr;  // [kRounds][n_expert]
+    unsigned long long* blobs_h_ = nullptr;  // [kRounds][2][n_expert]
     cudaEvent_t chose_ = nullptr, copy_from_ = nullptr, copy_to_ = nullptr;
     int timed_copies_ = 0;                   // the copies between copy_from_ and copy_to_
-    double copy_ms_ = 0.14, cpu_ms_ = 0.17;  // an expert's copy, and the CPU's time for one of few rows, as last measured
-    unsigned long long* blobs_ = nullptr;    // [n_moe][n_expert] VRAM addresses
+    double copy_ms_ = 0.07, cpu_ms_ = 0.17;  // a half's copy, and the CPU's time for one of few rows, as last measured
+    unsigned long long* blobs_ = nullptr;    // [n_moe][2][n_expert] VRAM addresses
     uint8_t* scratch_ = nullptr;
     uint64_t scratch_bytes_ = 0;
-    uint8_t* staging_ = nullptr;             // [2][stage_n_] blobs
+    uint8_t* staging_ = nullptr;             // [2][stage_n_] halves
     int stage_n_ = 0;
     struct Copy {
         const uint8_t* from;
-        int at, n;                           // blobs, the first one's place in the layer's staging
+        int at, n;                           // halves, the first one's place in the layer's staging
     };
     std::vector<std::vector<Copy>> copies_;  // [MoE layer]
 };

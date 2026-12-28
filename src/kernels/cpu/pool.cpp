@@ -25,7 +25,6 @@ constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
 }
 thread_local int t_dom = -1;   // the calling thread's L3 share (l3_split)
 constexpr double kColsShare = 0.2;   // of the down rows' bytes, what a product by columns reads
-int cols_row(int r) { return (r + kMxfp4ColsUnit - 1) / kMxfp4ColsUnit * kMxfp4ColsUnit; }
 }  // namespace
 
 int ExpertPool::thread_domain() { return t_dom; }
@@ -276,7 +275,7 @@ uint32_t ExpertPool::begin_batch(int n, bool shares) {
     done_.store(0, std::memory_order_relaxed);
     const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
     if (shares) {   // the native batch's lists by L3 share; the plain list stays empty
-        const uint32_t gu = (uint32_t) (fused_n_ * (fused_gu_parts_ / dom_n_)), dn = (uint32_t) (fused_n_ * (fused_d_parts_ / dom_n_));
+        const uint32_t gu = (uint32_t) (fused_gu_n_ * (fused_gu_parts_ / dom_n_)), dn = (uint32_t) (fused_n_ * (fused_d_parts_ / dom_n_));
         for (int d = 0; d < dom_n_; ++d) {
             dom_gu_[d].left.store(gu, std::memory_order_relaxed);
             dom_dn_[d].left.store(dn, std::memory_order_relaxed);
@@ -342,6 +341,15 @@ void ExpertPool::wait_ready(int e) {
     }
 }
 
+bool ExpertPool::wait_hidden() {
+    int in = hidden_in_.load(std::memory_order_acquire);
+    if (in == 0) {
+        in = hidden_.wait == nullptr || hidden_.wait(hidden_.ctx) ? 1 : -1;
+        hidden_in_.store(in, std::memory_order_release);
+    }
+    return in > 0;
+}
+
 namespace {
 constexpr int kPromptRows = 16;
 
@@ -394,7 +402,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             native_down_range(e, 0, (int) nfmt_->n_embd);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
-            const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
+            const int n = fused_gu_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             Mark* mk = timed_ ? &marks_[(size_t) (id >= 0 ? id : n_)] : nullptr;
             const int64_t t0 = mk != nullptr ? now_ns() : 0;
             const bool gu = (int) i < n * pg;
@@ -403,7 +411,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 run_gu_task(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff), mk);
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
-                run_down_task(e, part_row(part, pd, (int) nfmt_->n_embd), part_row(part + 1, pd, (int) nfmt_->n_embd), mk);
+                run_down_task(e, part, part_row(part, pd, (int) nfmt_->n_embd), part_row(part + 1, pd, (int) nfmt_->n_embd), mk);
             }
             if (mk != nullptr) mark_part(*mk, t0, gu);
         }
@@ -423,7 +431,7 @@ void ExpertPool::drain_domains(int id, uint32_t epoch) {
             int ci = claim_from(head, epoch);
             if (ci < 0) continue;
             const int parts = (phase == 0 ? fused_gu_parts_ : fused_d_parts_) / D;
-            const uint32_t count = (uint32_t) (parts * fused_n_);
+            const uint32_t count = (uint32_t) (parts * (phase == 0 ? fused_gu_n_ : fused_n_));
             const int rows = (int) (phase == 0 ? nfmt_->n_ff : nfmt_->n_embd);
             const int R0 = domain_row(d, rows), R = domain_row(d + 1, rows) - R0;
             // Gate/up writes aligned scratch rows. Split on cache lines when
@@ -443,7 +451,7 @@ void ExpertPool::drain_domains(int id, uint32_t epoch) {
                 Mark* mk = timed_ ? &marks_[(size_t) (id >= 0 ? id : n_)] : nullptr;
                 const int64_t t0 = mk != nullptr ? now_ns() : 0;
                 if (phase == 0) run_gu_task(e, r0, r1, mk);
-                else run_down_task(e, r0, r1, mk);
+                else run_down_task(e, d * parts + lp, r0, r1, mk);
                 if (mk != nullptr) mark_part(*mk, t0, phase == 0);
                 // The final part acquires all prior results on this list before
                 // publishing them together to the host.
@@ -467,21 +475,24 @@ void ExpertPool::run_gu_task(int e, int r0, int r1, Mark* mk) {
     }
 }
 
-void ExpertPool::run_down_task(int e, int r0, int r1, Mark* mk) {
+void ExpertPool::run_down_task(int e, int part, int r0, int r1, Mark* mk) {
     // every gate/up task is claimed before any down task, so this waits only for tasks already running; the wait
     // would leave the memory bus idle, so it first pulls this part's down rows into the cache
-    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+    const bool handed = mjobs_[e].hidden[0] != nullptr;
+    if ((handed ? hidden_in_ : fused_[(size_t) e].ready).load(std::memory_order_acquire) == 0) {
         const int64_t w0 = mk != nullptr ? now_ns() : 0;
         if (mjobs_[e].down_cols) {
-            if (cols_row(r0) < cols_row(r1)) mxfp4_cols_prefetch(mjobs_[e].down_cols, (int) nfmt_->n_ff, cols_row(r0));
+            if (part < kMxfp4ColsParts) mxfp4_cols_prefetch(mjobs_[e].down_cols, (int) nfmt_->n_ff, (int) nfmt_->n_embd, part);
         } else {
             prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
                                  (size_t) (r1 - r0) * nfmt_->d_row);
         }
-        if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
+        if (!handed && fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
         if (mk != nullptr) mk->ready += now_ns() - w0;
     }
-    native_down_range(e, r0, r1);
+    if (handed && !wait_hidden()) return;
+    if (mjobs_[e].down_cols) native_down_columns(e, part);
+    else native_down_range(e, r0, r1);
 }
 
 void ExpertPool::mark_part(Mark& m, int64_t t0, bool gu) const {
@@ -616,12 +627,26 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         return;
     }
     const void* hq[MAXT];
-    for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    for (int t = 0; t < j.nt; ++t) hq[t] = j.hidden[0] ? j.hidden[t] : sb.hq[t];
     if (j.down_cols) {
-        mxfp4_cols_rows(j.down_cols, (int) nfmt_->n_ff, (int) nfmt_->n_embd, hq, j.nt, j.out, cols_row(r0), cols_row(r1));
+        mxfp4_cols_rows(j.down_cols, (int) nfmt_->n_ff, (int) nfmt_->n_embd, hq, j.nt, j.out);
         return;
     }
     native_down_rows(*nfmt_, j.blob, hq, j.nt, j.out, r0, r1);
+}
+
+float* ExpertPool::columns_acc(int e, int t, int part) const {
+    return cols_acc_.get() + (((size_t) e * MAXT + (size_t) t) * kMxfp4ColsParts + (size_t) part) * (size_t) nfmt_->n_embd;
+}
+
+void ExpertPool::native_down_columns(int e, int part) {
+    if (part >= kMxfp4ColsParts) return;
+    const ExpertJobMulti& j = mjobs_[e];
+    const int n_in = (int) nfmt_->n_ff, n_out = (int) nfmt_->n_embd;
+    for (int t = 0; t < j.nt; ++t)
+        mxfp4_cols_part(j.down_cols, n_in, n_out, j.hidden[0] ? j.hidden[t] : split_multi_[(size_t) e].hq[t], part, columns_acc(e, t, part));
+    if (fused_[(size_t) e].down_left.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    for (int t = 0; t < j.nt; ++t) mxfp4_cols_sum(columns_acc(e, t, 0), n_out, j.out[t]);
 }
 
 void ExpertPool::native_quantize(int e) {
@@ -698,9 +723,12 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // The share of tasks follows the share of bytes of the two projections.
     const double down_bytes = (double) (f.d_row * (size_t) f.n_embd) * (jobs[0].down_cols ? kColsShare : 1.0);
     gu_share = (double) f.down_off / ((double) f.down_off + down_bytes);
+    int whole = 0;
+    while (whole < nb && jobs[whole].hidden[0] == nullptr) ++whole;
     fused_n_ = nb;
+    fused_gu_n_ = whole;
     fused_tail_ = threads;
-    fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
+    fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / (std::max)(whole, 1))));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     if (dom_n_ > 1) {   // whole parts per L3 share, each share's short tail parts as many as its threads
         const int D = dom_n_;
@@ -712,15 +740,22 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         const int min_down = !avx512 && nb <= threads ? (std::min)(8, 2 * fused_tail_) : 1;
         fused_d_parts_ = D * (std::min)((int) f.n_embd / D, (std::max)(min_down, (int) std::lround((double) fused_d_parts_ / D)));
     }
-    if (jobs[0].down_cols) {   // a part a unit
-        const int units = (int) f.n_embd / kMxfp4ColsUnit;
-        fused_d_parts_ = (units + dom_n_ - 1) / dom_n_ * dom_n_;
+    if (jobs[0].down_cols) {
+        fused_d_parts_ = (kMxfp4ColsParts + dom_n_ - 1) / dom_n_ * dom_n_;
+        if (const size_t n = (size_t) kMaxSplitMulti * MAXT * kMxfp4ColsParts * (size_t) f.n_embd; n > cols_acc_n_) {
+            cols_acc_.reset(static_cast<float*>(platform::alloc_aligned(n * sizeof(float), 64)));
+            if (!cols_acc_) throw std::bad_alloc();
+            cols_acc_n_ = n;
+        }
     }
+    if (whole == 0) gu_share = 0;
+    hidden_in_.store(0, std::memory_order_relaxed);
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
+        fused_[(size_t) e].down_left.store(kMxfp4ColsParts, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
-    return nb * (fused_gu_parts_ + fused_d_parts_);
+    return whole * fused_gu_parts_ + nb * fused_d_parts_;
 }
 
 void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const BatchInputs* inputs) {
@@ -783,8 +818,9 @@ void ExpertPool::finish_split_multi_native() {
     pend_tasks_ = 0;
 }
 
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool allow_whole) {
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool allow_whole, HiddenWait hidden) {
     if (n <= 0) return;
+    hidden_ = hidden;
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);

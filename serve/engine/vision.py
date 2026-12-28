@@ -9,11 +9,10 @@ import threading
 import time
 import uuid
 import queue
-from dataclasses import replace
 from pathlib import Path
 
 from serve.engine import lifeline, video
-from serve.engine.image_source import ImageSources, check_local_file, load_image, local_path
+from serve.engine.image_source import ImageSources, SavedVideo, check_local_file, load_image, local_path, save_video
 from serve.engine.workdir import WorkDir
 from serve.engine.process import frame_pipes
 from serve.frontend import VideoSource
@@ -91,6 +90,7 @@ class Vision:
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.times: dict[str, list[float]] = {}         # each cached video's pair times
+        self.versions: dict[str, str] = {}              # a video source's version -> its content (SavedVideo)
         self.frame_pixels = min(video.FRAME_PIXELS, (cfg.get("max_tokens") or 1 << 20) * video.CELL ** 2)
         self.video_tokens = cfg.get("video_max_tokens") or (video.MAX_TOKENS if cfg.get("gpu") else video.TOKENS)
 
@@ -170,42 +170,70 @@ class Vision:
         return out
 
     def _clip(self, source: str, allowed: ImageSources | None, context: int) -> video.Clip:
-        """A video's frames; none are decoded while its embeddings are cached. A local client's own file is decoded where
-        it lies, whatever its size."""
+        """A video's frames; nothing is decoded, or read again, while its embeddings are cached. A local client's own file is
+        decoded where it lies, whatever its size; any other source is saved to a file first."""
         if not video.available():
             raise ValueError(video.NEEDS_FFMPEG)
         limit = min(self.video_tokens, context * 3 // 4) if context else self.video_tokens
-        allowed = replace(allowed or ImageSources(), what="video", max_bytes=video.VIDEO_MAX_BYTES)
-        if allowed.local and not source[:8].lower().startswith(("data:", "http://", "https://")):
-            path = local_path(source)
-            check_local_file(path, allowed)
-            key = video.file_key(path)
 
-            def cut(frames):
-                return video.decode(path, frames, self.frame_pixels, limit)
-        else:
-            data = load_image(source, allowed)
-            key = hashlib.sha256(data).hexdigest()[:32]
-
-            def cut(frames):
-                return video.decode_bytes(data, frames, self.frame_pixels, limit)
-
-        def load():
-            if not self.dir.is_dir():
-                with self.lock:
-                    self._ensure_dir()
-            frames = self.dir / f"{uuid.uuid4().hex}.frames"
+        def cut(path: str):
+            frames = self._new_file(".frames")
             try:
-                return *cut(frames), frames
+                return *video.decode(path, frames, self.frame_pixels, limit), frames
             except BaseException:
                 frames.unlink(missing_ok=True)
                 raise
 
-        key = f"{key}-{limit}"
-        times, cached = self.times.get(key), self.cache.get(key)    # without the lock: another request may be encoding
-        if times and cached:
-            return video.Clip(key, times, cached[1], None, load)
-        return video.Clip(key, *load(), load)
+        def cached(key: str) -> bool:                   # without the lock: another request may be encoding
+            return f"{key}-{limit}" in self.cache and f"{key}-{limit}" in self.times
+
+        def clip(key: str, load) -> video.Clip:
+            key = f"{key}-{limit}"
+            times, rows = self.times.get(key), self.cache.get(key)
+            return video.Clip(key, times, rows[1], None, load) if times and rows else video.Clip(key, *load(), load)
+
+        if (allowed := allowed or ImageSources()).local and not source[:8].lower().startswith(("data:", "http://", "https://")):
+            path = local_path(source)
+            check_local_file(path, allowed, "video")
+            return clip(video.file_key(path), lambda: cut(path))
+
+        def fetch(known) -> SavedVideo:
+            saved = SavedVideo(self._new_file(".src"), known)
+            save_video(source, allowed, saved)
+            if saved.version:
+                self.versions.pop(saved.version, None)
+                self.versions[saved.version] = saved.key
+                while len(self.versions) > 1024:
+                    self.versions.pop(next(iter(self.versions)), None)
+            return saved
+
+        def known(version: str) -> str | None:
+            key = self.versions.get(version)
+            return key if key and cached(key) else None
+
+        first = fetch(known)
+        key, waiting = first.key, [first] if first.read else []
+
+        def load():
+            saved = waiting.pop() if waiting else fetch(lambda version: None)
+            try:
+                if saved.key != key:
+                    raise ValueError("the video changed while the request waited")
+                return cut(str(saved.path))
+            finally:
+                saved.path.unlink(missing_ok=True)
+
+        try:
+            return clip(key, load)
+        finally:                                        # not decoded: the same content is cached from another source
+            if waiting:
+                waiting.pop().path.unlink(missing_ok=True)
+
+    def _new_file(self, suffix: str) -> Path:
+        if not self.dir.is_dir():
+            with self.lock:
+                self._ensure_dir()
+        return self.dir / f"{uuid.uuid4().hex}{suffix}"
 
     @staticmethod
     def _exif_rotated(data: bytes) -> bool:
@@ -413,6 +441,7 @@ class EngineVision(Vision):
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}
         self.times: dict[str, list[float]] = {}
+        self.versions: dict[str, str] = {}
         self.frame_pixels = video.FRAME_PIXELS
         self.video_tokens = cfg.get("video_max_tokens") or video.MAX_TOKENS
 

@@ -20,10 +20,15 @@ a `data:` URL, an `http(s)` URL or a path, under the [rules for images](image-so
 
 | Limit | |
 |---|---|
-| File | 512 MiB; none for a path named from the server's machine |
+| Path from the server's machine | any size; read where it lies |
+| URL, or `--image-dir` path from another machine | `--video-max-mib` (default 8192), read within 10 min |
+| `data:` URL | about 190 MiB: the request body's limit, [`max-payload-mib`](index.md#server), less a quarter for base64 |
 | Frame | 64 megapixels |
-| Decoding | 300 s, two videos at a time |
+| Decoding | 10 min, two videos at a time |
 | Containers | MP4/MOV, Matroska/WebM, AVI, MPEG, FLV, Ogg, ASF, GIF; no playlists |
+
+A URL's video is saved to the temporary folder while it is decoded, then deleted; 2 GiB of that disk stay free. A follow-up asks the
+site again and downloads nothing if the `ETag` (or date and size) is the same. Without either, it is downloaded each time.
 
 ## What the model sees
 

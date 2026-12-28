@@ -9,12 +9,14 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import hashlib
 import http.client
 import ipaddress
 import ntpath
 import os
 import queue
 import re
+import shutil
 import socket
 import ssl
 import stat
@@ -23,12 +25,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 from serve.security import is_ip
 
 IMAGE_MAX_BYTES = 32 << 20                      # one image's bytes, from any source
 IMAGE_READ_S = 60.0                             # one source's whole read, name lookup and connect included
+VIDEO_MAX_BYTES = 8 << 30                       # one video's (--video-max-mib)
+VIDEO_READ_S = 600.0                            # a video's whole read; a host silent for IMAGE_READ_S ends it sooner
+DISK_FREE = 2 << 30                             # a video being saved leaves this much of the disk free
 USER_AGENT = "local-server"
 USAGE = "an image or video must be a data: URL, an http(s) URL or a local file path"
 POLICY = "image source refused by server policy"
@@ -56,21 +62,82 @@ _NT_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
                 *(f"{d}{n}" for d in ("COM", "LPT") for n in (*"0123456789", "\u00b9", "\u00b2", "\u00b3"))}
 
 
+class SavedVideo:
+    """A video read into the file `path` instead of memory. `key` names its bytes. `known(version)`: the key of a version
+    of the source (a file's identity, a URL's validators) that is not needed again; such a source is left unread."""
+
+    def __init__(self, path: Path, known=lambda version: None):
+        self.path, self.known = path, known
+        self.key = self.version = None
+        self._hash, self._out, self._checked = hashlib.sha256(), None, 0
+        self._lock, self._ended = threading.Lock(), False           # a read past its deadline may still be running
+
+    @property
+    def read(self) -> bool:
+        """Whether the file holds the video; False: the version was known."""
+        return self._out is not None
+
+    def begin(self, version: str | None, size: int | None = None) -> bool:
+        """Whether the bytes of this version, `size` of them if that is known, are needed."""
+        self.version = version
+        self.key = self.known(version) if version else None
+        if self.key is None:
+            self._room(size or 0)
+            with self._lock:
+                if self._ended:
+                    raise TimeoutError
+                self._out = open(self.path, "wb")
+        return self.key is None
+
+    def write(self, piece: bytes) -> None:
+        self._checked += len(piece)
+        if self._checked >= 64 << 20:
+            self._checked = 0
+            self._room(0)
+        self._hash.update(piece)
+        self._out.write(piece)
+
+    def _room(self, size: int) -> None:
+        if shutil.disk_usage(self.path.parent).free < size + DISK_FREE:
+            raise NoRoom
+
+    def end(self, whole: bool) -> None:
+        with self._lock:
+            self._ended = True
+            if self._out is not None:
+                self._out.close()
+                self.key = self._hash.hexdigest()[:32] if whole else None
+            if not whole:
+                self.path.unlink(missing_ok=True)
+
+
+class NoRoom(Exception):
+    """The disk of the server's temporary folder has no room for the video."""
+
+
 @dataclass(frozen=True)
 class ImageSources:
     """What one request may name. `url_hosts`: (host, port or None for the scheme's default). `dirs`: real paths.
-    `remote_only`: no request counts as local. `local`, `why` and `peer` come from the request's connection."""
+    `remote_only`: no request counts as local. `video_bytes`: the most one video may have. `local`, `why` and `peer` come
+    from the request's connection."""
     url_hosts: tuple[tuple[str, int | None], ...] = ()
     dirs: tuple[str, ...] = ()
     remote_only: bool = False
+    video_bytes: int = VIDEO_MAX_BYTES
     local: bool = False
     why: str = "no-peer"
     peer: str = ""
-    what: str = "image"                         # what is read, for the messages, and its size limit
-    max_bytes: int | None = None                # None: IMAGE_MAX_BYTES
+    save: SavedVideo | None = None              # where a video goes; None: an image, into memory
+
+    @property
+    def what(self) -> str:
+        return "image" if self.save is None else "video"
 
     def cap(self) -> int:
-        return IMAGE_MAX_BYTES if self.max_bytes is None else self.max_bytes
+        return IMAGE_MAX_BYTES if self.save is None else self.video_bytes
+
+    def seconds(self) -> float:
+        return IMAGE_READ_S if self.save is None else VIDEO_READ_S
 
     def too_large(self) -> str:
         return f"the {self.what} is larger than {self.cap() >> 20} MiB"
@@ -104,8 +171,9 @@ def parse_url_host(text: str) -> tuple[str, int | None]:
     return _canonical_host(host), port
 
 
-def image_sources_of(hosts=(), dirs=(), remote_only: bool = False) -> ImageSources:
-    """The operator's settings: --image-url-host, --image-dir, --image-remote-only. ValueError on a bad entry."""
+def image_sources_of(hosts=(), dirs=(), remote_only: bool = False, video_bytes: int = VIDEO_MAX_BYTES) -> ImageSources:
+    """The operator's settings: --image-url-host, --image-dir, --image-remote-only, --video-max-mib. ValueError on a bad
+    entry."""
     out = []
     for d in dirs:
         real = os.path.realpath(os.path.expanduser(d))
@@ -113,7 +181,7 @@ def image_sources_of(hosts=(), dirs=(), remote_only: bool = False) -> ImageSourc
             raise ValueError(f"--image-dir {d}: not a directory")
         out.append(real)
     return ImageSources(url_hosts=tuple(dict.fromkeys(parse_url_host(h) for h in hosts)), dirs=tuple(dict.fromkeys(out)),
-                        remote_only=remote_only)
+                        remote_only=remote_only, video_bytes=video_bytes)
 
 
 def _canonical_host(host: str) -> str:
@@ -210,9 +278,10 @@ def windows_path_refused(path: str) -> bool:
     return False
 
 
-def _read_handle(fd: int, cap: int) -> bytes:
-    """The bytes of an open regular file, at most the cap; the handle is closed. OverflowError past the cap, OSError
-    for anything but a regular file."""
+def _read_handle(fd: int, allowed: ImageSources, path: str) -> bytes:
+    """The bytes of an open regular file, at most the cap, or b"" once they are saved; the handle is closed. OverflowError
+    past the cap, OSError for anything but a regular file."""
+    cap, save = allowed.cap(), allowed.save
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -223,10 +292,24 @@ def _read_handle(fd: int, cap: int) -> bytes:
         os.close(fd)
         raise
     with os.fdopen(fd, "rb") as f:
+        if save is not None:
+            if save.begin(f"{os.path.realpath(path)}\0{info.st_size}\0{info.st_mtime_ns}", info.st_size):
+                _pour(lambda: f.read(1 << 20), save.write, cap)
+            return b""
         data = f.read(cap + 1)              # also for a file that grew, or that reports no size
     if len(data) > cap:
         raise OverflowError
     return data
+
+
+def _pour(read, write, cap: int) -> None:
+    """Every piece of `read()` into `write`, up to the cap (OverflowError)."""
+    total = 0
+    while piece := read():
+        total += len(piece)
+        if total > cap:
+            raise OverflowError
+        write(piece)
 
 
 def _open_flags() -> int:
@@ -247,24 +330,24 @@ def local_path(source: str) -> str:
     return path
 
 
-def check_local_file(path: str, allowed: ImageSources) -> None:
+def check_local_file(path: str, allowed: ImageSources, what: str) -> None:
     """Before an open, which can have side effects on a device."""
     if not path:
         raise ValueError(USAGE)
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
-            raise _local_failed(allowed, f"the {allowed.what} path is not a regular file", path)
+            raise _local_failed(allowed, f"the {what} path is not a regular file", path)
     except FileNotFoundError:
-        raise _local_failed(allowed, f"the {allowed.what} file does not exist", path) from None
+        raise _local_failed(allowed, f"the {what} file does not exist", path) from None
     except OSError as e:
-        raise _local_failed(allowed, f"the {allowed.what} file could not be read", path, e.strerror or "error") from None
+        raise _local_failed(allowed, f"the {what} file could not be read", path, e.strerror or "error") from None
 
 
 def _read_local_file(source: str, allowed: ImageSources) -> bytes:
     path = local_path(source)
-    check_local_file(path, allowed)
+    check_local_file(path, allowed, allowed.what)
     try:
-        return _read_handle(os.open(path, _open_flags()), allowed.cap())
+        return _read_handle(os.open(path, _open_flags()), allowed, path)
     except OverflowError:
         raise _local_failed(allowed, allowed.too_large(), path) from None
     except OSError as e:
@@ -320,7 +403,7 @@ def _read_allowed_file(source: str, allowed: ImageSources, windows: bool = os.na
         root = next((r for r in allowed.dirs if _within(real, r)), None)
         if root is None or real == root:
             raise refused
-        return _read_handle(_open_under(root, real), allowed.cap())
+        return _read_handle(_open_under(root, real), allowed, real)
     except OverflowError:
         raise _failed(allowed, allowed.too_large(), "kind=path") from None
     except (OSError, ValueError) as e:
@@ -385,19 +468,27 @@ class _WatchedHTTPS(_Watched, urllib.request.HTTPSHandler):
     pass
 
 
-def _read_response(r, cap: int) -> bytes:
-    """The response's bytes up to the cap. At the deadline _bounded ends the connection, which ends this loop."""
-    parts, total = [], 0
-    while True:
-        piece = r.read1(1 << 16)
-        if not piece:
-            if getattr(r, "length", None):              # read1 does not report a body cut short
-                raise http.client.IncompleteRead(b"", r.length)
-            return b"".join(parts)
-        total += len(piece)
-        if total > cap:
+def _version(r, source: str) -> tuple[str | None, int | None]:
+    """What a response's headers say about the source: its version (None: they do not tell), and its size."""
+    size = r.headers.get("Content-Length") or ""
+    tag = r.headers.get("ETag") or (size and r.headers.get("Last-Modified"))
+    return f"{source}\0{tag}\0{size}" if tag else None, int(size) if size.isascii() and size.isdigit() else None
+
+
+def _read_response(r, allowed: ImageSources, source: str) -> bytes:
+    """The response's bytes up to the cap, or b"" once they are saved. At the deadline _bounded ends the connection, which
+    ends this loop."""
+    parts, save = [], allowed.save
+    if save is not None:
+        version, size = _version(r, source)
+        if size is not None and size > allowed.cap():
             raise OverflowError
-        parts.append(piece)
+        if not save.begin(version, size):
+            return b""
+    _pour(lambda: r.read1(1 << 20 if save else 1 << 16), save.write if save else parts.append, allowed.cap())
+    if getattr(r, "length", None):                      # read1 does not report a body cut short
+        raise http.client.IncompleteRead(b"", r.length)
+    return b"".join(parts)
 
 
 def _read_local_url(source: str, allowed: ImageSources, watch: _Watch) -> bytes:
@@ -407,7 +498,7 @@ def _read_local_url(source: str, allowed: ImageSources, watch: _Watch) -> bytes:
         handler.watch = watch
     try:
         with urllib.request.build_opener(*handlers).open(req, timeout=IMAGE_READ_S) as r:
-            return _read_response(r, allowed.cap())
+            return _read_response(r, allowed, source)
     except OverflowError:
         raise _local_failed(allowed, allowed.too_large(), source) from None
     except urllib.error.HTTPError as e:
@@ -530,7 +621,7 @@ def _read_allowed_url(source: str, allowed: ImageSources, watch: _Watch) -> byte
     req = urllib.request.Request(source, headers={"User-Agent": USER_AGENT})
     try:
         with opener.open(req, timeout=IMAGE_READ_S) as r:
-            return _read_response(r, allowed.cap())
+            return _read_response(r, allowed, source)
     except OverflowError:
         raise _failed(allowed, allowed.too_large(), f"host={shown(host)}") from None
     except urllib.error.HTTPError as e:                 # with no redirect handler, every 3xx lands here too
@@ -564,10 +655,10 @@ def _bounded(read, allowed: ImageSources, source: str) -> bytes:
 
     threading.Thread(target=run, daemon=True, name="image-read").start()
     try:
-        data, error = done.get(timeout=IMAGE_READ_S)
+        data, error = done.get(timeout=allowed.seconds())
     except queue.Empty:
         watch.close()
-        message = f"the {allowed.what} source did not answer within {IMAGE_READ_S:.0f} s"
+        message = f"the {allowed.what} source did not answer within {allowed.seconds():.0f} s"
         raise ImageRefused(message if not allowed.local else f"{message}: {shown(source)}",
                            f"{message}: peer={shown(allowed.peer)}") from None
     if error is not None:
@@ -575,8 +666,23 @@ def _bounded(read, allowed: ImageSources, source: str) -> bytes:
     return data
 
 
+def save_video(source, allowed: ImageSources | None, save: SavedVideo) -> None:
+    """One request video into its file, under the policy; `save.key` then names it. Without a key no file is left."""
+    allowed, whole = replace(allowed or ImageSources(), save=save), False
+    try:
+        data = load_image(source, allowed)
+        if data:                                        # a data: URL's, which came with the request
+            save.begin(None, len(data))
+            save.write(data)
+        whole = True
+    except NoRoom:
+        raise _failed(allowed, "the server's temporary folder has no room for the video") from None
+    finally:
+        save.end(whole)
+
+
 def load_image(source, allowed: ImageSources | None = None) -> bytes:
-    """One request image's or video's bytes, under the policy; no policy is the remote one with nothing allowed."""
+    """One request image's bytes, under the policy; no policy is the remote one with nothing allowed."""
     allowed = allowed or ImageSources()
     if not isinstance(source, str) or not source:
         raise ValueError(USAGE)

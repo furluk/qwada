@@ -312,7 +312,7 @@ def main() -> int:
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:
-        image_sources = image_sources_of(a.image_url_host, a.image_dir, a.image_remote_only)
+        image_sources = image_sources_of(a.image_url_host, a.image_dir, a.image_remote_only, a.video_max_mib << 20)
     except ValueError as e:
         fail(str(e))
     try:                                                # fail fast if the port is taken
@@ -346,6 +346,8 @@ def main() -> int:
         return 2
     if a.max_payload_mib < 1:
         fail(f"--max-payload-mib {a.max_payload_mib} must be at least 1")
+    if a.video_max_mib < 1:
+        fail(f"--video-max-mib {a.video_max_mib} must be at least 1")
     svc.max_payload = a.max_payload_mib << 20
     try:
         svc.api_key = api_key_of(a.api_key)

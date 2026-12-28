@@ -12,7 +12,8 @@
 //   3. a mount advances a checkpoint's stamp and the rotation then takes a different leaf;
 //   4. a one-slot budget has no room for root and leaf, so the pin is off and the oldest leaves (the
 //      newest point stays, as before);
-//   5. the policy is pure: the same stamps, the same victim.
+//   5. the policy is pure: the same stamps, the same victim;
+//   6. a batch slot keeps its conversation's shortest and longest checkpoint, one at its very end included.
 #include "qwada/program/conv_cache.hpp"
 
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <vector>
 
 using qwada::program::conv_cache::eviction_victim;
+using qwada::program::conv_cache::slot_ends;
 
 namespace {
 int g_fail = 0;
@@ -61,6 +63,17 @@ int main() {
         const size_t a = eviction_victim(stamps.data(), stamps.size(), 4);
         const size_t b = eviction_victim(stamps.data(), stamps.size(), 4);
         check(a == 1 && b == 1, "ties among equally stale leaves: the earlier index, deterministically");
+    }
+    {
+        const std::vector<int64_t> lengths = {900, 100, 0, 500, 1200};
+        const auto at_end = slot_ends(lengths.data(), lengths.size(), 900);
+        check(at_end.root == 1 && at_end.last == 0, "a slot keeps the checkpoint at its very end");
+        const auto past = slot_ends(lengths.data(), lengths.size(), 901);
+        check(past.root == 1 && past.last == 0, "and the one just before its end");
+        const auto one = slot_ends(lengths.data(), lengths.size(), 100);
+        check(one.root == 1 && one.last == 1, "a single one is both");
+        const auto none = slot_ends(lengths.data(), lengths.size(), 99);
+        check(none.root < 0 && none.last < 0, "none within what it holds: none kept");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

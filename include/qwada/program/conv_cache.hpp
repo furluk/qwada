@@ -40,4 +40,20 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
+/// The two checkpoints a batch slot keeps, as indices in `lengths` (-1: none): the shortest, which other conversations
+/// may share, and the longest, where its next turn goes on. One at the slot's very end counts: a prompt read in its own
+/// slot ends at its turn's checkpoint. A length of 0 is not a checkpoint of this conversation.
+struct SlotEnds {
+    int root = -1, last = -1;
+};
+inline SlotEnds slot_ends(const int64_t* lengths, size_t n, int64_t held) {
+    SlotEnds e;
+    for (size_t i = 0; i < n; ++i) {
+        if (lengths[i] <= 0 || lengths[i] > held) continue;
+        if (e.last < 0 || lengths[i] > lengths[e.last]) e.last = (int) i;
+        if (e.root < 0 || lengths[i] < lengths[e.root]) e.root = (int) i;
+    }
+    return e;
+}
+
 }  // namespace qwada::program::conv_cache

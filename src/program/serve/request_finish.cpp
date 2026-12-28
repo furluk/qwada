@@ -155,15 +155,14 @@ Flow Request::complete() {
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
             // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
             // system prompt, which other requests may share)
-            const ConvCheckpoint *best = nullptr, *root = nullptr;
+            std::vector<int64_t> lengths;
             for (const ConvCheckpoint& c : runtime_.checks)
-                if (c.ids.size() < runtime_.live.size() &&
-                    qwada::core::conversation_ids_equal(c.ids.data(), c.ids.size(), runtime_.live.data())) {
-                    if (best == nullptr || c.ids.size() > best->ids.size()) best = &c;
-                    if (root == nullptr || c.ids.size() < root->ids.size()) root = &c;
-                }
-            if (root != nullptr && root != best) sl.checks.push_back(*root);
-            if (best != nullptr) sl.checks.push_back(*best);
+                lengths.push_back(c.ids.size() <= runtime_.live.size() &&
+                                  qwada::core::conversation_ids_equal(c.ids.data(), c.ids.size(), runtime_.live.data())
+                                      ? (int64_t) c.ids.size() : 0);
+            const auto ends = qwada::program::conv_cache::slot_ends(lengths.data(), lengths.size(), (int64_t) runtime_.live.size());
+            if (ends.root >= 0 && ends.root != ends.last) sl.checks.push_back(runtime_.checks[(size_t) ends.root]);
+            if (ends.last >= 0) sl.checks.push_back(runtime_.checks[(size_t) ends.last]);
             qwada::log::info("qwada batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }

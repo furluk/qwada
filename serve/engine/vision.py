@@ -4,9 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -16,6 +14,7 @@ from pathlib import Path
 
 from serve.engine import lifeline, video
 from serve.engine.image_source import ImageSources, check_local_file, load_image, local_path
+from serve.engine.workdir import WorkDir
 from serve.engine.process import frame_pipes
 from serve.frontend import VideoSource
 from serve.util.console import tagged
@@ -77,7 +76,8 @@ class Vision:
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
         if cfg.get("max_tokens") is not None:
             args += ["--max-tokens", str(cfg["max_tokens"])]
-        self.dir = Path(tempfile.mkdtemp(prefix="qwada-vision-"))
+        self.work = WorkDir("qwada-vision-")
+        self.dir = self.work.path
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
@@ -394,7 +394,7 @@ class Vision:
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""
         self._quit()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        self.work.close()
 
 
 class EngineVision(Vision):
@@ -403,7 +403,8 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict):
-        self.dir = Path(tempfile.mkdtemp(prefix="qwada-vision-"))
+        self.work = WorkDir("qwada-vision-")
+        self.dir = self.work.path
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0
@@ -429,7 +430,7 @@ class EngineVision(Vision):
 
     def close(self):
         """Shutdown: the work folder goes with the embeddings cached in it."""
-        shutil.rmtree(self.dir, ignore_errors=True)
+        self.work.close()
 
     def _encode_pinned(self, images: list, pins: list[str]) -> list[tuple[Path, int, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""

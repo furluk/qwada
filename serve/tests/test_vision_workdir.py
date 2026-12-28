@@ -8,8 +8,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.engine import workdir  # noqa: E402
 from serve.engine.vision import EngineVision, Vision  # noqa: E402
 
 
@@ -56,9 +58,10 @@ class WorkDir(unittest.TestCase):
 
     def test_shutdown_removes_the_folder_and_an_unload_keeps_it(self):
         with tempfile.TemporaryDirectory() as tmp:
-            v = self._bare(Path(tmp) / "work")
-            v.proc = None
-            v.dir.mkdir()
+            with mock.patch.object(tempfile, "tempdir", tmp):
+                work = workdir.WorkDir("work-")
+            v = self._bare(work.path)
+            v.proc, v.work = None, work
             (v.dir / "k.sve").write_bytes(b"e")
             v.unload()                                   # the cache outlives an unload
             self.assertTrue((v.dir / "k.sve").is_file())

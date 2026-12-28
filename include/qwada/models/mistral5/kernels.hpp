@@ -121,6 +121,10 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* do
 /// prompt that the CPU computed.
 void moe_scatter(const float* rows, const int32_t* pair, int n, int width, float* out, void* stream);
 
+/// to = from, `bytes` of them, one side in mapped host memory (both 16-byte aligned, room for whole 16 bytes). A copy of the
+/// copy engine's that waits for its stream can hold up the other streams' copies; this one does not.
+void mapped_copy(const void* from, void* to, size_t bytes, void* stream);
+
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
 /// The shapes of one DeltaProduct layer.

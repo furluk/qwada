@@ -45,14 +45,23 @@ public:
     /// ones are free.
     std::vector<Carry> resize(int64_t n);
 
+    /// Up to `most` items of a layer without a slot, those of its best experts first.
+    std::vector<int> missing(int layer, int most) const;
+
     /// Up to `most` moves into free slots of layers that hold fewer than their number, best items first.
     std::vector<Move> fills(int most) const;
     /// Up to `most` exchanges worth their copy, at most one a part in a layer.
     std::vector<Move> swaps(int most) const;
     /// The copies are in: the items hold their slots, and those of the ones that leave are free.
     void done(const std::vector<Move>& moves);
-    /// The slot of the layer's worst holder whose expert counts[] has no row for, now item e's; -1 when all are worth more.
-    int32_t claim(int layer, int e, const int32_t* counts);
+    /// A layer's holders whose experts counts[] has no row for, the worst first.
+    struct Holders {
+        std::vector<std::pair<float, int>> items;
+        size_t next = 0;
+    };
+    Holders holders(int layer, const int32_t* counts) const;
+    /// The slot of the next of `holders`, now item e's; -1 when all are worth more.
+    int32_t claim(int layer, int e, Holders& holders);
 
 private:
     size_t key(int layer, int e) const { return (size_t) layer * n_expert_ + e; }

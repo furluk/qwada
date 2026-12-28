@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <thread>
 
 namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
@@ -115,7 +116,7 @@ void PromptPath::moe_ahead(const MoeWeights& mw, int rows, bool last, bool follo
     if (stage_n_ > 0) cudaStreamWaitEvent(st_, copied_[half], 0);
     moe_experts(w, blobs_ + (size_t) mw.layer * Experts::kParts * g_.n_expert, (int64_t) rows * g_.n_used);
     if (last) {   // its counts start the grouping's tables
-        cudaMemcpyAsync(counts_h_ + (size_t) mw.layer * g_.n_expert, w.group, (size_t) g_.n_expert * 4, cudaMemcpyDeviceToHost, st_);
+        mapped_copy(w.group, counts_h_ + (size_t) mw.layer * g_.n_expert, (size_t) g_.n_expert * 4, st_);
         counted_[(size_t) mw.layer] = rows;
     }
     if (stage_n_ > 0 && last) {
@@ -126,7 +127,51 @@ void PromptPath::moe_ahead(const MoeWeights& mw, int rows, bool last, bool follo
     moe_sum(mw, w, rows);
 }
 
-// The same once the layer's choices (chose_) are on the host, the mixer and the MLP launched: the card's own experts, then the
+// The layer's likely halves into its part of guess_, before its choices are known.
+void PromptPath::guess(int layer) {
+    guess_at_.assign((size_t) g_.n_expert * Experts::kParts, -1);
+    guessed_n_ = landed_ = 0;
+    likely_.clear();
+    if (guess_n_ == 0 || layer >= g_.n_moe) return;
+    likely_ = m_.experts().likely(layer, guess_n_);
+    guess_layer_ = layer;
+    cudaStreamWaitEvent(copy_, guess_used_[layer & 1], 0);
+}
+
+// The next `more` of them, by whole batches.
+void PromptPath::guess_more(int more) {
+    const Experts& ex = m_.experts();
+    const size_t slot = (size_t) ex.slot_bytes();
+    uint8_t* to = guess_ + (size_t) (guess_layer_ & 1) * guess_n_ * slot;
+    for (const int stop = std::min(guessed_n_ + more, (int) likely_.size()); guessed_n_ < stop;) {
+        const int end = std::min(guessed_n_ + kGuessBatch, (int) likely_.size());
+        for (int i = guessed_n_, n; i < end; i += n) {   // neighbours in RAM in one copy
+            for (n = 1; i + n < end && likely_[(size_t) (i + n)] == likely_[(size_t) i] + n;) ++n;
+            for (int j = i; j < i + n; ++j) guess_at_[(size_t) likely_[(size_t) j]] = j;
+            cudaMemcpyAsync(to + (size_t) i * slot, ex.host(guess_layer_, 0) + (size_t) likely_[(size_t) i] * slot, (size_t) n * slot,
+                            cudaMemcpyHostToDevice, copy_);
+        }
+        cudaEventRecord(guessed_[(size_t) (guessed_n_ / kGuessBatch)], copy_);
+        guessed_n_ = end;
+    }
+}
+
+// The guessed halves still on their way.
+int PromptPath::guesses_due() {
+    while (landed_ < guessed_n_ && cudaEventQuery(guessed_[(size_t) (landed_ / kGuessBatch)]) == cudaSuccess)
+        landed_ = std::min(landed_ + kGuessBatch, guessed_n_);
+    return guessed_n_ - landed_;
+}
+
+// Until the choices are on the host: more of them a few at a time, so that the copies the choices ask for find the link free.
+void PromptPath::guess_on() {
+    while (guessed_n_ < (int) likely_.size() && cudaEventQuery(chose_) == cudaErrorNotReady) {
+        if (guesses_due() > kGuessBatch) std::this_thread::yield();
+        else guess_more(kGuessBatch);
+    }
+}
+
+// The routed experts of a read of one chunk, once the layer's choices (chose_) are on the host, the mixer and the MLP launched: the card's own experts, then the
 // chosen ones it lacks. Those of the fewest rows go to the CPU, as many as it computes while the others are copied in.
 void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
     using Clock = std::chrono::steady_clock;
@@ -134,6 +179,9 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
     Experts& ex = m_.experts();
     const MoeBuf w = moe_buf();
     const int E = g_.n_expert, pairs = rows * g_.n_used;
+    const size_t slot = (size_t) ex.slot_bytes();
+    if (mw.layer == 0) guess(0);
+    guess_on();
     if (cudaEventSynchronize(chose_) != cudaSuccess) throw std::runtime_error("the prompt's routing failed");
     if (float ms = 0; timed_copies_ > 0 && cudaEventElapsedTime(&ms, copy_from_, copy_to_) == cudaSuccess)
         copy_ms_ += 0.3 * ((double) ms / timed_copies_ - copy_ms_);
@@ -144,27 +192,36 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
     for (int p = 0; p < pairs; ++p) ++count[(size_t) ids_h_[p]];
     unsigned long long* own = blobs_h_;
     std::vector<unsigned long long> at((size_t) E * Experts::kParts);   // the halves' addresses, 0 until they are to be copied in
+    const uint8_t* const guesses = guess_ + (size_t) (mw.layer & 1) * guess_n_ * slot;
+    const auto guessed = [&](int e, int i) { return guess_at_[(size_t) (e * Experts::kParts + i)]; };
     const auto halves_off = [&](int e) { return (at[(size_t) e] == 0) + (at[(size_t) (E + e)] == 0); };
     int off = 0;   // halves to copy
     for (int e = 0; e < E; ++e) {
-        for (int i = 0; i < Experts::kParts; ++i) at[(size_t) (i * E + e)] = (unsigned long long) ex.copy(mw.layer, e, i);
-        const bool whole = halves_off(e) == 0;
-        for (int i = 0; i < Experts::kParts; ++i) own[i * E + e] = whole ? at[(size_t) (i * E + e)] : 0;
+        bool whole = true;
+        for (int i = 0; i < Experts::kParts; ++i) {
+            unsigned long long& a = at[(size_t) (i * E + e)];
+            a = (unsigned long long) ex.copy(mw.layer, e, i);
+            whole = whole && a;
+            if (guessed(e, i) >= 0) a = (unsigned long long) (guesses + (size_t) guessed(e, i) * slot);
+        }
+        for (int i = 0; i < Experts::kParts; ++i) own[i * E + e] = halves_off(e) == 0 ? at[(size_t) (i * E + e)] : 0;
         if (!whole && count[(size_t) e] > 0) missing.push_back(e), off += halves_off(e);
     }
     ex.saw(mw.layer, count.data(), rows);
     // the CPU computes whole experts, best those without either half
-    std::stable_sort(missing.begin(), missing.end(), [&](int a, int b) { return count[(size_t) a] < count[(size_t) b]; });
+    const auto fewer = [&](int a, int b) { return count[(size_t) a] < count[(size_t) b]; };
+    std::stable_sort(missing.begin(), missing.end(), fewer);
     const auto part = std::stable_partition(missing.begin(), missing.end(), [&](int e) { return halves_off(e) == Experts::kParts; });
     const size_t none = (size_t) (part - missing.begin());
     std::vector<Experts::Share> shares;
     std::vector<int> share_of((size_t) E, -1);
     int cpu_pairs = 0;
     double work = 0;
+    const int due = guesses_due();
     while (ex.has_cpu() && shares.size() < none) {
         const int e = missing[shares.size()], n = count[(size_t) e];
         const double more = std::max(1.0, n / kCpuRows);
-        if (cpu_pairs + n > kCpuPairs || (work + more) * cpu_ms_ > (double) (off - Experts::kParts) * copy_ms_) break;
+        if (cpu_pairs + n > kCpuPairs || (work + more) * cpu_ms_ > (double) (due + off - Experts::kParts) * copy_ms_) break;
         share_of[(size_t) e] = (int) shares.size();
         shares.push_back({e, cpu_pairs, 0});
         cpu_pairs += n;
@@ -172,23 +229,50 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
         off -= Experts::kParts;
     }
     missing.erase(missing.begin(), missing.begin() + (std::ptrdiff_t) shares.size());
+    struct Started {   // the CPU's threads work while the copies and the card's products are launched
+        Experts& ex;
+        ~Started() { ex.finish(); }
+    } started{ex};
+    const auto t0 = Clock::now();
+    if (!shares.empty()) {
+        cpu_row_.resize((size_t) cpu_pairs);
+        for (int p = 0; p < pairs; ++p)
+            if (const int s = share_of[(size_t) ids_h_[p]]; s >= 0) {
+                const int to = shares[(size_t) s].first + shares[(size_t) s].n++;
+                cpu_row_[(size_t) to] = p / g_.n_used;
+                cpu_pair_[to] = p;
+            }
+        ex.start(mw.layer, shares, cpu_row_.data(), rows, lat_h_, cpu_rows_);
+    }
     // the most chosen first into slots they keep, the others through the staging
-    std::stable_sort(missing.begin(), missing.end(), [&](int a, int b) { return count[(size_t) a] < count[(size_t) b]; });
+    std::stable_sort(missing.begin(), missing.end(), fewer);
     struct Half {
         int e, part;
     };
     std::vector<std::pair<Half, uint8_t*>> kept;
+    bool copies = false;
+    Placement::Holders holders = ex.holders(mw.layer, count.data());
     for (auto e = missing.rbegin(); e != missing.rend(); ++e) {
         bool none_left = false;
         for (int i = 0; i < Experts::kParts && !none_left; ++i) {
-            if (at[(size_t) (i * E + *e)]) continue;
-            uint8_t* slot = ex.claim(mw.layer, *e, i, count.data());
-            if (slot) kept.push_back({{*e, i}, slot}), at[(size_t) (i * E + *e)] = (unsigned long long) slot;
-            else none_left = i == 0;
+            unsigned long long& a = at[(size_t) (i * E + *e)];
+            if (a && guessed(*e, i) < 0) continue;
+            uint8_t* to = ex.claim(mw.layer, *e, i, holders);
+            if (!to) {
+                none_left = i == 0;
+            } else if (a) {
+                cudaMemcpyAsync(to, reinterpret_cast<const void*>(a), slot, cudaMemcpyDeviceToDevice, copy_);
+                copies = true;
+            } else {
+                kept.push_back({{*e, i}, to});
+                a = (unsigned long long) to;
+            }
         }
         if (none_left) break;
     }
-    // the first round's experts have all they lacked in slots, the others halves to stage, a round's together
+    // those the guesses completed run with the card's own; the first round's have all they lacked in slots, the others halves to
+    // stage, a round's together
+    std::erase_if(missing, [&](int e) { return own[e] != 0; });
     std::sort(missing.begin(), missing.end());
     std::stable_partition(missing.begin(), missing.end(), [&](int e) { return halves_off(e) == 0; });
     const auto fits = [&](size_t from, std::vector<Half>& staged) {   // the round's end
@@ -201,13 +285,11 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
     };
 
     const auto run = [&](const unsigned long long* blobs) {
-        cudaMemcpyAsync(round_blobs_, blobs, (size_t) E * Experts::kParts * 8, cudaMemcpyHostToDevice, st_);
+        mapped_copy(blobs, round_blobs_, (size_t) E * Experts::kParts * 8, st_);
         moe_experts(w, round_blobs_, pairs);
     };
-    const size_t slot = (size_t) ex.slot_bytes();
     const auto host = [&](Half h) { return ex.host(mw.layer, h.e) + (size_t) h.part * slot; };
-    const bool copies = !missing.empty();
-    if (copies) cudaEventRecord(copy_from_, copy_);
+    if (!missing.empty()) cudaEventRecord(copy_from_, copy_);
     for (const auto& [h, to] : kept) cudaMemcpyAsync(to, host(h), slot, cudaMemcpyHostToDevice, copy_);
     const auto copy_in = [&](const std::vector<Half>& staged) {
         for (size_t i = 0, n; i < staged.size(); i += n) {   // neighbours in RAM in one copy
@@ -218,8 +300,11 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
     std::vector<Half> staged;
     size_t to = fits(0, staged);
     copy_in(staged);
-    if (copies) cudaEventRecord(copy_to_, copy_), cudaEventRecord(copied_[0], copy_), timed_copies_ = (int) (kept.size() + staged.size());
+    if (!missing.empty()) cudaEventRecord(copy_to_, copy_), timed_copies_ = (int) (kept.size() + staged.size());
+    if (copies || !missing.empty()) cudaEventRecord(copied_[0], copy_);
+    if (guessed_n_ > 0) cudaStreamWaitEvent(st_, guessed_[(size_t) ((guessed_n_ - 1) / kGuessBatch)], 0);
     run(own);
+    if (copies && missing.empty()) cudaStreamWaitEvent(st_, copied_[0], 0);   // a window may use the slots next
     int round = 1;
     for (size_t from = 0; from < missing.size(); ++round) {
         if (round >= kRounds) throw std::runtime_error("the prompt path's staging is too small");
@@ -240,16 +325,11 @@ void PromptPath::moe_chosen(const MoeWeights& mw, int rows) {
         run(blobs);
         from = to;
     }
+    cudaEventRecord(guess_used_[mw.layer & 1], st_);
+    guess(mw.layer + 1);
+    guess_more(std::min(kGuesses / 2, rows / 8));
     if (!shares.empty()) {
-        std::vector<int32_t> row((size_t) cpu_pairs);
-        for (int p = 0; p < pairs; ++p)
-            if (const int s = share_of[(size_t) ids_h_[p]]; s >= 0) {
-                const int at = shares[(size_t) s].first + shares[(size_t) s].n++;
-                row[(size_t) at] = p / g_.n_used;
-                cpu_pair_[at] = p;
-            }
-        const auto t0 = Clock::now();
-        ex.compute(mw.layer, shares, row.data(), rows, lat_h_, cpu_rows_);
+        ex.finish();
         cpu_ms_ += 0.3 * (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / work - cpu_ms_);
         moe_scatter(cpu_rows_, cpu_pair_, cpu_pairs, g_.n_latent, w.rows, st_);
     }
@@ -285,8 +365,8 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, const PromptState& st, b
         if (chosen_) {
             const MoeBuf w = moe_buf();
             moe_route(b.moe, w, c.rows);
-            cudaMemcpyAsync(ids_h_, w.ids, (size_t) c.rows * g_.n_used * 4, cudaMemcpyDeviceToHost, st_);
-            cudaMemcpyAsync(lat_h_, w.lat, (size_t) c.rows * g_.n_latent * 4, cudaMemcpyDeviceToHost, st_);
+            mapped_copy(w.ids, ids_h_, (size_t) c.rows * g_.n_used * 4, st_);
+            mapped_copy(w.lat, lat_h_, (size_t) c.rows * g_.n_latent * 4, st_);
             cudaEventRecord(chose_, st_);
         } else {
             moe_ahead(b.moe, c.rows, last, follows);

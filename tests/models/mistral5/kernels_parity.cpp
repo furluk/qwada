@@ -275,6 +275,19 @@ void residual() {
     ck(cudaStreamSynchronize(stream), "sync");
     check(same(to.host(), want), "moe_scatter: the pairs' rows, the others untouched");
     if (timed) std::printf("    %d pairs: moe_scatter %.1f us\n", kPairs, median_us([&] { moe_scatter(hr, hp, kPairs, L, to.p, stream); }));
+
+    const size_t n = (size_t) kPairs * L - 4;   // off the kernel's blocks
+    Dev<float> there(std::vector<float>((size_t) kPairs * L, 7.f));
+    mapped_copy(hr, there.p, n * 4, stream);
+    ck(cudaStreamSynchronize(stream), "sync");
+    auto copied = from;
+    std::fill(copied.begin() + (std::ptrdiff_t) n, copied.end(), 7.f);
+    check(same(there.host(), copied), "mapped_copy: from the host, the rest untouched");
+    std::fill(hr, hr + (size_t) kPairs * L, 7.f);
+    mapped_copy(there.p, hr, n * 4, stream);
+    ck(cudaStreamSynchronize(stream), "sync");
+    check(std::memcmp(hr, copied.data(), copied.size() * 4) == 0, "mapped_copy: back to the host");
+    if (timed) std::printf("    %.1f MB: mapped_copy to the host %.1f us\n", (double) n * 4e-6, median_us([&] { mapped_copy(there.p, hr, n * 4, stream); }));
     cudaFreeHost(hr), cudaFreeHost(hp);
 }
 

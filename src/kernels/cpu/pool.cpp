@@ -758,7 +758,15 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     return whole * fused_gu_parts_ + nb * fused_d_parts_;
 }
 
-void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const BatchInputs* inputs) {
+bool ExpertPool::order_whole(int nb) {
+    if (nb < 2 * (active_workers() + 1)) return false;
+    // Start the busiest experts first without changing the caller's job order.
+    std::iota(whole_order_, whole_order_ + nb, 0);
+    std::sort(whole_order_, whole_order_ + nb, [this](int x, int y) { return mjobs_[x].nt > mjobs_[y].nt; });
+    return true;
+}
+
+void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const BatchInputs* inputs, bool allow_whole) {
     pend_tasks_ = 0;
     last_inputs_ms = 0;
     if (n <= 0) return;
@@ -774,13 +782,15 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
             last_inputs_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             in_ = nullptr;
         }
-        run_split_multi_native(f, jobs, n);
+        run_split_multi_native(f, jobs, n, allow_whole);
         return;
     }
     pend_t0_ = std::chrono::steady_clock::now();
-    const int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
+    int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
-    mode_.store(8, std::memory_order_relaxed);
+    const bool whole = allow_whole && !quantize && order_whole(n);
+    if (whole) tasks = n;
+    mode_.store(whole ? 9 : 8, std::memory_order_relaxed);
     njobs_ = tasks;
     inputs_.store(quantize ? 0 : 1, std::memory_order_relaxed);   // published with the batch
     timed_ = timeline_on_;
@@ -788,7 +798,7 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pub_ns_ = now_ns();
         setup_ns_ = pub_ns_ - std::chrono::duration_cast<std::chrono::nanoseconds>(pend_t0_.time_since_epoch()).count();
     }
-    pend_epoch_ = begin_batch(tasks, dom_n_ > 1);
+    pend_epoch_ = begin_batch(tasks, !whole && dom_n_ > 1);
     pend_tasks_ = tasks;
     pend_n_ = n;
 }
@@ -828,10 +838,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         double gu_share = 0;
         inputs_.store(1, std::memory_order_relaxed);
         const int tasks = split_multi_batch(f, jobs + b0, nb, gu_share);
-        if (allow_whole && nb >= 2 * (active_workers() + 1)) {
-            // Start the busiest experts first without changing the caller's job order.
-            std::iota(whole_order_, whole_order_ + nb, 0);
-            std::sort(whole_order_, whole_order_ + nb, [this](int x, int y) { return mjobs_[x].nt > mjobs_[y].nt; });
+        if (allow_whole && order_whole(nb)) {
             run_phase(9, nb);
         } else {
             run_phase(8, tasks);

@@ -133,8 +133,9 @@ public:
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
     /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns. With `inputs` the
     /// threads that take the first parts quantize the jobs' activations, one token each, while the other gate/up parts
-    /// prefetch their rows and wait; `inputs` stays untouched until finish returns.
-    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const BatchInputs* inputs = nullptr);
+    /// prefetch their rows and wait; `inputs` stays untouched until finish returns. Without them, allow_whole as below.
+    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const BatchInputs* inputs = nullptr,
+                                  bool allow_whole = false);
     void finish_split_multi_native();
     /// The last finished batch's time from its start until its activations were quantized, ms (0 without `inputs`).
     double last_inputs_ms = 0;
@@ -332,6 +333,8 @@ private:
     // `mk`: the calling thread's marks in a timed batch, or null
     void run_gu_task(int e, int r0, int r1, Mark* mk);
     void run_down_task(int e, int part, int r0, int r1, Mark* mk);
+    /// Whether a batch has enough experts to give each to one thread; then their order.
+    bool order_whole(int nb);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);

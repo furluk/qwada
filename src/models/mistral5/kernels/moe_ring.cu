@@ -118,6 +118,10 @@ __global__ void scatter_kernel(const float* __restrict__ rows, const int32_t* __
     for (int i = threadIdx.x; i < width / 4; i += blockDim.x) to[i] = from[i];
 }
 
+__global__ void mapped_copy_kernel(const uint4* __restrict__ from, uint4* __restrict__ to, uint32_t n) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) to[i] = from[i];
+}
+
 }  // namespace
 
 void moe_ring(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* tab, const float* x, int width, int layer,
@@ -150,6 +154,14 @@ void moe_scatter(const float* rows, const int32_t* pair, int n, int width, float
     if (width % 4) throw std::runtime_error("mistral5 moe_scatter: a multiple of 4 values");
     scatter_kernel<<<(unsigned) n, 64, 0, (cudaStream_t) stream>>>(rows, pair, width, out);
     check("moe_scatter");
+}
+
+void mapped_copy(const void* from, void* to, size_t bytes, void* stream) {
+    if (bytes == 0) return;
+    if (((uintptr_t) from | (uintptr_t) to) & 15) throw std::runtime_error("mistral5 mapped_copy: the alignment");
+    const uint32_t n = (uint32_t) ((bytes + 15) / 16), blocks = std::min((n + 255) / 256, 256u);
+    mapped_copy_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(static_cast<const uint4*>(from), static_cast<uint4*>(to), n);
+    check("mapped_copy");
 }
 
 }  // namespace qwada::models::mistral5

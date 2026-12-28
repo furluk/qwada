@@ -270,7 +270,8 @@ int main(int argc, char** argv) {
                     for (int t = 0; t < nts[(size_t) e]; ++t) o[t] = want[(size_t) e * MAXT + (size_t) t].data();
                     serial_expert(fm, fm.blobs[(size_t) idx[(size_t) e]].data(), nts[(size_t) e], o);
                 }
-                for (const bool quantize : {true, false}) {
+                for (const int mode : {0, 1, 2}) {
+                    const bool quantize = mode == 0, whole = mode == 2;
                     std::vector<std::vector<uint8_t>> nact(MAXT);
                     std::vector<cpu::ActQ> actq(MAXT);
                     for (int t = 0; t < MAXT; ++t) {
@@ -298,7 +299,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
-                    pool.start_split_multi_native(fm.f, jobs.data(), n, quantize ? &in : nullptr);
+                    pool.start_split_multi_native(fm.f, jobs.data(), n, quantize ? &in : nullptr, whole);
                     if (quantize && n % 2 == 1)   // the workers take the tokens; otherwise the host takes some itself
                         std::this_thread::sleep_for(std::chrono::microseconds(200));
                     pool.finish_split_multi_native();
@@ -307,8 +308,8 @@ int main(int argc, char** argv) {
                     for (int e = 0; e < n && ok; ++e)
                         for (int t = 0; t < nts[(size_t) e]; ++t)
                             if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
-                                std::printf("MISMATCH in two halves%s, gu %d down %d: %d experts, expert %d token %d\n",
-                                            quantize ? " quantizing the activations" : "", fm.gu, fm.d, n, e, t);
+                                std::printf("MISMATCH in two halves%s%s, gu %d down %d: %d experts, expert %d token %d\n",
+                                            quantize ? " quantizing the activations" : "", whole ? " whole" : "", fm.gu, fm.d, n, e, t);
                                 ok = false;
                                 break;
                             }

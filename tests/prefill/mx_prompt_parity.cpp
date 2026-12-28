@@ -231,6 +231,27 @@ void parity(int rows, int E, int blobs) {
           s + "in two runs of half the experts: the same bits, the others' rows untouched");
 }
 
+// The longest chunk's rows have the bits of its quarters read alone.
+void longest() {
+    constexpr int kRows = 16384, kPart = kRows / 4, E = 512;
+    const auto h = make_blobs(8);
+    const Dev<uint8_t> d(h);
+    const Dev<unsigned long long> dt(halves(E, [&](int e) { return d.p + (size_t) (e % 8) * L.bytes; }));
+    const Dev<int32_t> di(choices(kRows, E, 15));
+    const Dev<float> dx(normals((size_t) kRows * kEmbd, 16)), whole((size_t) kRows * kK * kEmbd), part((size_t) kPart * kK * kEmbd);
+    Run(kRows, E).go(dx.p, di.p, kRows, dt.p, E, whole.p);
+    ck(cudaStreamSynchronize(stream), "sync");
+    const auto y = whole.host((size_t) kRows * kK * kEmbd);
+    Run r(kPart, E);
+    bool ok = true;
+    for (int at = 0; at < kRows; at += kPart) {
+        r.go(dx.p + (size_t) at * kEmbd, di.p + (size_t) at * kK, kPart, dt.p, E, part.p);
+        const auto z = part.host((size_t) kPart * kK * kEmbd);
+        ok = ok && std::memcmp(z.data(), y.data() + (size_t) at * kK * kEmbd, z.size() * 4) == 0;
+    }
+    check(ok, "16384 rows over 512 experts: the bits of four runs of 4096");
+}
+
 void widen() {
     constexpr int kRowsN = 24, kCols = 256;
     std::vector<uint8_t> b((size_t) kRowsN * kCols / 128 * 132);
@@ -287,7 +308,7 @@ void bench() {
     for (int e = 0; e < E; ++e) ck(cudaMemcpy(d.p + (size_t) e * L.bytes, h.data() + (size_t) (e % 8) * L.bytes, L.bytes, cudaMemcpyHostToDevice), "blob");
     const auto tab = halves(E, [&](int e) { return d.p + (size_t) e * L.bytes; });
     const Dev<unsigned long long> dt(tab);
-    for (int rows : {512, 2048, 4096}) {
+    for (int rows : {512, 2048, 4096, 8192, 16384}) {
         const int64_t n = (int64_t) rows * kK;
         const Dev<int32_t> di(choices(rows, E, 5));
         const Dev<float> dx(normals((size_t) rows * kEmbd, 6)), out((size_t) n * kEmbd);
@@ -316,6 +337,7 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     try {
         widen();
+        longest();
         parity(3, 40, 6);
         parity(700, 512, 6);
         if (timed) bench();

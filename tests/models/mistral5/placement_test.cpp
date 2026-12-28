@@ -67,10 +67,13 @@ int main() {
     std::fill(c.begin(), c.end(), 0);
     c[3] = 50, c[4] = 50, c[(size_t) kExperts - 1] = 1;
     p.saw(2, c.data(), 50);
-    const int32_t s = p.claim(2, 3, c.data());
+    const std::vector<int> need = p.missing(2, 2);
+    check(need.size() == 2 && need[0] == 4 && need[1] == 3, "missing: the best experts without a slot first");
+    Placement::Holders holders = p.holders(2, c.data());
+    const int32_t s = p.claim(2, 3, holders);
     check(s >= kFixed && p.slot_of(2, 3) == s && held(p, 2) == start[2] && p.slot_of(2, kExperts - 1) >= 0 && distinct(p),
           "a claim takes an unchosen holder's slot");
-    check(p.claim(2, 5, c.data()) < 0, "an expert worth less than every holder claims nothing");
+    check(p.claim(2, 5, holders) < 0, "an expert worth less than every holder claims nothing");
 
     const int off = p.most_off(40);
     p.lend(40);
@@ -95,7 +98,10 @@ int main() {
         for (int32_t& v : c) v = rng() % 8 == 0 ? (int32_t) (rng() % 9) : 0;
         p.saw(l, c.data(), 1 + (int) (rng() % 30));
         if (rng() % 3 == 0 && l < 4)
-            if (const int e = (int) (rng() % kExperts); p.slot_of(l, e) < 0) p.claim(l, e, c.data());
+            if (const int e = (int) (rng() % kExperts); p.slot_of(l, e) < 0) {
+                Placement::Holders of = p.holders(l, c.data());
+                p.claim(l, e, of);
+            }
         if (rng() % 10 == 0) p.lend((int64_t) (rng() % 100)), p.give_back();
         const auto f = p.fills((int) (rng() % 40));
         const auto x = f.empty() ? p.swaps(1 + (int) (rng() % 6)) : f;
@@ -184,8 +190,16 @@ int main() {
         const int l = (int) (rng() % 5), e = (int) (rng() % kExperts);
         for (int32_t& v : c) v = rng() % 8 == 0 ? (int32_t) (rng() % 9) : 0;
         h.saw(l, c.data(), 1 + (int) (rng() % 30));
-        if (rng() % 3 == 0 && h.slot_of(l, 2 * e) < 0) h.claim(l, 2 * e, c.data());
-        if (rng() % 3 == 0 && h.slot_of(l, 2 * e) >= 0 && h.slot_of(l, 2 * e + 1) < 0) h.claim(l, 2 * e + 1, c.data());
+        const std::vector<int> need = h.missing(l, 1 + (int) (rng() % 40));
+        bool both = false;   // the experts without either part come last
+        for (const int i : need) {
+            const bool none = h.slot_of(l, i / 2 * 2) < 0;
+            ok = ok && h.slot_of(l, i) < 0 && (none || !both);
+            both = both || none;
+        }
+        Placement::Holders of = h.holders(l, c.data());
+        if (rng() % 3 == 0 && h.slot_of(l, 2 * e) < 0) h.claim(l, 2 * e, of);
+        if (rng() % 3 == 0 && h.slot_of(l, 2 * e) >= 0 && h.slot_of(l, 2 * e + 1) < 0) h.claim(l, 2 * e + 1, of);
         const auto f = h.fills((int) (rng() % 40));
         h.done(f.empty() ? h.swaps(1 + (int) (rng() % 6)) : f);
         std::set<int32_t> slots;

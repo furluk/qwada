@@ -2,6 +2,7 @@
 #include "models/mistral5/placement.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <cmath>
 
 namespace qwada::models::mistral5 {
@@ -161,6 +162,21 @@ std::vector<Placement::Move> Placement::fills(int most) const {
     return m;
 }
 
+std::vector<int> Placement::missing(int layer, int most) const {
+    std::vector<std::tuple<bool, float, int>> best;
+    for (int e = 0; e < n_expert_; e += parts_) {
+        bool some = false;
+        for (int i = 0; i < parts_; ++i) some = some || slot_of(layer, e + i) >= 0;
+        for (int i = 0; i < parts_; ++i)
+            if (slot_of(layer, e + i) < 0) best.emplace_back(!some, -score(key(layer, e)), e + i);
+    }
+    const auto n = (std::ptrdiff_t) std::min(best.size(), (size_t) std::max(most, 0));
+    std::partial_sort(best.begin(), best.begin() + n, best.end());
+    std::vector<int> items;
+    for (auto b = best.begin(); b != best.begin() + n; ++b) items.push_back(std::get<2>(*b));
+    return items;
+}
+
 std::vector<Placement::Move> Placement::swaps(int most) const {
     const std::vector<int32_t> room = free_slots();
     std::vector<std::pair<float, Move>> found;
@@ -197,13 +213,17 @@ void Placement::done(const std::vector<Move>& moves) {
     }
 }
 
-int32_t Placement::claim(int layer, int e, const int32_t* counts) {
-    int worst = -1;
-    float low = score(key(layer, e));
+Placement::Holders Placement::holders(int layer, const int32_t* counts) const {
+    Holders h;
     for (int i = 0; i < n_expert_; ++i)
-        if (counts[i / parts_] == 0 && slot_of(layer, i) >= fixed_ && score(key(layer, i)) < low) low = score(key(layer, i)), worst = i;
-    if (worst < 0) return -1;
-    const int32_t s = slot_of(layer, worst);
+        if (counts[i / parts_] == 0 && slot_of(layer, i) >= fixed_) h.items.emplace_back(score(key(layer, i)), i);
+    std::sort(h.items.begin(), h.items.end());
+    return h;
+}
+
+int32_t Placement::claim(int layer, int e, Holders& holders) {
+    if (holders.next == holders.items.size() || holders.items[holders.next].first >= score(key(layer, e))) return -1;
+    const int32_t s = slot_of(layer, holders.items[holders.next++].second);
     drop(s);
     put(s, layer, e);
     return s;

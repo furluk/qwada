@@ -76,7 +76,8 @@ depend on the rows beside it.
 
 Prompts are read one at a time. The replies in progress go on meanwhile: a read stops between two layers for one of their windows, after
 about four window lengths of reading. The read takes longer for it, and the replies are slower, because the CPU computes the experts whose
-VRAM the read borrows.
+VRAM the read borrows. A shorter prompt that arrives meanwhile goes first at the end of the current pass, at most 32,768 tokens
+([order](../running.md#prompts-beside-decoding-slots)).
 
 `--max-context` is divided among the slots. `--slot-full-context` gives each one all of it; an unused context takes no VRAM.
 

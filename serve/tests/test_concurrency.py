@@ -1,4 +1,5 @@
 """Requests served at once: the mock engine's batch slots, first-come admission, cancel and stop strings per slot."""
+from array import array
 import json
 import socket
 import queue
@@ -11,7 +12,7 @@ from pathlib import Path
 from serve.config import build_parser, model_settings
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
-from serve.engine.slots import AdmissionQueue, ControlQueue, joint_group
+from serve.engine.slots import AdmissionQueue, ControlQueue, common_start, joint_group
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
@@ -342,16 +343,25 @@ class ControlLines(unittest.TestCase):
         again = q.join(first, 10)
         self.assertIs(q.next(), again)
 
-    def test_a_read_that_gave_way_lets_one_shorter_prompt_pass(self):
+    def test_a_read_that_gave_way_lets_shorter_prompts_pass_up_to_half_its_length(self):
         q = ControlQueue()
-        long, near, short, short2 = (q.arrive() for _ in range(4))
+        long, near, *short = (q.arrive() for _ in range(5))
         q.join(near, 80)
-        s1 = q.join(short, 10)
-        q.join(short2, 10)
+        first, second, third = (q.join(a, 20) for a in short)
         read = q.join(long, 100, gave_way=True)
-        self.assertIs(q.next(), s1)
-        q.leave(s1, took=True)
-        self.assertIs(q.next(), read)
+        for s in (first, second):
+            self.assertIs(q.next(), s)
+            q.leave(s, took=True)
+        self.assertIs(q.next(), read)       # 40 of 50 are used: the third one waits
+        q.leave(read, took=True)
+        self.assertIsNot(q.next(), third)
+
+    def test_common_start(self):
+        a = array("i", range(1000))
+        for n in (0, 1, 2, 499, 999, 1000):
+            self.assertEqual(common_start(a, a[:n] + array("i", [-1] * 5)), n)
+        self.assertEqual(common_start(a, a[:7]), 7)
+        self.assertEqual(common_start(array("i"), a), 0)
 
     def test_a_read_that_gave_way_goes_on_when_the_shorter_one_left(self):
         q = ControlQueue()

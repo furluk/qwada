@@ -38,7 +38,8 @@ progress do not stop for it ([rounding](precision/joint-reads.md#short-messages-
 
 Otherwise a prompt of up to 16,384 tokens takes the GPU, and stops between two layers for one window of the slots at a time. The replies go on
 more slowly while it is read, and its first token comes later than on an idle engine. A longer prompt is read beside the slots, on its own thread,
-while they keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
+while they keep decoding. Requests that arrive meanwhile and are shorter go first at the end of the current chunk, together at most half
+of what the read has left. A read gives way like this twice, and once more for every 65,536 tokens it reads.
 
 ### Prompts that wait together
 

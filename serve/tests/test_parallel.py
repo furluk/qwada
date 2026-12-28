@@ -442,6 +442,21 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(longs[0], longs[1])
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_a_long_read_gives_way_to_the_next_turn_of_a_long_conversation(self):
+        """What counts is what a prompt still has to read, not its length: a slot holds most of the second one."""
+        self.start(3)
+        bg = threading.Thread(target=lambda: self.chat("LONGREPLY background", max_tokens=200))
+        bg.start()
+        time.sleep(0.05)
+        self.assertEqual(self.chat("held " * 600)["choices"][0]["message"]["content"], "ok, done.")   # beside it: in a slot
+        bg.join(30)
+        long_q, next_q = "long " * 600, "held " * 600 + "and more"
+        res = self.race(long_q, next_q)
+        self.assertEqual([res[q][0] for q in (long_q, next_q)], ["ok, done."] * 2)
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_a_long_read_gives_way_a_bounded_number_of_times(self):
         """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
         self.start(3, nopp=True)

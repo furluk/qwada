@@ -68,6 +68,7 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 
 提示词逐个读取，期间正在生成的回复继续进行：每读取约四个窗口的时长，读取就在两层之间停下，运行一个回复窗口。读取因此变慢；
 回复也变慢，因为显存被读取借用的专家改由 CPU 计算。
+期间到达的较短提示词会在当前一遍（最多 32,768 个 token）结束时先执行（[顺序](../running.md#与解码槽位并行的提示词)）。
 
 `--max-context` 由各槽位平分。`--slot-full-context` 让每个槽位都得到全部长度；未使用的上下文不占显存。
 

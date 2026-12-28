@@ -229,6 +229,44 @@ Image to_canvas(Image src, Size target) {
     return Size{src.w, src.h} == target ? std::move(src) : resize_bicubic(src, target.w, target.h);
 }
 
+bool read_canvas(const std::string& path, const Geometry& g, Image& canvas, std::string& err) {
+    std::vector<uint8_t> bytes = read_picture(path);
+    int32_t hdr[4] = {};
+    if (bytes.size() >= sizeof hdr) std::memcpy(hdr, bytes.data(), sizeof hdr);
+    if (hdr[0] == 0x31465651) {
+        const int64_t pairs = hdr[1], w = hdr[2], h = hdr[3], unit = g.patch * g.merge;
+        if (pairs < 1 || w < unit || h < unit || w % unit != 0 || h % unit != 0 || w > (1 << 16) || h > (1 << 16) || pairs > (1 << 16) ||
+            (int64_t) (bytes.size() - sizeof hdr) != pairs * 2 * w * h * 3) {
+            err = "bad video frames file";
+            return false;
+        }
+        bytes.erase(bytes.begin(), bytes.begin() + sizeof hdr);
+        canvas = {(int) w, (int) h, std::move(bytes), (int) pairs};
+        return true;
+    }
+    Image img;
+    if (bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
+        err = "cannot read the image " + path;
+        return false;
+    }
+    const Size sz = fit_size(img.w, img.h, g);
+    canvas = to_canvas(std::move(img), sz);
+    return true;
+}
+
+std::string write_embeddings(const std::string& path, const Image& canvas, const std::vector<float>& rows, int n_embd) {
+    const int nx = canvas.w / 32, ny = canvas.h / 32, n = nx * ny, records = std::max(canvas.pairs, 1);
+    const size_t each = (size_t) n * (size_t) n_embd;
+    if (rows.size() != each * (size_t) records) return "the encoder gave another number of rows";
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return "cannot write " + path;
+    const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
+    bool ok = true;
+    for (int r = 0; ok && r < records; ++r)
+        ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(rows.data() + (size_t) r * each, sizeof(float), each, f) == each;
+    return std::fclose(f) == 0 && ok ? std::string() : "short write to " + path;
+}
+
 void normalize_planar(const Image& c, std::vector<float>& out) {
     const size_t n = (size_t) c.w * c.h;
     out.resize(n * 3);

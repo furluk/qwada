@@ -15,7 +15,7 @@ selects between their chat dialects. Several entries can share one address. [Mod
 | Chat, tools, thinking | yes; `<tool_call>` tools | yes; `<tool_call>` tools; prompts from Qwen's own chat encoder | yes; `[TOOL_CALLS]` tools; prompts from the server's own encoder |
 | Reasoning effort | `none`, `low`, `medium`, `high`, `max` (`high` = `max`); a number is refused | `none`, `low`, `medium`, `high`, `max` (`medium` = `high`); a number is refused | `low`, `high`, `max` (`none` = `low`, `medium` = `high`); a number is refused |
 | Images | `--vision dynamic`, a GPU number or `cpu` | `--vision dynamic`, a GPU number or `cpu` | `--vision dynamic` |
-| Video input | not implemented | not implemented | not implemented |
+| Video input | [yes](../configuration/video.md), with ffmpeg | yes, with ffmpeg | no |
 | `--kv` | fp16 (default), int8, q4_0, k8v4 | fp16 (default), int8, q4_0, k8v4 | fp8 (default), int8 |
 | Cards | main card plus up to three expert-tier cards | main card; expert-tier cards untested | main card only |
 | Layer split | yes, matched cards, priced at start | untested | no |

@@ -75,13 +75,14 @@ struct CudaEncoder::Impl {
     uint8_t* image = nullptr;
     bool image_pinned = false;
     size_t wbytes = 0;
-    size_t o_wpatch = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0;
+    size_t o_wpatch = 0, o_wframe[2] = {}, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0;
     std::vector<LayerOff> LO;
     // placement
     uint8_t* arena = nullptr;
     size_t arena_size = 0;
     std::vector<Layer> L;
-    float *wpatch = nullptr, *bpatch = nullptr, *pos = nullptr, *postw = nullptr, *postb = nullptr, *bm0 = nullptr, *bm2 = nullptr;
+    float *wpatch = nullptr, *wframe[2] = {};   // a still picture's (the two frames' sum), and each frame's
+    float *bpatch = nullptr, *pos = nullptr, *postw = nullptr, *postb = nullptr, *bm0 = nullptr, *bm2 = nullptr;
     __nv_bfloat16 *wm0 = nullptr, *wm2 = nullptr;
     // work buffers for nmax patches; `mid` for a group of them
     float *x = nullptr, *rope = nullptr;
@@ -117,10 +118,10 @@ struct CudaEncoder::Impl {
                 up(Products::scratch_bytes(std::max(G, N))), kBlasWorkspace};
     }
 
-    // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
-        const float one = 1.f, zero = 0.f;
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_32F, K, X, CUDA_R_32F, K, &zero, Y,
+    // Y[M][N] = X[M][K] . W[N][K]^T, added to Y with `add`
+    bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K, bool add) {
+        const float one = 1.f, beta = add ? 1.f : 0.f;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_32F, K, X, CUDA_R_32F, K, &beta, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
@@ -149,6 +150,7 @@ struct CudaEncoder::Impl {
         size_t cur = 0;   // in the order the stages read them
         auto take = [&](size_t bytes) { const size_t o = cur; cur += up(bytes); return o; };
         o_wpatch = take((size_t) E * 768 * 4);
+        for (size_t& o : o_wframe) o = take((size_t) E * 768 * 4);
         o_bpatch = take((size_t) E * 4);
         o_pos = take((size_t) E * 2304 * 4);
         LO.assign(layers, {});
@@ -190,6 +192,8 @@ struct CudaEncoder::Impl {
             if (w0 && w1) {
                 float* w = (float*) (image + o_wpatch);
                 for (size_t i = 0; i < (size_t) E * 768; ++i) w[i] = ((const float*) w0->data)[i] + ((const float*) w1->data)[i];
+                std::memcpy(image + o_wframe[0], w0->data, (size_t) E * 768 * 4);
+                std::memcpy(image + o_wframe[1], w1->data, (size_t) E * 768 * 4);
             } else ok = false;
         }
         f32(o_bpatch, "v.patch_embd.bias", E);
@@ -232,6 +236,7 @@ struct CudaEncoder::Impl {
         arena = (uint8_t*) base;
         arena_size = bytes;
         auto at = [&](size_t off) { return arena + off; };
+        for (int f = 0; f < 2; ++f) wframe[f] = (float*) at(o_wframe[f]);
         wpatch = (float*) at(o_wpatch); bpatch = (float*) at(o_bpatch); pos = (float*) at(o_pos);
         postw = (float*) at(o_postw); postb = (float*) at(o_postb); bm0 = (float*) at(o_bm0); bm2 = (float*) at(o_bm2);
         wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
@@ -291,8 +296,33 @@ struct CudaEncoder::Impl {
 
     bool run(const Image& canvas, std::vector<float>& out, const TapFn& tap, const CudaEncoder::PassedFn& on_passed,
              const CudaEncoder::BetweenFn& between) {
-        const int gx = canvas.w / 16, gy = canvas.h / 16, n = gx * gy, m = n / 4;
-        if (n % 4 != 0 || n > nmax || canvas.rgb.size() != (size_t) n * 768) { fail("image outside the sized range"); return false; }
+        const int patches = canvas.w / 16 * (canvas.h / 16), pictures = std::max(canvas.pairs, 1), at_once = per_pass(patches, pictures);
+        const size_t bytes = (size_t) patches * 768 * (canvas.pairs > 0 ? 2 : 1);   // of a picture or a frame pair
+        if (patches < 4 || patches % 4 != 0 || patches * at_once > nmax || canvas.rgb.size() != bytes * (size_t) pictures) {
+            fail("image outside the sized range");
+            return false;
+        }
+        out.resize((size_t) patches / 4 * (size_t) pictures * (size_t) proj);
+        for (int i = 0; i < pictures; i += at_once) {
+            const int count = std::min(at_once, pictures - i);
+            CudaEncoder::BetweenFn part;
+            if (between) part = [&](double done) { return between((i + done * count) / pictures); };
+            if (!pass(canvas, canvas.rgb.data() + (size_t) i * bytes, bytes * (size_t) count, count,
+                      out.data() + (size_t) i * (size_t) (patches / 4) * (size_t) proj, tap,
+                      i + count == pictures ? on_passed : CudaEncoder::PassedFn(), part))
+                return false;
+        }
+        if (tap) tap("out", out.data(), out.size());
+        return true;
+    }
+
+    // pictures of n patches each that go through the layers together
+    static int per_pass(int n, int pictures) { return std::max(1, std::min(pictures, kGroup / std::max(n, 1))); }
+
+    // `count` pictures or frame pairs of the canvas's size, each attending to itself only
+    bool pass(const Image& canvas, const uint8_t* rgb, size_t bytes, int count, float* out, const TapFn& tap,
+              const CudaEncoder::PassedFn& on_passed, const CudaEncoder::BetweenFn& between) {
+        const int gx = canvas.w / 16, gy = canvas.h / 16, each = gx * gy, n = each * count, m = n / 4;
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
@@ -323,12 +353,19 @@ struct CudaEncoder::Impl {
             if (!ok) fail("a product of the encoder failed");
             return ok;
         };
-        CK(cudaMemcpyAsync(act, canvas.rgb.data(), canvas.rgb.size(), cudaMemcpyHostToDevice, stream));
-        launch_patches((const uint8_t*) act, d_patches, n, gx, stream);
+        CK(cudaMemcpyAsync(act, rgb, bytes, cudaMemcpyHostToDevice, stream));
+        const int frames = canvas.pairs > 0 ? 2 : 1;
+        for (int i = 0; i < count; ++i)
+            for (int f = 0; f < frames; ++f)
+                launch_patches((const uint8_t*) act + (size_t) (i * frames + f) * each * 768,
+                               d_patches + ((size_t) f * n + (size_t) i * each) * 768, each, gx, stream);
         if (!enter(0)) return false;
-        if (!gemm_f32(d_patches, wpatch, x, n, E, 768)) return false;
-        launch_embed_finish(x, bpatch, pos, n, gx, gy, stream);
-        launch_rope_table(rope, n, gx, stream);
+        for (int f = 0; f < frames; ++f)
+            if (!gemm_f32(d_patches + (size_t) f * n * 768, frames == 1 ? wpatch : wframe[f], x, n, E, 768, f > 0)) return false;
+        for (int i = 0; i < count; ++i) {
+            launch_embed_finish(x + (size_t) i * each * E, bpatch, pos, each, gx, gy, stream);
+            launch_rope_table(rope + (size_t) i * each * 72, each, gx, stream);
+        }
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         for (int l = 0; l < layers; ++l) {
@@ -336,7 +373,7 @@ struct CudaEncoder::Impl {
             if (!enter(1 + l)) return false;
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, eps, stream);
             if (!did(prod.qkv(act, y.wqkv, y.bqkv, rope, qh, kh, vh, n, 0, n))) return false;
-            launch_attention(qh, kh, vh, act, n, scale_log2, stream);
+            launch_attention(qh, kh, vh, act, each, count, scale_log2, stream);
             if (!did(prod.residual(act, y.wo, y.bo, x, n, E, E))) return false;
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
             launch_layernorm(x, y.ln2w, y.ln2b, act, n, eps, stream);
@@ -354,11 +391,9 @@ struct CudaEncoder::Impl {
         __nv_bfloat16* merged = (__nv_bfloat16*) x;   // the residual stream is done with
         if (!did(prod.gelu(act, wm0, bm0, merged, m, 4 * E, 4 * E) && prod.plain(merged, wm2, bm2, d_out, m, proj, 4 * E))) return false;
         if (!enter(layers + 2)) return false;
-        out.resize((size_t) m * proj);
-        CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaMemcpyAsync(out, d_out, (size_t) m * proj * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
         CK(cudaGetLastError());
-        if (tap) tap("out", out.data(), out.size());
         return true;
     }
 };
@@ -382,6 +417,10 @@ bool CudaEncoder::encode(const Image& canvas, std::vector<float>& out, const Tap
 bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
+int CudaEncoder::pass_tokens(const Image& canvas) {
+    const int n = canvas.w / 16 * (canvas.h / 16);
+    return n / 4 * Impl::per_pass(n, std::max(canvas.pairs, 1));
+}
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
 bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {
     if (impl_->attach(arena, bytes, max_tokens, err)) return true;

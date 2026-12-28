@@ -8,7 +8,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -134,6 +137,25 @@ int main() {
     check(fit_size(2048, 2048, g) == Size{2048, 2048}, "a picture at the budget keeps its canvas");
     check(fit_size(1920, 1080, g) == Size{1920, 1088}, "a picture inside the budget keeps its rounded canvas");
     check(fit_size(16777216, 1, g) == Size{131072, 32}, "a one-row picture past the budget gets all of it lengthwise");
+
+    // A video's frames are taken as they are; a header that does not fit the bytes behind it is refused.
+    const auto frames = [](int32_t pairs, int32_t w, int32_t h, size_t bytes) {
+        const std::string path = (std::filesystem::temp_directory_path() / "qwada_frames_test.bin").string();
+        const int32_t hdr[4] = {0x31465651, pairs, w, h};
+        const std::vector<char> rgb(bytes, 7);
+        std::ofstream(path, std::ios::binary).write((const char*) hdr, sizeof hdr).write(rgb.data(), (std::streamsize) bytes);
+        return path;
+    };
+    const size_t whole = 3 * 2 * 64 * 32 * 3;
+    Image clip;
+    err.clear();
+    const std::string file = frames(3, 64, 32, whole);
+    check(read_canvas(file, g, clip, err) && clip.pairs == 3 && clip.w == 64 && clip.h == 32 && clip.rgb.size() == whole,
+          "a file of frames is read");
+    for (const auto& [pairs, w, h, bytes] : {std::tuple{3, 64, 32, whole - 1}, {4, 64, 32, whole}, {0, 64, 32, (size_t) 0},
+                                             {3, 64, 33, whole}, {3, 0, 32, whole}, {-3, -64, 32, whole}})
+        check(!read_canvas(frames(pairs, w, h, bytes), g, clip, err) && !err.empty(), "a header that does not fit is refused");
+    std::filesystem::remove(file);
 
     if (failures == 0) std::printf("preprocess limit: ok\n");
     return failures == 0 ? 0 : 1;

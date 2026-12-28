@@ -2,7 +2,7 @@
 
 [简体中文](../zh/configuration/image-sources.md)
 
-These sources accept still images. Video input is not implemented.
+For images; [videos](video.md) follow the same rules with their own limits.
 
 A request names an image as a `data:` URL, `http(s)` URL, `file:` URL or path. What the server reads depends on whether the request is
 from this machine.

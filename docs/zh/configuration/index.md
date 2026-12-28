@@ -7,7 +7,7 @@
 - [设置如何给出](#设置如何给出) · [自动设置](#自动设置) · [服务器](#服务器) · [模型与 GPU](#模型与-gpu)
 - [上下文与 KV](#上下文与-kv-缓存) · [专家缓存](#专家缓存与内存) · [提示词](#提示词处理) · [drafting](#drafting)
 - [槽位](#并行槽位) · [会话缓存](#会话缓存) · [视觉](#视觉) · [控制向量](#控制向量)
-- 页面：[模型与路由](models.md)、[采样](sampling.md)、[自适应层](adaptive.md)、[示例](examples.md)、[诊断](diagnostics.md)
+- 页面：[模型与路由](models.md)、[采样](sampling.md)、[自适应层](adaptive.md)、[视频](video.md)、[示例](examples.md)、[诊断](diagnostics.md)
 
 ## 设置如何给出
 
@@ -178,7 +178,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 
 ## 视觉
 
-这些设置适用于静态图像。目前尚未实现视频输入。
+这些设置适用于图像和[视频](video.md)。
 
 | 设置 | 位置 | 类型、取值 | 默认值 | 作用 |
 | --- | --- | --- | --- | --- |

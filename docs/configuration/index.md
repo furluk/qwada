@@ -8,7 +8,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#parallel-slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md)
+- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [video](video.md), [examples](examples.md), [diagnostics](diagnostics.md)
 
 ## How settings are given
 
@@ -181,7 +181,7 @@ With exact verification, drafting checks proposals against the target model. Kee
 
 ## Vision
 
-These settings apply to still images. Video input is not implemented.
+These settings apply to images and [videos](video.md).
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |

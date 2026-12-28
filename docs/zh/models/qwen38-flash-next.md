@@ -81,5 +81,4 @@ qwada serve PACK --dflash2 /path/to/checkpoint --spec 8 --exp dflash_quant=1
 
 ## 限制
 
-- **不支持视频。**
 - **双卡空闲睡眠** 可能让第二张卡的专家丢失直到重启（在 8,192 上下文、不开弹性 KV 时出现过，64K 或 262,144 时没有）。

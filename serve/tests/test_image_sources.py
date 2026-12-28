@@ -648,9 +648,9 @@ class LocalClients(ImageServer):
         with Web() as web:
             self.assertIn("HTTP 404", self.chat(web.url("/nothing"))[1])
         self.assertIn("could not be read", self.chat("http://127.0.0.1:1/a.png")[1])
-        self.assertIn("an image must be", self.chat("ftp://127.0.0.1/a.png")[1])
-        self.assertIn("an image must be", self.chat("gopher://127.0.0.1/a.png")[1])
-        self.assertIn("an image must be", self.chat("")[1])
+        self.assertIn("an image or video must be", self.chat("ftp://127.0.0.1/a.png")[1])
+        self.assertIn("an image or video must be", self.chat("gopher://127.0.0.1/a.png")[1])
+        self.assertIn("an image or video must be", self.chat("")[1])
 
 
 class Web:

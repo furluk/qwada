@@ -16,6 +16,7 @@ namespace qwada::vision {
 struct Image {
     int w = 0, h = 0;
     std::vector<uint8_t> rgb;   ///< interleaved, w * h * 3
+    int pairs = 0;              ///< of a video: rgb holds 2 * pairs frames one after the other; 0: one picture
 };
 
 struct Geometry {
@@ -52,6 +53,14 @@ Size fit_size(int w, int h, const Geometry& g);
 
 /// The picture resized to the `target` canvas, each side on its own (no padding).
 Image to_canvas(Image src, Size target);
+
+/// The canvas of a picture file (`decode_image`, `fit_size`, `to_canvas`), or the frames of a file the server cut from a
+/// video: int32 'QVF1', pairs, w, h, then 2 * pairs * h * w * 3 bytes at their canvas size.
+bool read_canvas(const std::string& path, const Geometry& g, Image& canvas, std::string& err);
+
+/// Writes a canvas's embeddings, `rows` of `n_embd` floats, as one record per picture or frame pair: int32 'SVE1', n, nx,
+/// ny, n_embd, then n x n_embd floats.  An empty string, or what went wrong.
+std::string write_embeddings(const std::string& path, const Image& canvas, const std::vector<float>& rows, int n_embd);
 
 /// The canvas as planar float [3][h][w], (v - 127.5) / 127.5: the processor's fused rescale and normalise (mean and
 /// std 0.5).

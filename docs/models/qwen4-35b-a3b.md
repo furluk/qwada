@@ -83,9 +83,8 @@ full prefix, or for requests with images, the engine uses one native MTP proposa
 management, full-attention KV and scratch buffers grow on demand and release unused pages for shorter requests.
 To preserve the full text prefix across conversation switches, enable [`--exp dmtp_cache=1`](../running.md).
 
-## Images
-
-QwAda has not implemented video input for Qwen4-35B-A3B.
+## Images and video
 
 The encoder is Flash-Next's with a 2048-wide output, and both models' image processors are the same. An image takes 64 to 4096
 image tokens by default; `--vision-max-tokens` raises the limit (the processor's own is 16,384).
+Videos: [video](../configuration/video.md).

@@ -34,12 +34,15 @@ public:
     bool stage(const Mmproj& mp, bool pinned, std::string& err);
     bool create(std::string& err);
     size_t weights_bytes() const;
+    /// The merged tokens of the passes `canvas` is encoded in: what `attach` has to hold for it.
+    static int pass_tokens(const Image& canvas);
     size_t arena_bytes(int max_tokens) const;
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
 
-    /// As CpuEncoder::encode for a picture at its canvas size (`to_canvas`): the patches are cut on the device.  The taps copy
-    /// to the host and are for parity runs only.
+    /// As CpuEncoder::encode for a picture at its canvas size (`to_canvas`): the patches are cut on the device.  Of a video,
+    /// each pair of frames is encoded for itself, several in one pass, and `out` holds their rows one after the other.  The
+    /// taps copy to the host and are for parity runs only.
     ///
     /// `passed(bytes, event)` is called as the stages are launched: once `event` has happened, this encode no longer
     /// reads the region's first `bytes`, which hold weights in the order of their use.  A caller that overwrites them

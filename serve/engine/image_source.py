@@ -1,4 +1,4 @@
-"""Where a request's images may come from, and the bounded read of each one.
+"""Where a request's images and videos may come from, and the bounded read of each one.
 
 A request from this machine may name any path or URL. Any other request gets `data:` URLs plus the hosts and
 directories the operator allowed. `ImageSources()` is that remote policy with nothing allowed, so a caller that
@@ -30,7 +30,7 @@ from serve.security import is_ip
 IMAGE_MAX_BYTES = 32 << 20                      # one image's bytes, from any source
 IMAGE_READ_S = 60.0                             # one source's whole read, name lookup and connect included
 USER_AGENT = "local-server"
-USAGE = "an image must be a data: URL, an http(s) URL or a local file path"
+USAGE = "an image or video must be a data: URL, an http(s) URL or a local file path"
 POLICY = "image source refused by server policy"
 DATA_WORKS = "A data: URL always works."
 WHY_REMOTE = {"peer": "this client is not on the server's machine",
@@ -66,6 +66,14 @@ class ImageSources:
     local: bool = False
     why: str = "no-peer"
     peer: str = ""
+    what: str = "image"                         # what is read, for the messages, and its size limit
+    max_bytes: int | None = None                # None: IMAGE_MAX_BYTES
+
+    def cap(self) -> int:
+        return IMAGE_MAX_BYTES if self.max_bytes is None else self.max_bytes
+
+    def too_large(self) -> str:
+        return f"the {self.what} is larger than {self.cap() >> 20} MiB"
 
 
 class ImageRefused(ValueError):
@@ -152,7 +160,7 @@ def _url_host(source: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ data: URLs
-def _read_data(source: str) -> bytes:
+def _read_data(source: str, allowed: ImageSources) -> bytes:
     head, comma, payload = source.partition(",")
     if not comma:
         raise ValueError("a data: URL needs a comma before its payload")
@@ -161,8 +169,8 @@ def _read_data(source: str) -> bytes:
     payload = payload.translate(_WS)                    # line-wrapped base64 is common
     if not payload:
         raise ValueError("a data: URL's payload is empty")
-    if len(payload) > (IMAGE_MAX_BYTES + 2) // 3 * 4:   # checked before anything is decoded
-        raise ValueError(f"the image is larger than {IMAGE_MAX_BYTES >> 20} MiB")
+    if len(payload) > (allowed.cap() + 2) // 3 * 4:     # checked before anything is decoded
+        raise ValueError(allowed.too_large())
     try:
         return base64.b64decode(payload, validate=True)
     except ValueError:
@@ -202,21 +210,21 @@ def windows_path_refused(path: str) -> bool:
     return False
 
 
-def _read_handle(fd: int) -> bytes:
+def _read_handle(fd: int, cap: int) -> bytes:
     """The bytes of an open regular file, at most the cap; the handle is closed. OverflowError past the cap, OSError
     for anything but a regular file."""
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OSError(errno.EINVAL, "not a regular file")
-        if info.st_size > IMAGE_MAX_BYTES:
+        if info.st_size > cap:
             raise OverflowError
     except BaseException:
         os.close(fd)
         raise
     with os.fdopen(fd, "rb") as f:
-        data = f.read(IMAGE_MAX_BYTES + 1)              # also for a file that grew, or that reports no size
-    if len(data) > IMAGE_MAX_BYTES:
+        data = f.read(cap + 1)              # also for a file that grew, or that reports no size
+    if len(data) > cap:
         raise OverflowError
     return data
 
@@ -227,7 +235,8 @@ def _open_flags() -> int:
             | getattr(os, "O_NOINHERIT", 0))
 
 
-def _read_local_file(source: str, allowed: ImageSources) -> bytes:
+def local_path(source: str) -> str:
+    """The path a local request names, as a plain path or a file: URL."""
     path = source
     if source[:6].lower() == "file:/":
         # percent-decoded, as a URL is; a client that joined "file://" and a path means a `%` in a name literally
@@ -235,18 +244,31 @@ def _read_local_file(source: str, allowed: ImageSources) -> bytes:
         if "%" in source:
             literal = file_url_path(source, relative=True, decode=False)
             path = path if os.path.exists(path) or not os.path.exists(literal) else literal
+    return path
+
+
+def check_local_file(path: str, allowed: ImageSources) -> None:
+    """Before an open, which can have side effects on a device."""
     if not path:
         raise ValueError(USAGE)
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):     # before an open, which can have side effects on a device
-            raise _local_failed(allowed, "the image path is not a regular file", path)
-        return _read_handle(os.open(path, _open_flags()))
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise _local_failed(allowed, f"the {allowed.what} path is not a regular file", path)
     except FileNotFoundError:
-        raise _local_failed(allowed, "the image file does not exist", path) from None
-    except OverflowError:
-        raise _local_failed(allowed, f"the image is larger than {IMAGE_MAX_BYTES >> 20} MiB", path) from None
+        raise _local_failed(allowed, f"the {allowed.what} file does not exist", path) from None
     except OSError as e:
-        raise _local_failed(allowed, "the image file could not be read", path, e.strerror or "error") from None
+        raise _local_failed(allowed, f"the {allowed.what} file could not be read", path, e.strerror or "error") from None
+
+
+def _read_local_file(source: str, allowed: ImageSources) -> bytes:
+    path = local_path(source)
+    check_local_file(path, allowed)
+    try:
+        return _read_handle(os.open(path, _open_flags()), allowed.cap())
+    except OverflowError:
+        raise _local_failed(allowed, allowed.too_large(), path) from None
+    except OSError as e:
+        raise _local_failed(allowed, f"the {allowed.what} file could not be read", path, e.strerror or "error") from None
 
 
 def _within(path: str, root: str) -> bool:
@@ -298,9 +320,9 @@ def _read_allowed_file(source: str, allowed: ImageSources, windows: bool = os.na
         root = next((r for r in allowed.dirs if _within(real, r)), None)
         if root is None or real == root:
             raise refused
-        return _read_handle(_open_under(root, real))
+        return _read_handle(_open_under(root, real), allowed.cap())
     except OverflowError:
-        raise _failed(allowed, f"the image is larger than {IMAGE_MAX_BYTES >> 20} MiB", "kind=path") from None
+        raise _failed(allowed, allowed.too_large(), "kind=path") from None
     except (OSError, ValueError) as e:
         if e is refused:
             raise
@@ -363,7 +385,7 @@ class _WatchedHTTPS(_Watched, urllib.request.HTTPSHandler):
     pass
 
 
-def _read_response(r) -> bytes:
+def _read_response(r, cap: int) -> bytes:
     """The response's bytes up to the cap. At the deadline _bounded ends the connection, which ends this loop."""
     parts, total = [], 0
     while True:
@@ -373,7 +395,7 @@ def _read_response(r) -> bytes:
                 raise http.client.IncompleteRead(b"", r.length)
             return b"".join(parts)
         total += len(piece)
-        if total > IMAGE_MAX_BYTES:
+        if total > cap:
             raise OverflowError
         parts.append(piece)
 
@@ -385,15 +407,15 @@ def _read_local_url(source: str, allowed: ImageSources, watch: _Watch) -> bytes:
         handler.watch = watch
     try:
         with urllib.request.build_opener(*handlers).open(req, timeout=IMAGE_READ_S) as r:
-            return _read_response(r)
+            return _read_response(r, allowed.cap())
     except OverflowError:
-        raise _local_failed(allowed, f"the image is larger than {IMAGE_MAX_BYTES >> 20} MiB", source) from None
+        raise _local_failed(allowed, allowed.too_large(), source) from None
     except urllib.error.HTTPError as e:
         e.close()
-        raise _local_failed(allowed, f"the image URL answered HTTP {e.code}", source) from None
+        raise _local_failed(allowed, f"the {allowed.what} URL answered HTTP {e.code}", source) from None
     except (OSError, http.client.HTTPException, ValueError) as e:
         reason = getattr(e, "reason", None) or e
-        raise _local_failed(allowed, "the image URL could not be read", source, shown(reason)) from None
+        raise _local_failed(allowed, f"the {allowed.what} URL could not be read", source, shown(reason)) from None
 
 
 def _resolve(host: str, port: int) -> list[str]:
@@ -488,7 +510,7 @@ def _read_allowed_url(source: str, allowed: ImageSources, watch: _Watch) -> byte
     if not any(h == host and (p or default) == (port or default) for h, p in allowed.url_hosts):
         raise refused
     port = port or default
-    fetch_failed = _failed(allowed, "the image URL could not be fetched", f"host={shown(host)}")
+    fetch_failed = _failed(allowed, f"the {allowed.what} URL could not be fetched", f"host={shown(host)}")
     if is_ip(host):
         addresses = [host]
     else:
@@ -508,17 +530,17 @@ def _read_allowed_url(source: str, allowed: ImageSources, watch: _Watch) -> byte
     req = urllib.request.Request(source, headers={"User-Agent": USER_AGENT})
     try:
         with opener.open(req, timeout=IMAGE_READ_S) as r:
-            return _read_response(r)
+            return _read_response(r, allowed.cap())
     except OverflowError:
-        raise _failed(allowed, f"the image is larger than {IMAGE_MAX_BYTES >> 20} MiB", f"host={shown(host)}") from None
+        raise _failed(allowed, allowed.too_large(), f"host={shown(host)}") from None
     except urllib.error.HTTPError as e:                 # with no redirect handler, every 3xx lands here too
         e.close()
         if 300 <= e.code < 400:
-            raise ImageRefused(f"{POLICY}: the image URL redirected, and redirects are not followed for this client; "
+            raise ImageRefused(f"{POLICY}: the {allowed.what} URL redirected, and redirects are not followed for this client; "
                                f"name the final URL's host with --image-url-host on the server. {DATA_WORKS}",
                                f"{POLICY}: peer={shown(allowed.peer)} redirect={e.code} "
                                f"host={shown(host)}") from None
-        raise _failed(allowed, f"the image URL answered HTTP {e.code}", f"host={shown(host)}") from None
+        raise _failed(allowed, f"the {allowed.what} URL answered HTTP {e.code}", f"host={shown(host)}") from None
     except (OSError, http.client.HTTPException, ValueError) as e:
         fetch_failed.log_line += f" reason={shown(e)}"
         raise fetch_failed from None
@@ -545,7 +567,7 @@ def _bounded(read, allowed: ImageSources, source: str) -> bytes:
         data, error = done.get(timeout=IMAGE_READ_S)
     except queue.Empty:
         watch.close()
-        message = f"the image source did not answer within {IMAGE_READ_S:.0f} s"
+        message = f"the {allowed.what} source did not answer within {IMAGE_READ_S:.0f} s"
         raise ImageRefused(message if not allowed.local else f"{message}: {shown(source)}",
                            f"{message}: peer={shown(allowed.peer)}") from None
     if error is not None:
@@ -554,13 +576,13 @@ def _bounded(read, allowed: ImageSources, source: str) -> bytes:
 
 
 def load_image(source, allowed: ImageSources | None = None) -> bytes:
-    """One request image's bytes, under the policy; no policy is the remote one with nothing allowed."""
+    """One request image's or video's bytes, under the policy; no policy is the remote one with nothing allowed."""
     allowed = allowed or ImageSources()
     if not isinstance(source, str) or not source:
         raise ValueError(USAGE)
     low = source[:32].lower()
     if low.startswith("data:"):
-        return _read_data(source)
+        return _read_data(source, allowed)
     if low.startswith(("http://", "https://")):
         fetch = _read_local_url if allowed.local else _read_allowed_url
         return _bounded(lambda watch: fetch(source, allowed, watch), allowed, source)

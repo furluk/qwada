@@ -11,9 +11,10 @@ from array import array
 from pathlib import Path
 from typing import Iterator
 
+from serve.engine import video
 from serve.engine.errors import EngineDied, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.engine.mock import Engine
-from serve.frontend import ChatTemplate, Event, images_of, mark_think_literals, unmark_think_literals
+from serve.frontend import ChatTemplate, Event, VideoSource, images_of, mark_think_literals, unmark_think_literals
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.models import Dialect, dialect_for
@@ -78,8 +79,13 @@ class Service:
         return {"id": self.model, "object": "model", "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
                 "meta": {"n_ctx": self.engine.max_context},
-                "architecture": {"input_modalities": ["text", "image"] if self.vision is not None else ["text"],
+                "architecture": {"input_modalities": ["text", *self._seen_inputs()],
                                  "output_modalities": ["text"]}}
+
+    def _seen_inputs(self) -> list[str]:
+        if self.vision is None:
+            return []
+        return ["image", "video"] if self.dialect.video_pad and video.available() else ["image"]
 
     def served_names(self) -> list[str]:
         """The model names a request may use: the one /v1/models lists, and the model file's own name."""
@@ -831,10 +837,53 @@ class Service:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
         if self.vision is None:
             _refuse_images("this server was started without image input (--vision), so it cannot read images")
+        if not self.dialect.video_pad and any(isinstance(i, VideoSource) for i in images):
+            _refuse_images("this model reads no video")
         if images_of(m for m in messages if m.get("role") == "system"):
-            _refuse_images("a system prompt cannot hold an image")
+            _refuse_images("a system prompt cannot hold an image or a video")
         if not all(images):
             _refuse_images(IMAGE_USAGE)
+
+    def _expand_pads(self, ids, images, counts):
+        """The prompt with each image's pad repeated once per image token, and each video's replaced by its frame pairs:
+        the time, then the pair's pads between vision markers. A pad not after <|vision_start|> is message text."""
+        def one(text):                                  # None: a vocabulary without this token
+            found = self.tok.encode(text, parse_special=True) if text else ()
+            return found[0] if len(found) == 1 else None
+
+        start = one(self.dialect.image_start)
+        pads = {one(p): self.tok.encode(p, parse_special=False)
+                for p in (self.dialect.image_pad, self.dialect.video_pad) if one(p) is not None}
+        clips = one(self.dialect.video_pad)
+        out, k, skip = [], 0, False
+        for j, t in enumerate(ids):
+            if skip:                                    # the marker that closed the template's own pair
+                skip = False
+                continue
+            if t not in pads:
+                out.append(t)
+                continue
+            if start is not None and (j == 0 or ids[j - 1] != start):
+                out += pads[t]
+                continue
+            times = getattr(images[k], "times", None) if k < len(counts) else None
+            # more markers than images, or a video where the prompt has an image
+            if k == len(counts) or (times is not None) != (t == clips):
+                _refuse_images("the prompt and its images do not match")
+            if times is None:
+                out += [t] * counts[k]
+            else:
+                end = ids[j + 1]
+                if not self.dialect.video_wrapped:
+                    out.pop()
+                    skip = True
+                for at in times:
+                    out += [*self.tok.encode(f"<{at:.1f} seconds>", parse_special=False), start,
+                            *[t] * (counts[k] // len(times)), end]
+            k += 1
+        if k != len(counts):
+            _refuse_images("the prompt and its images do not match")
+        return array("i", out)
 
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         images = images_of(messages)
@@ -846,8 +895,6 @@ class Service:
         if force and not self._may_think(kwargs):
             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         if images:
-            pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
-            start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
             try:                                        # before the fifo: a slow source must not hold the turn
                 images = self.vision.read(images, image_access)
             except ImageRefused as e:
@@ -874,23 +921,7 @@ class Service:
             finally:
                 with self.images_lock:
                     self.images_waiting -= held
-            # expand each image's pad to one per image token; a pad not after <|vision_start|> is message text
-            literal = self.tok.encode(self.dialect.image_pad, parse_special=False)
-            out, k = [], 0
-            for j, t in enumerate(ids):
-                if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
-                    # more markers than images
-                    if k == len(counts):
-                        _refuse_images("the prompt and its images do not match")
-                    out += [pad] * counts[k]
-                    k += 1
-                elif t == pad:
-                    out += literal
-                else:
-                    out.append(t)
-            if k != len(counts):
-                _refuse_images("the prompt and its images do not match")
-            ids = array("i", out)
+            ids = self._expand_pads(ids, images, counts)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # starting, not an oversized prompt

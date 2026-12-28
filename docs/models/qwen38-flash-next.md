@@ -84,6 +84,5 @@ warning. What they do and what they cost: [precision](../precision/qwen38-flash-
 
 ## Limits
 
-- **No video.**
 - **Two-card idle sleep** can drop the second card's experts until restart (seen at context 8,192 without elastic KV, not at 64K or
   262,144).

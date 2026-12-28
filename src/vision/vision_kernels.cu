@@ -121,10 +121,10 @@ __device__ __forceinline__ float exp2_ftz(float x) {
 
 // Flash attention, one head and 128 queries a block (16 query rows a warp).  The 72 columns of QK^T go in four k-steps of 16
 // and one of 8; P.V has 9 n-tiles.  The queries reach the registers through the keys' buffer.  A step's loads are all issued
-// before its first store, so a block waits for memory once a step.
+// before its first store, so a block waits for memory once a step.  The grid's rows are the pictures of each head in turn.
 __global__ void __launch_bounds__(kWarps * 32) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
-                                                    float scale_log2) {
+                                                    int pictures, float scale_log2) {
     constexpr int T = kWarps * 32, kLoads = (BK * 9 + T - 1) / T;
     __shared__ __align__(16) __half sK[(BQ > BK ? BQ : BK) * DS], sV[BK * DS];
     const int h = blockIdx.y, q0 = blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -250,11 +250,12 @@ __global__ void __launch_bounds__(kWarps * 32) attention_k(const __half* __restr
     }
     const float i0 = 1.0f / l0, i1 = 1.0f / l1;
     const int ra = q0 + warp * 16 + gq, rb = ra + 8;
+    const int first = h % pictures * n;
 #pragma unroll
     for (int dt = 0; dt < 9; ++dt) {
-        const int col = h * D + dt * 8 + tg * 2;
-        if (ra < n) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) ra * E + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
-        if (rb < n) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) rb * E + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
+        const int col = h / pictures * D + dt * 8 + tg * 2;
+        if (ra < n) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (first + ra) * E + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
+        if (rb < n) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (first + rb) * E + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
     }
 }
 
@@ -270,8 +271,8 @@ void launch_rope_table(float* tab, int n, int gx, cudaStream_t s) { rope_table_k
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, float eps, cudaStream_t s) {
     layernorm_k<<<blocks(n, 4), 128, 0, s>>>(x, w, b, y, n, eps);
 }
-void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, float scale_log2,
-                      cudaStream_t s) {
-    attention_k<<<dim3(blocks(n, BQ), H), kWarps * 32, 0, s>>>(q, k, v, out, n, scale_log2);
+void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int pictures,
+                      float scale_log2, cudaStream_t s) {
+    attention_k<<<dim3(blocks(n, BQ), H * pictures), kWarps * 32, 0, s>>>(q, k, v, out, n, pictures, scale_log2);
 }
 }  // namespace qwada::vision

@@ -62,6 +62,23 @@ bool Request::leave_slot() {
     return true;
 }
 
+// The checkpoints are prefixes of this prompt: the state of the newest one makes the session a conversation again.
+void Request::rewind() {
+    ConvCheckpoint* last = nullptr;
+    for (ConvCheckpoint& c : runtime_.checks)
+        if (last == nullptr || c.ids.size() > last->ids.size()) last = &c;
+    if (last == nullptr || runtime_.o.prompt_cache <= 0) return;
+    if (!checkpoint_mount(*last)) {
+        qwada::log::warn("qwada serve", "a stopped read did not go back to its checkpoint: %s", runtime_.err.c_str());
+        runtime_.err.clear();
+        return;
+    }
+    last->used = ++runtime_.check_clock;
+    runtime_.live = last->ids;
+    runtime_.live_imgs = last->imgs;
+    runtime_.live_ok = true;
+}
+
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
@@ -71,6 +88,8 @@ Flow Request::complete() {
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
+    } else if (yielded_at < 0 && rewinds()) {
+        rewind();
     }
     const DoneCounts dc = done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
@@ -172,6 +191,7 @@ Flow Request::complete() {
             std::printf("BADM %d %d\n", runtime_.admit_slot, cont ? (in_slot ? 2 : 1) : 0);   // 2: no token yet
         std::fflush(stdout);
         runtime_.admit_slot = -1;
+        if (in_slot && cancelled && yielded_at < 0 && runtime_.live_ok) keep_in_slot();
     }
     if (solo_req) {   // the conversation stays in the slot it ran in
         if (yielded_at < 0) keep_in_slot();   // (a read that gave way was parked in the slot already)

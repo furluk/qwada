@@ -567,6 +567,7 @@ private:
         const qwada::model::Result r = rt_.reserve(rt_.active(), need, slot_source);
         if (r.ok()) return Flow::proceed;
         const bool declined = r.status == qwada::model::Status::NoRoom;
+    bool rewinds() const override { return true; }
         // only the server knows whether another request will end and make room
         const bool may_wait = declined && runtime_.admit_slot >= 0 && !solo_req;
         qwada::log::warn("qwada serve", "prompt of %lld tokens %s: %s", (long long) n, may_wait ? "has no room now" : "refused",

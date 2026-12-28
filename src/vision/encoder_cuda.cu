@@ -289,7 +289,8 @@ struct CudaEncoder::Impl {
     }
     void* own = nullptr;   // the arena `init` allocated
 
-    bool run(const Image& canvas, std::vector<float>& out, const TapFn& tap, const CudaEncoder::PassedFn& on_passed) {
+    bool run(const Image& canvas, std::vector<float>& out, const TapFn& tap, const CudaEncoder::PassedFn& on_passed,
+             const CudaEncoder::BetweenFn& between) {
         const int gx = canvas.w / 16, gy = canvas.h / 16, n = gx * gy, m = n / 4;
         if (n % 4 != 0 || n > nmax || canvas.rgb.size() != (size_t) n * 768) { fail("image outside the sized range"); return false; }
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
@@ -310,6 +311,10 @@ struct CudaEncoder::Impl {
             if (s > 0 && on_passed) {
                 CK(cudaEventRecord(passed, stream));
                 if (!on_passed(stage_begin(s), passed)) { fail("the caller stopped the encoder"); return false; }
+            }
+            if (s > 0 && s < layers + 2 && between) {
+                CK(cudaStreamSynchronize(stream));
+                if (!between((double) s / (layers + 2))) { fail("the caller stopped the encoder"); return false; }
             }
             if (s < layers + 2) CK(cudaStreamWaitEvent(stream, arrived[s], 0));
             return true;
@@ -369,8 +374,9 @@ bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
     return false;
 }
 
-bool CudaEncoder::encode(const Image& canvas, std::vector<float>& out, const TapFn& tap, const PassedFn& passed) {
-    return impl_->run(canvas, out, tap, passed);
+bool CudaEncoder::encode(const Image& canvas, std::vector<float>& out, const TapFn& tap, const PassedFn& passed,
+                         const BetweenFn& between) {
+    return impl_->run(canvas, out, tap, passed, between);
 }
 
 bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }

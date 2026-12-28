@@ -162,7 +162,7 @@ public:
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
-    virtual void enc_command(const std::string& cmd) = 0;
+    virtual Flow enc_command(const std::string& cmd) = 0;
     bool capture_due = false;
     bool capture_interrupted();
     virtual void capture_idle() {}

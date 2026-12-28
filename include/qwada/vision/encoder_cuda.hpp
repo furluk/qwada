@@ -44,8 +44,13 @@ public:
     /// `passed(bytes, event)` is called as the stages are launched: once `event` has happened, this encode no longer
     /// reads the region's first `bytes`, which hold weights in the order of their use.  A caller that overwrites them
     /// attaches again before the next encode.  False stops the encode.
+    ///
+    /// `between(done)` is called between two stages with the device through with the first, `done` of the encode being
+    /// behind it: the caller may use the device for something else meanwhile.  False stops the encode.
     using PassedFn = std::function<bool(size_t bytes, CUevent_st* event)>;
-    bool encode(const Image& canvas, std::vector<float>& out, const TapFn& tap = {}, const PassedFn& passed = {});
+    using BetweenFn = std::function<bool(double done)>;
+    bool encode(const Image& canvas, std::vector<float>& out, const TapFn& tap = {}, const PassedFn& passed = {},
+                const BetweenFn& between = {});
 
     /// Device bytes held by the weights and the work buffers.
     size_t device_bytes() const;

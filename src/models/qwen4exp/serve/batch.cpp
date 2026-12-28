@@ -350,7 +350,7 @@ bool QfnRuntime::batch_step() {
         return failed(err.c_str());
     }
     const Clock::time_point w2 = Clock::now();
-    const bool in_read = (bool) sp.between_layers;   // slower than the windows whose drafts are chosen by these times
+    const bool in_read = sp.between_layers || in_encode;   // slower than the windows whose drafts are chosen by these times
     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
     bt_run += msd(w0, w1);
     bt_commit += msd(w1, w2);

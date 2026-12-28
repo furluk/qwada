@@ -389,6 +389,7 @@ private:
     int64_t bt_tokens{};
     Clock::time_point bt_start{};
     bool ov_active{};
+    bool in_encode{};              ///< the window at hand runs between two stages of the image encoder
     std::function<bool ()> ov_post{};   // what the overlapped read's thread does right after its last chunk
     bool ov_post_done{};
     bool pp_defer{};   // the read's stride checkpoints finish their host copy on a helper thread (as its turn checkpoint)
@@ -487,7 +488,7 @@ private:
     int64_t park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e, bool in_shared_ram = false, bool drop = false);
     bool park_one(int b, std::string& e, bool drop = false);
     bool park_idle_engine(std::string& e) override;
-    void enc_command(const std::string& cmd) override;
+    Flow enc_command(const std::string& cmd) override;
     bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) override;
     bool hold_slot(int b, const ConvCheckpoint* at, std::string& e);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;

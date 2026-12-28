@@ -568,6 +568,16 @@ class ParallelService(unittest.TestCase):
         kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
         self.assertEqual(kinds, ["GEN", "BGEN", "BGEN"], kinds)
 
+    def test_it_stays_in_its_slot_while_another_request_holds_the_control_lines(self):
+        self.start(2, slot_cache=True)
+        self.engine.slot_busy[0] = True
+        try:
+            self.assertTrue(self.engine._may_go_solo(100, 0, None))
+            with self.engine.ctl:                       # as while a picture is encoded
+                self.assertFalse(self.engine._may_go_solo(100, 0, None))
+        finally:
+            self.engine.slot_busy[0] = False
+
     def test_next_turn_goes_back_to_its_slot(self):
         self.start(2)
         a = "conversation A, first turn"

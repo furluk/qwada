@@ -635,7 +635,7 @@ class ProcessEngine:
     def encode_images(self, jobs: list, timeout: float | None = None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
-        taken here too (the decoding slots go on slower, or pause for the encode). ValueError carries the engine's refusal."""
+        taken here too (the decoding slots go on slower meanwhile). ValueError carries the engine's refusal."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
@@ -1044,7 +1044,8 @@ class ProcessEngine:
                 ((self.info or {}).get("slot0_solo") and not (self.info or {}).get("solo_any_slot"))):
             return False
         with self.slot_cv:
-            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+            # held control lines are another request on its way: its picture is being encoded, or it is admitted
+            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0 and not self.ctl.locked()
 
     def _unread(self, prompt: array) -> int:
         """About how many tokens of `prompt` the engine still has to read: those past the longest start a slot holds."""

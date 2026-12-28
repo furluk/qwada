@@ -197,4 +197,4 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | `cpu` | sidecar on the CPU | none |
 
 `dynamic` borrows the cache's last slots per image and refills them, most of them while the encoder's later layers still run, so
-the cache is identical after. Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
+the cache is identical after. Replies in progress go on between the encoder's layers. Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.

@@ -121,8 +121,7 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0) {   // the in-engine image encoder, between requests and windows
-        enc_command(line);
-        return Flow::next;
+        return enc_command(line);
     }
     if (line.rfind("PROBE", 0) == 0) {   // between requests, not a request (qwada-probe's commands)
         std::string perr;

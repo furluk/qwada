@@ -184,7 +184,7 @@ public:
     }
     void between_requests(const std::string&) override {}
     Flow run_request() override;
-    void enc_command(const std::string& cmd) override;
+    Flow enc_command(const std::string& cmd) override;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
     int64_t disk_min_tokens() const override { return sessions_[0]->disk_min_tokens(); }
@@ -1075,7 +1075,7 @@ Flow SessionRuntime::read_joint(std::vector<JointRead>& reads) {
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`. The slots'
 // windows run between the encoder's layers.
-void SessionRuntime::enc_command(const std::string& cmd) {
+Flow SessionRuntime::enc_command(const std::string& cmd) {
     std::istringstream in(cmd);
     std::string word;
     in >> word;
@@ -1108,6 +1108,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
+    return Flow::next;
 }
 
 }  // namespace

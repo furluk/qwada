@@ -435,7 +435,7 @@ private:
                         qwada::core::ConversationDiskPrefix& prefix, bool interruptible = false);
     bool gpu_sync_ok();
     bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
-                       ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic);
+                       ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic, int draft_store = -1);
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);

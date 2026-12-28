@@ -60,12 +60,14 @@ void QfnRequest::limit_parts() {
     // A short read into a slot beside decoding slots is not split: each part pays the lend, refill and
     // side-thread costs again, and a checkpoint stalls the windows.  One that runs alone stops at its root,
     // and at its turn boundary only past --prompt-cache-root tokens since the root: a short history is
-    // cheaper to read again than the extra part costs.  The rest of a read that gave way keeps its parts.
+    // cheaper to read again than the extra part costs.  The rest of a read that gave way keeps its parts, and a
+    // turn boundary stays where the slots' windows read the few tokens after it: that part costs only its checkpoint.
     if (in_slot && runtime_.batch_on() && resumed_chunk <= 0 && n - 1 - read_from <= runtime_.read_cap()) {
         if (n - 1 - read_from > runtime_.kReadAlone) {
             turn_at = -1;
             root_at = -1;
-        } else if (turn_at - std::max(read_from, root_at) < runtime_.o.prompt_cache_root) {
+        } else if (turn_at - std::max(read_from, root_at) < runtime_.o.prompt_cache_root &&
+                   (turn_at < 0 || turn_at == n - 1 || !windows_ok(turn_at, n - 1))) {
             turn_at = -1;
         }
     }

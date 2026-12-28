@@ -18,7 +18,7 @@ int64_t QfnRuntime::joint_rows() const {
 bool QfnRequest::read_joint(const std::vector<JointPart>& parts, bool& ran, std::string& e) {
     ran = false;
     int64_t total = 0;
-    for (const JointPart& p : parts) total += (int64_t) p.ids.size() - 1 - p.from;
+    for (const JointPart& p : parts) total += p.to - p.from;
     if (!prompt_begin()) { e = "an adaptive refill failed"; return false; }
     if (!lend(total, e)) return false;
     bool ok = true;
@@ -28,12 +28,12 @@ bool QfnRequest::read_joint(const std::vector<JointPart>& parts, bool& ran, std:
             qwada::core::SessionState* s = &runtime_.ss;
             if (p.slot > 0) runtime_.make_view(*(s = &runtime_.rviews[(size_t) p.slot]), p.slot);
             runtime_.kv_hold(*s, (int64_t) p.ids.size());
-            views.push_back({s, p.ids.data() + p.from, (int64_t) p.ids.size() - 1 - p.from, p.from, p.slot > 0 ? p.slot : -1});
+            views.push_back({s, p.ids.data() + p.from, p.to - p.from, p.from, p.slot > 0 ? p.slot : -1});
         }
         runtime_.sp.on_part = [&](size_t i, const float* R_rows, std::string& pe) -> bool {
             if (!runtime_.mtp_on) return true;
             const JointPart& p = parts[i];
-            const std::vector<int32_t> next(p.ids.begin() + (std::ptrdiff_t) p.from + 1, p.ids.end());
+            const std::vector<int32_t> next(p.ids.begin() + (std::ptrdiff_t) p.from + 1, p.ids.begin() + (std::ptrdiff_t) p.to + 1);
             auto& mtp = runtime_.mtp;
             if (!mtp.use_store(p.slot > 0 ? p.slot : mtp.main_store(), pe)) return false;
             mtp.set_prompt_len((int64_t) p.ids.size());
@@ -78,10 +78,13 @@ Flow QfnRuntime::read_joint(std::vector<qwada::program::serve::JointRead>& reads
             admit_slot = -1;
             if (flow == Flow::error) return flow;
             if (flow != Flow::proceed) continue;
-            const int64_t fresh = (int64_t) request.prompt().size() - 1 - request.resumed();
+            // up to the turn's end, for its checkpoint, when the slots' windows can read the few tokens after it
+            const int64_t last = (int64_t) request.prompt().size() - 1, turn = request.turn_end();
+            const int64_t to = turn > 0 && last - turn <= o.short_read && batch_spec ? turn : last;
+            const int64_t fresh = to - request.resumed();
             if (fresh <= 0 || total + fresh > joint_rows()) continue;
             total += fresh;
-            parts.push_back({reads[i].slot, request.prompt(), request.resumed()});
+            parts.push_back({reads[i].slot, request.prompt(), request.resumed(), to});
             from.push_back(i);
         }
     for (size_t i = parts.size(); i-- > 0;) {   // a later prompt's room may have taken an earlier one's spare cells
@@ -89,7 +92,7 @@ Flow QfnRuntime::read_joint(std::vector<qwada::program::serve::JointRead>& reads
         const int64_t cells = qwada::core::session_kv_cells(s), upto = (int64_t) parts[i].ids.size();
         // (a streamed conversation longer than its pool is read alone, from the host copy)
         if ((cells >= 0 && cells < upto) || !qwada::core::session_kv_bring_home(s, g, upto)) {
-            total -= (int64_t) parts[i].ids.size() - 1 - parts[i].from;
+            total -= parts[i].to - parts[i].from;
             parts.erase(parts.begin() + (std::ptrdiff_t) i);
             from.erase(from.begin() + (std::ptrdiff_t) i);
         }
@@ -104,7 +107,7 @@ Flow QfnRuntime::read_joint(std::vector<qwada::program::serve::JointRead>& reads
     const bool stopped = !ok && (stop_req.load() || stdin_lost.load() || ram_stop.load());
     for (size_t i = 0; ran && i < parts.size(); ++i) {   // a read cut short leaves its sessions in between
         const std::vector<int64_t>& ids = parts[i].ids;
-        std::vector<int32_t> held(ids.begin(), ids.end() - 1);
+        std::vector<int32_t> held(ids.begin(), ids.begin() + (std::ptrdiff_t) parts[i].to);
         if (ok) {
             reads[from[i]].resume = parts[i].from;
             reads[from[i]].upto = (int64_t) held.size();
@@ -118,6 +121,20 @@ Flow QfnRuntime::read_joint(std::vector<qwada::program::serve::JointRead>& reads
             sl.ids = std::move(held);
             sl.cached = ok;
             sl.idle_busy = busy_now();
+        }
+        if (!ok || parts[i].to == (int64_t) ids.size() - 1) continue;
+        // the conversation's next turn continues from here
+        const int b = parts[i].slot;
+        cur = ids;
+        req_imgs.clear();
+        rsp = b > 0 ? &*bslot_ss[0][(size_t) b] : &ss;
+        if (b > 0) checks.swap(bs[(size_t) b].checks);
+        const bool saved = checkpoint_at(parts[i].to, nullptr, true, ConvCheckpoint::kTurnEnd, b > 0 ? b : -1);
+        if (b > 0) checks.swap(bs[(size_t) b].checks);
+        rsp = &ss;
+        if (!saved) {
+            std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+            return Flow::error;
         }
     }
     if (!ok && !stopped) {

@@ -14,6 +14,8 @@ public:
     Flow hold();
     const std::vector<int64_t>& prompt() const { return ids; }
     int64_t resumed() const { return resume; }
+    /// The turn boundary past what the request resumes from where its checkpoint goes; -1: none.
+    int64_t turn_end() const;
 
 protected:
     Runtime& runtime_;

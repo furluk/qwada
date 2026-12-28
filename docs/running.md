@@ -29,7 +29,8 @@ stays in its slot until other requests have run for 15 seconds. It then moves to
 The start-up plan sets aside about 54 MiB per slot for window graphs, and 108 MiB for 16-row windows.
 
 Each slot keeps three checkpoints: the end of the system prompt, so requests that share a long one read it once, and the ends of the last two
-prompts, so a last message that is sent again changed is all that is read.
+prompts, so a last message that is sent again changed is all that is read. A follow-up reads only its new message, whether the earlier prompts
+were read alone, beside replies or together with others.
 
 ### Prompts beside decoding slots
 
@@ -46,8 +47,8 @@ of what the read has left. A read gives way like this twice, and once more for e
 When the expert cache holds less than half of the experts at start-up, prompts that wait at the same time are read as one chunk of up to 2,048
 new tokens (8,192 on Mistral 5). They share each expert's copy from RAM, so all of them finish sooner than one after another. A request that arrives
 alone starts at once and is not held back for others. Text prompts join in arrival order, each with at most four times the shortest
-one's new tokens. A prompt with fewer than 65 new tokens does not start a joint read. Each prompt keeps its own KV and state;
-[rounding can differ](precision/joint-reads.md) as with any other chunk size.
+one's new tokens; a follow-up counts only what its conversation does not hold yet. A prompt with fewer than 65 new tokens does not start a
+joint read. Each prompt keeps its own KV and state; [rounding can differ](precision/joint-reads.md) as with any other chunk size.
 
 ## The console log
 

@@ -47,18 +47,21 @@ Flow QfnRequest::prepare_image() {
             if (ve.empty() && (n > cells || n > runtime_.o.max_context))
                 ve = "prompt (" + std::to_string((long long) n) + " tokens) exceeds the context (" +
                      std::to_string((long long) runtime_.o.max_context) + ")";
+            const auto is_pad = [&](int64_t at) {
+                return ids[(size_t) at] == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && ids[(size_t) at] == runtime_.o.video_pad_id);
+            };
             int64_t p = 0, i = 0;
             size_t k = 0;
             while (ve.empty() && i < n) {
-                if (ids[(size_t) i] != runtime_.o.image_pad_id) { put(i, p, p, p); ++p; ++i; continue; }
+                if (!is_pad(i)) { put(i, p, p, p); ++p; ++i; continue; }
                 if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
                 const Img& im = imgs[k++];
                 runtime_.req_imgs.push_back({i, picture_hash(im.n, im.nx, im.ny, runtime_.img_rows.data() + im.off,
                                                              (size_t) im.n * (size_t) runtime_.g.n_embd)});
                 for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                    if (i + j >= n || ids[(size_t) (i + j)] != runtime_.o.image_pad_id)
+                    if (i + j >= n || ids[(size_t) (i + j)] != ids[(size_t) i])
                         ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
-                             " rows but fewer <|image_pad|> tokens";
+                             " rows but fewer pad tokens";
                 for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
                     const int64_t y = j / im.nx, x = j % im.nx;
                     put(i + j, p, p + y, p + x);
@@ -68,7 +71,7 @@ Flow QfnRequest::prepare_image() {
                 p += std::max(im.nx, im.ny);
             }
             if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
-            if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == runtime_.o.image_pad_id) ve = "the prompt cannot end in an image";
+            if (ve.empty() && n > 0 && is_pad(n - 1)) ve = "the prompt cannot end in an image";
             for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
         }
         cudaDeviceSynchronize();

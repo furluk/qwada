@@ -49,7 +49,7 @@ public:
     std::vector<PreTokenizer> pretokenizers() const override { return tokenizer::pretokenizers(); }
 
     model::TokenNames token_names() const override {
-        return {{"<|endoftext|>", "<|im_end|>"}, "<|im_start|>", "<|image_pad|>"};
+        return {{"<|endoftext|>", "<|im_end|>"}, "<|im_start|>", "<|image_pad|>", "<|video_pad|>"};
     }
 
     program::grammar::ToolForm tool_form() const override {

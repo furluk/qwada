@@ -6,7 +6,8 @@
 
 namespace qwada::models::qwen4exp::serve {
 
-// ---- ENC <image> <out> [<image> <out> ...] (--vision), between requests and between batch windows.  The
+// ---- ENC <image> <out> [<image> <out> ...] (--vision), between requests and between batch windows; an <image> may
+// also be a video's frames (`read_canvas`), whose rows are the reply's <n>, <nx> x <ny> for each frame pair.  The
 // images are decoded on the host first; then the encoder borrows the last expert-cache slots (the prompt path's
 // way: their rows are marked missing for the time), uploads its weights from the pinned copy, encodes each
 // image on its own stream, and the slots get their experts back from RAM.  The decoding slots' windows run between the
@@ -50,22 +51,19 @@ Flow QfnRuntime::enc_command(const std::string& cmd) {
     std::vector<Job> jobs;
     qwada::vision::Geometry geo;
     if (o.vision_max_tokens > 0) geo.max_tokens = o.vision_max_tokens;
-    int max_patches = 0;
+    int tokens = geo.min_tokens;
     std::future<std::string> decoding = std::async(std::launch::async, [&]() -> std::string {
         for (size_t i = 0; i < words.size(); i += 2) {
-            const std::vector<uint8_t> bytes = qwada::vision::read_picture(words[i]);
-            qwada::vision::Image img;
+            qwada::vision::Image canvas;
             std::string ierr;
-            if (bytes.empty() || !qwada::vision::decode_image(bytes.data(), bytes.size(), img, ierr)) return "cannot read the image " + words[i];
-            const qwada::vision::Size sz = qwada::vision::fit_size(img.w, img.h, geo);
-            jobs.push_back({words[i + 1], qwada::vision::to_canvas(std::move(img), sz)});
-            max_patches = std::max(max_patches, sz.w / 16 * (sz.h / 16));
+            if (!qwada::vision::read_canvas(words[i], geo, canvas, ierr)) return ierr;
+            tokens = std::max(tokens, qwada::vision::CudaEncoder::pass_tokens(canvas));
+            jobs.push_back({words[i + 1], std::move(canvas)});
         }
         return {};
     });
     if (!windows_until(decoding)) return Flow::error;
     if (const std::string de = decoding.get(); !de.empty()) { reply_err(de); return Flow::next; }
-    const int tokens = std::max(max_patches / 4, geo.min_tokens);
     const auto t_dec = Clock::now();
     // the work that touches the cache starts from a quiet cache and device
     std::string e;
@@ -145,8 +143,8 @@ Flow QfnRuntime::enc_command(const std::string& cmd) {
         return true;
     };
     // the slots' windows between two stages, paced as those between a prompt read's layers
-    double patches = 0, behind = 0;
-    for (const Job& j : jobs) patches += (double) j.canvas.w * j.canvas.h;
+    double bytes = 0, behind = 0;
+    for (const Job& j : jobs) bytes += (double) j.canvas.rgb.size();
     bool window_failed = false;
     Clock::time_point from = Clock::now(), last = from;   // `from` leaves the windows' own time out
     const auto window = [&](double done) -> bool {
@@ -169,7 +167,7 @@ Flow QfnRuntime::enc_command(const std::string& cmd) {
     for (size_t i = 0; ok && i < jobs.size(); ++i) {
         const Job& j = jobs[i];
         const auto ti = Clock::now();
-        const double share = (double) j.canvas.w * j.canvas.h / patches;
+        const double share = (double) j.canvas.rgb.size() / bytes;
         std::vector<float> out;
         qwada::vision::CudaEncoder::PassedFn passed;
         qwada::vision::CudaEncoder::BetweenFn between;
@@ -177,14 +175,9 @@ Flow QfnRuntime::enc_command(const std::string& cmd) {
         if (batch_on()) between = [&](double done) { return window(behind + done * share); };
         if (!vis_enc.encode(j.canvas, out, {}, passed, between)) { ok = false; eerr = "the vision encoder failed: " + vis_enc.last_error(); break; }
         behind += share;
-        const int nx = j.canvas.w / 32, ny = j.canvas.h / 32, n = nx * ny, n_embd = (int) g.n_embd;
-        writes.push_back(std::async(std::launch::async, [&path = j.out, out = std::move(out), n, nx, ny, n_embd]() -> std::string {
-            std::FILE* fo = std::fopen(path.c_str(), "wb");
-            if (!fo) return "cannot write " + path;
-            const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
-            const bool wrote = (int) (out.size() / (size_t) n_embd) == n && std::fwrite(hdr, sizeof hdr, 1, fo) == 1 &&
-                               std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) n, fo) == (size_t) n;
-            return std::fclose(fo) == 0 && wrote ? std::string() : "short write to " + path;
+        const int nx = j.canvas.w / 32, ny = j.canvas.h / 32, n = nx * ny * std::max(j.canvas.pairs, 1);
+        writes.push_back(std::async(std::launch::async, [&j, out = std::move(out), n_embd = (int) g.n_embd] {
+            return qwada::vision::write_embeddings(j.out, j.canvas, out, n_embd);
         }));
         done.push_back({(double) n, (double) nx, (double) ny,
                         std::chrono::duration<double, std::milli>(Clock::now() - ti).count()});

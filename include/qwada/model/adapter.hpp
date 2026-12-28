@@ -253,6 +253,7 @@ struct TokenNames {
     std::vector<std::string> eos;
     std::string turn;
     std::string image_pad;
+    std::string video_pad;   ///< empty: the model reads no video
 };
 
 class FlagArgs;

@@ -41,7 +41,7 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **Two copies an expert:** its input and output matrices are copied separately. The CPU computes an output matrix quickly from its own
   copy by columns, so VRAM goes first to the input matrices of more experts. The GPU computes those and hands the hidden values to the
   CPU for the rest.
-- **The copies follow the conversation:** a read of up to 4,096 tokens leaves the experts it copied in where unused ones were, and up to
+- **The copies follow the conversation:** a read of up to 8,192 tokens leaves the experts it copied in where unused ones were, and up to
   32 matrices are exchanged beside each decode window. An expert's worth is its recent use, with the shipped ranking as a start. The
   drafter's experts always stay.
 - **Context:** up to 1,048,576 tokens. A position takes 6.4 KiB over all layers: 5.1 KiB of attention rows and 1.3 KiB of indexer keys.
@@ -59,12 +59,14 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 ## Prompts
 
 - **Up to 32 new tokens** run as decode windows, with the CPU's experts.
-- **From 33 to 4,096** they are read in one chunk. Each layer copies in only the experts the prompt chose, and the CPU computes the ones
+- **From 33 to 8,192** they are read in one chunk. Each layer copies in only the experts the prompt chose, and the CPU computes the ones
   few tokens chose in the meantime. While the GPU works out what a layer chose, the likeliest experts are already on their way.
-- **Longer ones** are read on the GPU alone, in chunks of up to 4,096 tokens and passes of up to eight chunks. Each pass copies every
-  expert without a VRAM copy over PCIe once, about 32 GiB, so the time of that copy is the least such a read takes.
-- **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 5 GiB for a long one. They are filled again during the reply.
-  With too few copies to borrow from (`--expert-cache`), every prompt runs as decode windows.
+- **Longer ones** are read on the GPU alone, in passes of up to 32,768 tokens. Each pass copies every expert without a VRAM copy over
+  PCIe once, about 32 GiB, so the time of that copy is the least such a read takes. A pass runs in chunks of up to 8,192 tokens, or
+  16,384 when the read takes several passes.
+- **Parts:** a prompt with pictures or earlier turns is read in parts, each by its own length.
+- **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 6 GiB, or 7.5 GiB when it takes several passes. They are
+  filled again during the reply. With too few copies to borrow from (`--expert-cache`), every prompt runs as decode windows.
 
 ## Several requests
 

@@ -42,9 +42,9 @@ bool PromptPath::init(cudaStream_t stream, std::string& err) {
     for (cudaEvent_t& e : guessed_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     for (cudaEvent_t* e : {&copy_from_, &copy_to_}) ok = ok && cudaEventCreate(e) == cudaSuccess;
     const auto lay_host = [&](Bump& b) {
-        b.take(io_h_, (uint64_t) kMaxPass * (2 * kMaxChunk + 1));
-        b.take(ids_h_, (uint64_t) kMaxChunk * g_.n_used);
-        b.take(lat_h_, (uint64_t) kMaxChunk * g_.n_latent);
+        b.take(io_h_, 2 * (uint64_t) kPassRows + kMaxPass);
+        b.take(ids_h_, (uint64_t) kMaxChosen * g_.n_used);
+        b.take(lat_h_, (uint64_t) kMaxChosen * g_.n_latent);
         b.take(cpu_pair_, kCpuPairs);
         b.take(cpu_rows_, (uint64_t) kCpuPairs * g_.n_latent);
         b.take(blobs_h_, (uint64_t) kRounds * Experts::kParts * g_.n_expert);
@@ -124,7 +124,7 @@ void PromptPath::lay(MlpBuf& b, Bump& a, int64_t R) const {
 // `off`: the halves a layer lacks on the card at most.
 void PromptPath::lay_all(Bump& a, int R, int S, int off) {
     // the halves a layer's staging holds: every one off the card, or about what a read of one chunk copies in at once
-    stage_n_ = chosen_ ? std::min(off, std::max(64, 32 + R / 12)) : off;
+    stage_n_ = chosen_ ? std::min(off, std::clamp(32 + R / 12, 64, 384)) : off;
     guess_n_ = chosen_ ? std::min(off, kGuesses) : 0;
     const uint64_t E = (uint64_t) g_.n_embd;
     for (int s = 0; s < S; ++s) {
@@ -171,7 +171,7 @@ void PromptPath::lay_all(Bump& a, int R, int S, int off) {
 
 // What the buffers of S chunks of R rows take when a layer has at most `off` halves off the card.
 int64_t PromptPath::bytes(int R, int S, int off) {
-    chosen_ = S == 1;
+    chosen_ = S == 1 && R <= kMaxChosen;
     Bump n;
     lay_all(n, R, S, off);
     return (int64_t) n.at;
@@ -181,12 +181,13 @@ int64_t PromptPath::least_slots() {
     if (least_ > 0) return least_;
     last_ = m_.context();
     const int64_t slot = m_.experts().slot_bytes();
-    return least_ = m_.experts().slots() - m_.experts().lendable() + (bytes(kMaxChunk, 1, g_.n_expert * Experts::kParts) + slot - 1) / slot;
+    return least_ = m_.experts().slots() - m_.experts().lendable() + (bytes(kLeastChunk, 1, g_.n_expert * Experts::kParts) + slot - 1) / slot;
 }
 
 bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err) {
     room = true;
-    if (open_ && last <= last_) return true;
+    const bool chosen = rows <= kMaxChosen, serves = chosen ? rows <= R_ : std::min<int64_t>(rows, kPassRows) <= (int64_t) R_ * S_;
+    if (open_ && last <= last_ && chosen == chosen_ && serves) return true;
     if (!end(err)) return false;
     last_ = std::min((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
     Experts& ex = m_.experts();
@@ -197,17 +198,24 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     ex.turn();
     if (!ex.settle(err)) return false;
     const int64_t slot = ex.slot_bytes(), most = ex.lendable();
-    int R = (int) std::min<int64_t>(kMaxChunk, (rows + kMinChunk - 1) / kMinChunk * kMinChunk);
-    int S = (int) std::min<int64_t>(kMaxPass, (rows + R - 1) / R);
+    const auto part = [](int64_t n, int64_t parts) { return (n + parts * kMinChunk - 1) / (parts * kMinChunk) * kMinChunk; };
+    int R = 0, S = 0;
     int64_t lent = 0;
-    for (;;) {
+    const auto fits = [&] {
         // lending slots leaves more experts to stage
         const auto need = [&](int64_t l) { return bytes(R, S, ex.most_off(l)); };
         for (lent = 0; lent <= most && lent * slot < need(lent);) lent = (need(lent) + slot - 1) / slot;
-        if (lent <= most) break;
-        if (S > 1) S = (S + 1) / 2;
-        else if (R > kMinChunk) R /= 2;
-        else return room = false, true;
+        return lent <= most;
+    };
+    // the longest passes there is room for, of the longest chunks: the longest of all cost more slots than one pass earns back
+    const int widest = rows > kPassRows ? kMaxChunk : kMaxChosen;
+    bool found = false;
+    for (int64_t pass = part(rows, (rows + kPassRows - 1) / kPassRows); !found; pass = part(pass, 2)) {
+        for (int chunk = widest; !found && chunk >= kLeastChunk; chunk /= 2) {
+            S = (int) ((pass + chunk - 1) / chunk), R = (int) part(pass, S);
+            found = fits();
+        }
+        if (!found && pass == kMinChunk) return room = false, true;
     }
     Bump a{ex.lend(lent), 0};
     R_ = R, S_ = S;

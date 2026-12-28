@@ -93,7 +93,7 @@ model::Result Session::read(const model::PrefillRequest& r, const float* embeddi
     const int64_t end = std::min(r.pos + rows, m_.context());
     if (!win_.hold(st_.id, end, err)) return fail(err);
     if (room && (!settle(r.pos, err) || !win_.bring(st_.id, r.pos, rows, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
-                 !win_.prompt().begin(rows, end, room, err)))
+                 !win_.prompt().begin(r.n_tokens, end, room, err)))
         return fail(err);
     if (!(room ? read_passes(r, embeddings, stopped, err) : read_windows(r, embeddings, stopped, err))) return fail(err);
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the prompt failed");

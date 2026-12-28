@@ -1,4 +1,4 @@
-// src/models/mistral5/prompt.hpp - long reads: a pass runs up to kMaxPass chunks of up to kMaxChunk rows block by block, the
+// src/models/mistral5/prompt.hpp - long reads: a pass runs up to kPassRows rows in chunks of up to kMaxChunk block by block, the
 // products on the tensor cores, so every chunk of the pass shares a layer's experts. Those without a VRAM copy are copied in
 // two layers ahead. A read of one chunk waits for each layer's routing instead: the experts it chose and the card lacks are
 // copied in, or computed by the CPU when few rows chose them. Until the routing is known, the experts it will most likely
@@ -47,7 +47,10 @@ struct PromptPass {
 
 class PromptPath {
 public:
-    static constexpr int kMaxChunk = 4096, kMinChunk = 512, kMaxPass = 8;
+    static constexpr int kMaxChunk = 16384, kMinChunk = 512, kPassRows = 32768;
+    static constexpr int kMaxChosen = 8192;     ///< the longest read that takes only the experts it chose
+    static constexpr int kLeastChunk = 4096;    ///< a pass is shortened before its chunks get shorter than this
+    static constexpr int kMaxPass = kPassRows / kLeastChunk;
     static constexpr int64_t kKeyStep = 1024;   ///< the keys' bound of a chunk is a multiple of it
 
     explicit PromptPath(const Mistral5Model& m) : m_(m), g_(m.geo()) {}
@@ -56,8 +59,8 @@ public:
     PromptPath& operator=(const PromptPath&) = delete;
     bool init(cudaStream_t stream, std::string& err);
 
-    /// Opens the buffers for a read of `rows` rows that ends at position `last`, unless they are open and serve it. `room`
-    /// false: the copies cannot lend enough.
+    /// Opens the buffers for a read of `rows` rows of a prompt that ends at position `last`, unless they are open and serve it.
+    /// `room` false: the copies cannot lend enough.
     bool begin(int64_t rows, int64_t last, bool& room, std::string& err);
     /// The experts' slots a read of one chunk needs at any position.
     int64_t least_slots();
@@ -155,8 +158,8 @@ private:
     uint8_t* moe_scratch_ = nullptr;         // the experts' scratch, beside the mixer's
     unsigned long long* round_blobs_ = nullptr;   // [2][n_expert]: the experts' halves
     void* pinned_ = nullptr;
-    int32_t *ids_h_ = nullptr, *cpu_pair_ = nullptr;   // [kMaxChunk * k], [kCpuPairs]
-    float *lat_h_ = nullptr, *cpu_rows_ = nullptr;     // [kMaxChunk][n_latent], [kCpuPairs][n_latent]
+    int32_t *ids_h_ = nullptr, *cpu_pair_ = nullptr;   // [kMaxChosen * k], [kCpuPairs]
+    float *lat_h_ = nullptr, *cpu_rows_ = nullptr;     // [kMaxChosen][n_latent], [kCpuPairs][n_latent]
     int32_t* counts_h_ = nullptr;            // [n_moe][n_expert] how often a longer read's last chunk chose each expert
     std::vector<int32_t> cpu_row_;           // [kCpuPairs] the CPU's rows
     std::vector<int> counted_;               // [n_moe] that chunk's rows

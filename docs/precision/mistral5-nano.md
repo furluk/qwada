@@ -33,7 +33,7 @@ q8_1 activations are int8 codes with one scale per 32 values, made once per prod
 - **Prompts:** up to 32 new tokens run as decode windows of 16 rows. Longer ones take the prompt path, which rounds differently:
   - The MXFP8 products take their weights widened to BF16, which is exact, and BF16 activations, with FP32 sums.
   - The BF16 matrices take each FP32 activation as the sum of two BF16 values.
-  - The routed experts round as in decode. Reads of up to 4,096 tokens leave some to the CPU, and which ones depends on measured speeds,
+  - The routed experts round as in decode. Reads of up to 8,192 tokens leave some to the CPU, and which ones depends on measured speeds,
     so a repeated read can differ in its last bits.
   - The DeltaProduct sums a row's products with the state together before its steps. The state stays FP32.
   - A row can differ in its last bits with the prompt's split into chunks.

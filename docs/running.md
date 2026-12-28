@@ -28,7 +28,8 @@ On one GPU, a slot takes VRAM for its state, KV and draft KV with its first requ
 stays in its slot until other requests have run for 15 seconds. It then moves to RAM, and the experts get the slot's VRAM back.
 The start-up plan sets aside about 54 MiB per slot for window graphs, and 108 MiB for 16-row windows.
 
-Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
+Each slot keeps three checkpoints: the end of the system prompt, so requests that share a long one read it once, and the ends of the last two
+prompts, so a last message that is sent again changed is all that is read.
 
 ### Prompts beside decoding slots
 
@@ -37,7 +38,8 @@ progress do not stop for it ([rounding](precision/joint-reads.md#short-messages-
 
 Otherwise a prompt of up to 16,384 tokens takes the GPU, and stops between two layers for one window of the slots at a time. The replies go on
 more slowly while it is read, and its first token comes later than on an idle engine. A longer prompt is read beside the slots, on its own thread,
-while they keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
+while they keep decoding. Requests that arrive meanwhile and are shorter go first at the end of the current chunk, together at most half
+of what the read has left. A read gives way like this twice, and once more for every 65,536 tokens it reads.
 
 ### Prompts that wait together
 

@@ -45,13 +45,26 @@ class AdmissionQueue:
         return len(self.waiters)
 
 
+def common_start(a: array, b: array) -> int:
+    """How many tokens `a` and `b` have in common from the start."""
+    same, end = 0, min(len(a), len(b))
+    while same < end:
+        mid = (same + end + 1) // 2
+        if a[same:mid] == b[same:mid]:
+            same = mid
+        else:
+            end = mid - 1
+    return same
+
+
 class Turn:
-    """A place in the queue. `prompt`: the token ids of a request that still needs a slot and may be read together with
+    """A place in the queue. `plen`: the tokens its prompt still has to read. `prompt`: the token ids of a request that still needs a slot and may be read together with
     others; `slot` and `read` ((reused tokens, ms), or None) are set when that happened while it waited."""
-    __slots__ = ("arrival", "plen", "gave_way", "prompt", "wants_slot", "slot", "read")
+    __slots__ = ("arrival", "plen", "gave_way", "room", "prompt", "wants_slot", "slot", "read")
 
     def __init__(self, arrival: int, plen: int, gave_way: bool, prompt: array | None = None, wants_slot: bool = False):
         self.arrival, self.plen, self.gave_way = arrival, plen, gave_way
+        self.room = plen // 2       # the tokens it still lets others read first, once it gave way
         self.prompt, self.wants_slot, self.slot, self.read = prompt, wants_slot, None, None
 
 
@@ -84,8 +97,8 @@ def joint_group(first: int, waiting: list[Turn], rows: int, place) -> list[Turn]
 
 class ControlQueue:
     """Requests waiting for the engine's control lines, in the order the requests arrived: one that waits again keeps
-    its place. A prompt read that gave way lets one waiting prompt under half its length go first. All calls but
-    `arrive` are made under the caller's lock."""
+    its place. A prompt read that gave way lets the shorter ones that wait go first, up to half of what it has left to
+    read. All calls but `arrive` are made under the caller's lock."""
 
     def __init__(self):
         self.turns: list[Turn] = []
@@ -103,20 +116,20 @@ class ControlQueue:
         return t
 
     def leave(self, t: Turn, took: bool = False) -> None:
-        """`t` stops waiting; `took`: it has the control lines, so a read that gave way has done so."""
+        """`t` stops waiting; `took`: it has the control lines, which a read that gave way lent it."""
         if t in self.turns:
             self.turns.remove(t)
         if took:
             for w in self.turns:
-                w.gave_way = False
+                w.room -= t.plen
 
     def shorter(self, plen: int) -> Turn | None:
-        """The first waiting prompt under half of `plen`."""
+        """The first waiting prompt with at most half of `plen` to read."""
         return next((w for w in self.turns if w.plen * 2 <= plen), None)
 
     def next(self) -> Turn | None:
         head = self.turns[0] if self.turns else None
-        return (self.shorter(head.plen) or head) if head is not None and head.gave_way else head
+        return (self.shorter(2 * head.room) or head) if head is not None and head.gave_way else head
 
     def __len__(self) -> int:
         return len(self.turns)

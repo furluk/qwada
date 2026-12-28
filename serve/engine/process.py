@@ -43,7 +43,7 @@ from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.pages import TokenPages, plain_ids, token_ids
-from serve.engine.slots import AdmissionQueue, ControlQueue, joint_group
+from serve.engine.slots import AdmissionQueue, ControlQueue, common_start, joint_group
 from serve.prompt import PromptText
 from serve.util.console import tagged
 from serve.engine.progress import (engine_crashed, engine_exit_words, narrate_start, server_line, start_errors,
@@ -936,7 +936,8 @@ class ProcessEngine:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    YIELDS_MAX = 2       # times one prompt read may give way to a shorter waiting one
+    YIELD_STEP = 65536   # ... and once more for every so many tokens it reads
 
     @property
     def waiting(self) -> int:
@@ -1045,8 +1046,13 @@ class ProcessEngine:
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
+    def _unread(self, prompt: array) -> int:
+        """About how many tokens of `prompt` the engine still has to read: those past the longest start a slot holds."""
+        with self.slot_cv:
+            return max(1, len(prompt) - max((common_start(h, prompt) for h in self.slot_held), default=0))
+
     def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
-        """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
+        """A waiting prompt with under half as much to read is worth giving way to, when `free` slots are free (the one it
         will run in, and the one the read waits in if it holds none yet)."""
         with self.slot_cv:
             return (sum(1 for b in self.slot_busy if not b) >= free and
@@ -1069,7 +1075,9 @@ class ProcessEngine:
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
             return keys + (f" gprompt={len(ids)}" if out and " grammar=" in keys else "")
         arrival = self.turns.arrive()
-        turn = yield from self._take_control(cancel, len(prompt), arrival, prompt=None if embeddings else prompt,
+        reading = self._unread(prompt)      # what the current run has to read, and how often it may give way
+        yields_max = self.YIELDS_MAX + reading // self.YIELD_STEP
+        turn = yield from self._take_control(cancel, reading, arrival, prompt=None if embeddings else prompt,
                                              wants_slot=True)
         if turn is None:
             return
@@ -1092,7 +1100,7 @@ class ProcessEngine:
             note_joint(turn.read)
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    turn = yield from self._take_control(cancel, len(prompt), arrival,
+                    turn = yield from self._take_control(cancel, self._unread(prompt), arrival,
                                                          prompt=None if embeddings else prompt, wants_slot=True)
                     if turn is None:
                         return
@@ -1114,6 +1122,7 @@ class ProcessEngine:
                             self.slot_busy[solo_slot] = True
                             reserved = solo_slot
                 if alone and left > 1:
+                    reading = self._unread(prompt)
                     if solo_slot is not None:
                         head = f"SGENI {solo_slot} {left}{gen_keys()} {embeddings}" if embeddings else \
                             f"SGEN {solo_slot} {left}{gen_keys()}"
@@ -1135,8 +1144,8 @@ class ProcessEngine:
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            if (not yield_sent and not out and not embeddings and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(len(prompt), 2 if solo_slot is None else 1)):
+                            if (not yield_sent and not out and not embeddings and yields < yields_max and
+                                    self._shorter_waiting(reading, 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         reserved = self.pick_slot(prompt)
@@ -1193,7 +1202,7 @@ class ProcessEngine:
                                 self.admission.leave(ticket)
                                 self.slot_cv.notify_all()
                     if not holding:                         # waited for the slot: take the control lines again
-                        if (yield from self._take_control(cancel, len(prompt), arrival)) is None:
+                        if (yield from self._take_control(cancel, self._unread(prompt), arrival)) is None:
                             return
                         holding, born = True, self.gen
                     if self._yielded is not None:           # gave way: waiting requests go first
@@ -1201,7 +1210,7 @@ class ProcessEngine:
                         self._yielded = None
                         yields += 1
                         holding = False
-                        if (yield from self._take_control(cancel, len(prompt), arrival, gave_way=True)) is None:
+                        if (yield from self._take_control(cancel, self._unread(prompt), arrival, gave_way=True)) is None:
                             return
                         holding, born = True, self.gen
                     elif not embeddings and turn.slot is None:
@@ -1211,6 +1220,7 @@ class ProcessEngine:
                         self.slot_q[slot].get_nowait()
                     head = f"BGENI {slot} {left}{gen_keys()} {embeddings}" if embeddings else f"BGEN {slot} {left}{gen_keys()}"
                     others = [b for b, x in enumerate(self.slot_busy) if x and b != slot]
+                    reading = self._unread(prompt)
                     self._send(f"{head} ", prompt)
                     self.slot_held[slot] = array("i")       # admission overwrites the slot
                     phase = "admit"
@@ -1220,8 +1230,8 @@ class ProcessEngine:
 
                     def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        if (not asked and not embeddings and yields < yields_max and
+                                self._shorter_waiting(reading)):
                             self._send(f"BYIELD {slot}")
                             asked = True
                     for x in self._control(cancel, pending.append, idle=ask_yield):

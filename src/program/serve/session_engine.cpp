@@ -302,7 +302,7 @@ public:
         bool ok = true;
         if (sl.cached) {
             tokens = sl.ids.size();
-            ok = sl.partial || park(sl.ids, sl.imgs, sl.checks, sl.cvec, 0, 0);
+            ok = park(sl.ids, sl.imgs, sl.checks, sl.cvec, 0, 0);
             sl = BSlot{};
         } else if (b == 0) {   // the solo session's conversation, here or set aside for a request in another slot
             if (solo_out != nullptr) {
@@ -372,6 +372,22 @@ public:
 
     qwada::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     void set_active(int slot) { active_ = slot; }
+    /// The commands that cannot wait for the end of a read: a BSTOP ends its slot at its next window, a BYIELD is this read's.
+    void take_read_commands() {
+        std::lock_guard<std::mutex> lk(in_mu);
+        for (auto it = in_lines.begin(); it != in_lines.end();) {
+            const bool stop = it->rfind("BSTOP ", 0) == 0;
+            if (!stop && it->rfind("BYIELD ", 0) != 0) {
+                ++it;
+                continue;
+            }
+            const int b = std::atoi(it->c_str() + (stop ? 6 : 7));
+            if (!stop) yield_to_ = b;
+            else if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+            it = in_lines.erase(it);
+        }
+    }
+    int yield_to_ = -1;   ///< the slot a BYIELD named: the read gives way in it
     int active() const { return active_; }
     void set_slot_sampling(int slot, const qwada::kernels::SamplerParams& sp) { slot_sampling_[(size_t) slot] = sp; }
     const qwada::model::ModelDesc& desc() const { return model_.desc(); }
@@ -551,6 +567,7 @@ private:
         if (!r.ok()) runtime_.err = r.message;
         return r.ok();
     }
+    bool rewinds() const override { return true; }
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
         const qwada::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
@@ -561,6 +578,29 @@ private:
         return Flow::proceed;
     }
     Flow read_to(int64_t to) override;
+    bool gives_way() const {
+        return rt_.yield_to_ >= 0 && rt_.yield_to_ == rt_.active() && runtime_.o.batch > 0 && runtime_.o.prompt_cache > 0 &&
+               runtime_.req_imgs.empty();
+    }
+    /// The read gave way: its slot holds the part read, which the same request goes on from.
+    void hold_read() {
+        const int b = rt_.active();
+        SessionRuntime::BSlot& sl = runtime_.bs[(size_t) b];
+        sl = SessionRuntime::BSlot{};
+        sl.ids.assign(ids32.begin(), ids32.begin() + at);
+        sl.disk_prefix = runtime_.disk_prefix;
+        sl.disk_prefix.limit(at);
+        sl.cached = true;
+        sl.partial = true;
+        sl.partial_from0 = read_from == 0 || resumed_from0;
+        sl.cvec = runtime_.cvec_cached;
+        sl.idle_busy = runtime_.busy_now();
+        sl.checks = runtime_.checks;
+        yielded_at = at;
+        yielded_slot = b;
+        qwada::log::info("qwada batch", "the prompt read gives way at %lld of %lld tokens; slot %d holds it", (long long) at,
+                          (long long) n, b);
+    }
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     Flow make_room() override {
         const int64_t need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
@@ -879,8 +919,10 @@ Flow SessionRequest::prepare_image() {
 
 // Positions at..to: text through the model's prompt path, pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
-    if (at == read_from)
+    if (at == read_from) {
+        rt_.yield_to_ = -1;
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
+    }
     while (at < to) {
         const Block* image = next_block_ < blocks_.size() && blocks_[next_block_].at == at ? &blocks_[next_block_++] : nullptr;
         const int64_t end = image ? at + image->n_rows : next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -901,9 +943,19 @@ Flow SessionRequest::read_to(int64_t to) {
             progress_line("PL", base + k);
         };
         pr.stop = [this] { return runtime_.halted(); };
-        pr.between = [this, from = Clock::now(), last = Clock::now()](double done) mutable { return rt_.windows_beside(done, from, last); };
+        pr.between = [this, from = Clock::now(), last = Clock::now()](double done) mutable {
+            rt_.take_read_commands();
+            return rt_.windows_beside(done, from, last);
+        };
+        int64_t paused = -1;
+        pr.pause = [&](int k) {
+            rt_.take_read_commands();
+            if (!gives_way()) return false;
+            paused = base + k;
+            return true;
+        };
         const qwada::model::Result r = image ? rt_.session().prefill_embeddings(pr, image->rows.data()) : rt_.session().prefill_chunk(pr);
-        at = end;
+        at = paused >= 0 ? paused : end;
         if (!r.ok()) {
             qwada::log::error("qwada serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
@@ -911,6 +963,12 @@ Flow SessionRequest::read_to(int64_t to) {
         }
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
         progress_line("PP", at);
+        runtime_.pp_reached = at;
+        if (paused >= 0) {
+            hold_read();
+            cancelled = true;
+            return Flow::quit;
+        }
     }
     if ((to == turn_at || to == root_at) &&
         !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {

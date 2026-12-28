@@ -124,6 +124,9 @@ struct PrefillRequest {
     std::function<void(int)> progress;   ///< optional: called with the tokens of this request read so far
     std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
+    /// optional: asked with the tokens of this request read so far wherever the read can go on from in a later one; true ends
+    /// it there, with those tokens in.
+    std::function<bool(int)> pause;
     /// optional: called between two layers with the share of these tokens done, for windows of the model's other sessions.
     /// False: one failed, and the read with it.
     std::function<bool(double)> between;

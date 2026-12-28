@@ -51,6 +51,7 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
         st_.win_pos = r.pos + at;
         st_.win_rows = 0;
         if (r.progress && p.follows) r.progress(at);
+        if (p.follows && r.pause && r.pause(at)) return true;
     }
     return true;
 }

@@ -161,6 +161,9 @@ protected:
     virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
+    /// Whether a read stopped halfway leaves the conversation at its newest checkpoint, mounted, instead of nowhere.
+    virtual bool rewinds() const { return false; }
+    void rewind();
     virtual bool restore_begin() { return true; }
     virtual void slot_draft_out() {}
     virtual Flow slot_bind() { return Flow::proceed; }

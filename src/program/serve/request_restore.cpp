@@ -82,6 +82,10 @@ Flow Request::restore() {
             });
             if (!held) runtime_.checks.push_back(std::move(c));
         }
+        own_partial = s0.partial;
+        own_partial_from0 = s0.partial_from0;
+        own_partial_chunk = s0.partial_chunk;
+        s0.partial = false;
         s0.checks.clear();
         s0.cached = false;
         if (!slot_draft_in(0)) {

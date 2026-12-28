@@ -48,7 +48,8 @@ Settings beside `type`, in every API, named as in OpenAI's `video_read_call`. Al
 | `frames.size` | Size of a frame, rounded to multiples of 32; smaller if it would pass 768 tokens a pair or `--video-max-tokens`. |
 | `modalities` | Only `["frames"]`. `audio` is refused with a 400: the models do not hear. |
 
-A short section gets the tokens of a whole minute, so its frames are larger than in the full video. Another section of a URL's video
+A short section gets the tokens of a whole minute, so its frames are larger than in the full video: ask about a section when small
+text or an exact time matters. Another section of a URL's video
 downloads the video again.
 
 ## The model picks the parts: `video_read`
@@ -67,6 +68,18 @@ The model answers with a `video_metadata_call` or `video_read_call`. The client 
 `..._output` item, until the model answers in text. It needs `--vision` but no ffmpeg, and works on every model that reads images,
 Mistral 5 Nano included: the frames reach the model as images, each after its time.
 
+**How the model knows.** Only from the request; the tool is never offered by itself. The server writes it into the prompt twice:
+
+- In the tool list, as two functions: `video_metadata` (duration, size, frame rate) and `video_read` (section, `fps`, size, crop). Their
+  descriptions tell the model to get the metadata first, to skim a long video at a low `fps`, then to read the part that matters at a
+  higher one or cropped. The texts are in `serve/api/video_read.py`.
+- In the message, in place of the reference: `[video with video_id "checkout": see it with video_metadata and video_read]`.
+
+The model calls them like any other function, and the server turns the calls into OpenAI's items. [`grammar`](index.md#server) (on by
+default) holds them to the right fields and types. Instructions of your own, such as how closely to look, go into the message.
+
+- A reference without the tool is refused with a 400.
+- A video sent as `video_url` does not bring the tool: the model sees the frames the request chose and cannot ask for more.
 - `"execution": "server"` is refused with a 400: this server keeps no files.
 - The model never asks for `audio`. Calls and results that contain it are refused with a 400.
 - `compression` is accepted and ignored; calls carry `null`.

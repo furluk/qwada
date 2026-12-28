@@ -14,6 +14,8 @@ class Dialect:
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
+    video_pad = "<|video_pad|>"             # the same for a video's rows ("" : the model reads no video)
+    video_wrapped = False                   # the template's vision markers stay around a video's own frame pairs
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     strict_literals = False                 # message text never keeps a control tag (an encoder that reads it all as data)
     call_newlines = 2                       # newlines the template puts between the thinking's end and a call

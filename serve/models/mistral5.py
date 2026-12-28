@@ -335,6 +335,7 @@ class Mistral5(Dialect):
     call_newlines = 0
     image_pad = IMAGE
     image_start = ""                  # every [IMG] the template writes is a picture: the server expands it to its rows
+    video_pad = ""
     in_engine_vision = True
     always_thinks = True              # thinking off renders as the lowest level, and the model still opens its block
 

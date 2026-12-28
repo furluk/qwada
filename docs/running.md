@@ -180,7 +180,7 @@ Control Panel > Manage 3D settings > CUDA - GPUs. Windows only.
 
 ## Vision: `--vision`
 
-The server accepts still images with vision enabled. Video input is not implemented. This section describes the Qwen models;
+The server accepts images and, on the Qwen models, [videos](configuration/video.md) with vision enabled. This section describes the Qwen models;
 Mistral 5 Nano takes `dynamic` only ([its images](models/mistral5-nano.md#images)).
 
 `--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in a model entry). The encoder is QwAda's own. The GPU modes give

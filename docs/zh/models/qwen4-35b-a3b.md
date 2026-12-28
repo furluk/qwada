@@ -78,9 +78,8 @@ DMTP 也支持[并行槽位](../running.md#并发请求--parallel-n)。每个槽
 较短的后续请求会释放多余的显存。
 如需在切换对话时保留完整文本前缀，请启用 [`--exp dmtp_cache=1`](../running.md)。
 
-## 图像
-
-QwAda 尚未实现 Qwen4-35B-A3B 的视频输入。
+## 图像和视频
 
 编码器是 Flash-Next 的，输出宽 2048，两个模型的图像处理器也相同。默认每张图像占 64 到 4096 个图像 token；
 `--vision-max-tokens` 可提高上限（处理器自身的上限是 16,384）。
+视频见[视频](../configuration/video.md)。

@@ -20,6 +20,7 @@ class WorkDir(unittest.TestCase):
         v.lock = threading.Lock()
         v.cache: dict[str, tuple[Path, int, int]] = {}
         v.cache_bytes = 0
+        v.times = {}
         v.pinned: dict[str, int] = {}
         return v
 

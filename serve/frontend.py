@@ -89,6 +89,8 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+VIDEO_PARTS = ("video_url", "video")
+SEEN_PARTS = IMAGE_PARTS + VIDEO_PARTS
 
 # client spellings of a thinking level -> low, medium, high, max or none; a dialect says what its template takes for each
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
@@ -120,25 +122,26 @@ def budget_effort(tokens) -> dict:
 
 
 def _has_image(content) -> bool:
-    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content)
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in SEEN_PARTS for p in content)
 
 
 def _image_source(part: dict) -> str:
-    """An image part's source as a data: URL, http(s) URL or local path (OpenAI, Responses and Anthropic shapes)."""
-    if part.get("type") == "image":
+    """An image or video part's source as a data: URL, http(s) URL or local path (OpenAI, Responses and Anthropic
+    shapes)."""
+    if part.get("type") in ("image", "video"):
         src = part.get("source") if isinstance(part.get("source"), dict) else {}
         if src.get("type") == "base64":
             return f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
         return src.get("url") or src.get("path") or ""
-    url = part.get("image_url")
+    url = part.get("video_url" if part.get("type") == "video_url" else "image_url")
     if isinstance(url, dict):
         url = url.get("url")
     return url or ""
 
 
 def _parts_of(content):
-    """The one form of message and tool result content in every API: a string without images, else its list of text
-    and image items."""
+    """The one form of message and tool result content in every API: a string without images and videos, else its
+    list of text, image and video items."""
     if isinstance(content, dict):
         content = [content]
     if content is not None and not isinstance(content, (str, list, tuple)):
@@ -149,17 +152,22 @@ def _parts_of(content):
     for part in content:
         if not isinstance(part, dict):
             continue
-        if part.get("type") in IMAGE_PARTS:
-            items.append({"type": "image", "source": _image_source(part)})
+        if part.get("type") in SEEN_PARTS:
+            items.append({"type": "video" if part["type"] in VIDEO_PARTS else "image", "source": _image_source(part)})
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
 
 
+class VideoSource(str):
+    """The source of a video among a prompt's image sources."""
+
+
 def images_of(messages: list[dict]) -> list[str]:
-    """The image sources of the conversation in prompt order."""
-    return [item["source"] for m in messages if isinstance(m.get("content"), list)
-            for item in m["content"] if item.get("type") == "image"]
+    """The image and video sources of the conversation in prompt order."""
+    return [VideoSource(item["source"]) if item["type"] == "video" else item["source"]
+            for m in messages if isinstance(m.get("content"), list)
+            for item in m["content"] if item.get("type") in ("image", "video")]
 
 
 # Literal think and vision tags in message text must stay plain text, but the tokenizer would turn them into
@@ -220,9 +228,9 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
 
 
 def _is_source(item: dict, key: str) -> bool:
-    """An image item's source (a path, URL or base64 data URL) never reaches the prompt as text, so it is neither
+    """An image or video item's source (a path, URL or base64 data URL) never reaches the prompt as text, so it is neither
     scanned nor marked."""
-    return key == "source" and item.get("type") == "image"
+    return key == "source" and item.get("type") in ("image", "video")
 
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
@@ -258,7 +266,8 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     if isinstance(content, str):
         return wrap(content, True, True) if wrapped(content) else None
     if not (isinstance(content, list) and content and all(
-            isinstance(x, dict) and (isinstance(x.get("text"), str) or x.get("type") == "image") for x in content)):
+            isinstance(x, dict) and (isinstance(x.get("text"), str) or x.get("type") in ("image", "video"))
+            for x in content)):
         return None
     texts = [x.get("text", "") for x in content]
     if not wrapped("".join(texts)) or not (texts[0].lstrip().startswith(o) and texts[-1].rstrip().endswith(c)):
@@ -509,7 +518,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         parts, reasoning, calls = [], [], []
         for block in content or []:
             kind = block.get("type")
-            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS:
+            if kind in ("text", "input_text", None) or kind in SEEN_PARTS:
                 parts.append(block)
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))

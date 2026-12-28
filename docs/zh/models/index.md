@@ -15,7 +15,7 @@
 | Chat、工具、思考 | 支持；`<tool_call>` 工具 | 支持；`<tool_call>` 工具；提示词由 Qwen 自己的 chat encoder 生成 | 支持；`[TOOL_CALLS]` 工具；提示词由服务器自己的编码器生成 |
 | 推理力度 | `none`、`low`、`medium`、`high`、`max`（`high` = `max`）；数字会被拒绝 | `none`、`low`、`medium`、`high`、`max`（`medium` = `high`）；数字会被拒绝 | `low`、`high`、`max`（`none` = `low`，`medium` = `high`）；数字会被拒绝 |
 | 图像 | `--vision dynamic`、GPU 编号或 `cpu` | `--vision dynamic`、GPU 编号或 `cpu` | `--vision dynamic` |
-| 视频输入 | 尚未实现 | 尚未实现 | 尚未实现 |
+| 视频输入 | [支持](../configuration/video.md)，需要 ffmpeg | 支持，需要 ffmpeg | 不支持 |
 | `--kv` | fp16（默认）、int8、q4_0、k8v4 | fp16（默认）、int8、q4_0、k8v4 | fp8（默认）、int8 |
 | 卡 | 主卡加最多三张专家层卡 | 主卡；专家层卡未测试 | 仅主卡 |
 | 层拆分 | 支持，需要匹配的卡，启动时定价 | 未测试 | 不支持 |

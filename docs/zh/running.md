@@ -156,7 +156,7 @@ CUDA - GPUs 也可以。仅 Windows。
 
 ## 视觉：`--vision`
 
-启用视觉功能后，服务器接受静态图像。目前尚未实现视频输入。
+启用视觉功能后，服务器接受图像，Qwen 模型还接受[视频](configuration/video.md)。
 
 本节描述 Qwen 模型；Mistral 5 Nano 只支持 `dynamic`（[图像](models/mistral5-nano.md#图像)）。
 

@@ -16,28 +16,31 @@ namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
 namespace mx = qwada::prefill::mxfp4;
 
-void PromptPath::gdp(const BlockWeights& b, const Chunk& c, const PromptState& st) {
+void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
     GdpBuf w;
     Bump a{scratch_, 0};
     lay(w, a, R_);
     const GdpShape& s = g_.gdp;
     const int64_t cc = s.conv_cols(), P = b.gdp.in.rows, lab = gdp_prompt_ab_cols(s);
-    float* gs = st.gs + (size_t) b.state * s.heads * kGdpV * kGdpK;
-    float* hist = st.gconv + (size_t) b.state * (s.conv - 1) * cc;
     split(xa_, (int64_t) c.rows * g_.n_embd, w.hi, w.lo);
     product(b.gdp.in, w.hi, c.rows, w.proj);
     product(b.gdp.ab, w.hi, w.lo, c.rows, w.ab, lab);
-    gdp_conv_prep(w.proj, P, b.gdp.conv, hist, c.rows, s, w.conv, nullptr, w.ab, lab, b.gdp.a_log, b.gdp.dt_bias, st_);
-    gdp_conv_commit(w.proj, P, 0, hist, 1, c.rows, s, st_);
-    gdp_scan_prompt(w.conv, w.ab, lab, gs, gs, c.rows, s, w.go, st_);
+    for (const Run& r : c.runs) {
+        float* gs = r.st->gs + (size_t) b.state * s.heads * kGdpV * kGdpK;
+        float* hist = r.st->gconv + (size_t) b.state * (s.conv - 1) * cc;
+        const float* proj = w.proj + (size_t) r.at * P;
+        float *conv = w.conv + (size_t) r.at * cc, *ab = w.ab + (size_t) r.at * lab;
+        gdp_conv_prep(proj, P, b.gdp.conv, hist, r.rows, s, conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, st_);
+        gdp_conv_commit(proj, P, 0, hist, 1, r.rows, s, st_);
+        gdp_scan_prompt(conv, ab, lab, gs, gs, r.rows, s, w.go + (size_t) r.at * s.out_cols(), st_);
+    }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, c.rows, s, w.gn, nullptr, st_);
     bk::f32_to_bf16_bulk(w.gn, w.hi, (int64_t) c.rows * s.out_cols(), st_);
     product(b.gdp.out, w.hi, c.rows, upd_);
 }
 
-void PromptPath::sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& w, const float* x, int rows, const int32_t* pos,
-                           bool keys_only) {
-    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, n = (int64_t) rows * g_.n_embd;
+void PromptPath::sdsa_products(const SdsaWeights& s, const SdsaBuf& w, const float* x, int rows, bool keys_only) {
+    const int64_t n = (int64_t) rows * g_.n_embd;
     split(x, n, w.hi, w.lo);
     product(s.qkv, w.hi, rows, w.proj);
     product(s.idx_kw, w.hi, w.lo, rows, w.kw, s.idx_kw.rows);
@@ -46,32 +49,43 @@ void PromptPath::sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaB
         bk::f32_to_bf16_bulk(w.xln, w.hi, n, st_);
         product(s.idx_q, w.hi, rows, w.iq);
     }
-    kv_store(w.proj + qd, w.proj + qd + g_.head_dim, s.qkv.rows, pos, rows, c, st_);
-    const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
-    idx_prepare(w.iq, w.kw, s.idx_kw.rows, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, keys_only ? 0 : g_.idx_heads, head_scale, c,
-                w.qf, w.qw, st_);
 }
 
-void PromptPath::sdsa(const SdsaWeights& s, const SdsaCache& cache, const Chunk& c) {
+// A conversation's rows of the products, from row `at` on, into its caches.
+void PromptPath::sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& w, int at, int rows, const int32_t* pos, bool keys_only) {
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, iq = (int64_t) at * g_.idx_heads * g_.idx_dim;
+    const float* kv = w.proj + (size_t) at * s.qkv.rows + qd;
+    kv_store(kv, kv + g_.head_dim, s.qkv.rows, pos, rows, c, st_);
+    const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    idx_prepare(w.iq + iq, w.kw + (size_t) at * s.idx_kw.rows, s.idx_kw.rows, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows,
+                keys_only ? 0 : g_.idx_heads, head_scale, c, w.qf + iq, w.qw + (size_t) at * g_.idx_heads, st_);
+}
+
+void PromptPath::sdsa(const BlockWeights& b, const Chunk& c) {
+    const SdsaWeights& s = b.sdsa;
     SdsaBuf w;
     Bump a{scratch_, 0};
     lay(w, a, R_);
-    const int32_t* pos = c.pos + 1;
-    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, last = c.pos0 + c.rows;
-    const int64_t keys = std::min<int64_t>((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    sdsa_keys(s, cache, w, xa_, c.rows, pos, false);
     const int64_t floats = (int64_t) (scratch_ + scratch_bytes_ - reinterpret_cast<uint8_t*>(w.scores)) / 4;
-    const bool choose = keys > g_.top_k;
-    const int step = choose ? (int) std::min<int64_t>(c.rows, floats / keys) : c.rows;
-    for (int r = 0; r < c.rows; r += step) {
-        const int n = std::min(step, c.rows - r);
-        if (choose) {
-            idx_scores(w.qf + (size_t) r * g_.idx_heads * g_.idx_dim, w.qw + (size_t) r * g_.idx_heads, pos + r, n, g_.idx_heads,
-                       g_.top_k, cache, keys, w.scores, keys, st_);
-            idx_topk(w.scores, keys, pos + r, n, g_.top_k, keys, w.sel, w.top, st_);
+    sdsa_products(s, w, xa_, c.rows, false);
+    for (const Run& run : c.runs) {
+        const SdsaCache& cache = run.st->caches[b.state];
+        const int64_t last = run.pos0 + run.rows, keys = std::min<int64_t>((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
+        sdsa_keys(s, cache, w, run.at, run.rows, run.pos + 1, false);
+        const bool choose = keys > g_.top_k;
+        const int step = choose ? (int) std::min<int64_t>(run.rows, floats / keys) : run.rows;
+        for (int i = 0; i < run.rows; i += step) {
+            const int n = std::min(step, run.rows - i), r = run.at + i;
+            const int32_t* pos = run.pos + 1 + i;
+            if (choose) {
+                idx_scores(w.qf + (size_t) r * g_.idx_heads * g_.idx_dim, w.qw + (size_t) r * g_.idx_heads, pos, n, g_.idx_heads,
+                           g_.top_k, cache, keys, w.scores, keys, st_);
+                idx_topk(w.scores, keys, pos, n, g_.top_k, keys, w.sel, w.top, st_);
+            }
+            sdsa_attend_rows(w.proj + (size_t) r * ld, ld, pos, w.sel, n, g_.n_head, g_.top_k, scale, cache, w.att + (size_t) r * qd, st_);
         }
-        sdsa_attend_rows(w.proj + (size_t) r * ld, ld, pos + r, w.sel, n, g_.n_head, g_.top_k, scale, cache, w.att + (size_t) r * qd, st_);
     }
     bk::f32_to_bf16_bulk(w.att, w.hi, (int64_t) c.rows * qd, st_);
     product(s.out, w.hi, c.rows, upd_);
@@ -347,7 +361,7 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows) {
     product(down, w.h, rows, upd_);
 }
 
-void PromptPath::block(const BlockWeights& b, Chunk& c, const PromptState& st, bool last, bool follows) {
+void PromptPath::block(const BlockWeights& b, Chunk& c, bool last, bool follows) {
     const auto step = [&](const Ports* to, const float* u2, std::initializer_list<StreamRead> reads) {
         stream_step(c.streams, to ? upd_ : nullptr, u2, to ? to->write : nullptr, to ? to->retain : nullptr, g_.max_forget, reads.begin(),
                     (int) reads.size(), g_.rms_eps, c.rows, g_.n_embd, st_);
@@ -374,8 +388,8 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, const PromptState& st, b
     } else {
         step(nullptr, nullptr, {mix});
     }
-    if (b.b.kind == Kind::Gdp) gdp(b, c, st);
-    else sdsa(b.sdsa, st.caches[b.state], c);
+    if (b.b.kind == Kind::Gdp) gdp(b, c);
+    else sdsa(b, c);
     if (!experts) return step(&b.attn, nullptr, {});
     step(&b.attn, nullptr, {{b.ffn.read, b.ffn_norm, xr_, nullptr}});
     mlp(b.moe.sh_up, b.moe.sh_down, c.rows);
@@ -383,44 +397,57 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, const PromptState& st, b
     step(&b.ffn, routed_, {});
 }
 
-// The chunk's final states, and the MTP block's caches of its rows whose next token is known: every row but the last, and the
-// row before the chunk unless its entry is there (`before`).
-void PromptPath::finish(Chunk& c, const PromptState& st, bool before) {
-    if (!st.mtp) return;
+// The chunk's final states, and the MTP block's caches of its rows whose next token is known: each run's but the last, and the
+// row before the run unless its entry is there (`before`).
+void PromptPath::finish(Chunk& c) {
+    if (!m_.mtp()) return;
     const int64_t E = g_.n_embd;
     const StreamRead out{m_.readout(), m_.output_norm(), upd_, nullptr};
     stream_step(c.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &out, 1, g_.rms_eps, c.rows, g_.n_embd, st_);
-    const int from = before ? 0 : 1, n = c.rows - from;   // row i: token i beside the state before it
-    if (before) cudaMemcpyAsync(upd_ - E, st.h_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st_);
-    if (n > 0) {
-        const MtpWeights& mt = *m_.mtp();
-        SdsaBuf w;
-        Bump a{scratch_, 0};
-        lay(w, a, R_);
-        embed_rows(m_.embedding(), c.tokens + from, n, g_.n_embd, xr_, st_);
-        mtp_concat(xr_, upd_ + (from - 1) * E, mt.enorm, mt.hnorm, g_.rms_eps, n, g_.n_embd, w.cat, st_);
-        bk::f32_to_bf16_bulk(w.cat, w.hi, (int64_t) n * 2 * E, st_);
-        product(mt.eh, w.hi, n, xr_);
-        bk::rms_norm_rows(xr_, mt.attn_norm, n, g_.n_embd, g_.rms_eps, xa_, st_);
-        sdsa_keys(mt.sdsa, *st.mtp, w, xa_, n, c.pos + from, true);
+    const MtpWeights& mt = *m_.mtp();
+    SdsaBuf w;
+    Bump a{scratch_, 0};
+    lay(w, a, R_);
+    for (const Run& r : c.runs) {   // row i: token i beside the state before it. A run's takes the place of the last one's last row
+        const int from = r.before ? 0 : 1, n = r.rows - from;
+        float* states = upd_ + (int64_t) r.at * E;
+        if (r.before) cudaMemcpyAsync(states - E, r.st->h_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st_);
+        if (n > 0) {
+            embed_rows(m_.embedding(), c.tokens + r.at + from, n, g_.n_embd, xr_, st_);
+            mtp_concat(xr_, states + (from - 1) * E, mt.enorm, mt.hnorm, g_.rms_eps, n, g_.n_embd, w.cat, st_);
+            bk::f32_to_bf16_bulk(w.cat, w.hi, (int64_t) n * 2 * E, st_);
+            product(mt.eh, w.hi, n, xr_);
+            bk::rms_norm_rows(xr_, mt.attn_norm, n, g_.n_embd, g_.rms_eps, xa_, st_);
+            sdsa_products(mt.sdsa, w, xa_, n, true);
+            sdsa_keys(mt.sdsa, *r.st->mtp, w, 0, n, r.pos + from, true);
+        }
+        cudaMemcpyAsync(r.st->h_last, states + (r.rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st_);
     }
-    cudaMemcpyAsync(st.h_last, upd_ + (c.rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st_);
 }
 
-bool PromptPath::pass(const PromptPass& p, const PromptState& st, bool& stopped, std::string& err) {
+bool PromptPath::pass(const PromptPass& p, bool& stopped, std::string& err) {
     stopped = false;
     cudaEventSynchronize(staged_);
+    if (p.chunks > S_ || p.n_parts < 1 || p.n_parts > kMaxParts || (p.n_parts > 1 && p.chunks > 1)) return err = "a prompt pass past its buffers", false;
     int32_t* h = io_h_;
     for (int s = 0, at = 0; s < p.chunks; ++s) {
         Chunk& c = chunks_[s];
         c.rows = (int) ((int64_t) p.rows * (s + 1) / p.chunks) - at;
-        c.pos0 = p.pos + at;
-        if (c.rows < 1 || c.rows > R_ || p.chunks > S_) return err = "a prompt pass past its buffers", false;
-        std::copy(p.tokens + at, p.tokens + at + c.rows, h);
-        for (int i = 0; i <= c.rows; ++i) h[c.rows + i] = (int32_t) (c.pos0 - 1 + i);
-        cudaMemcpyAsync(c.tokens, h, (size_t) c.rows * 4, cudaMemcpyHostToDevice, st_);
-        cudaMemcpyAsync(c.pos, h + c.rows, (size_t) (c.rows + 1) * 4, cudaMemcpyHostToDevice, st_);
-        h += 2 * c.rows + 1;
+        c.at = at;
+        if (c.rows < 1 || c.rows > R_) return err = "a prompt pass past its buffers", false;
+        c.runs.clear();
+        int32_t *tok = h, *pos = h + c.rows;
+        for (int i = 0, row = 0; i < p.n_parts; ++i) {   // one part: the chunk's piece of it; else all of each
+            const PromptPart& part = p.parts[i];
+            const Run r{part.st, row, p.n_parts > 1 ? part.rows : c.rows, part.pos + at, s > 0 || part.before, c.pos + (pos - (h + c.rows))};
+            std::copy_n(part.tokens + at, r.rows, tok + row);
+            for (int j = 0; j <= r.rows; ++j) *pos++ = (int32_t) (r.pos0 - 1 + j);
+            c.runs.push_back(r);
+            row += r.rows;
+        }
+        cudaMemcpyAsync(c.tokens, tok, (size_t) c.rows * 4, cudaMemcpyHostToDevice, st_);
+        cudaMemcpyAsync(c.pos, h + c.rows, (size_t) (pos - (h + c.rows)) * 4, cudaMemcpyHostToDevice, st_);
+        h = pos;
         at += c.rows;
     }
     cudaEventRecord(staged_, st_);
@@ -453,7 +480,7 @@ bool PromptPath::pass(const PromptPass& p, const PromptState& st, bool& stopped,
                 embed_streams(m_.embedding(), c.tokens, c.rows, g_.n_embd, c.streams, st_);
                 continue;
             }
-            cudaMemcpyAsync(xr_, p.embeddings + (size_t) (c.pos0 - p.pos) * g_.n_embd, (size_t) c.rows * g_.n_embd * 4,
+            cudaMemcpyAsync(xr_, p.embeddings + (size_t) c.at * g_.n_embd, (size_t) c.rows * g_.n_embd * 4,
                             cudaMemcpyHostToDevice, st_);
             replicate_streams(xr_, c.rows, g_.n_embd, c.streams, st_);
         }
@@ -465,11 +492,11 @@ bool PromptPath::pass(const PromptPass& p, const PromptState& st, bool& stopped,
                 return true;
             }
             fresh();
-            for (int s = 0; s < p.chunks; ++s) block(blocks[b], chunks_[s], st, s + 1 == p.chunks, p.follows);
+            for (int s = 0; s < p.chunks; ++s) block(blocks[b], chunks_[s], s + 1 == p.chunks, p.follows);
             cudaEventRecord(ran_[b % ahead], st_);
         }
         fresh();
-        for (int s = 0; s < p.chunks; ++s) finish(chunks_[s], st, s > 0 || p.before);
+        for (int s = 0; s < p.chunks; ++s) finish(chunks_[s]);
         if (st_ != windows_ && !p.follows) {
             cudaEventRecord(ran_[0], st_);
             if (!wait(ran_[0], blocks.size())) return stopped = true;

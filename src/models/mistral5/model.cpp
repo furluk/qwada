@@ -268,6 +268,19 @@ model::Result Mistral5Model::decode_windows(model::ModelSession* const* s, const
     return Session::decode_joint(own.data(), r, n);
 }
 
+// What prompts share is the copies of the experts off the card. With most of them on it a read costs by its rows, and the
+// earlier prompts would only wait for the later ones.
+int Mistral5Model::joint_rows() const {
+    const int64_t halves = (int64_t) pack_.geo.n_moe * pack_.geo.n_expert * Experts::kParts;
+    return experts_.has_cpu() && experts_.slots() * 2 < halves ? PromptPath::kMaxChosen : 0;
+}
+
+model::Result Mistral5Model::prefill_joint(model::ModelSession* const* s, const model::PrefillRequest* r, int n) {
+    std::vector<Session*> own;
+    for (int i = 0; i < n; ++i) own.push_back(static_cast<Session*>(s[i]));
+    return Session::read_joint(own.data(), r, n);
+}
+
 model::Result Mistral5Model::draft_begin(model::ModelSession* const* s, const int32_t* anchors, const int64_t* pos, int n) {
     std::vector<Session*> own;
     for (int i = 0; i < n; ++i) own.push_back(static_cast<Session*>(s[i]));

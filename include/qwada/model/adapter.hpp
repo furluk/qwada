@@ -232,6 +232,14 @@ public:
             if (Result e = s[i]->decode_window(r[i]); !e.ok()) return e;
         return {};
     }
+    /// The most tokens prefill_joint() reads at once, over all sessions (0: the model reads one session's prompt at a time).
+    virtual int joint_rows() const { return 0; }
+    /// prefill_chunk() of `n` different sessions as one read; the first request's `live`, `stop` and `between` are the read's.
+    /// NotImplemented: they do not fit in one, each session is as it was. After an error the state of every one is unknown.
+    virtual Result prefill_joint(ModelSession* const* s, const PrefillRequest* r, int n) {
+        (void) s; (void) r; (void) n;
+        return {Status::NotImplemented, "this model reads one session's prompt at a time"};
+    }
     /// draft_begin() of `n` different sessions; each one's draft_end() comes before the next call of this.
     virtual Result draft_begin(ModelSession* const* s, const int32_t* anchors, const int64_t* pos, int n) {
         for (int i = 0; i < n; ++i)

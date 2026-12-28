@@ -119,7 +119,7 @@ public:
                 return 1;
             }
         start_guard();
-        std::printf("INFO %s\n", (identity_words() + sessions_[0]->info_words()).c_str());
+        std::printf("INFO %s joint_rows=%lld\n", (identity_words() + sessions_[0]->info_words()).c_str(), (long long) joint_rows());
         std::printf("INFO cache_watch=1\n");
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
@@ -137,6 +137,8 @@ public:
     /// Inside a prompt read, `done` of it since `from`: a window of the active slots when their last one is long enough ago.
     qwada::model::Beside windows_beside(double done, bool waiting, Clock::time_point& from, Clock::time_point& last);
     bool drain_windows() override { return true; }
+    int64_t joint_rows() const override { return o.batch > 1 && o.prompt_cache > 0 ? model_.joint_rows() : 0; }
+    Flow read_joint(std::vector<JointRead>& reads) override;
     void script_command(const std::string&) override {
         std::printf("ERR BSCRIPT: this model's slots take no scripts\n");
         std::fflush(stdout);
@@ -977,6 +979,101 @@ Flow SessionRequest::read_to(int64_t to) {
         return Flow::error;
     }
     return Flow::proceed;
+}
+
+// Each prompt's reusable start goes into its slot first, then the rest of all of them is read at once. A conversation the last
+// ones took the memory of has left its slot again: its request reads it on its own.
+Flow SessionRuntime::read_joint(std::vector<JointRead>& reads) {
+    struct Part {
+        JointRead* read;
+        std::vector<int64_t> ids;
+        std::vector<int32_t> held;   // what the slot holds after: all but the last token
+        int64_t resume;
+    };
+    const auto t0 = Clock::now();
+    std::vector<Part> parts;
+    for (JointRead& r : reads) {
+        admit_slot = r.slot;
+        admit_max_new = 1;
+        line = "GEN 1 " + r.ids;
+        SessionRequest request(*this);
+        const Flow flow = request.hold();
+        admit_slot = -1;
+        if (flow == Flow::error) return flow;
+        if (flow != Flow::proceed) continue;
+        const std::vector<int64_t>& ids = request.prompt();
+        parts.push_back({&r, ids, {ids.begin(), ids.end() - 1}, request.resumed()});
+    }
+    int64_t total = 0;
+    std::erase_if(parts, [&](const Part& p) {
+        const BSlot& sl = bs[(size_t) p.read->slot];
+        const int64_t has = p.read->slot == 0 ? (live_ok ? (int64_t) live.size() : 0) : sl.cached ? (int64_t) sl.ids.size() : 0;
+        const int64_t fresh = (int64_t) p.held.size() - p.resume;
+        if (has != p.resume || fresh <= 0 || total + fresh > joint_rows()) return true;
+        total += fresh;
+        return false;
+    });
+    if (parts.size() < 2) return Flow::next;
+    const auto t1 = Clock::now();
+    qwada::core::progress_at("reading several prompts together, tokens", total);
+    std::vector<qwada::model::ModelSession*> who;
+    std::vector<qwada::model::PrefillRequest> req;
+    for (const Part& p : parts) {
+        qwada::model::PrefillRequest r;
+        r.tokens = p.held.data() + p.resume;
+        r.n_tokens = r.total_tokens = (int) ((int64_t) p.held.size() - p.resume);
+        r.pos = p.resume;
+        who.push_back(sessions_[(size_t) p.read->slot].get());
+        req.push_back(std::move(r));
+    }
+    req[0].live = [](int) { qwada::core::progress_beat(); };
+    req[0].stop = [this] { return halted(); };
+    req[0].between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable {
+        take_read_commands();
+        return windows_beside(done, waiting, from, last);
+    };
+    const qwada::model::Result r = model_.prefill_joint(who.data(), req.data(), (int) who.size());
+    if (r.status == qwada::model::Status::NotImplemented) return Flow::next;
+    const bool stopped = !r.ok() && halted();
+    req_imgs.clear();
+    for (const Part& p : parts) {
+        const int b = p.read->slot;
+        BSlot& sl = bs[(size_t) b];
+        if (b == 0) {
+            live = p.held;
+            live_imgs.clear();
+            live_ok = r.ok();
+            solo_idle_busy = busy_now();
+        } else {
+            sl.ids = p.held;
+            sl.imgs.clear();
+            sl.cached = r.ok();
+            sl.idle_busy = busy_now();
+        }
+        if (!r.ok()) continue;
+        p.read->resume = p.resume;
+        p.read->upto = (int64_t) p.held.size();
+        // the conversation's next turn continues from here
+        set_active(b);
+        if (b > 0) checks.swap(sl.checks);
+        const bool saved = checkpoint_at(p.read->upto, ConvCheckpoint::kTurnEnd, p.ids);
+        if (b > 0) checks.swap(sl.checks);
+        set_active(0);
+        if (!saved) {
+            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+            return Flow::error;
+        }
+    }
+    if (!r.ok() && !stopped) {
+        qwada::log::error("qwada serve", "%s", r.message.c_str());
+        std::printf("ERR %s\n", r.message.c_str());
+        return Flow::error;
+    }
+    if (r.ok())
+        qwada::log::info("qwada batch", "%zu prompts read together: %lld tokens in %.0f ms, after %.0f ms to restore them", parts.size(),
+                          (long long) total, std::chrono::duration<double, std::milli>(Clock::now() - t1).count(),
+                          std::chrono::duration<double, std::milli>(t1 - t0).count());
+    return Flow::next;
 }
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`. The slots'

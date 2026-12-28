@@ -1,6 +1,6 @@
 # Prompts read together
 
-[简体中文](../zh/precision/joint-reads.md) · [Flash-Next](qwen38-flash-next.md) · [Prompt path in the running guide](../running.md#prompts-that-wait-together)
+[简体中文](../zh/precision/joint-reads.md) · [Flash-Next](qwen38-flash-next.md) · [Mistral 5](mistral5-nano.md) · [Prompt path in the running guide](../running.md#prompts-that-wait-together)
 
 With [`--parallel`](../running.md#concurrent-requests---parallel-n), prompts that wait at the same time can be read as one chunk. The
 chunk holds one prompt's new tokens after the other's.
@@ -9,10 +9,10 @@ chunk holds one prompt's new tokens after the other's.
 
 | Step | Joint read |
 |---|---|
-| Projections, routing, experts, hyper-connections | One launch over all rows. No row reads another row |
-| Gated DeltaNet convolution and recurrence | One launch per prompt, on its own state |
+| Projections, routing, experts, hyper-connections or residual streams | One launch over all rows. No row reads another row |
+| Gated DeltaNet or DeltaProduct convolution and recurrence | One launch per prompt, on its own state |
 | Rotary positions, K/V append, block selection, attention | One launch per prompt, on its own positions, KV and index |
-| N-gram rows and their history | From each prompt's own last two tokens |
+| N-gram rows and their history (Qwen) | From each prompt's own last two tokens |
 | Draft K/V and drafter context | Written to each prompt's own store |
 
 The kernels, weight formats, activation types and K/V formats are those of a single read. No kernel is specific to joint reads.
@@ -59,6 +59,9 @@ read shows the effect of an ordinary chunk change.
 Replies have 32 tokens for the prompts and 24 for the follow-ups. In each group of four the first request starts at once and is read
 alone, so the joint rows include prompts that took the usual path. This check compares replies; it is not a PPL/KLD measurement.
 
+On Mistral 5, 72 replies of up to 600 tokens in the same groups, half of them to follow-up messages, were compared with separate reads: 61
+were the same throughout. The drafts' acceptance was 78 % after joint reads and 77 % after separate ones.
+
 ## Timings · RTX 4090 at 450 W, development A/B
 
 Four prompts sent at once to Flash-Next with 4 slots, 40 tokens each, mean of four rounds. The first prompt is read alone, the other three
@@ -70,8 +73,16 @@ together.
 | 230 | 2,409 ms | 1,693 ms | 3,919 ms | 3,421 ms |
 | 470 | 2,998 ms | 2,121 ms | 4,535 ms | 3,750 ms |
 
+The same on Mistral 5 with replies of up to 150 tokens, mean of three rounds:
+
+| Tokens per prompt | Mean first token, separate | joint | Last first token, separate | joint |
+|---:|---:|---:|---:|---:|
+| 200 | 1,240 ms | 1,110 ms | 1,920 ms | 1,320 ms |
+| 520 | 1,570 ms | 1,280 ms | 2,570 ms | 1,520 ms |
+| 1,700 | 2,170 ms | 1,810 ms | 3,530 ms | 2,170 ms |
+
 The second prompt in line waits for the others' tokens as well, so its own first token comes later. The mean over the four is 7–9 %
-lower. Qwen4 with every expert in VRAM has no copies to share: the total did not change and the mean rose, so it reads prompts one by one.
+lower on Flash-Next and 10–18 % lower on Mistral 5. Qwen4 with every expert in VRAM has no copies to share: the total did not change and the mean rose, so it reads prompts one by one.
 
 Long contexts can push Qwen4's experts out of VRAM. With 220,000 tokens in each of 4 slots, 47 to 63 % of them stay. Joint reads were
 then forced on for four follow-ups at once, mean of three rounds:

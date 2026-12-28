@@ -82,6 +82,8 @@ public:
     model::Result make_session(std::unique_ptr<model::ModelSession>& out) override;
     int window_rows() const override;
     model::Result decode_windows(model::ModelSession* const* s, const model::DecodeRequest* r, int n) override;
+    int joint_rows() const override;
+    model::Result prefill_joint(model::ModelSession* const* s, const model::PrefillRequest* r, int n) override;
     model::Result draft_begin(model::ModelSession* const* s, const int32_t* anchors, const int64_t* pos, int n) override;
 
     const Geometry& geo() const { return pack_.geo; }

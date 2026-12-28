@@ -60,7 +60,7 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 
 - **Up to 32 new tokens** run as decode windows, with the CPU's experts.
 - **From 33 to 4,096** they are read in one chunk. Each layer copies in only the experts the prompt chose, and the CPU computes the ones
-  few tokens chose in the meantime.
+  few tokens chose in the meantime. While the GPU works out what a layer chose, the likeliest experts are already on their way.
 - **Longer ones** are read on the GPU alone, in chunks of up to 4,096 tokens and passes of up to eight chunks. Each pass copies every
   expert without a VRAM copy over PCIe once, about 32 GiB, so the time of that copy is the least such a read takes.
 - **VRAM:** a read in chunks borrows from the experts' VRAM copies, up to 5 GiB for a long one. They are filled again during the reply.

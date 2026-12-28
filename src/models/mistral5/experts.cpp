@@ -70,6 +70,8 @@ struct Experts::Impl {
     float* out_m = nullptr;
     uint8_t* acts = nullptr;   // [act_rows][kNativeActBytes]
     int act_rows = 0;
+    std::vector<cpu::ExpertJobMulti> prompt_jobs;   // start()'s, the first `started` with the pool
+    int started = 0;
     size_t hidden_bytes = 0;   // a pair's row of hidden_m
     std::vector<cpu::ExpertJobMulti> jobs, down_jobs;   // whole experts, and those whose hidden rows the card hands over
     std::vector<int> job_of;
@@ -505,9 +507,15 @@ void Experts::saw(int layer, const int32_t* counts, int rows) {
     if (impl_->moving()) impl_->where.saw(layer, counts, rows);
 }
 
-uint8_t* Experts::claim(int layer, int e, int part, const int32_t* counts) {
+std::vector<int> Experts::likely(int layer, int most) const { return impl_->where.missing(layer, most); }
+
+Placement::Holders Experts::holders(int layer, const int32_t* counts) const {
+    return impl_->moving() ? impl_->where.holders(layer, counts) : Placement::Holders{};
+}
+
+uint8_t* Experts::claim(int layer, int e, int part, Placement::Holders& holders) {
     Impl& p = *impl_;
-    const int32_t s = p.moving() ? p.where.claim(layer, e * kParts + part, counts) : -1;
+    const int32_t s = p.moving() ? p.where.claim(layer, e * kParts + part, holders) : -1;
     if (s < 0) return nullptr;
     p.tab_old = true;
     return p.cache.device_slot(s);
@@ -597,7 +605,7 @@ cpu::ExpertPool* Experts::pool() const { return impl_->pool.get(); }
 
 const cpu::NativeFmt& Experts::format() const { return impl_->fmt; }
 
-void Experts::compute(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out) {
+void Experts::start(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out) {
     Impl& p = *impl_;
     if (shares.empty()) return;
     if (n_rows > p.act_rows) {
@@ -607,7 +615,8 @@ void Experts::compute(int layer, const std::vector<Share>& shares, const int32_t
         p.act_rows = n_rows;
     }
     std::vector<uint8_t> quant((size_t) n_rows, 0);
-    std::vector<cpu::ExpertJobMulti> jobs;
+    std::vector<cpu::ExpertJobMulti>& jobs = p.prompt_jobs;
+    jobs.clear();
     for (const Share& s : shares)
         for (int i = 0; i < s.n; ++i) {
             if (i % cpu::MAXT == 0) jobs.push_back(p.job(layer, s.e));
@@ -618,7 +627,16 @@ void Experts::compute(int layer, const std::vector<Share>& shares, const int32_t
             j.nact[j.nt] = act;
             j.out[j.nt++] = out + (size_t) (s.first + i) * p.width;
         }
-    p.pool->run_split_multi_native(p.fmt, jobs.data(), (int) jobs.size(), true);
+    p.started = std::min((int) jobs.size(), cpu::ExpertPool::kMaxSplitMulti);
+    p.pool->start_split_multi_native(p.fmt, jobs.data(), p.started, nullptr, true);
+}
+
+void Experts::finish() {
+    Impl& p = *impl_;
+    if (p.started == 0) return;
+    p.pool->finish_split_multi_native();
+    p.pool->run_split_multi_native(p.fmt, p.prompt_jobs.data() + p.started, (int) p.prompt_jobs.size() - p.started, true);
+    p.started = 0;
 }
 
 void Experts::ring(int layer, int rows, const float* x, const int32_t* ids, void* stream) {

@@ -25,7 +25,10 @@ constexpr const char* kArea = "qwada mistral5";
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, ran_[0], ran_[1], chose_, copy_from_, copy_to_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, ran_[0], ran_[1], chose_, copy_from_, copy_to_, guess_used_[0],
+                          guess_used_[1]})
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : guessed_)
         if (e) cudaEventDestroy(e);
     if (pinned_) cudaFreeHost(pinned_);
     if (copy_) cudaStreamDestroy(copy_);
@@ -34,8 +37,9 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(cudaStream_t stream, std::string& err) {
     st_ = stream;
     bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess;
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1], &chose_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1], &chose_, &guess_used_[0], &guess_used_[1]})
         ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
+    for (cudaEvent_t& e : guessed_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     for (cudaEvent_t* e : {&copy_from_, &copy_to_}) ok = ok && cudaEventCreate(e) == cudaSuccess;
     const auto lay_host = [&](Bump& b) {
         b.take(io_h_, (uint64_t) kMaxPass * (2 * kMaxChunk + 1));
@@ -117,7 +121,11 @@ void PromptPath::lay(MlpBuf& b, Bump& a, int64_t R) const {
     a.take(b.h, (uint64_t) (R * wide));
 }
 
-void PromptPath::lay_all(Bump& a, int R, int S, int stage) {
+// `off`: the halves a layer lacks on the card at most.
+void PromptPath::lay_all(Bump& a, int R, int S, int off) {
+    // the halves a layer's staging holds: every one off the card, or about what a read of one chunk copies in at once
+    stage_n_ = chosen_ ? std::min(off, std::max(64, 32 + R / 12)) : off;
+    guess_n_ = chosen_ ? std::min(off, kGuesses) : 0;
     const uint64_t E = (uint64_t) g_.n_embd;
     for (int s = 0; s < S; ++s) {
         a.take(chunks_[s].streams, (uint64_t) R * kStreams * E);
@@ -157,17 +165,15 @@ void PromptPath::lay_all(Bump& a, int R, int S, int stage) {
         lay(b, n, R);
         a.take(moe_scratch_, n.at);
     }
-    a.take(staging_, (uint64_t) stage * (uint64_t) m_.experts().slot_bytes() * (chosen_ ? 1 : 2));
+    a.take(staging_, (uint64_t) stage_n_ * (uint64_t) m_.experts().slot_bytes() * (chosen_ ? 1 : 2));
+    a.take(guess_, (uint64_t) guess_n_ * 2 * (uint64_t) m_.experts().slot_bytes());
 }
-
-// The halves a layer's staging holds: every one off the card, or about what a read of one chunk copies in at once.
-int PromptPath::stage_of(int rows, int most) const { return chosen_ ? std::min(most, std::max(128, 96 + rows / 12)) : most; }
 
 // What the buffers of S chunks of R rows take when a layer has at most `off` halves off the card.
 int64_t PromptPath::bytes(int R, int S, int off) {
     chosen_ = S == 1;
     Bump n;
-    lay_all(n, R, S, stage_of(R, off));
+    lay_all(n, R, S, off);
     return (int64_t) n.at;
 }
 
@@ -205,8 +211,7 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     }
     Bump a{ex.lend(lent), 0};
     R_ = R, S_ = S;
-    stage_n_ = stage_of(R, ex.most_off(lent));
-    lay_all(a, R, S, stage_n_);
+    lay_all(a, R, S, ex.most_off(lent));
     const int E = g_.n_expert;
     std::vector<unsigned long long> at((size_t) g_.n_moe * Experts::kParts * E);
     copies_.assign((size_t) g_.n_moe, {});

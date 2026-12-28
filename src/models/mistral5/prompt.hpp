@@ -1,7 +1,8 @@
 // src/models/mistral5/prompt.hpp - long reads: a pass runs up to kMaxPass chunks of up to kMaxChunk rows block by block, the
 // products on the tensor cores, so every chunk of the pass shares a layer's experts. Those without a VRAM copy are copied in
 // two layers ahead. A read of one chunk waits for each layer's routing instead: the experts it chose and the card lacks are
-// copied in, or computed by the CPU when few rows chose them. The buffers and that staging lie in slots the experts' VRAM
+// copied in, or computed by the CPU when few rows chose them. Until the routing is known, the experts it will most likely
+// choose are copied in. The buffers and that staging lie in slots the experts' VRAM
 // copies lend while prompts are read. The scheme is Basalt's.
 //
 // What a prompt chose decides which experts hold the VRAM copies after it: a read of one chunk copies an expert right into the
@@ -103,7 +104,7 @@ private:
     void lay(SdsaBuf& b, Bump& a, int64_t R) const;
     void lay(MoeBuf& b, Bump& a, int64_t R) const;
     void lay(MlpBuf& b, Bump& a, int64_t R) const;
-    void lay_all(Bump& a, int R, int S, int stage);
+    void lay_all(Bump& a, int R, int S, int off);
     int64_t bytes(int R, int S, int off);
 
     // prompt.cpp: the products and the staging
@@ -113,7 +114,6 @@ private:
     void product(const Bf16& m, const uint16_t* hi, const uint16_t* lo, int rows, float* y, int64_t ld_y);
     void product(const Mx8& m, const uint16_t* x, int rows, float* y);
     void issue(int layer);
-    int stage_of(int rows, int most) const;
     void start();
 
     // prompt_blocks.cpp
@@ -126,6 +126,10 @@ private:
     void moe_experts(const MoeBuf& w, const unsigned long long* blobs, int64_t pairs);
     void moe_sum(const MoeWeights& mw, const MoeBuf& w, int rows);
     void moe_ahead(const MoeWeights& mw, int rows, bool last, bool follows);
+    void guess(int layer);
+    void guess_more(int more);
+    void guess_on();
+    int guesses_due();
     void moe_chosen(const MoeWeights& mw, int rows);
     void mlp(const Mx8& up, const Mx8& down, int rows);
     void finish(Chunk& c, const PromptState& st, bool before);
@@ -154,6 +158,7 @@ private:
     int32_t *ids_h_ = nullptr, *cpu_pair_ = nullptr;   // [kMaxChunk * k], [kCpuPairs]
     float *lat_h_ = nullptr, *cpu_rows_ = nullptr;     // [kMaxChunk][n_latent], [kCpuPairs][n_latent]
     int32_t* counts_h_ = nullptr;            // [n_moe][n_expert] how often a longer read's last chunk chose each expert
+    std::vector<int32_t> cpu_row_;           // [kCpuPairs] the CPU's rows
     std::vector<int> counted_;               // [n_moe] that chunk's rows
     unsigned long long* blobs_h_ = nullptr;  // [kRounds][2][n_expert]
     cudaEvent_t chose_ = nullptr, copy_from_ = nullptr, copy_to_ = nullptr;
@@ -168,6 +173,13 @@ private:
         const uint8_t* from;
         int at, n;                           // halves, the first one's place in the layer's staging
     };
+    // chosen_: the next layer's likely halves, copied in before its choices are known; the layers take turns in the two parts
+    uint8_t* guess_ = nullptr;               // [2][guess_n_] halves
+    int guess_n_ = 0, guess_layer_ = 0, guessed_n_ = 0, landed_ = 0;
+    static constexpr int kGuessBatch = 4, kGuesses = 128;
+    std::vector<int> likely_;
+    std::vector<int32_t> guess_at_;          // [n_expert][2] a half's place in its layer's part, -1
+    cudaEvent_t guessed_[kGuesses / kGuessBatch] = {}, guess_used_[2] = {};
     std::vector<std::vector<Copy>> copies_;  // [MoE layer]
 };
 

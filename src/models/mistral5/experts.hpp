@@ -7,6 +7,7 @@
 #pragma once
 
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/placement.hpp"
 #include "qwada/core/vmm.hpp"
 #include "qwada/kernels/cpu/pool.hpp"
 
@@ -60,9 +61,12 @@ public:
     void bring_in();
     /// A prompt's rows chose expert e counts[e] times.
     void saw(int layer, const int32_t* counts, int rows);
-    /// The VRAM slot of a copy worth less than half `part` of expert e and not among counts[], for the caller to copy it into;
-    /// null without one.
-    uint8_t* claim(int layer, int e, int part, const int32_t* counts);
+    /// Up to `most` halves of `layer` without a VRAM copy that its next rows need most likely: e kParts + part.
+    std::vector<int> likely(int layer, int most) const;
+    /// The layer's VRAM copies of experts counts[] has no row for, the worst first.
+    Placement::Holders holders(int layer, const int32_t* counts) const;
+    /// The VRAM slot of the next of `holders`, for the caller to copy half `part` of expert e into; null when all are worth more.
+    uint8_t* claim(int layer, int e, int part, Placement::Holders& holders);
 
     // ---- the VRAM the slots' cells take from the copies and give back, by granules; nothing is lent, no window is running
     /// What give_up() can take now (without copies yet, the driver has the VRAM: no limit).
@@ -98,7 +102,9 @@ public:
     kernels::cpu::ExpertPool* pool() const;
     const kernels::cpu::NativeFmt& format() const;
     /// On the CPU, between windows: pair i of `shares` takes row rows[i] of x [n_rows][width] into row i of `out`.
-    void compute(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out);
+    /// The pool's threads work from start() on, the caller joins them in finish(); the arrays stay as they are until then.
+    void start(int layer, const std::vector<Share>& shares, const int32_t* rows, int n_rows, const float* x, float* out);
+    void finish();
 
     /// On `stream`: the pairs without a whole VRAM copy go to the CPU (x: the rows' latent inputs), and come back into their rows
     /// of `out` in merge(). hidden(), after the card's up rows of the same pairs: what it hands over of those without a down

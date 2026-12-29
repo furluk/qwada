@@ -18,10 +18,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     bool have_tokens = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&](const char* what) -> const char* {
-            if (i + 1 >= argc) { qwada::log::error("qwada", "%s needs a value", what); std::exit(2); }
-            return argv[++i];
-        };
+        model::FlagArgs args(argc, argv, i);
+        auto next = [&](const char* what) { return args.next(what); };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--model") o.model = next("--model");
@@ -36,22 +34,22 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (const auto code = load_tokens_file(next("--tokens-file"), o.tokens)) return *code;
             have_tokens = true;
         }
-        else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
-        else if (a == "--max-context") { o.max_context = std::atoll(next("--max-context")); }
+        else if (a == "--max-new") o.max_new = args.number<int64_t>("--max-new");
+        else if (a == "--max-context") { o.max_context = args.number<int64_t>("--max-context"); }
         else if (a == "--diag-dump") o.diag_dump = next("--diag-dump");
-        else if (a == "--diag-tier-ram") o.diag_tier_ram = std::atoi(next("--diag-tier-ram"));
-        else if (a == "--diag-tier-vram") o.diag_tier_vram = std::atoi(next("--diag-tier-vram"));
+        else if (a == "--diag-tier-ram") o.diag_tier_ram = args.number<int>("--diag-tier-ram");
+        else if (a == "--diag-tier-vram") o.diag_tier_vram = args.number<int>("--diag-tier-vram");
         else if (a == "--diag-serial-prompt") o.diag_serial_prompt = true;
         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
         else if (a == "--image") o.images.push_back(next("--image"));
-        else if (a == "--image-at") o.image_at.push_back(std::atoll(next("--image-at")));
-        else if (a == "--image-pad-id") { o.image_pad_id = std::atoll(next("--image-pad-id")); o.image_pad_given = true; }
+        else if (a == "--image-at") o.image_at.push_back(args.number<int64_t>("--image-at"));
+        else if (a == "--image-pad-id") { o.image_pad_id = args.number<int64_t>("--image-pad-id"); o.image_pad_given = true; }
         else if (a == "--greedy") o.greedy = true;
-        else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
-        else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
-        else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
-        else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
-        else if (a == "--pool-workers") { o.pool_workers = std::atoi(next("--pool-workers")); o.pool_workers_given = true; }
+        else if (a == "--seed") { o.seed = (uint64_t) args.number<int64_t>("--seed"); o.greedy = false; }
+        else if (a == "--top-k") o.top_k = args.number<int>("--top-k");
+        else if (a == "--top-p") o.top_p = args.number<float>("--top-p");
+        else if (a == "--temperature") o.temperature = args.number<float>("--temperature");
+        else if (a == "--pool-workers") { o.pool_workers = args.number<int>("--pool-workers"); o.pool_workers_given = true; }
         else if (a == "--pool-affinity") {
             const std::string v = next("--pool-affinity");
             o.pool_affinity_given = true;
@@ -68,7 +66,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         if (!parsed) {
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
-            o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_cache = (v == "auto") ? -1 : model::flag_number<int>("--expert-cache", v, "auto or ");
         }
         else if (a == "--gpu") o.gpu = next("--gpu");
         else if (a == "--gpu-plan") o.gpu_plan = true;
@@ -76,16 +74,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
         else if (a == "--vram-reserve-mib") {
-            const std::string v = next("--vram-reserve-mib");
-            const auto result = std::from_chars(v.data(), v.data() + v.size(), o.vram_reserve_mib);
-            if (result.ec != std::errc{} || result.ptr != v.data() + v.size()) {
-                qwada::log::error("qwada", "--vram-reserve-mib needs an integer");
-                return 2;
-            }
+            o.vram_reserve_mib = args.number<int>("--vram-reserve-mib");
             o.vram_reserve_given = true;
         }
-        else if (a == "--batch") o.batch = std::atoi(next("--batch"));
-        else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--batch") o.batch = args.number<int>("--batch");
+        else if (a == "--slots") o.batch = args.number<int>("--slots");   // the same as --batch
         else if (a == "--grammar") {
             const std::string v = next("--grammar");
             if (v != "on" && v != "off") { qwada::log::error("qwada", "--grammar: on or off"); return 2; }
@@ -107,7 +100,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             }
             o.vision_max_tokens = n;
         }
-        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, args.number<int>("--prompt-cache"));
         else if (a == "--conversation-cache-dynamic") o.conversation_cache_dynamic = true;
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
@@ -129,18 +122,18 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
-        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
-        else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
-        else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
+        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max<int64_t>(0, args.number<int64_t>("--prompt-cache-root"));
+        else if (a == "--turn-token") { o.turn_token = args.number<int64_t>("--turn-token"); o.turn_token_given = true; }
+        else if (a == "--tail-role-token") o.tail_role_token = args.number<int64_t>("--tail-role-token");
         else if (a == "--eos-ids") {
             std::string e;
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { qwada::log::error("qwada", "--eos-ids: %s", e.c_str()); return 2; }
             o.stop_eos = true;
         }
-        else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
+        else if (a == "--peer-reserve-mib") o.peer_reserve_mib = args.number<int>("--peer-reserve-mib");
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--resident-budget-gib") {
-            const double gib = std::atof(next("--resident-budget-gib"));
+            const double gib = args.number<double>("--resident-budget-gib");
             if (!(gib > 0.0)) { qwada::log::error("qwada generate", "--resident-budget-gib needs N > 0"); return 2; }
             o.resident_budget = (uint64_t) (gib * 1073741824.0);
             o.resident_budget_given = true;
@@ -149,7 +142,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.  A flag another model takes is unknown to this one.
             int code = 0;
-            model::FlagArgs args(argc, argv, i);
             if (adapter == nullptr || !adapter->parse_flag(a, args, o, code)) {
                 qwada::log::error("qwada", "unknown argument: %s", a.c_str());
                 usage();

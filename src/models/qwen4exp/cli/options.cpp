@@ -124,7 +124,7 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
                          o.rope_scaling.c_str());
             return 2;
         }
-        // every knob FINITE first: `atof("nan")` is NaN, and a NaN passes every range comparison below
+        // every knob FINITE first: a NaN passes every range comparison below
         for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
                                o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
             if (!std::isfinite(v)) {

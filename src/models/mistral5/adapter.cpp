@@ -51,10 +51,10 @@ public:
         if (name == "--kv") o.kv = args.next("--kv");
         else if (name == "--kv-resident") {
             const std::string v = args.next("--kv-resident");
-            o.kv_resident = v == "auto" ? program::kKvResidentAuto : std::atoll(v.c_str());
+            o.kv_resident = v == "auto" ? program::kKvResidentAuto : model::flag_number<int64_t>("--kv-resident", v, "auto or ");
         }
-        else if (name == "--kv-ram-mib") o.kv_ram_mib = std::atoll(args.next("--kv-ram-mib"));
-        else if (name == "--spec") o.spec = std::atoi(args.next("--spec")), o.spec_given = true;
+        else if (name == "--kv-ram-mib") o.kv_ram_mib = args.number<int64_t>("--kv-ram-mib");
+        else if (name == "--spec") o.spec = args.number<int>("--spec"), o.spec_given = true;
         else if (name == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
         else if (name == "--draft-log") core::diagnostics().draft_log = args.next("--draft-log");
         else if (name == "--diag-teacher") o.diag_teacher = true;

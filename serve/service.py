@@ -514,8 +514,7 @@ class Service:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)
 
         def loop():
-            while True:
-                time.sleep(1.0)
+            while not self.stopping.wait(1.0):
                 after = self.idle_sleep_s
                 if not after or time.time() - (self.last_request_at or self.started_at) < after:
                     continue
@@ -557,8 +556,7 @@ class Service:
             print(f"[server] model unloads after {self.idle_unload_s} s idle", flush=True)
 
         def loop():
-            while True:
-                time.sleep(1.0)
+            while not self.stopping.wait(1.0):
                 after = self.idle_unload_s
                 if not after or time.time() - (self.last_request_at or self.started_at) < after:
                     continue

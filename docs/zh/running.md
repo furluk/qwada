@@ -134,8 +134,12 @@ DFlash2 可将最近的注意力窗口与当前会话及轮次检查点一起保
 - **重新加载后生效：**槽位、上下文、图像和视频 token、n-gram 表、drafter、K/V 格式、用于会话的 RAM 和磁盘、VRAM 预留。运行中的请求先结束，
   然后引擎重启，期间到达的请求会等待它。如果引擎用新设置无法启动，服务器会恢复旧设置，页面会显示原因。
 
+**Config file** 切换到同一文件夹中的另一个配置文件（其中的模型可以不同），或在你编辑当前文件后重新读取它。切换的方式与重新加载相同，失败时同样
+会恢复。等待中的请求转到同名的模型；新文件中没有同名模型时，请求失败。文件中的 `server` 设置（例如端口和 API 密钥）需要重启服务器；页面会列出
+有差异的设置。
+
 通过 HTTP：`GET /v1/settings` 读取设置，`POST /v1/settings` 更改设置（`{"model": NAME, "live": {"temperature": 0.7}, "load": {"slots":
-2}}`），`POST /v1/settings/preview` 给出 `load` 部分会占用多少内存。
+2}}`），`POST /v1/settings/preview` 给出 `load` 部分会占用多少内存，`POST /v1/settings/open` 切换文件（`{"config": "other.json"}`）。
 
 ## 内存下限
 

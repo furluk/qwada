@@ -1,7 +1,7 @@
 "use strict";
 // The settings dialog: the config file's settings for the shown model, and the GPU's reservation in the sidebar.
 const dlg = $("#settings");
-let V = null, liveNow = {}, loadNow = {}, plan = null, sending = false;    // the file's settings, as edited here, what they take
+let V = null, liveNow = {}, loadNow = {}, plan = null, sending = "", inUse = "";    // the file's settings, as edited here, what they take
 const F = formFields(() => { clearTimeout(previewTimer); previewTimer = setTimeout(preview, 150); });
 let previewTimer = 0, previewAsked = 0;
 
@@ -59,13 +59,32 @@ const openSettings = async () => {
   $("#set-form").hidden = !V;
   if (V) {
     liveNow = { ...V.live }; loadNow = { ...V.load }; plan = null;
-    text($("#set-model"), V.model); text($("#set-file"), V.config);
-    $("#set-live").replaceChildren(...liveFields());
+    const cut = Math.max(V.config.lastIndexOf("/"), V.config.lastIndexOf("\\")), file = inUse = V.config.slice(cut + 1);
+    text($("#set-model"), V.model); text($("#set-file"), V.config); text($("#set-folder"), V.config.slice(0, cut));
+    $("#set-files").replaceChildren(...[...new Set([file, ...V.files])].map(f => F.el("option", { value: f, textContent: f })));
+    fileChosen();
+    $("#set-restart").hidden = !V.restart.length;
+    text($("#set-restart"), `Restart the server to use this file's ${V.restart.join(", ")}.`);
+    if (V.error) setError(V.error);
+    $("#set-live-card").hidden = !V.live;
+    if (V.live) $("#set-live").replaceChildren(...liveFields());
     $("#set-load-card").hidden = !V.load;
     if (V.load) { $("#set-load").replaceChildren(...loadFields()); preview(); }
   }
   drawSettings();
   if (!dlg.open) dlg.showModal();
+};
+function fileChosen() { text($("#set-open"), $("#set-files").value === inUse ? "Read again" : "Switch"); }
+$("#set-files").onchange = fileChosen;
+$("#set-open").onclick = async () => {
+  sending = "Checking the file."; drawSettings(); setError("");
+  try {
+    await ask("v1/settings/open", { config: $("#set-files").value });
+    sending = "Switching.";
+    while (["waiting", "reloading"].includes((await ask("metrics")).settings.phase)) await new Promise(r => setTimeout(r, 500));
+    if (dlg.open) await openSettings();
+  } catch (e) { setError(e.message); }
+  sending = ""; drawSettings();
 };
 function setError(why) { $("#set-error").hidden = !why; text($("#set-error"), why); }
 async function preview() {
@@ -89,20 +108,21 @@ function drawSettings() {
   const st = M?.settings || {}, waiting = st.phase === "waiting" || st.phase === "reloading";
   const running = st.running || 0;
   text($("#set-status"), st.phase === "waiting" ? `Reloads when ${running === 1 ? "the running request ends" : `the ${running} running requests end`}.`
-    : st.phase === "reloading" ? "Reloading the model." : st.phase === "failed" ? `The model did not start with the new settings, so the old ones are back. ${st.error}` : "");
+    : st.phase === "reloading" ? "Reloading the model." : sending ? sending : st.phase === "failed" ? `The model did not start with the new settings, so the old ones are back. ${st.error}` : "");
   if (!V) return;
-  const changed = Object.keys(edits(liveNow, V.live)).length + Object.keys(edits(loadNow, V.load || {})).length;
+  $("#set-open").disabled = waiting || sending;
+  const changed = Object.keys(edits(liveNow, V.live || {})).length + Object.keys(edits(loadNow, V.load || {})).length;
   text($("#set-save"), plan?.reload ? "Save and reload" : "Save");
   $("#set-save").disabled = !changed || waiting || sending;
 }
 $("#set-form").onsubmit = async e => {
   e.preventDefault();
-  sending = true; drawSettings(); setError("");
+  sending = "Saving."; drawSettings(); setError("");
   try {
-    await ask("v1/settings", { model: V.model, live: edits(liveNow, V.live), load: edits(loadNow, V.load || {}) });
+    await ask("v1/settings", { model: V.model, live: edits(liveNow, V.live || {}), load: edits(loadNow, V.load || {}) });
     await openSettings();
   } catch (err) { setError(err.message); }
-  sending = false; drawSettings();
+  sending = ""; drawSettings();
 };
 $("#open-settings").onclick = openSettings;
 $("#set-close").onclick = () => dlg.close();

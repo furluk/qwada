@@ -108,6 +108,14 @@
   <div class="hd"><b id="set-title">Settings</b><span id="set-model"></span><button type="button" id="set-close" aria-label="Close">Close</button></div>
   <form class="su one" id="set-form">
     <section class="card">
+      <div class="hd"><b>Config file</b><span>Running requests end first</span></div>
+      <div class="su-body col">
+        <label class="fd"><span>Files in <span id="set-folder"></span></span>
+          <span class="su-pick"><select id="set-files"></select><button type="button" class="quiet" id="set-open"></button></span></label>
+        <p class="su-err" id="set-restart" hidden></p>
+      </div>
+    </section>
+    <section class="card" id="set-live-card">
       <div class="hd"><b>Applies at once</b><span>Defaults for requests that do not set them</span></div>
       <div class="su-body" id="set-live"></div>
     </section>

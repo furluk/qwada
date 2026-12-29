@@ -8,6 +8,7 @@ ends. Turns follow one rule, so mixed traffic cannot starve or thrash:
   * A loaded model takes all the requests queued for it at that moment, in one batch.
   * A failed load fails that batch with the load's error and the queue moves on; the next request for it tries again.
   * A reload with other settings queues like a request for another model; requests behind it get the new settings.
+  * So does a switch to another config file, which replaces the services: requests behind it go to the model of their name.
 """
 from __future__ import annotations
 
@@ -22,10 +23,11 @@ WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "change", "undo")
+    __slots__ = ("svc", "state", "error", "holds", "at", "change", "undo", "to")
 
-    def __init__(self, svc, holds: bool = True, change=None, undo=None):
+    def __init__(self, svc, holds: bool = True, change=None, undo=None, to=None):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
+        self.to = to                                    # a switch's: (the services that take over, the first to start)
         self.change, self.undo = change, undo           # a reload's: called with the engine stopped
 
 
@@ -111,8 +113,13 @@ class Router:
         """Take a turn for `svc`: granted at once when its model is loaded and nothing waits, else queued."""
         turn = Turn(svc)
         with self.cv:
+            if not self.swap:
+                self._follow(turn)
+                svc = turn.svc
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
+            elif turn.state == FAILED:
+                pass
             elif self.current is svc and not self.swap and not self.queue:
                 turn.state = GRANTED
                 self.running += 1
@@ -150,6 +157,28 @@ class Router:
             self._start_worker()
             self.cv.notify_all()
         return turn
+
+    def switch(self, services: list, first, change, undo) -> Turn:
+        """Go over to other services once the running requests have ended: `change()` installs them, and `first` of them
+        starts if a model was loaded. When it does not start, `undo()` installs the old ones and theirs starts."""
+        with self.cv:
+            turn = Turn(self.current or self.front, holds=False, change=change, undo=undo, to=(services, first))
+            self.queue.append(turn)
+            self._start_worker()
+            self.cv.notify_all()
+        return turn
+
+    def install(self, services: list) -> None:
+        """The services from now on, none of them loaded; the machine's sampler goes with them."""
+        with self.cv:
+            sampler, cards = getattr(self.front, "telemetry", None), self._cards()
+            self.services, self.front, self.errors = list(services), services[0], {}
+            self.current = None if self.multi else self.front
+            for svc in self.services:
+                svc.telemetry = sampler
+        if sampler is not None and self._cards() != cards:
+            sampler.stop()
+            self.start_telemetry()
 
     def wait(self, turn: Turn, timeout: float | None) -> bool:
         """Whether `turn` is granted after up to `timeout` seconds; raises the load's error when it failed."""
@@ -194,13 +223,15 @@ class Router:
         for svc in self.services:
             svc.idle_sleep_s = seconds
 
+    def _cards(self) -> list[int]:
+        return list(dict.fromkeys(i for svc in self.services for i in (getattr(svc, "gpu_indices", None) or [0])))
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.front, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
-            cards = list(dict.fromkeys(i for svc in self.services for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards)
+            sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=self._cards())
             for svc in self.services:
                 svc.telemetry = sampler
 
@@ -248,6 +279,50 @@ class Router:
         svc.start_tries = tries
         return failure
 
+    def _switch(self, turn: Turn, old) -> tuple:
+        """The switch of switch(): (the service that is loaded or loads next, its failure)."""
+        services, new = turn.to
+        both = [*self.services, *services]
+        failure = None
+        if old is None or not old.loaded():
+            turn.change()
+            now = self.current
+        else:
+            tries, new.start_tries = new.start_tries, 1
+            failure, now = self._swap(old, new, len(self.queue), turn.change), new
+            new.start_tries = tries
+        turn.error = failure
+        if failure is not None and not self.stopping:
+            print("[server] warning: going back to the config file from before", flush=True)
+            self.swap["svc"] = old
+            failure, now = self._swap(None, old, len(self.queue), turn.undo), old
+        for svc in both:                                # those out of use now
+            if svc in self.services:
+                continue
+            svc.stop()
+            for part in (svc.engine, svc.vision):
+                if hasattr(part, "close"):
+                    part.close()
+        with self.cv:
+            turn.state = FAILED if turn.error else GRANTED
+            for waiting in list(self.queue):
+                self._follow(waiting)
+                if waiting.state == FAILED:
+                    self.queue.remove(waiting)
+        return now, failure
+
+    def _follow(self, turn: Turn) -> None:
+        """A request whose service was replaced goes to the model of the same name; it fails when there is none or when
+        that writes its prompts another way. Caller holds the lock."""
+        old = turn.svc
+        if old in self.services or turn.change:
+            return
+        turn.svc = next((s for s in self.services if s.model == old.model
+                         and type(getattr(s, "dialect", None)) is type(getattr(old, "dialect", None))), None)
+        if turn.svc is None:
+            turn.svc = old
+            turn.state, turn.error = FAILED, ValueError(f"{old.model} is not served any more: the server went over to another config file")
+
     def _run(self) -> None:
         while True:
             with self.cv:
@@ -256,7 +331,7 @@ class Router:
                         return
                     first = self.queue[0] if self.queue else None
                     head = first.svc if first else None
-                    if first and first.change and head is not self.current:   # unloaded meanwhile: the next load has it
+                    if first and first.change and not first.to and head is not self.current:   # unloaded meanwhile: the next load has it
                         self.queue.popleft()
                         first.change()
                         first.state = GRANTED
@@ -266,12 +341,17 @@ class Router:
                         break
                     else:
                         self.cv.wait()
+                if first.to:
+                    head = first.to[1]
                 self.swap = {"svc": head, "from": self.current.model if self.current else None,
                              "phase": "unloading" if self.current else "loading", "since": time.time()}
                 old, waiting = self.current, len(self.queue)
                 if first.change:
                     self.queue.popleft()
-            failure = self._reload(first) if first.change else self._swap(old, head, waiting)
+            if first.to:
+                head, failure = self._switch(first, old)
+            else:
+                failure = self._reload(first) if first.change else self._swap(old, head, waiting)
             with self.cv:
                 if failure is None or not self.multi:
                     self.current = head

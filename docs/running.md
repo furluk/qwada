@@ -153,8 +153,13 @@ the first change stays beside it as `.bak`. A setting given on the command line 
   reserve. The running requests end first, then the engine restarts, and requests that arrive meanwhile wait for it. If the engine does not
   start with the new settings, the server goes back to the old ones and the page shows the reason.
 
+**Config file** switches to another config file in the same folder, with other models too, or reads the present one again after you edited it.
+It works like a reload, with the same way back. Waiting requests go to the model of the same name, and fail when the new file has none. The
+file's `server` settings, such as the port and the API key, need a server restart; the page names those that differ.
+
 Over HTTP: `GET /v1/settings` reads them, `POST /v1/settings` changes them (`{"model": NAME, "live": {"temperature": 0.7}, "load": {"slots":
-2}}`) and `POST /v1/settings/preview` tells what the `load` part would take.
+2}}`), `POST /v1/settings/preview` tells what the `load` part would take and `POST /v1/settings/open` switches files (`{"config":
+"other.json"}`).
 
 ## Memory floors
 

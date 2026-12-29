@@ -1,5 +1,6 @@
 """The web page's settings: read from the config file, written back to it, and put to work on the running server. Options of
-the server apply at once; those the engine starts with reload the model once the running requests have ended."""
+the server apply at once; those the engine starts with reload the model once the running requests have ended.
+The server can also go over to another config file beside the present one."""
 from __future__ import annotations
 
 import json
@@ -41,6 +42,7 @@ class Settings:
         self.models = [(a, cfg) for a, cfg in models]    # each service's options and checked model, as they are in use
         self.lock = threading.Lock()
         self.machine, self.turn, self.backed_up = None, None, False
+        self.started_with = read_config(str(self.config)).get("server", {})   # in use until the server restarts
 
     # ---- reading
 
@@ -48,6 +50,8 @@ class Settings:
         svc = self.router.shown() if name is None else self.router.service_for(name)
         if svc is None:
             raise ValueError("model not found")
+        if svc not in self.router.services:
+            raise ValueError("the server is going over to another config file")
         return self.router.services.index(svc)
 
     def _setup(self, raw: dict, i: int) -> tuple[str, plan.Setup] | None:
@@ -62,17 +66,27 @@ class Settings:
     def _read(self, name) -> tuple[int, dict, tuple[str, plan.Setup] | None]:
         i, raw = self._find(name), read_config(str(self.config))
         if len(raw["models"]) != len(self.router.services):
-            raise ValueError("the config file lists other models than this server runs: restart the server")
+            raise ValueError("the config file lists other models than this server runs: load it again")
         found = self._setup(raw, i) if hasattr(self.router.services[i].engine, "spawn") else None
         return i, raw, found
 
     def view(self, name=None) -> dict:
         """GET /v1/settings."""
-        i, raw, found = self._read(name)
+        with self.lock:
+            return self._view(name)
+
+    def _view(self, name) -> dict:
+        i = self._find(name)
         svc, (a, cfg) = self.router.services[i], self.models[i]
+        about = {"model": svc.model, "config": str(self.config), "files": [Path(f).name for f in plan.known_configs(self.config.parent)],
+                 "status": self.status(), "restart": [], "live": None, "load": None}
+        try:
+            i, raw, found = self._read(name)
+        except ValueError as e:                          # another file can still be opened
+            return {**about, "error": str(e)}
         own = {config_name(k): v for k, v in {**raw.get("engine", {}), **raw["models"][i]}.items()}
         sampling = sampling_defaults_from_config(cfg)
-        out = {"model": svc.model, "config": str(self.config), "fixed": [], "status": self.status(),
+        out = {**about, "fixed": [], "restart": self._needs_restart(raw),
                "live": {k: own.get(k) for k in LIVE}, "defaults": {k: sampling.get(k.replace("-", "_"), 0) for k in LIVE},
                "load": None}
         out["fixed"] = [k for k in LIVE if k in self.fixed]
@@ -82,6 +96,11 @@ class Settings:
             out["facts"] = plan.facts(MODELS[key])
             out["fixed"] += [k for k, option in {**LOAD, **LOAD_SHARED}.items() if option in self.fixed]
         return out
+
+    def _needs_restart(self, raw: dict) -> list[str]:
+        """The server's own settings in the file, such as the port, that differ from those in use."""
+        a, b = ({config_name(k): v for k, v in x.items()} for x in (self.started_with, raw.get("server", {})))
+        return sorted(k for k in {*a, *b} if a.get(k) != b.get(k) and k not in self.fixed)
 
     @staticmethod
     def _load_values(key: str, setup: plan.Setup) -> dict:
@@ -118,7 +137,8 @@ class Settings:
 
     def preview(self, data: dict) -> dict:
         """What the reload settings take, without changing anything."""
-        i, _, found = self._read(data.get("model"))
+        with self.lock:
+            i, _, found = self._read(data.get("model"))
         if found is None:
             return {"reload": False}
         key, new = self._wanted(found, data.get("load") or {})
@@ -135,6 +155,37 @@ class Settings:
         return {"reload": self._load_values(key, new) != self._load_values(*found) and svc.loaded(), "ram": now.ram, "vram": now.vram,
                 "status": now.status, "notes": now.notes, "machine_ram": machine.ram, "free_ram": machine.free_ram,
                 "card_vram": card.vram if card else 0}
+
+    def open(self, data: dict) -> dict:
+        """POST /v1/settings/open: goes over to `config`, a file beside the present one, or reads the present one again."""
+        with self.lock:
+            if self.turn is not None and self.turn.state == "waiting":
+                raise ModelBusy("a reload is under way; try again when it has finished")
+            name = data.get("config")
+            if name not in [Path(f).name for f in plan.known_configs(self.config.parent)]:
+                raise ValueError(f"{name}: not a config file in {self.config.parent}")
+            if any(svc.loading for svc in self.router.services):
+                raise ModelBusy("the model is loading; try again when it is ready")
+            config = self.config.with_name(name)
+            models = self._parse(config)
+            try:
+                services = self.server.make_services(models)
+            except SystemExit as e:
+                raise ValueError(getattr(e, "why", None) or str(e)) from None
+            shown = self.router.shown()
+            loaded, first = shown.loaded(), next((s for s in services if s.model == shown.model), services[0])
+            before = (self.router.services, self.config, self.models, self.backed_up)
+            print(f"[server] config: {config}", flush=True)
+            turn = self.turn = self.router.switch(services, first, lambda: self._install(services, config, models, False),
+                                                  lambda: self._install(*before))
+        if not loaded:
+            self.router.wait(turn, 60)
+        return {"status": "reload" if loaded else "applied"}
+
+    def _install(self, services: list, config: Path, models: list[tuple], backed_up: bool) -> None:
+        with self.lock:
+            self.router.install(services)
+            self.config, self.models, self.backed_up = config, list(models), backed_up
 
     def change(self, data: dict) -> dict:
         """POST /v1/settings: writes the config file, applies what a running model takes and reloads it for the rest."""
@@ -204,11 +255,15 @@ class Settings:
         trial = self.config.with_name(f"{self.config.name}.new")
         try:
             trial.write_text(plan.text_of(raw), encoding="utf-8")
-            return [(a, cfg) for a, cfg in self.server.read_models(self.parser, [*self.argv, "--config", str(trial)], self.known)]
-        except SystemExit as e:
-            raise ValueError(getattr(e, "why", None) or str(e)) from None
+            return self._parse(trial)
         finally:
             trial.unlink(missing_ok=True)
+
+    def _parse(self, config: Path) -> list[tuple]:
+        try:
+            return self.server.read_models(self.parser, [*self.argv, "--config", str(config)], self.known)
+        except SystemExit as e:
+            raise ValueError(getattr(e, "why", None) or str(e)) from None
 
     def _write(self, text: str) -> None:
         if not self.backed_up:                           # the file as it was before this server's first change

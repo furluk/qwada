@@ -235,9 +235,8 @@ def make_vision(a, cfg: dict, engine, start: bool) -> Vision | None:
                   env=vision_env(child_env(cfg), mode), start=start)
 
 
-def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
-    """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
-    turn too."""
+def build_model(a, cfg: dict, logs, multi: bool, known, start: bool) -> Service:
+    """The Service of one checked model, unloaded; `start`: a numbered vision sidecar starts now, not with the model."""
     from serve.engine import modelfile
     files = cfg.get("tokenizer")
     if files is None:                                   # the mock engine: a directory, or the byte tokenizer without one
@@ -272,7 +271,10 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             print(line, flush=True)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
-        if cfg.get("log"):                              # follow the engine's log file
+        if cfg.get("log") in logs.followed:
+            pass
+        elif cfg.get("log"):                            # follow the engine's log file
+            logs.followed.add(cfg["log"])
             threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"), daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
@@ -285,7 +287,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], spawn_args(cfg, known), log=cfg.get("log"), env=child_env(cfg), lazy=True)
-        vision = make_vision(a, cfg, engine, start=not multi)
+        vision = make_vision(a, cfg, engine, start)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
@@ -329,6 +331,38 @@ def check_models(services: list[Service]) -> None:
             fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
+def put_to_work(svc: Service, a, many: bool, backend, announce_sleep: bool) -> None:
+    """What runs beside a service: idle unload and sleep, the review backend and the lines after its loads."""
+    svc.review_backend = backend
+    svc.start_idle_unload()
+    svc.start_idle_sleep(announce=announce_sleep, name=svc.model if many else None)
+    first_load = [True]
+
+    def announce():
+        """After every weights load: the slot table once, then the weights line (no URL)."""
+        engine = svc.engine
+        if first_load[0]:
+            first_load[0] = False
+            if not a.mock_engine:
+                warn_tight_ram(engine.info.get("arena_mib"))
+            if getattr(engine, "batch", 0):
+                print(tagged("slots", f"par={engine.batch} ctx/slot={engine.max_context}"
+                             + (" (slot-full-context)" if a.slot_full_context else "") + ", others queue"), flush=True)
+        print(tagged("weights", f"loaded{f' {svc.model}' if many else ''}, ctx={engine.max_context} "
+                                f"images={'on' if svc.vision else 'off'}"), flush=True)
+    svc.on_loaded = announce
+
+
+def make_services(models: list[tuple], logs, known, backend) -> list[Service]:
+    """The services of another config file's checked models, for a running server."""
+    many = len(models) > 1
+    services = [build_model(a, cfg, logs, many, known, start=False) for a, cfg in models]
+    check_models(services)
+    for svc, (a, _) in zip(services, models):
+        put_to_work(svc, a, many, backend, announce_sleep=True)
+    return services
+
+
 def main() -> int:
     ap = build_parser()
     cli = ap.parse_known_args(sys.argv[1:])[0]
@@ -364,7 +398,7 @@ def main() -> int:
         print(tagged("engine", line), flush=True)
     for c in cfgs:
         c["shared_items"], c["name_width"] = shared, width
-    services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
+    services = [build_model(m[0], cfg, logs, multi, known, start=not multi) for m, cfg in zip(settings, cfgs)]
     check_models(services)
     router = Router(services)
     svc = router.front
@@ -404,14 +438,13 @@ def main() -> int:
         print(tagged("cors", ",".join(svc.cors_origins)), flush=True)
         if "*" in svc.cors_origins and not svc.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
-    for model_service in services:
-        model_service.review_backend = backend
     if a.permivox_dashboard:
         svc.review_dashboard = start_dashboard(backend)
     if a.config:
         router.settings = Settings(
             SimpleNamespace(fail=fail, read_models=read_models, spawn_args=spawn_args, set_options=set_options,
-                            model_sampling=model_sampling, make_vision=make_vision),
+                            model_sampling=model_sampling, make_vision=make_vision,
+                            make_services=lambda models: make_services(models, logs, known, backend)),
             router, sys.argv[1:], known, [(m[0], c) for m, c in zip(settings, cfgs)])
     if sys.platform == "win32" and not a.mock_engine:   # --exclusive-cuda exists there only
         router.gpu_watch = Watch(router, a.engine_bin)
@@ -419,27 +452,8 @@ def main() -> int:
     httpd = serve(router, host=a.host, port=a.port)
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
 
-    def announcer(s: Service, m):
-        first_load = [True]
-
-        def announce():
-            """After every weights load: the slot table once, then the weights line (no URL)."""
-            engine = s.engine
-            if first_load[0]:
-                first_load[0] = False
-                if not a.mock_engine:
-                    warn_tight_ram(engine.info.get("arena_mib"))
-                if getattr(engine, "batch", 0):
-                    print(tagged("slots", f"par={engine.batch} ctx/slot={engine.max_context}"
-                                 + (" (slot-full-context)" if m.slot_full_context else "") + ", others queue"), flush=True)
-            print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
-                                    f"images={'on' if s.vision else 'off'}"), flush=True)
-        return announce
-
     for s, m in zip(services, (x[0] for x in settings)):
-        s.start_idle_unload()
-        s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
-        s.on_loaded = announcer(s, m)
+        put_to_work(s, m, multi, backend, announce_sleep=not shared_sleep)
 
     # the one place the addresses and the APIs are printed: the server listens before the model loads
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
@@ -484,13 +498,13 @@ def main() -> int:
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         closers = [router.stop, httpd.shutdown]
-        for s in services:
+        for s in router.services:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in services:
+                for s in router.services:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
         print("[server] stopped", flush=True)

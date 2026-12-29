@@ -216,8 +216,13 @@ def make_handler(target: Service | Router):
             if self.turn is not None:
                 return
             self.turn = router.join(self.svc)
-            if router.wait(self.turn, 0):
-                return
+            if not router.wait(self.turn, 0):
+                self._wait_turn(stream)
+            if self.turn.svc is not self.svc:                # a switch to another config file replaced it
+                self.svc = self.turn.svc
+                self.svc.request_ctx.path, self.svc.request_ctx.model = request_path(self.path), self.svc.model
+
+        def _wait_turn(self, stream: bool) -> None:
             cancel, beat = self._client_cancel(), time.monotonic()
             while not router.wait(self.turn, TURN_POLL_S):
                 if cancel.is_set():
@@ -502,10 +507,11 @@ def make_handler(target: Service | Router):
                             raise ModelBusy("a request is running or queued")
                     elif target.loading:                 # a load in progress: wait for it like any request
                         self._take_turn()
-                        target.load()
+                        self.svc.load()
                         result = "loaded"
                     else:
                         self._take_turn()                # another model's turn: this load waits for it
+                        target = self.svc
                         if not target.fifo.acquire(blocking=False):
                             raise ModelBusy("a request is running or queued")
                         try:
@@ -545,12 +551,13 @@ def make_handler(target: Service | Router):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/settings", "/v1/settings/preview"):
+                if path in ("/v1/settings", "/v1/settings/preview", "/v1/settings/open"):
                     if not self._own_page("the settings can be changed"):
                         return
                     if router.settings is None:
                         raise ValueError("start the server with --config FILE to change settings")
-                    self._json(200, router.settings.change(req) if path == "/v1/settings" else router.settings.preview(req))
+                    do = {"/v1/settings": router.settings.change, "/v1/settings/preview": router.settings.preview}
+                    self._json(200, do.get(path, router.settings.open)(req))
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):

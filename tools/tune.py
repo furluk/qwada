@@ -217,11 +217,11 @@ def session(cfg):
                 try:
                     proc.stdin.write("QUIT\n")
                     proc.stdin.flush()
-                except BrokenPipeError:
+                except OSError:
                     pass
             try:
                 proc.stdin.close()
-            except BrokenPipeError:
+            except OSError:
                 pass
             # Drain any remaining response before the engine releases exclusive CUDA.
             for _ in proc.stdout:

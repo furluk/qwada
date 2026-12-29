@@ -80,6 +80,12 @@ MODELS = {m.key: m for m in (
 )}
 
 
+def missing(file: str, drafter: bool = False) -> str:
+    """What to say about a model file or drafter folder that is not there."""
+    known = any(Path(file).name in ((d.download.folder for d in m.drafters) if drafter else (m.file,)) for m in MODELS.values())
+    return f"the {'drafter' if drafter else 'model'} is missing{': qwada setup --config FILE --download gets it' if known else ''}"
+
+
 def find_pack(model: Model, folder: Path) -> Path | None:
     """The model's pack in `folder` or one directory below it; None when it is not there."""
     return next((p for p in (folder / model.file, *sorted(folder.glob(f"*/{model.file}"))) if p.is_file()), None)

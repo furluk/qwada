@@ -84,6 +84,20 @@ class Derivation(Tmp):
         self.assertEqual(cfg["tokenizer"], TOKENIZER)
         self.assertEqual(list(Path(cfg["log"]).parent.iterdir()), [])
 
+    def test_what_is_missing_is_named(self):
+        with self.assertRaisesRegex(ValueError, "^the model is missing$"):
+            modelfile.model_config(modelfile.ModelSpec(str(self.dir / "none.basalt")), str(self.engine_bin))
+        with self.assertRaisesRegex(ValueError, "the model is missing: qwada setup"):
+            modelfile.model_config(modelfile.ModelSpec(str(self.dir / "Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt")), str(self.engine_bin))
+        path, drafter = self.build(), self.dir / "qwen4-dflash2"
+        spec = modelfile.ModelSpec(path, engine_words=("--dflash2", str(drafter)))
+        drafter.mkdir()
+        (drafter / "config.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "the drafter is missing: qwada setup"):
+            modelfile.model_config(spec, str(self.engine_bin))
+        (drafter / "model.safetensors").write_text("")
+        self.assertIn(str(drafter), modelfile.model_config(spec, str(self.engine_bin))["args"])
+
     def test_missing_tokenizer_and_bad_file(self):
         w = ModelWriter(str(self.dir / "bare.basalt"))
         w.add_bytes("meta", b"{}")

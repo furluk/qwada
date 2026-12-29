@@ -83,6 +83,9 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pv-link[data-pending] b { color: var(--bg); background: var(--accent); }
 .pv-link:not([href]) b { color: var(--warn); }
 
+.set-open { flex: none; padding: 6px 12px; border-radius: 6px; background: var(--surface); color: var(--fg-2); font: 500 13px/1.2 var(--font-sans); }
+.set-open:hover { background: var(--raised); color: var(--fg); }
+
 .auth { display: flex; align-items: center; gap: 12px; margin: 0 28px 16px; padding: 12px 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; flex: none; }
 .auth label { color: var(--fg-2); }
 .auth input { flex: 1; max-width: 360px; background: var(--bg); border: 1px solid transparent; border-radius: 6px; padding: 9px 12px; color: var(--fg); font-family: var(--font-mono); }
@@ -151,6 +154,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .sl-row input[role="switch"]:checked::before { transform: translateX(14px); background: var(--bg); }
 .sb-sleep button { padding: 8px 12px; border-radius: 6px; background: var(--raised); font-weight: 500; }
 .sb-sleep button:disabled { cursor: default; opacity: .5; }
+.sb-say { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--fg-3); overflow-wrap: anywhere; }
 .sb-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 20px 16px; }
 .sb-foot { font: 400 11.5px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; }
 .sb-exp .sb-body { display: block; padding: 14px 20px 18px; }

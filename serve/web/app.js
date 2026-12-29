@@ -511,6 +511,7 @@ function draw() {
   drawModels(models, eng.model);
   drawSide(M.hardware || {}, M.hardware_static || {}, hist, eng, reqs[0]);
   drawSleep(live, eng);
+  drawClaim(M.gpu_claim, live.state); drawSettings();
   drawHero(live, hist, reqs, M.best || {}, M.averages, slots, total);
   drawMain(live, hist, reqs, slots, total);
 }

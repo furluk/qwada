@@ -186,7 +186,7 @@ bin\qwada.exe serve --config qwada_config.json
 
 | 接口 | 地址或客户端基础 URL | 端点 |
 | --- | --- | --- |
-| 网页界面 | [http://127.0.0.1:8080/](http://127.0.0.1:8080/) | 聊天和服务器统计信息 |
+| 网页界面 | [http://127.0.0.1:8080/](http://127.0.0.1:8080/) | 服务器统计信息和设置 |
 | OpenAI 兼容 API | `http://127.0.0.1:8080/v1` | `POST /v1/chat/completions`、`POST /v1/responses`、`GET /v1/models` |
 | Anthropic 兼容 API | `http://127.0.0.1:8080` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 

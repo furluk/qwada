@@ -189,7 +189,7 @@ The web UI and both APIs share port `8080` by default.
 
 | Interface | Address or client base URL | Endpoints |
 | --- | --- | --- |
-| Web UI | [http://127.0.0.1:8080/](http://127.0.0.1:8080/) | Chat and server stats |
+| Web UI | [http://127.0.0.1:8080/](http://127.0.0.1:8080/) | Server stats and settings |
 | OpenAI-compatible API | `http://127.0.0.1:8080/v1` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` |
 | Anthropic-compatible API | `http://127.0.0.1:8080` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 

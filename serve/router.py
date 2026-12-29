@@ -7,6 +7,7 @@ ends. Turns follow one rule, so mixed traffic cannot starve or thrash:
   * The queue's head decides the next model. Its swap starts when every running request has finished.
   * A loaded model takes all the requests queued for it at that moment, in one batch.
   * A failed load fails that batch with the load's error and the queue moves on; the next request for it tries again.
+  * A reload with other settings queues like a request for another model; requests behind it get the new settings.
 """
 from __future__ import annotations
 
@@ -21,10 +22,11 @@ WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at")
+    __slots__ = ("svc", "state", "error", "holds", "at", "change", "undo")
 
-    def __init__(self, svc, holds: bool = True):
+    def __init__(self, svc, holds: bool = True, change=None, undo=None):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
+        self.change, self.undo = change, undo           # a reload's: called with the engine stopped
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -48,6 +50,8 @@ class Router:
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
         self.worker = None
+        self.settings = None                            # the page's settings, for a server with a config file
+        self.gpu_watch = None                           # who has the GPU reserved, where the engine can do that
 
     @property
     def multi(self) -> bool:
@@ -99,7 +103,9 @@ class Router:
                        for t in self.queue if t.holds]
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
-        return {**m, "models": self.models(), "swap": self.swap_status()}
+        gpu = self.gpu_watch.state(svc) if self.gpu_watch else None
+        return {**m, "models": self.models(), "swap": self.swap_status(), "gpu_claim": gpu,
+                "settings": self.settings.status() if self.settings else None}
 
     def join(self, svc) -> Turn:
         """Take a turn for `svc`: granted at once when its model is loaded and nothing waits, else queued."""
@@ -134,6 +140,16 @@ class Router:
             self.queue.append(Turn(svc, holds=False))
             self._start_worker()
             self.cv.notify_all()
+
+    def reload(self, svc, change, undo) -> Turn:
+        """Restart the loaded `svc` once the running requests have ended: `change()` between stop and start, `undo()` and
+        another start when that fails. The turn tells how it went."""
+        with self.cv:
+            turn = Turn(svc, holds=False, change=change, undo=undo)
+            self.queue.append(turn)
+            self._start_worker()
+            self.cv.notify_all()
+        return turn
 
     def wait(self, turn: Turn, timeout: float | None) -> bool:
         """Whether `turn` is granted after up to `timeout` seconds; raises the load's error when it failed."""
@@ -199,18 +215,38 @@ class Router:
             self.worker.start()
 
     def _grant_batch(self, svc) -> None:
-        """Every queued request for `svc` goes now. Caller holds the lock."""
-        for turn in [t for t in self.queue if t.svc is svc]:
+        """Every queued request for `svc` goes now, up to a reload. Caller holds the lock."""
+        for turn in list(self.queue):
+            if turn.change:
+                break
+            if turn.svc is not svc:
+                continue
             self.queue.remove(turn)
             turn.state = GRANTED
             self.running += bool(turn.holds)
         self.cv.notify_all()
 
     def _fail_batch(self, svc, error: Exception) -> None:
-        for turn in [t for t in self.queue if t.svc is svc]:
+        for turn in [t for t in self.queue if t.svc is svc and not t.change]:
             self.queue.remove(turn)
             turn.state, turn.error = FAILED, error
         self.cv.notify_all()
+
+    def _reload(self, turn: Turn) -> Exception | None:
+        """End the engine and start it with the turn's change; the failure of a start that left no engine, or None."""
+        svc, tries = turn.svc, turn.svc.start_tries
+        svc.start_tries = 1                             # settings that fail once fail again
+        failure = self._swap(svc, svc, len(self.queue), turn.change)
+        if failure is None or self.stopping:
+            turn.state, turn.error = (FAILED, failure) if failure else (GRANTED, None)
+        else:
+            print("[server] warning: going back to the settings from before", flush=True)
+            svc.start_tries = tries
+            turn.error = failure
+            failure = self._swap(None, svc, len(self.queue), turn.undo)
+            turn.state = FAILED
+        svc.start_tries = tries
+        return failure
 
     def _run(self) -> None:
         while True:
@@ -218,8 +254,13 @@ class Router:
                 while True:
                     if self.stopping:
                         return
-                    head = self.queue[0].svc if self.queue else None
-                    if head is not None and head is self.current:
+                    first = self.queue[0] if self.queue else None
+                    head = first.svc if first else None
+                    if first and first.change and head is not self.current:   # unloaded meanwhile: the next load has it
+                        self.queue.popleft()
+                        first.change()
+                        first.state = GRANTED
+                    elif head is not None and head is self.current and not first.change:
                         self._grant_batch(head)
                     elif head is not None and self.running == 0:
                         break
@@ -228,10 +269,13 @@ class Router:
                 self.swap = {"svc": head, "from": self.current.model if self.current else None,
                              "phase": "unloading" if self.current else "loading", "since": time.time()}
                 old, waiting = self.current, len(self.queue)
-            failure = self._swap(old, head, waiting)
+                if first.change:
+                    self.queue.popleft()
+            failure = self._reload(first) if first.change else self._swap(old, head, waiting)
             with self.cv:
-                if failure is None:
+                if failure is None or not self.multi:
                     self.current = head
+                if failure is None:
                     self.swaps += 1
                     self.errors.pop(id(head), None)
                     self._grant_batch(head)
@@ -241,19 +285,22 @@ class Router:
                 self.swap = None
                 self.cv.notify_all()
 
-    def _swap(self, old, new, waiting: int) -> Exception | None:
-        """End `old`, start `new`; the failure, or None."""
+    def _swap(self, old, new, waiting: int, between=None) -> Exception | None:
+        """End `old`, call `between`, start `new`; the failure, or None."""
         t = time.time()
         new.load_kind, new.loading = "weights", True    # the status routes show the load from now on
         if hasattr(new.engine, "load_status"):
             new.engine.load_status = {}
-        print(f"[server] {f'swap {old.model} ->' if old else 'loading'} {new.model} ({waiting} waiting)", flush=True)
+        what = "reloading" if old is new else f"swap {old.model} ->" if old else "loading"
+        print(f"[server] {what} {new.model} ({waiting} waiting)", flush=True)
         try:
             if old is not None:
                 old.swap_out()                          # at its QUIT the engine spills its conversations to disk
                 with self.cv:
                     self.current = None
                     self.swap["phase"] = "loading"
+            if between is not None:
+                between()
             new.load()
         except Exception as e:  # noqa: BLE001 - any failure ends in the batch's error, and the server stays up for the others
             print(f"[server] error: {new.model} did not load: {e}", flush=True)

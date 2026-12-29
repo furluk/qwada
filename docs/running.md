@@ -143,6 +143,19 @@ The web UI's **Sleep** panel turns idle sleep on and off, sets its time and puts
 /v1/sleep` does the same: `{"idle_seconds": 300}` sets the time (0: off), `{}` sleeps now, and `POST /v1/load` wakes. Both change
 every model until the server restarts; the config's `idle-sleep` is what a start uses. `--idle-unload` ends the process instead, which frees everything on both.
 
+## Settings in the web UI
+
+With `--config`, the page's **Settings** button changes the shown model's settings and saves them to the config file. The file from before
+the first change stays beside it as `.bak`. A setting given on the command line wins over the file, so the page does not change it.
+
+- **At once:** sampling defaults, the default answer and thinking lengths, idle sleep and idle unload. New requests use them.
+- **After a reload:** slots, context, image and video tokens, the n-gram table, drafter, K/V format, RAM and disk for conversations, the VRAM
+  reserve. The running requests end first, then the engine restarts, and requests that arrive meanwhile wait for it. If the engine does not
+  start with the new settings, the server goes back to the old ones and the page shows the reason.
+
+Over HTTP: `GET /v1/settings` reads them, `POST /v1/settings` changes them (`{"model": NAME, "live": {"temperature": 0.7}, "load": {"slots":
+2}}`) and `POST /v1/settings/preview` tells what the `load` part would take.
+
 ## Memory floors
 
 QwAda refuses settings that would leave the machine without memory, and never shrinks what you asked for:
@@ -188,8 +201,14 @@ reserve of 0 or more; a negative reserve uses most of it.
 Once the engine has started CUDA, it adds its cards to the NVIDIA driver's global "CUDA - GPUs" setting, and it takes them out when
 it ends or [sleeps](#sleep---idle-sleep). Those programs see no GPU and run on the CPU or fail. Programs already running keep their GPU. Graphics programs (games,
 browsers, the desktop) and CUDA programs in WSL2 or Docker containers do not read the setting. A vision sidecar on the same GPU must
-start before the engine. An engine that is killed leaves the setting in place; the next engine start removes it, as does NVIDIA
-Control Panel > Manage 3D settings > CUDA - GPUs. Windows only.
+start before the engine. Windows only.
+
+The web UI's **Exclusive CUDA** panel shows whether the engine has the GPU reserved. **Give back** and **Reserve** change that between
+requests until the server restarts; over HTTP, `POST /v1/gpu` takes `{"reserve": false}`.
+
+An engine that crashes leaves its cards hidden. The server gives them back within seconds and the panel says so. When the server ended too,
+run `bin/qwada release-gpu`, which prints what it gave back; the next engine start does the same. By hand: NVIDIA Control Panel > Manage
+3D settings > CUDA - GPUs.
 
 ## Vision: `--vision`
 

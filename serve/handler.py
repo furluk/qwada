@@ -434,6 +434,9 @@ def make_handler(target: Service | Router):
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/v1/settings":
+                if self._authorized():
+                    self._settings(parse_qs(urlsplit(self.path).query).get("model", [None])[0])
             elif path == "/slots":
                 if self._authorized():
                     shown = router.shown()
@@ -531,6 +534,23 @@ def make_handler(target: Service | Router):
                     if result == "busy":
                         raise ModelBusy("a request is running or queued")
                     self._json(200, {"status": result})
+                    return
+                if path == "/v1/gpu":                        # reserve the cards against other CUDA programs, or not
+                    if not self._own_page("the GPU can be reserved"):
+                        return
+                    if not isinstance(req.get("reserve"), bool):
+                        raise ValueError("reserve: true or false")
+                    try:
+                        self._json(200, {"status": router.shown().hide_gpu(req["reserve"])})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path in ("/v1/settings", "/v1/settings/preview"):
+                    if not self._own_page("the settings can be changed"):
+                        return
+                    if router.settings is None:
+                        raise ValueError("start the server with --config FILE to change settings")
+                    self._json(200, router.settings.change(req) if path == "/v1/settings" else router.settings.preview(req))
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):
@@ -681,6 +701,15 @@ def make_handler(target: Service | Router):
             if not complete:
                 self._json(400, {"error": {"message": "incomplete control request body"}})
             return complete
+
+        def _settings(self, name):
+            """GET /v1/settings: the config file's settings for a model."""
+            try:
+                if router.settings is None:
+                    raise ValueError("start the server with --config FILE to change settings")
+                self._json(200, router.settings.view(name))
+            except (ValueError, OSError) as e:
+                self._json(400, {"error": {"message": str(e)}})
 
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""

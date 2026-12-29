@@ -18,7 +18,7 @@ validation coverage. [Ada execution and validation](precision/ada.md)
 | CUDA, Python | CUDA 13.0+, Python 3.10+ for server and tools | CUDA 13.0+, Python 3.10+ for server and tools |
 | GPU | NVIDIA Ada Lovelace (sm_89) or Ampere (sm_86); optional second GPU as a peer expert tier (`gpu 0,1`) | NVIDIA Ada Lovelace (sm_89) or Ampere (sm_86); optional second GPU as a peer expert tier (`gpu 0,1`) |
 
-The local Windows build uses CUDA 13.3 and the MSVC 19.51 toolset from Build Tools for Visual Studio 2026. NVIDIA lists Windows
+[Installation](installation.md) has the steps for both systems. The local Windows build uses CUDA 13.3 and the MSVC 14.51 toolset from Build Tools for Visual Studio 2026. NVIDIA lists Windows
 10 22H2 for CUDA 13.3. The maintainer has tested QwAda on Windows 11. [NVIDIA CUDA 13.3 Windows guide](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-microsoft-windows/index.html#system-requirements)
 
 ## Release archives
@@ -59,19 +59,6 @@ through the platform file calls.
 - Another program that allocates on a full card makes Windows move engine memory to system RAM until the engine restarts.
   `exclusive-cuda` keeps CUDA programs started later off the engine's GPUs, except in WSL2 or containers ([running](running.md#other-programs-on-the-gpu---exclusive-cuda)).
 - Windows results for this checkout are development measurements. The release-wide quality gate remains open. Report Windows problems with the `windows` label. [Qwen4 bring-up quality results](precision/qwen4-35b-a3b.md#quality)
-
-## Building on Windows
-
-From a Developer command prompt (or after `vcvarsall.bat x64`):
-
-```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build -j
-ctest --test-dir build -L cpu -j 8 --output-on-failure
-```
-
-If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
-passes it to nvcc's host compiler.
 
 ## Earlier cross-platform results
 

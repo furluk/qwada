@@ -105,8 +105,8 @@ on it: a second card drives the monitors. Ryzen 9 3950X, 128 GB DDR4-3200, NVMe 
 
 - An x86-64 CPU with AVX2, FMA, and F16C. The engine uses AVX-512 kernels where the required extensions are available.
 - An NVIDIA Ada Lovelace (compute capability 8.9) or Ampere (8.6) GPU and an NVIDIA driver compatible with the CUDA version used to build QwAda. Ampere is a build target awaiting runtime validation on this fork.
-- CUDA Toolkit 13.0 or newer and CMake 3.24 or newer for source builds. Use a CUDA-compatible MSVC toolset on Windows or GCC 13 or newer on Linux. The Quick Start uses Ninja.
-- Python 3.10 or newer for the server and Python tools, and enough system RAM for the experts that do not fit in VRAM.
+- For source builds: CUDA Toolkit 13.0 or newer, CMake 3.24 or newer, Ninja, and GCC 13 or newer on Linux or a CUDA-compatible MSVC toolset on Windows. The CUTLASS headers are optional but needed for the measured prompt and image speeds.
+- Python 3.10 or newer for the server and Python tools, and enough system RAM for the experts that do not fit in VRAM. Video input also needs ffmpeg.
 
 [Platform and toolchain details](docs/platforms.md)
 
@@ -116,16 +116,7 @@ on it: a second card drives the monitors. Ryzen 9 3950X, 128 GB DDR4-3200, NVMe 
 
 Extract a [release archive](https://github.com/furluk/qwada/releases), open its top directory, and skip to [Install Python dependencies](#install-python-dependencies). For runtime requirements, see [release archives](docs/platforms.md#release-archives).
 
-To build from source, run these commands from a shell on Linux or an x64 Developer Command Prompt for Visual Studio on Windows.
-
-```
-git clone https://github.com/furluk/qwada.git
-cd qwada
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-```
-
-The executables go in `bin/`. The source build targets Ada (`sm_89`) by default. To target Ampere, add `-DCMAKE_CUDA_ARCHITECTURES=86` to the configure command. To target both, add `-DCMAKE_CUDA_ARCHITECTURES="86;89"`. [Ada and Ampere validation](docs/precision/ada.md)
+To build from source, follow the [installation guide](docs/installation.md). It lists every dependency for Ubuntu 24.04 and Windows 11, with the commands. The executables go in `bin/`.
 
 ### Install Python dependencies
 
@@ -225,7 +216,7 @@ I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chi
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
 - **Speed:** [serving](docs/benchmarks/serving.md), [long-context prefill and decode](docs/benchmarks/long-context.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/adding-a-model.md), [community runs](docs/community.md),
+- **Build and develop:** [installation](docs/installation.md), [building](docs/building.md), [adding a model](docs/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 
 ## Credits

@@ -236,6 +236,9 @@ private:
     void drop_stale_reuse() override;
     bool release_room() override;
     bool checkpoint_mount(const ConvCheckpoint& c) override;
+    void draft_mount(const ConvCheckpoint& c) override {
+        if (runtime_.dflash2) runtime_.dflash2->restore_context(c);
+    }
     bool restore_begin() override;
     void slot_draft_out() override;
     Flow slot_bind() override;

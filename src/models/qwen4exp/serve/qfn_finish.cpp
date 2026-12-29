@@ -11,6 +11,7 @@ Flow QfnRequest::complete_begin() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    if (cancelled) runtime_.ckd_finish();   // the read goes back to a checkpoint, whose copy may still be under way
     if (runtime_.pipe_on)
         qwada::log::info("qwada serve", "pipelined windows: %lld launched, %lld held", (long long) pair_runs,
                           (long long) pair_holds);

@@ -163,8 +163,8 @@ protected:
     virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
-    /// Whether a read stopped halfway leaves the conversation at its newest checkpoint, mounted, instead of nowhere.
-    virtual bool rewinds() const { return false; }
+    /// The drafter goes back to a mounted checkpoint too.
+    virtual void draft_mount(const ConvCheckpoint&) {}
     void rewind();
     virtual bool restore_begin() { return true; }
     virtual void slot_draft_out() {}

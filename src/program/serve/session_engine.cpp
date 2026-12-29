@@ -569,7 +569,6 @@ private:
         if (!r.ok()) runtime_.err = r.message;
         return r.ok();
     }
-    bool rewinds() const override { return true; }
     Flow set_sampling() override {
         hist_n = req_sp.penalty_last_n;
         const qwada::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);

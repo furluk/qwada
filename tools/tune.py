@@ -280,7 +280,7 @@ def prepare(engine, a, words, ple_io, work, pinned=True):
     if len(plan["cards"]) != 1 or int(plan["max_context"]) < 6208:
         raise ValueError("tuning needs one GPU and at least 6,208 context tokens")
     spec = ModelSpec(a.model, a.alias, a.gpu, False if a.vision == "off" else a.vision,
-                     a.vision_max_tokens, tuple(args))
+                     a.vision_max_tokens, engine_words=tuple(args))
     cfg = model_config(spec, engine)
     cfg["gpu"] = plan["devices"]
     cfg["args"] += ["--gpu", "0"]

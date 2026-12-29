@@ -81,7 +81,7 @@ class SettingsTest(unittest.TestCase):
                 "sampling": {"temperature": 1.0}, **({"vision": {"mode": spec.vision, "max_tokens": spec.vision_max_tokens}} if spec.vision else {})}
 
     def make(self, *argv):
-        for name, value in (("model_plan", lambda *a: {"devices": "0", "cards": [{"smi": 0}]}), ("flag_refused", lambda *a: False)):
+        for name, value in (("model_plan", lambda *a: {"devices": "0", "cards": [{"smi": 0}]}), ("refused_flags", lambda *a: set())):
             p = mock.patch.object(server, name, side_effect=value)
             p.start()
             self.addCleanup(p.stop)

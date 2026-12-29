@@ -188,8 +188,8 @@ class ConfigFile(unittest.TestCase):
         p = conf({"engine": {"kv": "int8", "spec": 7, "pool-workers": 8},
                   "models": [{"model": "a.basalt"}, {"model": "b.basalt", "route-prior": 1}]})
 
-        def refused(path, group):
-            return path.endswith("b.basalt") and group[0] in ("--spec", "--route-prior")
+        def refused(path, groups):
+            return {"--spec", "--route-prior"} if path.endswith("b.basalt") else set()
         (a, _, afile, _), (b, _, bfile, _) = model_settings(build_parser(), ["--config", p], refused)
         self.assertEqual(afile, ["--kv", "int8", "--spec", "7", "--pool-workers", "8"])
         self.assertEqual(a.skipped, [])

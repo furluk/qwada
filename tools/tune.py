@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 from serve.config import build_parser, config_name, engine_groups, engine_words, model_settings, read_config
 from serve.engine.flags import flag_value
 from serve.engine.modelfile import ModelSpec, model_config
-from serve.engine.vision import child_env, flag_refused, model_plan
+from serve.engine.vision import child_env, model_plan, refused_flags
 from tools.tune_search import Decode, Result, accepts, keeps, reserve_trial
 
 
@@ -602,13 +602,13 @@ def main():
             raise ValueError("choose a new output filename beside the input config")
         raw = read_config(str(opt.config))
         settings = model_settings(build_parser(), ["--config", str(opt.config)],
-                                  lambda path, group: flag_refused(opt.engine, path, group))
+                                  lambda path, groups: refused_flags(opt.engine, path, groups))
         selected = [(entry, a, words) for entry, (a, _, words, _) in zip(raw["models"], settings)
                     if not opt.model or a.alias == opt.model]
         if not selected or (opt.model and len(selected) != 1):
             raise ValueError("choose a unique configured alias with --model")
         for entry, a, words in selected:
-            if flag_refused(opt.engine, a.model, ["--decode-timing"]):
+            if refused_flags(opt.engine, a.model, [["--decode-timing"]]):
                 print(f"{a.alias or a.model}: skipped, this model has no tuning commands", flush=True)
                 continue
             with tempfile.TemporaryDirectory() as work:

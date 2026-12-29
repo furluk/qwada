@@ -56,14 +56,26 @@ def model_plan(engine_bin: str, path: str, value, words: list[str]) -> dict:
     return plan
 
 
-def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
-    """Whether the model in the file `path` has no such flag; `group` is the flag and its values."""
-    try:
-        run = subprocess.run([engine_bin, "--model", path, *group, "--gpu-plan"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return f"unknown argument: {group[0]}" in run.stderr
+def refused_flags(engine_bin: str, path: str, groups: list[list[str]]) -> set[str]:
+    """The flags of `groups` ([flag, value, ...] each) that the model in the file `path` does not have. The engine reads
+    them in order and names the first unknown one, so it is asked again without that one."""
+    left, out = list(groups), set()
+    while left:
+        try:
+            run = subprocess.run([engine_bin, "--model", path, *(w for g in left for w in g), "--gpu-plan"], capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return out
+        lines = [line.strip() for line in run.stderr.splitlines()]
+        flag = next((g[0] for g in left if any(line.endswith(f"unknown argument: {g[0]}") for line in lines)), None)
+        if flag is not None:
+            out.add(flag)
+            left = [g for g in left if g[0] != flag]
+        elif run.returncode and len(left) > 1:          # it stopped at a bad value: what comes after it was not read
+            return out.union(*(refused_flags(engine_bin, path, [g]) for g in left))
+        else:
+            break
+    return out
 
 
 class Vision:

@@ -701,7 +701,7 @@ class Startup(unittest.TestCase):
             with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", sys.stdout), \
                     mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": str(eng), "log": None, "tokenizer": "/x", "model_name": "m"}), \
                     mock.patch.object(server, "model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \
-                    mock.patch.object(server, "flag_refused", side_effect=refused or (lambda *a: False)), \
+                    mock.patch.object(server, "refused_flags", side_effect=refused or (lambda *a: set())), \
                     mock.patch.object(server, "Server", side_effect=RuntimeError("past the checks")):
                 try:
                     server.main()
@@ -740,7 +740,7 @@ class Startup(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("b.basalt: unknown argument: --kv", err)
         code, _, calls = self.run_main({"engine": {"kv": "int8"}, "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, plan,
-                                       refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--kv")
+                                       refused=lambda bin_, path, groups: {"--kv"} if path.endswith("b.basalt") else set())
         self.assertEqual(code, "past the checks")
         self.assertEqual(calls[0].args[3], ["--kv", "int8"])
         self.assertEqual(calls[1].args[3], [])
@@ -755,7 +755,7 @@ class Startup(unittest.TestCase):
     def test_a_top_level_flag_a_model_refuses_is_left_out(self):
         code, _, calls = self.run_main({"engine": {"spec": 7},
                                         "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]},
-                                       refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--spec")
+                                       refused=lambda bin_, path, groups: {"--spec"} if path.endswith("b.basalt") else set())
         self.assertEqual(code, "past the checks")
         self.assertEqual(calls[0].args[3], ["--spec", "7"])
         self.assertEqual(calls[1].args[3], [])

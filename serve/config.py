@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,7 +38,9 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
             data = f.read()
     except OSError:
         return None
-    return {m.decode() for m in re.findall(rb"(?<![\x21-\x7e])--[a-z0-9][a-z0-9-]*(?![\x21-\x7e])", data)}
+    # a string of its own: no printable byte on either side. A pattern that starts with that condition searches far slower
+    return {m[0].decode() for m in re.finditer(rb"--[a-z0-9][a-z0-9-]*(?![\x21-\x7e])", data)
+            if not 0x21 <= (data[m.start() - 1] if m.start() else 0) <= 0x7e}
 
 
 def server_options(ap: argparse.ArgumentParser) -> dict:
@@ -222,22 +225,20 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
 
 def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) -> list[tuple]:
     """parse_settings() for each model the server runs: the --config file's entries, else the command line's one.
-    `refused(path, group)` says a model has no such engine flag; a top-level setting it refuses is left out of that model's
-    words and named in `a.skipped`. With --config the command line's settings apply to every entry."""
+    `refused(path, groups)` gives the flags of `groups` that a model does not have; such a top-level setting is left out of
+    that model's words and named in `a.skipped`. With --config the command line's settings apply to every entry."""
     a_cli = ap.parse_known_args(cli)[0]
     if not a_cli.config:
         return [parse_settings(ap, cli)]
     if a_cli.alias is not None:
         raise ValueError("--alias is not supported when using a config file")
     cfg = load_config_file(a_cli.config, ap)
+    with ThreadPoolExecutor() as pool:
+        lacking = list(pool.map(lambda e: refused(e.path, engine_groups(e.shared_words)) if refused is not None else (), cfg.models))
     out = []
-    for entry in cfg.models:
-        kept, skipped = [], []
-        for group in engine_groups(entry.shared_words):
-            if refused is not None and refused(entry.path, group):
-                skipped.append(group[0])
-            else:
-                kept += group
+    for entry, lacks in zip(cfg.models, lacking):
+        groups = engine_groups(entry.shared_words)
+        kept, skipped = [w for g in groups if g[0] not in lacks for w in g], [g[0] for g in groups if g[0] in lacks]
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
         if a_cli.model is not None:
             settings[0].model = entry.path              # the CLI value selects a startup model, it does not name a pack

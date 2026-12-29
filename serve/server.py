@@ -33,8 +33,8 @@ from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
-from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
-                                 gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, gpu_card_name,  # noqa: E402
+                                 gpu_text, gpus_in_play, model_plan, refused_flags, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, exposed_without_key,  # noqa: E402
@@ -189,7 +189,7 @@ def read_settings(ap, argv: list[str]) -> list[tuple]:
     """model_settings() of a command line, with the engine's word on which model takes which flag."""
     engine_bin = ap.parse_known_args(argv)[0].engine_bin
     try:
-        return model_settings(ap, argv, (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None)
+        return model_settings(ap, argv, (lambda path, groups: refused_flags(engine_bin, path, groups)) if engine_bin else None)
     except ValueError as e:
         fail(f"--config: {e}")
 

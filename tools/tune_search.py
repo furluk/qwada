@@ -105,3 +105,14 @@ def accepts(old, new, *, decode=False, exact=False):
         return d >= .03 and total > 0 and wins * 3 >= len(pairs) * 2
     wins = sum(a.decode + a.prefill > b.decode + b.prefill for a, b in pairs)
     return d >= -.01 and total >= .03 and wins * 3 >= len(pairs) * 2
+
+
+def keeps(old, new):
+    """Whether settings picked for one request cost nothing with several: within the noise between two engine loads."""
+    reason = pressure(old, new)
+    if reason:
+        print("    rejected:", reason)
+        return False
+    d, total = old.decode / new.decode - 1, old.total / new.total - 1
+    print(f"    decode {d:+.2%}, combined {total:+.2%}", flush=True)
+    return d >= -.03 and total >= -.03

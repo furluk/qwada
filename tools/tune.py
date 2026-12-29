@@ -7,6 +7,7 @@ import math
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -17,7 +18,7 @@ from serve.config import build_parser, config_name, engine_groups, engine_words,
 from serve.engine.flags import flag_value
 from serve.engine.modelfile import ModelSpec, model_config
 from serve.engine.vision import child_env, flag_refused, model_plan
-from tools.tune_search import Decode, Result, accepts, pressure, reserve_trial
+from tools.tune_search import Decode, Result, accepts, keeps, reserve_trial
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,42 @@ def timed(proc, ids, count, hybrid=None):
     return replace(sample, windows=int(state["windows"]), free=int(state["free_mib"]))
 
 
+def crowd(proc, slots, prompts, count=160, rounds=3):
+    """Every slot decoding at once: per round, the reads' time and the time `count` tokens take while all are active."""
+    samples = []
+    for r in range(rounds + 1):                 # the first round warms up
+        tokens, read, end = 0, 0.0, None
+        for b in range(slots):
+            ids = prompts[(r + b) % len(prompts)]
+            proc.stdin.write(f"BGEN {b} {count + 32 * (slots - b)} temperature=0 " + ",".join(ids) + "\n")
+            proc.stdin.flush()
+            for line in proc.stdout:
+                f = line.split() or [""]
+                if f[0] in ("ERR", "BWAIT", "BDONE"):
+                    raise Unavailable("a slot could not start: " + line.strip())
+                if f[0] == "DONE":
+                    read += float(f[3])
+                if f[0] == "BADM":
+                    break
+        begin, active = time.perf_counter(), slots
+        for line in proc.stdout:
+            f = line.split() or [""]
+            if f[0] == "ERR":
+                raise ValueError(line.strip())
+            if f[0] == "BT" and end is None:
+                tokens += 1
+            if f[0] == "BDONE":
+                end = end or time.perf_counter()
+                active -= 1
+                if not active:
+                    break
+        if active or not tokens:
+            raise ValueError("engine exited while its slots were decoding")
+        if r:
+            samples.append(Sample(read, 1000 * (end - begin) * count / tokens, (0,) * count))
+    return samples
+
+
 class Unavailable(ValueError):
     """A particular candidate cannot run on this configuration."""
 
@@ -260,8 +297,8 @@ def hybrid_trials(proc, plan):
 
 
 def prepare(engine, a, words, ple_io, work, pinned=True):
-    if a.mock_engine or (a.parallel or 1) != 1 or "--batch" in words or "--no-pool" in words:
-        raise ValueError("tuning needs a single slot and an enabled CPU pool")
+    if a.mock_engine or "--no-pool" in words:
+        raise ValueError("tuning needs an enabled CPU pool")
     # Avoid writes to live profiles, caches and diagnostic files.
     omit = {"--expert-profile-save", "--conversation-cache-dir", "--draft-log", "--ppl-out",
             "--prompt-cache", "--conversation-cache-mib", "--conversation-cache-disk-mib"}
@@ -524,6 +561,23 @@ def search_sessions(opt, a, words, shared, work, initial):
     return current
 
 
+def holds_with_slots(opt, a, words, work, changes):
+    """The trials decode one request at a time: whether their pick also holds with every slot decoding."""
+    slots = int(flag_value(words, "--batch") or 1)
+    if slots < 2 or not changes:
+        return True
+    results = []
+    for delta in (changes, {}):
+        print(f"  {slots} requests at once, {delta or 'control'}", flush=True)
+        cfg, plan = prepare(opt.engine, a, changed_words(words, delta), opt.ple_io, work, False)
+        with session(cfg) as proc:
+            state = probe(proc)
+            samples = crowd(proc, slots, [fixture(plan["model"], n) for n in ("conv", "struct", "prose")])
+            results.append(Result(samples, int(state["slots"]), headroom(plan["cards"][0], samples)))
+        print("    " + results[-1].summary(), flush=True)
+    return keeps(results[1], results[0])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, required=True)
@@ -554,6 +608,9 @@ def main():
         if not selected or (opt.model and len(selected) != 1):
             raise ValueError("choose a unique configured alias with --model")
         for entry, a, words in selected:
+            if flag_refused(opt.engine, a.model, ["--decode-timing"]):
+                print(f"{a.alias or a.model}: skipped, this model has no tuning commands", flush=True)
+                continue
             with tempfile.TemporaryDirectory() as work:
                 cfg, plan = prepare(opt.engine, a, words, opt.ple_io, work)
                 prompts = fixtures(plan["model"])
@@ -565,6 +622,9 @@ def main():
                 changes = prefill_search(cfg, plan, prompts, words, opt.stages)
                 if set(opt.stages) & {"draft", "adapt", "vram"}:
                     changes = search_sessions(opt, a, words, raw.get("engine", {}), work, changes)
+                if not holds_with_slots(opt, a, words, work, changes):
+                    print("  slower with every slot decoding, keeping the original settings")
+                    changes = {}
                 if power_limit(card) != limit:
                     raise ValueError("GPU power limit changed during the run")
                 apply_changes(entry, changes)

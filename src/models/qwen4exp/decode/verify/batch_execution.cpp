@@ -132,7 +132,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 // copy is free to rewrite.
 bool Verifier::dm_stage_places(std::string& err) {
     DecMoe* d = dm_;
-    if (d == nullptr || d->stage_src == nullptr) return true;
+    if (d == nullptr || !d->stage_on) return true;
     const uint64_t gen = warm_src_->places_generation();
     if (gen == d->stage_gen) return true;
     const ModelGeometry& g = *g_;

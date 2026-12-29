@@ -169,6 +169,10 @@ int QfnRuntime::init_verify() {
 
 int QfnRuntime::capture_windows() {
     ver.set_dflash2(dflash2);
+    if (o.serve && !ver.set_stage_split(err)) {
+        qwada::log::error("qwada serve", "%s", err.c_str());
+        return 1;
+    }
 
     // every window width's graph is captured before READY, not by the first request that needs it
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {

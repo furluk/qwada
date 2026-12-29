@@ -83,7 +83,7 @@ struct DecMoe {
     };
     std::vector<XPeer> xp;
     // the staged share (a card without peers): every expert's host-RAM address (device alias) or 0, its host copy and
-    // the source's places it was read at, the staged count per count of distinct CPU misses, the copy's own stream
+    // the source's places it was read at, each layer's staged count per count of distinct CPU misses, the copy's own stream
     unsigned long long* stage_src = nullptr;
     unsigned long long* stage_host = nullptr;
     uint64_t stage_gen = 0;
@@ -91,8 +91,9 @@ struct DecMoe {
     cudaStream_t st_s = nullptr;
     cudaEvent_t st_fork = nullptr, st_join = nullptr;
     int64_t stage_stride = 0;
+    int stage_slots = 0;
     int stage_blocks = 0;
-    int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of
+    bool stage_on = false;   // some count is above 0: the windows of more than one row are captured with the share
     // pinned staging of the residency uploads: the copies take their source from here, so the call does
     // not wait for the stream; a ring of slots, each reused only after the window's stream sync
     uint8_t* pin = nullptr;

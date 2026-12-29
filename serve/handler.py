@@ -80,6 +80,7 @@ def make_handler(target: Service | Router):
         watch_done = None                                   # stops this request's disconnect watcher
         cancel = None                                       # set when the client left
         turn = None                                         # this request's router turn
+        named = True                                        # it says which model it wants
         sse_open = False                                    # the stream's headers went out
 
         def log_message(self, fmt, *args):
@@ -215,7 +216,7 @@ def make_handler(target: Service | Router):
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             if self.turn is not None:
                 return
-            self.turn = router.join(self.svc)
+            self.turn = router.join(self.svc, self.named)
             if not router.wait(self.turn, 0):
                 self._wait_turn(stream)
             if self.turn.svc is not self.svc:                # a switch to another config file replaced it
@@ -593,6 +594,7 @@ def make_handler(target: Service | Router):
                     finally:
                         self.svc.request_ctx.path = None
                 requested = req.get("model")
+                self.named = requested not in (None, "")
                 self.svc = router.service_for(requested)
                 if self.svc is None:
                     self._unknown_model(path, requested)
@@ -784,13 +786,9 @@ def make_handler(target: Service | Router):
                     pass
 
         def _unknown_model(self, path, name):
-            """404 for a name that serves nothing, or no name where several models are configured, in the shape of the
-            API called. A request naming no model reaches here only through `Router.service_for`."""
+            """404 for a name that serves nothing, in the shape of the API called."""
             anthropic = path.startswith("/v1/messages")
-            if name is None:
-                text = "model: required" if anthropic else "model is required"
-            else:
-                text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
+            text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
             if anthropic:
                 self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
             else:

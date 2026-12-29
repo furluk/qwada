@@ -448,6 +448,7 @@ def main() -> int:
     if sys.platform == "win32" and not a.mock_engine:   # --exclusive-cuda exists there only
         router.gpu_watch = Watch(router, a.engine_bin)
         router.gpu_watch.start()
+    router.last = startup
     stopper = Stopper(router, a.engine_bin)
     httpd = serve(router, host=a.host, port=a.port)
     stopper.listen()                                    # before a load starts

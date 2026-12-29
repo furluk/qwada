@@ -12,6 +12,8 @@ void usage() {
                  "    from the config file and the command line. With --config, --model selects the model to load first.\n"
                  "    MODEL.basalt stands for --model FILE. Config and standalone model paths are made absolute.\n"
                  "    --python defaults to .venv/bin/python in the source tree, else python3.\n"
+                 "qwada release-gpu\n"
+                 "    Windows: makes the GPU visible to CUDA programs again after an engine with --exclusive-cuda crashed\n"
                  "qwada generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --model FILE         the .basalt model file (required): the dense weights, experts, source tensors\n"

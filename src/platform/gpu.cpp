@@ -534,11 +534,18 @@ std::vector<std::string> cuda_recover() {
     if (ended.empty()) return notes;
     std::lock_guard<std::recursive_mutex> lk(claim_mu());
     DrsSession s;
-    std::string list;
-    if (!s || !s.read(list)) return notes;
-    std::string out = list;
-    for (const auto& e : ended) out = cuda_list_without(out, e.second.entry);
-    if (out != list && !s.write(out)) return notes;
+    std::string list, out;
+    bool done = s && s.read(list);
+    if (done) {
+        out = list;
+        for (const auto& e : ended) out = cuda_list_without(out, e.second.entry);
+        done = out == list || s.write(out);
+    }
+    if (!done) {
+        for (const auto& e : ended)
+            notes.push_back(e.second.bus + " is still hidden from CUDA programs: the driver did not take the change");
+        return notes;
+    }
     for (const auto& e : ended) {
         remove_file(e.first);
         if (cuda_list_has(list, e.second.entry))   // a marker whose entry is gone already only goes

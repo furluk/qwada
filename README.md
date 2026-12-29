@@ -8,7 +8,7 @@ QwAda is a local inference engine for **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** 
 GPUs. Experts that do not fit in VRAM live in system RAM, so a 91 GiB model runs on a 24 GB card. Programs talk to it through
 an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Strata ([credits](#credits)).
 
-| One RTX 4090 at 450 W, 64K tokens of context per chat | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+| One RTX 4090 at 450 W, 64K tokens of Wikipedia text per chat | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
 |---|---:|---:|---:|
 | Model file | 32 GiB | 91 GiB | 55 GiB |
 | Quantization | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
@@ -34,7 +34,8 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 
 ## Measured on an RTX 4090
 
-One request, and four at once with a full-length context each, through the API as a client sees it.
+One request, and four at once with a full-length context each, through the API as a client sees it. The context is English Wikipedia text
+(WikiText-2), and the replies are essays about it. Code and JSON are written faster, because more of the drafts are right.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
@@ -61,6 +62,8 @@ A long prompt takes most of the GPU, but the replies in progress go on, and all 
 </picture>
 
 ### Pictures and videos
+
+Generated pictures of random shapes, and generated one-minute videos.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/vision-dark.svg">

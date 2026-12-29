@@ -8,7 +8,7 @@ QwAda 是 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next** 和 **Mistral 5 Nano** 的�
 放不进显存的专家驻留在系统内存中，因此 24 GB 的显卡也能运行 91 GiB 的模型。程序通过兼容 OpenAI 和 Anthropic 的 API 与它通信。
 QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 
-| 一块 450 W 的 RTX 4090，每个对话 64K token 上下文 | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+| 一块 450 W 的 RTX 4090，每个对话 64K token 的维基百科文本 | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
 |---|---:|---:|---:|
 | 模型文件 | 32 GiB | 91 GiB | 55 GiB |
 | 量化格式 | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
@@ -32,7 +32,8 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 
 ## RTX 4090 上的实测
 
-一个请求，以及同时发送、各有完整上下文的四个请求，通过 API 从客户端一侧测得。图表文字为英文。
+一个请求，以及同时发送、各有完整上下文的四个请求，通过 API 从客户端一侧测得。上下文为英文维基百科文本（WikiText-2），
+回复是关于这些文本的文章。代码和 JSON 的生成更快，因为草稿命中更多。图表文字为英文。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
@@ -59,6 +60,8 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 </picture>
 
 ### 图片和视频
+
+使用生成的随机图形图片和生成的一分钟视频。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/vision-dark.svg">

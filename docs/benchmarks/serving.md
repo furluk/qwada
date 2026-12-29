@@ -79,6 +79,24 @@ Medians, for one request (1) and four sent at the same moment (4). *Prefill* and
 
 On Mistral, chats of 1M tokens hold so much VRAM that little is left to read the next prompt with, so four of them are read at half speed.
 
+## Kinds of text
+
+Decode in tokens per second, with 16K tokens of context per request. Each run: [serving-kinds.csv](serving-kinds.csv).
+
+| | Prose (1) | Code (1) | JSON (1) | Fixed pattern (1) | Prose (4) | Code (4) | JSON (4) | Fixed pattern (4) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B | 413 | 577 | 617 | 1,014 | 817 | 976 | 1,026 | 1,233 |
+| Qwen3.8-Flash-Next | 143 | 163 | 145 | 237 | 170 | 159 | 162 | 188 |
+| Mistral 5 Nano | 184 | 219 | 223 | 290 | 336 | 338 | 389 | 621 |
+
+- **Prose:** Wikipedia text, then an essay about it. **Code:** files of Python's standard library, then a new module and unit tests.
+- **JSON:** records with a title, author, tags and summary, then new ones on other subjects. **Fixed pattern:** the same context, then 200
+  objects whose every value follows from a rule, such as `"value": id*7`.
+- Decode is measured on the answer to the second message, without the thinking that Mistral always puts first. Medians of three. The kinds took
+  turns, except the fixed pattern, which ran by itself. In a run of JSON alone, Flash-Next wrote 162 tokens per second instead of 145, probably
+  because the experts on the GPU could settle.
+- Reading speed changed little: with one request, Flash-Next read JSON 13 % faster than prose, the other two models within 4 %.
+
 ## Method
 
 - **Settings:** [the tuned configuration](../../example_tuned_qwada_config.json) without `exclusive-cuda` and the disk cache. One request ran with
@@ -89,7 +107,6 @@ On Mistral, chats of 1M tokens hold so much VRAM that little is left to read the
 - **Prefill** is the number of prompt tokens divided by the time to the last request's first token. **Decode** is measured on the next message,
   another 512 tokens, while all replies are being written.
 - **Repetitions:** three up to 64K, two at 256K, one at 1M. Loading and warm-up are not included.
-- Text decodes slower than code or JSON, where more drafts are right.
 - **A prompt beside replies:** three replies of up to 3,000 tokens run for 5 s before a 64K prompt arrives. The diagram shows the run with the median
   time to the first token, of three. The first run on Mistral came right after the four chats of 1M tokens and took 62 s to the first token
   instead of 11 s, because they still held the VRAM.

@@ -35,7 +35,7 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 ## Measured on an RTX 4090
 
 One request, and four at once with a full-length context each, through the API as a client sees it. The context is English Wikipedia text
-(WikiText-2), and the replies are essays about it. Code and JSON are written faster, because more of the drafts are right.
+(WikiText-2), and the replies are essays about it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
@@ -50,6 +50,16 @@ One request, and four at once with a full-length context each, through the API a
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-mi-dark.svg">
   <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano: prefill and decode speed and the times to the first and last token, from 1K to 1M tokens of context, for one and four requests">
+</picture>
+
+### Prose, code and JSON
+
+The more predictable a text is, the more drafts are right and the faster it is written. The essays of the charts above are the hard case, JSON with
+a fixed pattern is the easy one. On Flash-Next, code and ordinary JSON gain little.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/kinds-dark.svg">
+  <img src="assets/kinds-light.svg" alt="Tokens per second for an essay, a Python module, invented JSON records and JSON with a fixed pattern, on all three models, for one and four requests">
 </picture>
 
 ### Reading and writing at the same time

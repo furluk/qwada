@@ -33,7 +33,7 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 ## RTX 4090 上的实测
 
 一个请求，以及同时发送、各有完整上下文的四个请求，通过 API 从客户端一侧测得。上下文为英文维基百科文本（WikiText-2），
-回复是关于这些文本的文章。代码和 JSON 的生成更快，因为草稿命中更多。图表文字为英文。
+回复是关于这些文本的文章。图表文字为英文。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
@@ -48,6 +48,16 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-mi-dark.svg">
   <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano：1K 至 1M token 上下文下，一个和四个请求的预填充与解码速度，以及到首个和末个 token 的时间">
+</picture>
+
+### 文章、代码和 JSON
+
+文本越容易预测，命中的草稿就越多，生成也越快。上面图表中的文章是困难的情形，固定模式的 JSON 则是容易的情形。
+在 Flash-Next 上，代码和普通 JSON 的提升很小。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/kinds-dark.svg">
+  <img src="assets/kinds-light.svg" alt="三个模型在一个和四个请求下生成文章、Python 模块、虚构的 JSON 记录和固定模式 JSON 时每秒的 token 数">
 </picture>
 
 ### 同时读取和生成

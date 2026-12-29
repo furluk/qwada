@@ -1,0 +1,73 @@
+model,parallel,kind,repetition,prompt_tokens,timed_s,timed_tokens,prefill_tps,decode_tps
+Qwen4-35B-A3B,1,prose,1,16368,1.23,511,17132,416
+Qwen4-35B-A3B,1,prose,2,16338,1.24,511,16132,413
+Qwen4-35B-A3B,1,prose,3,16349,1.3,511,16469,392
+Qwen4-35B-A3B,1,code,1,16359,0.79,511,17147,647
+Qwen4-35B-A3B,1,code,2,16354,1.0,511,16644,512
+Qwen4-35B-A3B,1,code,3,16363,0.89,511,16266,577
+Qwen4-35B-A3B,1,json,1,16371,0.85,511,17122,598
+Qwen4-35B-A3B,1,json,2,16383,0.83,511,16430,617
+Qwen4-35B-A3B,1,json,3,16355,0.82,511,16202,624
+Qwen4-35B-A3B,1,pattern,1,16358,1.18,1199,17091,1014
+Qwen4-35B-A3B,1,pattern,2,16360,1.2,1199,17110,1003
+Qwen4-35B-A3B,1,pattern,3,16336,1.16,1198,17126,1032
+Qwen4-35B-A3B,4,prose,1,65435,2.16,1762,11998,817
+Qwen4-35B-A3B,4,prose,2,65451,2.28,1874,14833,823
+Qwen4-35B-A3B,4,prose,3,65403,2.14,1742,14762,815
+Qwen4-35B-A3B,4,code,1,65440,1.5,1464,11296,976
+Qwen4-35B-A3B,4,code,2,65412,1.73,1713,14782,987
+Qwen4-35B-A3B,4,code,3,65434,1.83,1763,14685,962
+Qwen4-35B-A3B,4,json,1,65430,1.91,1934,11510,1011
+Qwen4-35B-A3B,4,json,2,65451,1.85,1894,13016,1026
+Qwen4-35B-A3B,4,json,3,65371,1.86,1910,14757,1028
+Qwen4-35B-A3B,4,pattern,1,65390,3.67,4521,12222,1233
+Qwen4-35B-A3B,4,pattern,2,65433,3.77,4673,11878,1239
+Qwen4-35B-A3B,4,pattern,3,65425,3.64,4466,11810,1228
+Qwen3.8-Flash-Next,1,prose,1,16323,3.42,511,6132,149
+Qwen3.8-Flash-Next,1,prose,2,16300,3.71,511,6076,138
+Qwen3.8-Flash-Next,1,prose,3,16298,3.57,511,5976,143
+Qwen3.8-Flash-Next,1,code,1,16322,3.14,511,6418,163
+Qwen3.8-Flash-Next,1,code,2,16313,2.92,510,6160,174
+Qwen3.8-Flash-Next,1,code,3,16322,3.73,511,6487,137
+Qwen3.8-Flash-Next,1,json,1,16338,3.64,509,6863,140
+Qwen3.8-Flash-Next,1,json,2,16318,3.46,509,6865,147
+Qwen3.8-Flash-Next,1,json,3,16286,3.52,509,6797,145
+Qwen3.8-Flash-Next,1,pattern,1,16330,5.04,1195,6850,237
+Qwen3.8-Flash-Next,1,pattern,2,16291,4.91,1195,6689,243
+Qwen3.8-Flash-Next,1,pattern,3,16305,5.12,1195,6724,234
+Qwen3.8-Flash-Next,4,prose,1,65250,11.82,1912,5485,162
+Qwen3.8-Flash-Next,4,prose,2,65228,11.12,1891,5440,170
+Qwen3.8-Flash-Next,4,prose,3,65247,10.0,1789,5756,179
+Qwen3.8-Flash-Next,4,code,1,65272,14.72,1956,5602,133
+Qwen3.8-Flash-Next,4,code,2,65270,11.88,1926,5788,162
+Qwen3.8-Flash-Next,4,code,3,65248,11.99,1902,5879,159
+Qwen3.8-Flash-Next,4,json,1,65253,11.85,1933,5864,163
+Qwen3.8-Flash-Next,4,json,2,65291,11.56,1877,5963,162
+Qwen3.8-Flash-Next,4,json,3,65242,11.65,1881,6112,161
+Qwen3.8-Flash-Next,4,pattern,1,65244,25.17,4732,5646,188
+Qwen3.8-Flash-Next,4,pattern,2,65250,25.16,4722,5710,188
+Qwen3.8-Flash-Next,4,pattern,3,65281,24.26,4689,5847,193
+Mistral 5 Nano,1,prose,1,16337,2.75,510,8021,185
+Mistral 5 Nano,1,prose,2,16365,3.74,688,8150,184
+Mistral 5 Nano,1,prose,3,16343,2.86,510,8164,178
+Mistral 5 Nano,1,code,1,16345,2.33,510,8102,219
+Mistral 5 Nano,1,code,2,16333,2.78,510,8067,184
+Mistral 5 Nano,1,code,3,16331,2.11,510,8084,241
+Mistral 5 Nano,1,json,1,16360,2.31,510,8126,221
+Mistral 5 Nano,1,json,2,16363,2.29,510,8089,223
+Mistral 5 Nano,1,json,3,16349,2.21,510,8128,230
+Mistral 5 Nano,1,pattern,1,16366,1.81,510,8063,283
+Mistral 5 Nano,1,pattern,2,16362,1.67,510,8270,306
+Mistral 5 Nano,1,pattern,3,16367,1.76,510,8172,290
+Mistral 5 Nano,4,prose,1,65425,5.68,1774,6115,312
+Mistral 5 Nano,4,prose,2,65458,5.23,1759,4811,336
+Mistral 5 Nano,4,prose,3,65376,4.09,1381,4991,337
+Mistral 5 Nano,4,code,1,65421,3.42,1106,4945,324
+Mistral 5 Nano,4,code,2,65422,4.11,1392,4771,338
+Mistral 5 Nano,4,code,3,65406,3.75,1293,4885,344
+Mistral 5 Nano,4,json,1,65452,4.01,1579,5004,394
+Mistral 5 Nano,4,json,2,65430,1.73,618,4857,356
+Mistral 5 Nano,4,json,3,65368,3.33,1294,4959,389
+Mistral 5 Nano,4,pattern,1,65416,2.08,1229,5086,592
+Mistral 5 Nano,4,pattern,2,65476,3.85,2392,4681,621
+Mistral 5 Nano,4,pattern,3,65481,2.37,1498,4689,632

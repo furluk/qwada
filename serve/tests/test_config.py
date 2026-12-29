@@ -491,6 +491,15 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(slot_share(8192, 4), 2048)
         self.assertEqual(slot_share(512, 4), 256)                                     # never under the least slot
 
+    def test_a_count_that_is_no_number_is_refused(self):
+        for bad in ("abc", "1.5", "256K", "-1"):
+            for extra in ([], ["--parallel", "2"]):
+                with self.subTest(value=bad, extra=extra):
+                    with self.assertRaisesRegex(ValueError, f"max-context: expected a whole number, not '{bad}'"):
+                        parse(extra, {"engine": {"max-context": bad}})
+        with self.assertRaisesRegex(ValueError, "--max-context needs a value"):
+            parse(["--max-context"])
+
     def test_parallel_conflicts_with_batch_and_slots(self):
         for flag in ("--batch", "--slots"):
             with self.assertRaisesRegex(ValueError, f"parallel and engine {flag} both set"):
@@ -652,6 +661,15 @@ class Startup(unittest.TestCase):
         self.assertIn("not a server option", err)
         code, err = self.run_server({"models": [entry], "server": {"port": "abc"}})
         self.assertEqual(code, 2)
+        code, err = self.run_server({"models": [{**entry, "max-context": "abc"}]}, "--mock-engine")
+        self.assertEqual(code, 2)
+        self.assertIn("max-context: expected a whole number, not 'abc'", err)
+
+    def test_a_missing_file_names_the_setup(self):
+        r = subprocess.run([sys.executable, "-m", "serve.server", "--config", "no_such_config.json"], cwd=ROOT,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no_such_config.json: no such file (bin/qwada setup writes one)", r.stderr)
 
 
 if __name__ == "__main__":

@@ -373,6 +373,8 @@ def make_services(models: list[tuple], logs, known, backend) -> list[Service]:
 def main() -> int:
     ap = build_parser()
     cli = ap.parse_known_args(sys.argv[1:])[0]
+    if cli.config and not Path(cli.config).exists():
+        fail(f"--config: {cli.config}: no such file (bin/qwada setup writes one)")
     settings = read_settings(ap, sys.argv[1:])
     a = settings[0][0]                                  # the options every model shares read the same in each
     try:

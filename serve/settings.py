@@ -331,9 +331,9 @@ class Settings:
         return " ".join(f'"{w}"' if " " in w else w for w in words)
 
     def status(self) -> dict:
-        """The reload asked for last: waiting for `running` requests, reloading, or how it failed; and whether a file has
-        the settings in use."""
-        turn, router, out = self.turn, self.router, {"phase": None, "saved": self._running_saved()}
+        """The reload asked for last: waiting for `running` requests, reloading, or how it failed; whether a file has the
+        settings in use; and the file that a restart takes."""
+        turn, router, out = self.turn, self.router, {"phase": None, "saved": self._running_saved(), "file": self.file.name}
         if turn is not None and turn.state == "waiting":
             out.update(phase="reloading" if router.swap else "waiting", running=router.running)
         elif turn is not None and turn.state == "failed":
@@ -409,6 +409,21 @@ class Settings:
             self._take(self.draft, path)
             print(f"[server] settings saved: {path}", flush=True)
             return {"status": "saved", "name": path.name}
+
+    def next_start(self) -> tuple[dict[str, str | None], int]:
+        """What a restart takes from here: its options, with the draft's file as it is on the disk, and the port. ValueError
+        when the server would not start."""
+        with self.lock:
+            raw = read_config(str(self.file))
+            a, have, shown = self._parsed(raw)[0][0], names(raw), self.router.shown()
+            if a.local_tool_review and permivox_problem():
+                raise ValueError(permivox_problem())
+            options, runs = {"config": str(self.file)}, names(self.running)[self._shown()]
+            if shown.loaded() and runs in have:
+                options["model"] = runs                  # the one that runs starts again
+            elif self.parser.parse_known_args(self.argv)[0].model not in have:
+                options["model"] = None
+            return options, a.port
 
     def _write(self, path: Path, text: str) -> None:
         if path.exists() and path not in self.backed_up:   # the file as it was before this server's first change

@@ -14,8 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from serve import stopping
-from serve.engine.errors import EngineDied
+from serve import restart, stopping
+from serve.engine.errors import EngineDied, ModelBusy
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
@@ -47,6 +47,22 @@ class Stopping(unittest.TestCase):
         with self.assertRaises(EngineDied):
             self.svc.ensure_loaded()
         self.assertEqual(self.engine.starts, 1)
+
+    def test_a_request_during_a_restart_is_told_to_come_back(self):
+        router = self.httpd.router
+        stopper = stopping.Stopper(router)
+        for path, body in (("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}), ("/load", {})):
+            for again, header in ((["again"], "10"), (None, None)):
+                with self.subTest(path=path, again=again):
+                    stopper.level = stopping.RUNNING
+                    stopper.restart(again, now=False) if again else stopper.ask(now=False)
+                    router.refuse()
+                    req = urllib.request.Request(self.base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        urllib.request.urlopen(req, timeout=10)
+                    with caught.exception as e:
+                        self.assertEqual((e.code, e.headers["Retry-After"]), (503, header))
+                        self.assertIn("restarting" if again else "stopping", json.loads(e.read())["error"]["message"])
 
     def test_a_request_after_stop_is_a_503(self):
         self.svc.load()
@@ -110,7 +126,7 @@ class Order(unittest.TestCase):
                 t.start()
                 time.sleep(0.5)
                 self.assertEqual(self.calls, ["refuse"])
-                self.assertEqual(self.stopper.status(), {"now": False, "running": 1})
+                self.assertEqual(self.stopper.status(), {"now": False, "running": 1, "restart": False})
                 if cut:
                     self.stopper.interrupt()
                 else:
@@ -143,6 +159,21 @@ class Order(unittest.TestCase):
         release.assert_called_once()
         self.assertEqual(self.calls, ["refuse", "stop", "vision", "http"])
 
+    def test_any_other_stop_takes_a_restarts_place(self):
+        self.stopper.restart(["again"], now=True)
+        self.assertEqual((self.stopper.again, self.stopper.status()["restart"]), (["again"], True))
+        self.assertIn("restarting", self.router.refusal)
+        with mock.patch.object(self.stopper, "kill") as kill:
+            self.stopper.interrupt()                    # the engine still gets its time
+            kill.assert_not_called()
+            self.assertIsNone(self.stopper.again)
+            self.assertIn("stopping", self.router.refusal)
+            with self.assertRaises(ModelBusy):
+                self.stopper.restart(["again"], now=True)
+            self.stopper.interrupt()
+            kill.assert_called_once_with()
+        self.assertEqual(self.stopper.leave(self.httpd, 0), 0)
+
     def test_a_failed_start_ends_with_1(self):
         with mock.patch.object(stopping.time, "sleep"):
             self.assertEqual(self.stopper.wait(lambda: True), 1)
@@ -150,6 +181,12 @@ class Order(unittest.TestCase):
 
 class Program(unittest.TestCase):
     """The server as a program, stopped over HTTP and by a console event."""
+
+    def test_the_next_command_line(self):
+        with mock.patch.object(sys, "orig_argv", ["py", "-u", "-m", "serve.server", "--config=a.json", "--model", "A", "--port", "1"]):
+            self.assertEqual(restart.command({"config": "b.json", "model": None}),
+                             [sys.executable, "-u", "-m", "serve.server", "--port", "1", "--config", "b.json"])
+            self.assertEqual(restart.command({}), [sys.executable, *sys.orig_argv[1:]])
 
     def start(self, **kw):
         with socket.socket() as s:
@@ -169,8 +206,8 @@ class Program(unittest.TestCase):
         self.assertIn("[server] stopped", out)
         self.assertNotIn("Traceback", out)
 
-    def post(self, body, **headers):
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/stop", json.dumps(body).encode(),
+    def post(self, body, path="stop", **headers):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/{path}", json.dumps(body).encode(),
                                      {"Content-Type": "application/json", **headers})
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -184,7 +221,21 @@ class Program(unittest.TestCase):
         self.assertEqual(self.post({"now": "yes"})[0], 400)
         self.assertEqual(self.post({}, Origin="http://other.example")[0], 403)
         self.assertIsNone(p.poll())
-        self.assertEqual(self.post({}), (200, {"status": "stopping", "now": False, "running": 0}))
+        self.assertEqual(self.post({}), (200, {"status": "stopping", "now": False, "running": 0, "restart": False}))
+        self.ends(p)
+
+    def test_restarts(self):
+        """Twice, so that the second one is asked of a restarted server; then a stop ends the first process."""
+        p = self.start()
+        self.assertEqual(self.post({}, "restart", Origin="http://other.example")[0], 403)
+        for _ in range(2):
+            self.assertEqual(self.post({}, "restart"), (200, {"status": "restarting", "port": self.port, "now": False, "running": 0, "restart": True}))
+            for line in p.stdout:
+                self.assertNotIn("Traceback", line)
+                if "[server] ready" in line:
+                    break
+            self.assertIsNone(p.poll())
+        self.assertEqual(self.post({})[0], 200)
         self.ends(p)
 
     @unittest.skipUnless(os.name == "nt", "console events")

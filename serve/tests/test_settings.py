@@ -117,7 +117,7 @@ class SettingsTest(unittest.TestCase):
         while self.settings.status()["phase"] in ("waiting", "reloading") and time.time() < end:
             time.sleep(.01)
         out = self.settings.status()
-        out.pop("saved")
+        out.pop("saved"), out.pop("file")
         return out
 
     def raw(self, name="c.json"):
@@ -174,7 +174,7 @@ class SettingsTest(unittest.TestCase):
         self.edit(slots=2, image_tokens=1024)
         self.assertEqual(self.settings.apply({}), {"status": "reload"})
         time.sleep(.1)
-        self.assertEqual(self.settings.status(), {"phase": "waiting", "running": 1, "saved": False})
+        self.assertEqual(self.settings.status(), {"phase": "waiting", "running": 1, "saved": False, "file": "c.json"})
         self.assertEqual(len(self.flash.engine.starts), 1)
         self.edit(temperature=0.5)
         with self.assertRaises(ModelBusy):
@@ -269,6 +269,22 @@ class SettingsTest(unittest.TestCase):
         self.assertNotIn("server", {k: v for k, v in self.settings.running.items() if v})
         v = self.edit(port=8080, host="127.0.0.1", allowed__host=[], lazy=False)
         self.assertEqual((v["restart"], v["exposed"], self.settings.draft.get("server")), ([], False, None))
+
+    def test_what_a_restart_takes(self):
+        here = str(self.config)
+        self.assertEqual(self.settings.next_start(), ({"config": here, "model": None}, 8080))
+        self.load(self.qwen4)
+        self.edit(port=9000)
+        self.assertEqual(self.settings.next_start(), ({"config": here, "model": QWEN4}, 8080))      # the file, not the draft
+        self.settings.save({})
+        self.assertEqual(self.settings.next_start()[1], 9000)
+        other = {**self.CONFIG, "models": self.CONFIG["models"][:1]}
+        self.config.with_name("d.json").write_text(json.dumps(other))
+        self.settings.load({"config": "d.json"})
+        self.assertEqual(self.settings.next_start()[0], {"config": str(self.config.with_name("d.json")), "model": None})
+        self.config.with_name("d.json").write_text(json.dumps({**other, "server": {"prot": 1}}))
+        with self.assertRaisesRegex(ValueError, "prot"):
+            self.settings.next_start()
 
     def test_the_side_panels_changes_wait_to_be_saved(self):
         self.load(self.flash)

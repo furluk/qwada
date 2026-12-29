@@ -37,6 +37,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, gpu_card_name,  # noqa: E402
                                  gpu_text, gpus_in_play, model_plan, refused_flags, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
+from serve.restart import restarted  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, exposed_without_key,  # noqa: E402
                             lan_addresses, origins_of)
@@ -483,12 +484,12 @@ def main() -> int:
             router.preload(startup)                     # a failed load leaves the others servable
         else:
             startup.start_load()                        # the page and the API are up; requests wait for the load
-    if a.open:
+    if a.open and not restarted():                      # the page that asked for a restart is still open
         open_when_ready(startup, f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/",
                         now=bool(a.mock_engine or a.lazy))
     rc = stopper.wait(lambda: svc.boot_error is not None)
     stopper.finish(httpd, quiet=bool(rc))
-    return rc
+    return stopper.leave(httpd, rc)
 
 
 if __name__ == "__main__":

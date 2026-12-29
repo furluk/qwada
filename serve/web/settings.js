@@ -96,8 +96,9 @@ function drawNotes() {
   if (V.others.length) out.push(p(`Other settings of ${V.model} that differ from the running ones:`),
     F.el("ul", {}, ...V.others.map(o => F.el("li", { textContent: `${o.name}: ${said(o.value)} (running: ${said(o.was)})` }))));
   if (V.exposed) out.push(p("With this address, every device in the network can use the model. Start the server with --api-key and a key of your own."));
-  if (V.restart.length) out.push(p(`${V.saved ? "Restart" : "Save, then restart"} the server to use the changed ${V.restart.join(", ")}.`));
-  $("#set-notes").replaceChildren(...out);
+  if (V.restart.length) out.push(p(`${V.saved ? "Restart" : "Save, then restart"} the server to use the changed ${V.restart.join(", ")}.`),
+    V.saved ? F.el("button", { type: "button", textContent: "Restart…", onclick: () => askStop(true) }) : null);
+  $("#set-notes").replaceChildren(...out.filter(Boolean));
 }
 function took(answer) {                                      // an answer to an edit: the fields stay, for what is typed meanwhile
   const sent = V?.values;

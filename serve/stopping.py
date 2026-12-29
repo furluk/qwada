@@ -4,6 +4,8 @@
     which writes its conversations to disk and gives a reserved GPU back.
   * The page's other choice lets the running requests end first.
   * Ctrl+C or Ctrl+Break during the stop ends everything at once.
+  * A restart is a stop, by either of the page's choices, after which serve/restart.py starts the server again. Any
+    other stop meanwhile takes its place.
 """
 from __future__ import annotations
 
@@ -13,8 +15,9 @@ import subprocess
 import threading
 import time
 
+from serve import restart
 from serve.engine import gpu_claim, lifeline
-from serve.engine.errors import EngineStuck
+from serve.engine.errors import EngineStuck, ModelBusy
 
 RUNNING, AFTER_REQUESTS, NOW = 0, 1, 2
 POLL_S = 0.2                                            # signal handlers only set the level: a lock there could deadlock
@@ -34,15 +37,25 @@ class Stopper:
     def __init__(self, router, engine_bin: str | None = None):
         self.router, self.engine_bin = router, engine_bin
         self.level, self.killed, self.ended = RUNNING, False, threading.Event()
+        self.again = None                               # a restart's command line
+        self.replaced = False                           # the restarted server answers the console now
         router.stopper = self
 
     def ask(self, now: bool) -> None:
         """Stop the server; a later "now" overrides the wait for the running requests."""
+        self.again, self.router.refusal = None, "the server is stopping"
         self.level = max(self.level, NOW if now else AFTER_REQUESTS)
+
+    def restart(self, words: list[str], now: bool) -> None:
+        """Stop the server and start `words` in its place."""
+        if self.level != RUNNING and self.again is None:
+            raise ModelBusy("the server is stopping")
+        self.ask(now)
+        self.again, self.router.refusal = words, "the server is restarting: try again in a few seconds"
 
     def interrupt(self) -> None:
         """Ctrl+C or Ctrl+Break: stop, and again: at once."""
-        if self.level == NOW:
+        if self.level == NOW and self.again is None:
             self.kill()
         self.ask(now=True)
 
@@ -50,7 +63,7 @@ class Stopper:
         """The stop under way, for the page."""
         if self.level == RUNNING:
             return None
-        return {"now": self.level == NOW, "running": self.router.running}
+        return {"now": self.level == NOW, "running": self.router.running, "restart": self.again is not None}
 
     def listen(self) -> None:
         """Take the signals and the console's events over. Main thread only."""
@@ -73,6 +86,10 @@ class Stopper:
         k32.SetConsoleCtrlHandler(self._handler, True)
 
     def _console(self, event: int) -> bool:
+        if self.replaced:
+            if event == CTRL_CLOSE:                     # Windows ends this process soon after the window
+                time.sleep(KILL_S)
+            return True
         if event in (CTRL_C, CTRL_BREAK):
             self.interrupt()
             return True
@@ -98,7 +115,8 @@ class Stopper:
         router = self.router
         router.refuse()
         if self.level == AFTER_REQUESTS and router.running:
-            say(f"stopping after the running requests ({router.running}), Ctrl+C: now")
+            say(f"{'restarting' if self.again else 'stopping'} after the running requests ({router.running}), Ctrl+C: "
+                f"{'stop ' if self.again else ''}now")
             while self.level == AFTER_REQUESTS and router.running:
                 time.sleep(POLL_S)
         if not quiet:
@@ -120,8 +138,16 @@ class Stopper:
         httpd.shutdown()                                # last: requests get their 503 up to here
         while self.killed:                              # kill() ends the process, once the GPU is given back
             time.sleep(POLL_S)
-        say("stopped")
+        say("restarting" if self.again else "stopped")
         self.ended.set()
+
+    def leave(self, httpd, code: int) -> int:
+        """The process's exit code, after a restart where one was asked for."""
+        if self.again is None:
+            return code
+        httpd.server_close()                            # the port is the next server's
+        self.replaced = True
+        return restart.run(self.again)
 
     def kill(self) -> None:
         """End the engines and this process at once. Called again, it does not even give the GPU back."""

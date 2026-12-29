@@ -78,5 +78,5 @@ function formFields(changed) {
       el("div", { className: "su-leg" }, ...uses.map(u => el("span", { style: `--c:${COLORS[u[0]]}`, textContent: `${u[0]} ${gib(u[1])}` }))));
   }
   const STATUS = { ok: "Fits", close: "Needs more free RAM", over: "Does not fit" };
-  return { el, gib, count, field, number, select, list, check, contexts, imageSizes, bar, STATUS };
+  return { el, gib, count, info, field, number, select, list, check, contexts, imageSizes, bar, STATUS };
 }

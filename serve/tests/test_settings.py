@@ -18,7 +18,7 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.router import Router
 from serve.service import Service
-from serve.settings import SHOWN, Settings
+from serve.settings import SERVER, SHOWN, Settings
 from serve.setup.catalog import MODELS
 from serve.setup.plan import ModelSettings, SharedSettings
 from serve.tests.test_sleep import SleepyEngine
@@ -230,6 +230,46 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual((hidden, self.flash.gpu_hidden, len(self.flash.engine.starts)), ([True], True, 1))
         self.assertIn("--exclusive-cuda", self.qwen4.engine.spawn[1])
 
+    def test_a_switch_of_one_model(self):
+        self.load(self.flash)
+        self.edit(fit__max__tokens=True, thinking__loop__tokens=99, repetition__penalty=1.05)
+        self.assertEqual(self.settings.apply({}), {"status": "applied"})
+        self.assertEqual((self.flash.fit_max_tokens, self.flash.thinking_loop_tokens, self.flash.sampling_defaults["repetition_penalty"]), (True, 99, 1.05))
+        self.assertEqual((self.qwen4.fit_max_tokens, self.qwen4.thinking_loop_tokens), (False, 256))
+        self.settings.save({"name": "all"})                          # for every model, and off for one
+        raw = self.raw("all.json")
+        raw["engine"]["fit-max-tokens"] = raw["models"][0].pop("fit-max-tokens")
+        self.config.with_name("all.json").write_text(json.dumps(raw))
+        self.settings.load({"config": "all.json"})
+        self.edit(QWEN4, fit__max__tokens=False)
+        self.assertEqual((self.settings.view(FLASH)["values"]["fit-max-tokens"], self.settings.view(QWEN4)["values"]["fit-max-tokens"]), (True, False))
+        self.assertIs(self.settings.draft["models"][1]["fit-max-tokens"], False)
+
+    def test_the_reserves_and_the_gpu_are_every_models(self):
+        self.load(self.flash)
+        v = self.edit(ram_reserve_mib=0, cache_slots=8)
+        self.assertEqual((v["values"]["ram_reserve_mib"], v["values"]["cache_slots"], v["reload"]), (0, 8, True))
+        self.assertEqual((self.settings.draft["engine"]["ram-reserve-mib"], self.settings.draft["engine"]["conversation-cache-slots"]), (0, 8))
+        self.edit(ram_reserve_mib=None, cache_slots=None)
+        self.assertEqual(self.settings.draft, self.CONFIG)
+        self.assertTrue(self.edit(gpu="auto")["reload"])
+        self.assertEqual(self.settings.apply({}), {"status": "reload"})
+        self.assertEqual(self.done(), {"phase": None})
+        self.assertIsNot(self.router.services[0], self.flash)        # its engine and its telemetry have other cards
+
+    def test_the_servers_own_settings_wait_for_a_restart(self):
+        self.load(self.flash)
+        v = self.edit(port=9000, host="0.0.0.0", allowed__host=["host.docker.internal:9000"], lazy=True)
+        self.assertEqual((v["applied"], v["saved"], v["exposed"]), (True, False, True))
+        self.assertEqual(v["restart"], ["allowed-host", "host", "lazy", "port"])
+        self.assertEqual(self.settings.save({})["status"], "saved")
+        self.assertEqual(self.raw()["server"], {"port": 9000, "host": "0.0.0.0", "allowed-host": ["host.docker.internal:9000"], "lazy": True})
+        self.edit(temperature=0.5)
+        self.settings.apply({})
+        self.assertNotIn("server", {k: v for k, v in self.settings.running.items() if v})
+        v = self.edit(port=8080, host="127.0.0.1", allowed__host=[], lazy=False)
+        self.assertEqual((v["restart"], v["exposed"], self.settings.draft.get("server")), ([], False, None))
+
     def test_the_side_panels_changes_wait_to_be_saved(self):
         self.load(self.flash)
         self.edit(slots=2)
@@ -384,7 +424,9 @@ class SettingsTest(unittest.TestCase):
 
     def test_bad_values_change_nothing(self):
         before = self.config.read_text()
-        for model, values in ((FLASH, {"slots": 9}), (FLASH, {"slots": "2"}), (FLASH, {"gpu": "1"}), (FLASH, {"host": 1}), (FLASH, {"temperature": "x"}),
+        for model, values in ((FLASH, {"slots": 9}), (FLASH, {"slots": "2"}), (FLASH, {"gpu": "x"}), (FLASH, {"gpu": 1}), (FLASH, {"host": 1}),
+                              (FLASH, {"host": " "}), (FLASH, {"port": 0}), (FLASH, {"port": True}), (FLASH, {"allowed-host": ["a b"]}), (FLASH, {"lazy": 1}),
+                              (FLASH, {"fit-max-tokens": 1}), (FLASH, {"ram_reserve_mib": -1}), (FLASH, {"cache_slots": 1.5}), (FLASH, {"api-key": "x"}), (FLASH, {"temperature": "x"}),
                               (FLASH, {"exclusive-cuda": 1}), (FLASH, {"cache_ram_mib": -1}), (FLASH, {"cache_ram_mib": 1.5}), ("none", {}), (FLASH, None)):
             with self.assertRaises(ValueError, msg=values):
                 self.settings.edit({"model": model, "values": values})
@@ -422,10 +464,10 @@ class SettingsTest(unittest.TestCase):
         known = set(re.findall(r'^  (\w+): \["[^"]+", "[^"]*", "[^"]{40}', page, re.M))
         shown = {k.replace("-", "_") for k in self.settings.view(FLASH)["values"]}
         self.assertEqual(shown - known, set())
-        self.assertEqual({*ModelSettings.__dataclass_fields__, *SharedSettings.__dataclass_fields__} - known, set())
+        self.assertEqual({*ModelSettings.__dataclass_fields__, *SharedSettings.__dataclass_fields__} - {"allowed_hosts"} - known, set())
         for doc in ("docs/configuration/index.md", "docs/zh/configuration/index.md"):
             said = (root / doc).read_text(encoding="utf-8")
-            self.assertEqual([k for k in SHOWN if f"`{k}`" not in said], [], doc)
+            self.assertEqual([k for k in (*SHOWN, *SERVER) if f"`{k}`" not in said], [], doc)
 
     def test_the_command_lines_settings_are_marked(self):
         self.make("--temperature", "0.7", "--parallel", "2", "--api-key", "secret")

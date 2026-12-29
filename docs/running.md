@@ -155,11 +155,11 @@ them when they work. The **i** beside a setting explains it, and a dot marks one
 | **Save** | Writes the draft to its file, applied or not. The file from before the first change stays beside it as `.bak`. |
 | **Save as…** | Writes a new file and goes on with that one. The page shows the command that starts the server with it. |
 
-- **At once:** sampling defaults, the default answer and thinking lengths, idle sleep, idle unload, exclusive CUDA.
+- **At once:** sampling defaults and penalties, the default answer and thinking lengths, idle sleep, idle unload, exclusive CUDA.
 - **After a reload:** slots, context, image and video tokens, the n-gram table, drafter, K/V format, RAM and disk for conversations, the VRAM
-  reserve, and most settings the page does not show. The running requests end first, and requests that arrive meanwhile wait. If the
+  and RAM reserves, the GPU, and most settings the page does not show. The running requests end first, and requests that arrive meanwhile wait. If the
   engine does not start, the server goes back to what ran before; the draft stays, and the page shows the reason.
-- **After a server restart:** the file's `server` settings, such as the port and [PermiVox](configuration/tool-review.md). The page names those that differ.
+- **After a server restart:** the file's `server` settings, such as the port, the address and [PermiVox](configuration/tool-review.md). The page names those that differ.
 
 A file may list other models. Waiting requests then go to the model of the same name, and fail when there is none. The page names the
 settings it does not show when they differ from the running ones. It does not change settings given on the command line. **Save** asks first

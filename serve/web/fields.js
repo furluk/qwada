@@ -49,6 +49,12 @@ function formFields(changed) {
     if (o.path) s.dataset.auto = o.path;
     return s;
   }
+  // names separated by commas
+  function list(target, name) {
+    const i = el("input", { value: target[name].join(", "), placeholder: "None", spellcheck: false });
+    i.oninput = () => { target[name] = i.value.split(",").map(x => x.trim()).filter(Boolean); changed(); };
+    return i;
+  }
   function check(target, key, name) {
     const [label, , help] = PARAMS[name], i = el("input", { type: "checkbox", checked: target[key], id: `f${++ids}` });
     i.onchange = () => { target[key] = i.checked; changed(); };
@@ -72,5 +78,5 @@ function formFields(changed) {
       el("div", { className: "su-leg" }, ...uses.map(u => el("span", { style: `--c:${COLORS[u[0]]}`, textContent: `${u[0]} ${gib(u[1])}` }))));
   }
   const STATUS = { ok: "Fits", close: "Needs more free RAM", over: "Does not fit" };
-  return { el, gib, count, field, number, select, check, contexts, imageSizes, bar, STATUS };
+  return { el, gib, count, field, number, select, list, check, contexts, imageSizes, bar, STATUS };
 }

@@ -17,7 +17,9 @@ const key = name => name.replaceAll("-", "_");               // a setting's name
 
 /* ---- the fields ---- */
 const LIVE_FIELDS = { "temperature": { step: .05, exact: true }, "top-p": { step: .01, min: .01, max: 1, exact: true }, "top-k": { min: -1 },
-                      "min-p": { step: .01, max: 1, exact: true }, "max-tokens": {}, "reasoning-budget-tokens": {} };
+                      "min-p": { step: .01, max: 1, exact: true }, "repetition-penalty": { step: .01, min: .01, exact: true },
+                      "presence-penalty": { step: .05, min: -2, max: 2, exact: true }, "frequency-penalty": { step: .05, min: -2, max: 2, exact: true },
+                      "max-tokens": {}, "reasoning-budget-tokens": {}, "thinking-loop-tokens": {} };
 const IDLE = ["idle-sleep", "idle-unload"];
 const live = (name, o) => {
   const d = V.defaults ? V.defaults[name] / (o.unit || 1) : NaN;
@@ -36,6 +38,17 @@ function loadFields() {
     F.field("kv_ram_mib", F.number(now, "kv_ram_mib", { auto: "Automatic" })),
   ].filter(Boolean);
 }
+let cards = [];                                              // [number, name] of each GPU, once the server has asked
+function gpuField() {
+  const all = now.gpu === "auto" || cards.length > 1 ? [["auto", "All cards"]] : [];
+  return F.field("gpu", F.select(now, "gpu", [...cards.map(([n, name]) => [n, `${n}: ${name}`]), ...all]));
+}
+const serverFields = () => [
+  F.field("port", F.number(now, "port", { min: 1, max: 65535 })),
+  F.field("host", F.select(now, "host", [["127.0.0.1", "This PC only"], ["0.0.0.0", "The whole network"]])),
+  F.field("allowed_host", F.list(now, "allowed-host")),
+  F.check(now, "lazy", "lazy"),
+];
 function reviewFields() {
   const on = now["local-tool-review"], out = [F.check(now, "local-tool-review", "local_tool_review"),
     F.field("permivox_backend", F.select(now, "permivox-backend", [["auto", "Automatic"], ["embedded", "Embedded"], ["classic", "Classic"]])),
@@ -46,22 +59,26 @@ function reviewFields() {
   lock(out[2], !!V.permivox || !on || now["permivox-backend"] === "classic");
   return V.permivox ? [...out, F.el("p", { className: "su-say wide", textContent: V.permivox })] : out;
 }
-const FIXED = "Set on the server's command line";
 function lockFixed() {
   for (const name of V.fixed) {
     const box = dlg.querySelector(`[data-name="${key(name)}"]`);
-    if (box) { box.querySelector("input, select").disabled = true; box.title = FIXED; }
+    if (!box) continue;
+    box.querySelector("input, select").disabled = true;
+    box.querySelector("small")?.remove();
+    box.append(F.el("small", { textContent: "The server's command line sets this" }));
   }
 }
 function drawFields() {
   now = { ...V.values }; bad = false;
   $("#set-models").replaceChildren(...V.models.map(m => F.el("option", { value: m, textContent: m, selected: m === V.model })));
-  $("#set-answers").replaceChildren(...Object.entries(LIVE_FIELDS).map(([name, o]) => live(name, o)));
+  $("#set-answers").replaceChildren(...Object.entries(LIVE_FIELDS).map(([name, o]) => live(name, o)), F.check(now, "fit-max-tokens", "fit_max_tokens"));
   $("#set-idle").replaceChildren(...IDLE.map(name => live(name, { unit: 60, step: "any" })), ...(V.cuda ? [F.check(now, "exclusive-cuda", "exclusive_cuda")] : []));
   $("#set-memory").hidden = $("#set-shared").hidden = !V.facts;
   $("#set-load").replaceChildren(...(V.facts ? loadFields() : []));
   $("#set-cache").replaceChildren(...(V.facts ? [F.field("cache_ram_mib", F.number(now, "cache_ram_mib")), F.field("cache_disk_mib", F.number(now, "cache_disk_mib")),
-    F.field("vram_reserve_mib", F.number(now, "vram_reserve_mib", { auto: "Default (700)", min: -2000 }))] : []));
+    F.field("cache_slots", F.number(now, "cache_slots", { auto: "Default (4)", min: 1 })),
+    F.field("vram_reserve_mib", F.number(now, "vram_reserve_mib", { auto: "Default (700)", min: -2000 })), F.field("ram_reserve_mib", F.number(now, "ram_reserve_mib", { auto: "Default (2048)" })), gpuField()] : []));
+  $("#set-server").replaceChildren(...serverFields());
   $("#set-review").replaceChildren(...reviewFields());
   $("#set-files").replaceChildren(...[...new Set([V.file, ...V.files])].map(f => F.el("option", { value: f, textContent: f })), F.el("option", { value: "", textContent: "The running settings" }));
   text($("#set-folder"), V.folder);
@@ -78,6 +95,7 @@ function drawNotes() {
   if (V.removed.length) out.push(p(`Models that this config does not have: ${V.removed.join(", ")}.`));
   if (V.others.length) out.push(p(`Other settings of ${V.model} that differ from the running ones:`),
     F.el("ul", {}, ...V.others.map(o => F.el("li", { textContent: `${o.name}: ${said(o.value)} (running: ${said(o.was)})` }))));
+  if (V.exposed) out.push(p("With this address, every device in the network can use the model. Start the server with --api-key and a key of your own."));
   if (V.restart.length) out.push(p(`${V.saved ? "Restart" : "Save, then restart"} the server to use the changed ${V.restart.join(", ")}.`));
   $("#set-notes").replaceChildren(...out);
 }
@@ -109,6 +127,7 @@ async function preview() {
   try {
     const p = await ask("v1/settings/preview", { model });
     if (n !== editAsked || model !== V.model || !p.ram) return;
+    if (differs(cards, p.cards)) { cards = p.cards; dlg.querySelector('[data-name="gpu"]').replaceWith(gpuField()); lockFixed(); drawSettings(); }
     $("#set-takes").replaceChildren(F.el("div", { className: "su-mem", data: { s: p.status } }, F.el("h3", {}, "What it takes", F.el("span", { textContent: F.STATUS[p.status] })),
       F.bar("RAM", p.ram, p.machine_ram, p.free_ram), p.vram.length ? F.bar("VRAM", p.vram, p.card_vram) : null,
       p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null));

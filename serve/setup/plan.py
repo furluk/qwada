@@ -48,6 +48,8 @@ class SharedSettings:
     exclusive_cuda: bool = False
     cache_ram_mib: int | None = None
     cache_disk_mib: int = 24576
+    cache_slots: int | None = None  # idle conversations kept in RAM; None: the engine's default, as for the two reserves
+    ram_reserve_mib: int | None = None
     idle_sleep: int = 0
     idle_unload: int = 0
     host: str = "127.0.0.1"
@@ -107,6 +109,8 @@ def check(setup: Setup) -> list[str]:
         out.append("The port is a number from 1 to 65535.")
     if not sh.host.strip():
         out.append("Give an address to listen on.")
+    if min(sh.ram_reserve_mib or 0, sh.cache_slots or 0) < 0:
+        out.append("The RAM reserve and the number of idle conversations cannot be negative.")
     if min(sh.cache_ram_mib or 0, sh.cache_disk_mib, sh.idle_sleep, sh.idle_unload) < 0:
         out.append("Cache sizes and idle times cannot be negative.")
     return out
@@ -130,11 +134,16 @@ def kv_pool_mib(m: Model, s: ModelSettings) -> int:
     return math.ceil(min(s.slots, 2) * kv_bytes(m, s) / (64 << 20)) * 64 if streams_kv(m, s) else 0
 
 
-def ram_uses(m: Model, s: ModelSettings, cache_mib: int, table: bool) -> list[tuple[str, float]]:
+def ram_reserve(shared: SharedSettings) -> float:
+    """GiB of RAM the engine leaves free."""
+    return RESERVE if shared.ram_reserve_mib is None else shared.ram_reserve_mib / 1024
+
+
+def ram_uses(m: Model, s: ModelSettings, cache_mib: int, table: bool, reserve: float) -> list[tuple[str, float]]:
     uses = [("Experts", m.experts), ("n-gram table", m.table if table else 0),
             ("Long conversations (K/V)", kv_pool_mib(m, s) / 1024), ("Conversation cache", cache_mib / 1024),
             ("Image encoder", m.image_ram if s.image_tokens else 0), ("Engine and server", m.buffers + s.slots * m.slot),
-            ("Kept free", RESERVE)]
+            ("Kept free", reserve)]
     return [(name, size) for name, size in uses if size > 0]
 
 
@@ -146,7 +155,7 @@ def cache_mib(setup: Setup, machine: Machine) -> int:
     """The conversation cache's RAM: as given, else up to 8 GiB of what every model leaves."""
     if setup.shared.cache_ram_mib is not None:
         return setup.shared.cache_ram_mib
-    left = min((machine.free_ram - SPARE - total(ram_uses(MODELS[k], s, 0, bool(s.table_in_ram)))
+    left = min((machine.free_ram - SPARE - total(ram_uses(MODELS[k], s, 0, bool(s.table_in_ram), ram_reserve(setup.shared)))
                 for k, s in setup.models.items()), default=0)
     return next((gib * 1024 for gib in (8, 4, 2) if left >= gib), 0)
 
@@ -158,7 +167,7 @@ def decided(setup: Setup, machine: Machine) -> Setup:
         m = MODELS[key]
         table = s.table_in_ram
         if table is None:
-            table = m.table > 0 and total(ram_uses(m, s, 8192, True)) <= machine.free_ram - SPARE
+            table = m.table > 0 and total(ram_uses(m, s, 8192, True, ram_reserve(setup.shared))) <= machine.free_ram - SPARE
         drafter = s.drafter or (m.drafters[0].key if m.drafters and table else "pack")
         models[key] = replace(s, kv=s.kv or m.kv, table_in_ram=table and m.table > 0, drafter=drafter, kv_ram_mib=kv_pool_mib(m, s))
     out = replace(setup, models=models, shared=replace(setup.shared))
@@ -176,7 +185,7 @@ def main_card(shared: SharedSettings, machine: Machine) -> Card | None:
 def memory(key: str, setup: Setup, machine: Machine) -> Memory:
     """What the model takes once loaded, for settings that are decided()."""
     m, s = MODELS[key], setup.models[key]
-    ram = ram_uses(m, s, setup.shared.cache_ram_mib or 0, bool(s.table_in_ram))
+    ram = ram_uses(m, s, setup.shared.cache_ram_mib or 0, bool(s.table_in_ram), ram_reserve(setup.shared))
     need, notes = total(ram), []
     short = need - machine.free_ram
     status = "ok" if short <= 0 else "close" if need <= machine.ram - SYSTEM else "over"
@@ -282,6 +291,8 @@ def shared_values(setup: Setup) -> tuple[dict, dict]:
         "conversation-cache-mib": s.cache_ram_mib or None,
         "conversation-cache-dynamic": True if s.cache_ram_mib else None,
         "conversation-cache-disk-mib": s.cache_disk_mib or None,
+        "conversation-cache-slots": s.cache_slots,
+        "ram-reserve-mib": s.ram_reserve_mib,
         "idle-sleep": s.idle_sleep or None,
         "idle-unload": s.idle_unload or None,
     }
@@ -366,6 +377,7 @@ def read_setup(config: Path, models_dir: Path, raw: dict | None) -> Setup:
     out.shared = SharedSettings(
         gpu=str(v.get("gpu", "0")), vram_reserve_mib=v.get("vram-reserve-mib"), exclusive_cuda=bool(v.get("exclusive-cuda")),
         cache_ram_mib=int(v.get("conversation-cache-mib", 0)), cache_disk_mib=int(v.get("conversation-cache-disk-mib", 0)),
+        cache_slots=v.get("conversation-cache-slots"), ram_reserve_mib=v.get("ram-reserve-mib"),
         idle_sleep=int(v.get("idle-sleep", 0)), idle_unload=int(v.get("idle-unload", 0)), host=str(server.get("host", "127.0.0.1")),
         port=int(server.get("port", 8080)), allowed_hosts=hosts if isinstance(hosts, list) else [hosts])
     return out

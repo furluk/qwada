@@ -12,7 +12,7 @@ async function call(path, body) {
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
 }
-const { el, gib, count, field, number, select, check, contexts, imageSizes, bar, STATUS } = formFields(() => changed());
+const { el, gib, count, field, number, select, list, check, contexts, imageSizes, bar, STATUS } = formFields(() => changed());
 
 function modelCard(m) {
   const s = setup().models[m.key];
@@ -46,8 +46,6 @@ function build() {
   $("#config").value = setup().config; $("#models_dir").value = setup().models_dir;
   $("#configs").replaceChildren(...S.configs.map(c => el("option", { value: c })));
   const gpus = [...m.cards.map(c => [String(c.index), `${c.index}: ${c.name}`]), ...(m.cards.length > 1 ? [["auto", "All cards"]] : [])];
-  const hosts = el("input", { value: sh.allowed_hosts.join(", "), placeholder: "None", spellcheck: false });
-  hosts.oninput = () => { sh.allowed_hosts = hosts.value.split(",").map(x => x.trim()).filter(Boolean); changed(); };
   const minutes = name => number(sh, name, { unit: 60, step: "any" });
   $("#shared").replaceChildren(
     field("gpu", select(sh, "gpu", gpus)),
@@ -58,7 +56,7 @@ function build() {
     field("idle_unload", minutes("idle_unload")),
     field("port", number(sh, "port", { min: 1, max: 65535 })),
     field("host", select(sh, "host", [["127.0.0.1", "This PC only"], ["0.0.0.0", "The whole network"]])),
-    field("allowed_hosts", hosts),
+    field("allowed_host", list(sh, "allowed_hosts")),
     ...(m.windows ? [check(sh, "exclusive_cuda", "exclusive_cuda")] : []));
 }
 const cards = () => $("#cards").replaceChildren(...S.models.filter(m => m.key in setup().models).map(modelCard));

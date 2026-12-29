@@ -24,7 +24,8 @@
 .fd > span { display: block; margin-bottom: 6px; font-size: 13px; color: var(--fg-2); }
 .fd-l { display: flex; align-items: center; margin-bottom: 6px; font-size: 13px; line-height: 1.5; color: var(--fg-2); }
 .su-ck { display: flex; gap: 10px; cursor: pointer; font-size: 13.5px; }
-div.su-ck { align-items: center; gap: 0; cursor: default; }
+div.su-ck { flex-wrap: wrap; align-items: center; align-content: center; gap: 0; cursor: default; }
+div.su-ck > small { flex-basis: 100%; }
 .su div.su-ck > input { margin: 0 10px 0 0; }
 div.su-ck > label { cursor: pointer; }
 /* The "i" beside a setting; its touch area is larger than it looks */

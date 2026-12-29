@@ -34,8 +34,10 @@ A config file is one JSON object. `models` lists the models; `engine` applies to
 - When a change takes effect in a running server: `server` settings after a restart, the sampling, idle and answer-length settings and
   `exclusive-cuda` at once, everything else after a reload of the model.
 - The [web UI](../running.md#settings-in-the-web-ui) shows `parallel`, `max-context`, `vision-max-tokens`, `video-max-tokens`, `ple-io`, `dflash2`, `kv`,
-  `kv-ram-mib`, `temperature`, `top-p`, `top-k`, `min-p`, `max-tokens`, `reasoning-budget-tokens`, `idle-sleep`, `idle-unload`,
-  `exclusive-cuda`, `conversation-cache-mib`, `conversation-cache-disk-mib`, `vram-reserve-mib` and the PermiVox settings. It keeps the others as the file has them.
+  `kv-ram-mib`, `temperature`, `top-p`, `top-k`, `min-p`, the penalties, `max-tokens`, `reasoning-budget-tokens`, `thinking-loop-tokens`,
+  `fit-max-tokens`, `gpu`, `idle-sleep`, `idle-unload`, `exclusive-cuda`, `conversation-cache-mib`, `conversation-cache-disk-mib`,
+  `conversation-cache-slots`, `vram-reserve-mib`, `ram-reserve-mib`, `host`, `port`, `allowed-host`, `lazy` and the PermiVox settings. It
+  keeps the others as the file has them.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
   `image-dir`) takes a list. `model` and `dflash2` paths are relative to the file.
 - Both Qwen models use the `qwen4exp` engine options. Some settings depend on the pack, platform, or GPU layout. The engine checks its flags at startup. [Checks at start](models.md#checks-at-start)

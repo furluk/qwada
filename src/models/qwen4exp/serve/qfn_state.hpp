@@ -168,7 +168,7 @@ public:
     bool drain_windows() override;
     void script_command(const std::string& line) override;
     void probe_command(const std::string& line, std::string& e) override;
-    void sleep_command(bool down, std::string& e) override;
+    void sleep_command(Sleep to, std::string& e) override;
     void between_requests(const std::string& line) override;
     Flow run_request() override;
     int64_t joint_rows() const override;

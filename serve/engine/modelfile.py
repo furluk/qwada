@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
+from serve.setup.catalog import missing  # noqa: E402
 
 VISION_EXE = "qwada-vision"
 # llama.cpp's sampling keys in the GGUF metadata -> the request field each one defaults
@@ -103,6 +104,11 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         raise ValueError("--vision-max-tokens needs --vision")
     if spec.video_max_tokens is not None and not vision:
         raise ValueError("--video-max-tokens needs --vision")
+    if not os.path.isfile(path):
+        raise ValueError(missing(path))
+    drafter = flag_value(list(spec.engine_words), "--dflash2")
+    if drafter and not all(os.path.isfile(os.path.join(drafter, f)) for f in ("config.json", "model.safetensors")):
+        raise ValueError(f"{missing(drafter, drafter=True)} ({drafter})")
     mf = ModelFile(path)
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)

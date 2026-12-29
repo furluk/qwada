@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>QwAda setup</title>
+<link rel="icon" type="image/svg+xml" href="web/mark.svg">
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/setup.css">
+<script defer src="web/fields.js"></script>
+<script defer src="web/setup.js"></script>
+</head>
+<body class="setup">
+
+<header class="bar">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">QwAda</span></div>
+  <span class="model">Setup</span>
+  <span class="grow"></span>
+  <span class="where" id="machine"></span>
+</header>
+
+<main class="su">
+  <form class="su-form" id="form">
+    <section class="card">
+      <div class="hd"><b>Models</b><span>One is loaded at a time</span></div>
+      <div class="su-models" id="models"></div>
+    </section>
+
+    <div id="cards"></div>
+
+    <section class="card">
+      <div class="hd"><b>Config file</b><span id="config-note"></span></div>
+      <div class="su-body">
+        <label class="fd wide"><span>File</span><span class="su-pick"><input id="config" list="configs" spellcheck="false" autocomplete="off"><button type="button" class="quiet" id="pick-config">Browse</button></span><datalist id="configs"></datalist>
+          <small>An existing file keeps its other settings, and a copy of it stays beside it.</small></label>
+        <label class="fd wide"><span>Models folder</span><span class="su-pick"><input id="models_dir" spellcheck="false" autocomplete="off"><button type="button" class="quiet" id="pick-models">Browse</button></span></label>
+      </div>
+    </section>
+
+    <details class="card">
+      <summary class="hd"><b>Advanced</b><span>Memory, sleep, network</span></summary>
+      <div class="su-body" id="shared"></div>
+    </details>
+  </form>
+
+  <aside class="su-side">
+    <section class="card">
+      <div class="hd"><b>What it takes</b><span id="free"></span></div>
+      <div class="su-body col" id="memory"></div>
+    </section>
+    <section class="card" id="warn-card" hidden>
+      <div class="hd"><b>Please note</b></div>
+      <ul class="su-warn" id="warnings"></ul>
+    </section>
+    <section class="card">
+      <div class="hd"><b>Finish</b><span id="disk"></span></div>
+      <div class="su-body col">
+        <label class="su-ck" id="download-row"><input type="checkbox" id="download" checked><span>Download what is missing<small id="todo"></small></span></label>
+        <label class="su-ck" id="tune-row"><input type="checkbox" id="tune"><span>Tune for this machine<small>Measures faster settings and puts them into the file. About 10 minutes a model; close other GPU programs first.</small></span></label>
+        <button type="button" class="go" id="run">Write the config</button>
+        <p class="su-err" id="error" role="alert" hidden></p>
+        <div id="result" hidden>
+          <div class="su-steps" id="steps"></div>
+          <pre class="su-log" id="log" hidden></pre>
+          <button type="button" class="quiet" id="stop" hidden>Stop</button>
+          <div id="serve"><span>Serve it with</span><pre id="command"></pre><button type="button" class="quiet" id="copy">Copy</button></div>
+        </div>
+        <details><summary>Show the config</summary><pre class="su-log" id="config-text"></pre></details>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<dialog class="su-dlg" id="files" aria-labelledby="files-title">
+  <div class="hd"><b id="files-title"></b><button type="button" id="files-close">Close</button></div>
+  <div class="su-files" id="files-list"></div>
+  <div class="set-foot"><p class="su-err" id="files-error" role="alert" hidden></p><span id="files-folder"></span><button type="button" class="go" id="files-use">Use this folder</button></div>
+</dialog>
+
+</body>
+</html>

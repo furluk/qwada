@@ -148,6 +148,7 @@ class Service:
         self.min_free_vram_mib = 0
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
+        self.gpu_hidden = None                           # last POST /v1/gpu choice (None: the start's --exclusive-cuda)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room = True                          # reserve output space when thinking
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
@@ -314,6 +315,7 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
+        self._hide_gpu_again()
 
     vram_wait_s = 300.0                                  # POST /v1/vram wait for a running request
 
@@ -322,14 +324,7 @@ class Service:
         Needs --vram-elastic; an unloaded engine applies it on load."""
         if not hasattr(self.engine, "vram"):
             raise ValueError("this engine cannot resize its VRAM use")
-        if not self.fifo.acquire(timeout=self.vram_wait_s):
-            raise ModelBusy("a request is still running; try again when it has finished")
-        # parallel requests do not hold the fifo, so take the control lines too: no resize while a slot decodes
-        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
-        if ctl is not None and not ctl.acquire(timeout=self.vram_wait_s):
-            self.fifo.release()
-            raise ModelBusy("a request is still running; try again when it has finished")
-        try:
+        with self.between_requests():
             if not self.loaded():
                 self.vram_reserve = reserve_mib
                 return {"status": "not loaded", "reserve_mib": reserve_mib,
@@ -340,10 +335,48 @@ class Service:
                 if out.get("expert_cache_mib") is not None else ""
             print(f"[server] vram: {out.get('vram_free_mib')} MiB free, {cache}({out.get('expert_slots')} experts)", flush=True)
             return {"status": "ok", **out}
+
+    @contextlib.contextmanager
+    def between_requests(self):
+        """The engine to itself, once the running requests have ended; ModelBusy when they take too long."""
+        busy = ModelBusy("a request is still running; try again when it has finished")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise busy
+        # parallel requests do not hold the fifo, so take the control lines too: no command while a slot decodes
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        try:
+            if ctl is not None and not ctl.acquire(timeout=self.vram_wait_s):
+                raise busy
+            try:
+                yield
+            finally:
+                if ctl is not None:
+                    ctl.release()
         finally:
-            if ctl is not None:
-                ctl.release()
             self.fifo.release()
+
+    def hide_gpu(self, hide: bool) -> str:
+        """POST /v1/gpu: whether CUDA programs that start from now on see the engine's cards. Applied between requests,
+        by a sleeping engine at its wake and by an unloaded one at its load."""
+        if not hasattr(self.engine, "hide_gpu"):
+            raise ValueError("this engine cannot reserve its GPU")
+        with self.between_requests():
+            self.gpu_hidden = hide
+            if not self.loaded():
+                return "not loaded"
+            if self.engine.asleep:
+                return "asleep"
+            self.engine.hide_gpu(hide)
+        print(f"[server] gpu {'hidden from other CUDA programs' if hide else 'visible to other CUDA programs'}", flush=True)
+        return "ok"
+
+    def _hide_gpu_again(self) -> None:
+        """The last POST /v1/gpu choice, for an engine that started or woke with its start's. Caller holds the engine."""
+        if self.gpu_hidden is not None:
+            try:
+                self.engine.hide_gpu(self.gpu_hidden)
+            except (ValueError, EngineDied) as e:
+                print(f"[server] warning: exclusive CUDA not changed ({e})", flush=True)
 
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
@@ -395,8 +428,8 @@ class Service:
         except (ValueError, EngineDied) as e:
             print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
             return
-        print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
-              flush=True)
+        self._hide_gpu_again()
+        print(f"[server] model awake in {time.time() - t:.1f} s", flush=True)
 
     sleep_refused_at = None                              # the request an idle sleep was last refused after
     SLEEP_RAM_MARGIN_MIB = 8192                          # RAM left free once the GPU state is in host memory
@@ -404,7 +437,7 @@ class Service:
     def sleep(self, idle_for: float | None = None) -> str:
         """Put the engine to sleep between requests: its VRAM released, its process and RAM state kept, the next
         request wakes it. "asleep", "not loaded", "busy", "no ram" or "unsupported"."""
-        if not hasattr(self.engine, "sleep") or not self.engine.can_sleep():
+        if not hasattr(self.engine, "sleep"):
             return "unsupported"
         if self.stopping.is_set():                      # shutdown: the engine is being ended, not put to sleep
             return "busy"
@@ -429,14 +462,16 @@ class Service:
                 return "unsupported"
             t = time.time()
             try:
-                self.engine.sleep(ram_check=self._sleep_fits)
+                out = self.engine.sleep(ram_check=self._sleep_fits)
             except ValueError as e:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
                 print(f"[server] warning: the model stays awake ({e})", flush=True)
                 return "no ram" if "RAM" in str(e) else "unsupported"
+            held = "its VRAM is free" if getattr(self.engine, "suspended", False) else \
+                f"its expert cache is off the card, {out.get('vram_free_mib', '?')} MiB free"
             print(f"[server] model asleep{f' after {idle_for:.0f} s idle' if idle_for else ''} in {time.time() - t:.1f} s: "
-                  "its VRAM is free, the next request wakes it", flush=True)
+                  f"{held}, the next request wakes it", flush=True)
             return "asleep"
         finally:
             if ctl is not None:
@@ -471,21 +506,20 @@ class Service:
             return None
 
     def start_idle_sleep(self, announce: bool = True, name: str | None = None):
-        """Put the model to sleep after idle_sleep_s; `announce` prints the line, naming `name` when given."""
-        if not self.idle_sleep_s or not hasattr(self.engine, "sleep"):
+        """Put the model to sleep after idle_sleep_s, which may change while this runs (0: never); `announce` prints the
+        line, naming `name` when given."""
+        if not hasattr(self.engine, "sleep"):
             return
-        if not self.engine.can_sleep():
-            print("[server] warning: idle sleep is not available here (the driver cannot suspend a process); "
-                  "use idle_unload", flush=True)
-            return
-        if announce:
+        if announce and self.idle_sleep_s:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)
 
         def loop():
-            while True:
-                time.sleep(max(1.0, min(30.0, self.idle_sleep_s / 4)))
+            while not self.stopping.wait(1.0):
+                after = self.idle_sleep_s
+                if not after or time.time() - (self.last_request_at or self.started_at) < after:
+                    continue
                 try:
-                    self.sleep(idle_for=self.idle_sleep_s)
+                    self.sleep(idle_for=after)
                 except EngineDied as e:                 # the next request starts it again
                     print(f"[server] warning: idle sleep failed ({e})", flush=True)
         threading.Thread(target=loop, daemon=True).start()
@@ -515,15 +549,19 @@ class Service:
             self.fifo.release()
 
     def start_idle_unload(self):
-        if not self.idle_unload_s or not hasattr(self.engine, "unload"):
+        """Unload the model after idle_unload_s, which may change while this runs (0: never)."""
+        if not hasattr(self.engine, "unload"):
             return
-        print(f"[server] model unloads after {self.idle_unload_s} s idle", flush=True)
+        if self.idle_unload_s:
+            print(f"[server] model unloads after {self.idle_unload_s} s idle", flush=True)
 
         def loop():
-            while True:
-                time.sleep(max(1.0, min(30.0, self.idle_unload_s / 4)))
+            while not self.stopping.wait(1.0):
+                after = self.idle_unload_s
+                if not after or time.time() - (self.last_request_at or self.started_at) < after:
+                    continue
                 try:
-                    self.unload(idle_for=self.idle_unload_s)
+                    self.unload(idle_for=after)
                 except EngineStuck as e:                # retried next turn
                     print(f"[server] warning: idle unload failed ({e})", flush=True)
         threading.Thread(target=loop, daemon=True).start()
@@ -674,6 +712,7 @@ class Service:
                   "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}
+        engine["idle_sleep_s"] = self.idle_sleep_s if hasattr(self.engine, "sleep") else None
         return {"engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "totals": totals, "best": best,
                 "averages": self._averages(hist[-AVERAGE_REQUESTS:]),
                 "hardware": tel["now"], "hardware_static": tel["static"], "history": tel["history"]}

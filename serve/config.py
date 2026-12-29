@@ -69,9 +69,12 @@ def split_engine_extras(extras: list[str]) -> list[str]:
     return out
 
 
-def engine_words(key: str, value) -> list[str]:
+def engine_words(key: str, value, here: Path) -> list[str]:
     """The engine words for one config entry: a switch is true (the flag) or false (nothing), a string or number is
-    one value, and a list gives one word per item (a flag that takes several values). ValueError otherwise."""
+    one value, and a list gives one word per item (a flag that takes several values). ValueError otherwise. The drafter's
+    path is relative to `here`, the config file's folder."""
+    if config_name(key) == "dflash2" and isinstance(value, str) and value.strip():
+        value = str(here / os.path.expanduser(value))
     flag = "--" + str(key).strip().lower().replace("_", "-").removeprefix("--")
     if isinstance(value, bool):
         return [flag] if value else []
@@ -198,7 +201,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         elif name in known:
             raise ValueError(f'engine.{key}: a server option, set it under "server"')
         else:
-            shared_words += engine_words(key, value)
+            shared_words += engine_words(key, value, here)
     models: list[ModelEntry] = []
     for i, entry in enumerate(entries):
         where = f"models[{i}]"
@@ -212,7 +215,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
             elif name in known:
                 raise ValueError(f'{where}.{key}: a server option, set it under "server"')
             else:
-                out.own_words += engine_words(key, value)
+                out.own_words += engine_words(key, value, here)
         models.append(out)
     return ConfigFile(server_argv, models)
 
@@ -591,9 +594,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")
     ap.add_argument("--idle-sleep", type=float, default=None, metavar="SECONDS",
-                    help="put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM "
-                         "copy, conversations and learned expert placement stay, and the next request wakes it in a few "
-                         "seconds (Linux; the driver suspends the engine's GPU state)")
+                    help="put the model to sleep after this many seconds without requests: its VRAM is freed (on "
+                         "Windows its expert cache's), its RAM copy, conversations and learned expert placement stay, and "
+                         "the next request wakes it in a few seconds")
     for key, text in (
             ("temperature", "0 = greedy; higher is more random"),
             ("top-p", "nucleus cutoff, 0 < value <= 1 (1 = off)"),

@@ -8,8 +8,11 @@
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/setup.css">
 <script defer src="web/cache.js"></script>
+<script defer src="web/fields.js"></script>
 <script defer src="web/app.js"></script>
+<script defer src="web/settings.js"></script>
 </head>
 <body>
 
@@ -30,6 +33,7 @@
   </span>
   <span class="where" id="host"></span>
   <span class="where" id="keyed" hidden>API key</span>
+  <button type="button" class="set-open" id="open-settings" hidden>Settings</button>
 </header>
 
 <form class="auth" id="auth" hidden>
@@ -49,6 +53,18 @@
     <div class="sb-exp">
       <div class="sb-h">Experts<span id="exp-note">Last request</span></div>
       <div class="sb-body" id="experts"></div>
+    </div>
+    <form class="sb-sleep" id="sleep" hidden>
+      <div class="sb-h">Sleep<span id="sleep-note" aria-live="polite"></span></div>
+      <div class="sb-body">
+        <label class="sl-row"><span>Sleep when idle</span><input type="checkbox" role="switch" id="sleep-on"></label>
+        <label class="sl-row"><span>After</span><span><input type="number" id="sleep-min" min="0.5" max="1440" step="any" value="5"> min</span></label>
+        <button type="button" id="sleep-now">Sleep now</button>
+      </div>
+    </form>
+    <div class="sb-sleep" id="claim" hidden>
+      <div class="sb-h">Exclusive CUDA<span id="claim-note" aria-live="polite"></span></div>
+      <div class="sb-body"><p class="sb-say" id="claim-text"></p><button type="button" id="claim-set"></button></div>
     </div>
   </aside>
 
@@ -87,6 +103,35 @@
     <div class="logs" id="log" role="log" aria-live="off" tabindex="0"></div>
   </section>
 </main>
+
+<dialog class="su-dlg" id="settings" aria-labelledby="set-title">
+  <div class="hd"><b id="set-title">Settings</b><span id="set-model"></span><button type="button" id="set-close" aria-label="Close">Close</button></div>
+  <form class="su one" id="set-form">
+    <section class="card">
+      <div class="hd"><b>Config file</b><span>Running requests end first</span></div>
+      <div class="su-body col">
+        <label class="fd"><span>Files in <span id="set-folder"></span></span>
+          <span class="su-pick"><select id="set-files"></select><button type="button" class="quiet" id="set-open"></button></span></label>
+        <p class="su-err" id="set-restart" hidden></p>
+      </div>
+    </section>
+    <section class="card" id="set-live-card">
+      <div class="hd"><b>Applies at once</b><span>Defaults for requests that do not set them</span></div>
+      <div class="su-body" id="set-live"></div>
+    </section>
+    <section class="card" id="set-load-card">
+      <div class="hd"><b>Applies after a reload</b><span>Running requests end first</span></div>
+      <div class="su-body" id="set-load"></div>
+      <div class="su-body col" id="set-takes"></div>
+    </section>
+  </form>
+  <div class="set-foot">
+    <p class="su-err" id="set-error" role="alert" hidden></p>
+    <p id="set-status" aria-live="polite"></p>
+    <span id="set-file"></span>
+    <button class="go" id="set-save" form="set-form" disabled>Save</button>
+  </div>
+</dialog>
 
 </body>
 </html>

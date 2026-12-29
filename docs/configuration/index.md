@@ -2,7 +2,8 @@
 
 [简体中文](../zh/configuration/index.md)
 
-Every setting: server options, engine flags, and the sampling fields. Effects on speed and precision: [running](../running.md),
+Every setting: server options, engine flags, and the sampling fields. [Setup](../setup.md) writes a config file that fits the machine, and
+the [web UI](../running.md#settings-in-the-web-ui) changes the common settings while the server runs. Effects on speed and precision: [running](../running.md),
 [precision](../precision/index.md).
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
@@ -31,7 +32,7 @@ A config file is one JSON object. `models` lists the models; `engine` applies to
 - Where a setting goes in a config file: `server` is the `server` block, `entry` a model entry or the top-level `engine`,
   `engine` (an engine flag) the same places, `model entry` a model entry only.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
-  `image-dir`) takes a list. `model` paths are relative to the file.
+  `image-dir`) takes a list. `model` and `dflash2` paths are relative to the file.
 - Both Qwen models use the `qwen4exp` engine options. Some settings depend on the pack, platform, or GPU layout. The engine checks its flags at startup. [Checks at start](models.md#checks-at-start)
 - Command-line settings take precedence over the config file and defaults. With `--config`, `--model NAME` [selects the startup model](models.md) and `--alias` belongs in a model entry.
   A wrong block or an unknown name stops the start. `api-key` cannot be in a file.
@@ -69,7 +70,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `open` | server | switch | off | Open the web page when ready. |
 | `lazy` | server | switch | off | Load on the first request. A single-model server drops its vision sidecar and keeps dynamic vision available. A multi-model server starts the selected sidecar when it loads that model. |
 | `idle-unload` | entry | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
-| `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep) |
+| `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed (on Windows the expert cache's), RAM kept, wake in seconds. [running](../running.md#sleep---idle-sleep) |
 | `min-free-vram-mib` | entry | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
 | `grammar` | entry | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
 | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |

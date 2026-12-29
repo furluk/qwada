@@ -11,6 +11,46 @@
 
 namespace qwada::program::cli {
 
+namespace {
+
+/// Runs a Python module of this installation in this process's place, from the installation's directory. Only returns on
+/// failure.
+int run_module(const char* who, const char* module, std::string python, const std::vector<std::string>& words) {
+    const std::string exe = qwada::platform::module_path();
+    if (exe.empty()) { qwada::log::error(who, "cannot find this binary"); return 1; }
+    const std::string src_dir = qwada::platform::install_root();
+    if (src_dir.empty()) { qwada::log::error(who, "cannot find the directory above this binary"); return 1; }
+    if (python.empty()) python = qwada::platform::python_interpreter(src_dir);
+    if (qwada::platform::set_working_dir(src_dir) != 0) {
+        qwada::log::error(who, "cannot enter %s", src_dir.c_str());
+        return 1;
+    }
+    std::vector<std::string> args = {python, "-m", module, "--engine-bin", exe};
+    args.insert(args.end(), words.begin(), words.end());
+    // Does not return when it works. Windows has no exec, so this process waits for the child and ends with its
+    // exit code. Reaching the line below means it never started, and errno says why.
+    qwada::platform::exec_replacing(args);
+    qwada::log::error(who, "cannot run %s: %s", python.c_str(), std::strerror(errno));
+    return 1;
+}
+
+}  // namespace
+
+/// Runs the setup tool over this binary. The working directory changes, so it gets the one its paths are relative to.
+int setup_subcommand(int argc, char** argv) {
+    std::string python, here;
+    if (!qwada::platform::absolute_path(".", here)) {
+        qwada::log::error("qwada setup", "cannot read the working directory");
+        return 1;
+    }
+    std::vector<std::string> words = {"--base", here};
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--python") == 0 && i + 1 < argc) python = argv[++i];
+        else words.push_back(argv[i]);
+    }
+    return run_module("qwada setup", "serve.setup", python, words);
+}
+
 /// Runs the Python server over this binary. A leading MODEL.basalt stands for `--model MODEL.basalt`.
 /// Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
@@ -57,22 +97,7 @@ int serve_subcommand(int argc, char** argv) {
         qwada::log::error("qwada", "usage: qwada serve --config FILE [--model NAME] | MODEL.basalt [--python PY] [server args...]");
         return 2;
     }
-    const std::string exe = qwada::platform::module_path();
-    if (exe.empty()) { qwada::log::error("qwada serve", "cannot find this binary"); return 1; }
-    const std::string src_dir = qwada::platform::install_root();
-    if (src_dir.empty()) { qwada::log::error("qwada serve", "cannot find the directory above this binary"); return 1; }
-    if (python.empty()) python = qwada::platform::python_interpreter(src_dir);
-    if (qwada::platform::set_working_dir(src_dir) != 0) {
-        qwada::log::error("qwada serve", "cannot enter %s", src_dir.c_str());
-        return 1;
-    }
-    std::vector<std::string> args = {python, "-m", "serve.server", "--engine-bin", exe};
-    args.insert(args.end(), extra.begin(), extra.end());
-    // Does not return when it works. Windows has no exec, so this process waits for the server and ends with the
-    // server's exit code. Reaching the line below means the server never started, and errno says why.
-    qwada::platform::exec_replacing(args);
-    qwada::log::error("qwada serve", "cannot run %s: %s", python.c_str(), std::strerror(errno));
-    return 1;
+    return run_module("qwada serve", "serve.server", python, extra);
 }
 
 }  // namespace qwada::program::cli

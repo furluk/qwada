@@ -12,6 +12,13 @@ namespace {
 constexpr int kCellFormat = 0x4d36;   // the cells' two ranges as they lie
 }
 
+model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    std::string err;
+    if (!win_.set_low(low, err)) return fail(err);
+    expert_slots = m_.experts().slots() / Experts::kParts;
+    return {};
+}
+
 // The DeltaProduct layers' kept states and convolution histories, and the last row's final state for the MTP block.
 size_t Session::running_bytes() const { return (win_.gs_floats() + win_.gconv_floats() + (m_.mtp() ? (size_t) g_.n_embd : 0)) * 4; }
 

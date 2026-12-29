@@ -241,8 +241,8 @@ class ProcessEngine:
         self.ended, self.unloaded = True, True
         if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
             self.loading, self.load_status = False, {}
-        self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
-        self.restore_s = 0.0             # the driver's part of the last wake
+        self.asleep = False              # its expert cache off the card (sleep/wake)
+        self.suspended = False           # and the rest of its GPU state too, by the driver
         self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
@@ -560,15 +560,21 @@ class ProcessEngine:
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
 
-    def can_sleep(self) -> bool:
-        return suspend.available()
+    def hide_gpu(self, hide: bool, timeout: float = 30.0) -> bool:
+        """--exclusive-cuda turned on or off while the engine runs. Caller holds the service FIFO and the control lines."""
+        return bool(self._vram_command("CUDA hide" if hide else "CUDA show", timeout)["hidden"])
 
     def sleep(self, ram_check=None, timeout: float = 120.0) -> dict:
-        """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver moves the
-        rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked once the cache is down, says
-        why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO and the control lines.
+        """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver, where it can
+        suspend a process, moves the rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked
+        once the cache is down, says why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO
+        and the control lines.
         ValueError: not asleep (the engine is as it was)."""
         with self.sleep_lock:
+            if not suspend.available():
+                out = self._vram_command("SLEEP cache", timeout)
+                self.asleep = True
+                return out
             out = self._vram_command("SLEEP", timeout)
             why = ram_check() if ram_check is not None else None
             if why is None:
@@ -576,16 +582,15 @@ class ProcessEngine:
             if why is not None:
                 self._vram_command("WAKE", timeout)
                 raise ValueError(why)
-            self.asleep = True
+            self.asleep = self.suspended = True
             return out
 
     def wake(self, timeout: float = 120.0) -> dict:
         """The driver puts the GPU state back, then WAKE refills the expert cache from RAM. EngineDied when the GPU
         state cannot come back (the engine is ended so the next request starts it again)."""
         with self.sleep_lock:
-            t = time.time()
-            why = suspend.resume(self.proc.pid)
-            self.restore_s = time.time() - t
+            why = suspend.resume(self.proc.pid) if self.suspended else None
+            self.suspended = False
             if why is None:
                 self.asleep = False
                 try:
@@ -601,7 +606,7 @@ class ProcessEngine:
         return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
 
     def _vram_command(self, command: str, timeout: float) -> dict:
-        """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
+        """Send a VRAM, SLEEP, WAKE or CUDA command and read its answer."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         what = command.split()[0]
@@ -621,11 +626,13 @@ class ProcessEngine:
             line = line.strip()
             if line.startswith("ERR"):
                 raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
-            if line.startswith("VRAM "):
+            if line.startswith(("VRAM ", "CUDA ")):
                 out = {}
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
+                if line.startswith("CUDA "):
+                    return out
                 self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
                 self.info["vram"] = out
                 return out
@@ -1583,8 +1590,9 @@ class ProcessEngine:
         if self.proc is None:
             return
         with self.sleep_lock:                        # a sleep in progress ends first
-            if self.asleep:                          # its GPU state back first: QUIT runs CUDA calls
-                self.asleep = False
+            self.asleep = False
+            if self.suspended:                       # its GPU state back first: QUIT runs CUDA calls
+                self.suspended = False
                 suspend.resume(self.proc.pid)
         try:
             if self.proc.poll() is None:

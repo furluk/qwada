@@ -94,9 +94,10 @@ void QfnRuntime::probe_command(const std::string& line, std::string& perr) {
     }
 }
 
-void QfnRuntime::sleep_command(bool down, std::string& verr) {
-    // A peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
-    // checkpoint would map the copy into every context again on restore); WAKE registers it again while
+void QfnRuntime::sleep_command(Sleep to, std::string& verr) {
+    const bool down = to != Sleep::awake;
+    // A peer card's tier goes too.  Before a process checkpoint SLEEP then drops the RAM copy's
+    // registration with the driver (the restore would map the copy into every context again); WAKE registers it again while
     // both caches refill from the ranges already back.  A tier or a registration that cannot come back
     // fails WAKE: the server then starts the engine again.
     std::string perr, reply, uerr;
@@ -114,7 +115,7 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
         qwada::log::info("qwada serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && src.complement_ready()) {
+    if (to == Sleep::suspended && verr.empty() && src.complement_ready()) {
         const auto tu = Clock::now();
         if (src.unpin_complement(uerr))
             qwada::log::info("qwada serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",

@@ -96,4 +96,4 @@ cmake --build build -j
 - **内存：**`-j` 会为每个 CPU 线程运行一个编译器。如果构建时内存不足，请指定较小的数字，例如 `-j 8`。
 - **测试：**见[构建与测试](building.md#测试)。
 
-接下来按 README 安装 [Python 依赖](../../README.zh-CN.md#安装-python-依赖)。
+接下来按 README 安装 [Python 依赖](../../README.zh-CN.md#安装-python-依赖)，然后运行[设置向导](setup.md)。

@@ -21,7 +21,7 @@ selects between their chat dialects. Several entries can share one address. [Mod
 | Layer split | yes, matched cards, priced at start | untested | no |
 | Parallel slots | yes; each slot drafts | yes; each slot drafts | yes; each slot drafts |
 | Lossy flags | `--relaxed-drafting`, `--route-prior`, `--route-tail-skip` (off) | the same flags (off), untested | none |
-| Idle sleep, wake | yes (Linux) | untested | untested |
+| Idle sleep, wake | yes | yes; tested on Windows | yes; tested on Windows |
 | `qwada-bench --quality` | yes | yes | no ([how it was scored](../precision/mistral5-nano.md#quality-against-the-reference)) |
 | Guide | [guide](qwen38-flash-next.md) | [guide](qwen4-35b-a3b.md) | [guide](mistral5-nano.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/qwen4-35b-a3b.md) | [precision](../precision/mistral5-nano.md) |

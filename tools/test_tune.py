@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from tools import tune
 from tools.tune import Sample, Setting
-from tools.tune_search import Decode, Result, accepts, pressure, reserve_trial
+from tools.tune_search import Decode, Result, accepts, keeps, pressure, reserve_trial
 
 
 class Tuning(unittest.TestCase):
@@ -49,7 +49,7 @@ class Tuning(unittest.TestCase):
         self.assertEqual(tune.tune(run, self.base, self.prompts), self.base)
 
     def test_isolated_engine_arguments(self):
-        a = SimpleNamespace(mock_engine=False, parallel=None, gpu="0", model="demo",
+        a = SimpleNamespace(mock_engine=False, gpu="0", model="demo",
                             alias="alias", vision="off", vision_max_tokens=None)
         words = ["--exclusive-cuda", "--vram-reserve-mib", "-550", "--ple-io", "ssd",
                  "--expert-profile-save", "profile", "--conversation-cache-dir", "live",
@@ -69,6 +69,10 @@ class Tuning(unittest.TestCase):
             self.assertNotIn("live", args)
             self.assertNotIn("ssd", args)
             self.assertIn("ssd", words)
+            cfg, _ = tune.prepare("engine", a, [*words, "--batch", "4"], None, "scratch")
+            self.assertEqual(tune.flag_value(cfg["args"], "--batch"), "4")
+            with self.assertRaises(ValueError):
+                tune.prepare("engine", a, [*words, "--no-pool"], None, "scratch")
             plan["cards"].append({})
             with self.assertRaises(ValueError):
                 tune.prepare("engine", a, words, None, "scratch")
@@ -128,6 +132,36 @@ class Tuning(unittest.TestCase):
         for reserve in (-600, 50):
             with self.assertRaises(ValueError):
                 reserve_trial(-550, 100, reserve)
+
+    def test_slots_decoding_at_once(self):
+        start = "".join(f"T 5\nDONE 1 4 10.0 0 length 0\nBADM {b} 1\n" for b in range(2))
+        decode = "BT 0 7\nBT 1 7\nBT 0 7\nBDONE 0 3 length 5 0 0\nBT 1 7\nBDONE 1 3 length 6 0 0\n"
+        proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO((start + decode) * 2))
+        samples = tune.crowd(proc, 2, [["3", "4"], ["5"]], count=6, rounds=1)
+        self.assertEqual((len(samples), samples[0].prefill, len(samples[0].ids)), (1, 20, 6))
+        self.assertGreater(samples[0].decode, 0)
+        sent = proc.stdin.getvalue().splitlines()
+        self.assertEqual([line.split()[:2] for line in sent], [["BGEN", "0"], ["BGEN", "1"]] * 2)
+        self.assertTrue(sent[0].endswith(" 3,4") and sent[2].endswith(" 5"))
+        for bad in ("BWAIT 0 room\n", "ERR BGEN\n", ""):
+            with self.assertRaises(ValueError):
+                tune.crowd(SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(bad)), 2, [["3"]])
+
+    def test_pick_must_hold_with_slots(self):
+        def result(decode):
+            return Result([Sample(10, decode, (0,) * 4)] * 3, 400, 500)
+        self.assertTrue(keeps(result(100), result(101)))
+        self.assertFalse(keeps(result(100), result(110)))
+        opt = SimpleNamespace(engine="test", ple_io=None)
+        cfg = {"model": "Qwen3.8-Flash-Next", "cards": [{}]}
+        with (patch.object(tune, "prepare", return_value=({}, cfg)) as prepared,
+              patch.object(tune, "session", return_value=nullcontext(None)),
+              patch.object(tune, "probe", return_value={"slots": "400"}),
+              patch.object(tune, "crowd", side_effect=[result(110).samples, result(100).samples])):
+            self.assertTrue(tune.holds_with_slots(opt, None, ["--batch", "4"], ".", {}))
+            self.assertTrue(tune.holds_with_slots(opt, None, [], ".", {"adapt-every": 4}))
+            prepared.assert_not_called()
+            self.assertFalse(tune.holds_with_slots(opt, None, ["--batch", "4"], ".", {"adapt-every": 4}))
 
     def test_process_memory_migration(self):
         proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(

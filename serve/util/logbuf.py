@@ -22,6 +22,7 @@ class LogBuffer:
         self.lock = threading.Lock()
         self.lines: collections.deque = collections.deque(maxlen=capacity)
         self.last = 0
+        self.followed: set[str] = set()                # the files tail_file() reads into it
         self.readers: dict[str, LevelReader] = {}      # per source: a traceback spans lines
 
     def add(self, src: str, text: str) -> None:

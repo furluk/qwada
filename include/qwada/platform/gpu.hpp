@@ -36,7 +36,7 @@ bool cuda_claim(const std::string& bus_id, std::string& note, std::string& err);
 void cuda_release();
 
 /// Puts back the claims of processes that ended without doing so. One line per marker found: what was put back, or
-/// which live process holds its card.
+/// which live process holds its card, or that the driver refused.
 std::vector<std::string> cuda_recover();
 
 /// The driver setting's list of excluded GPUs, entries joined by ';' ("none" or empty for no entry): whether an entry

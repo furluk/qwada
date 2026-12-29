@@ -19,6 +19,22 @@ struct BusyClock {
         on = false;
     }
 };
+
+/// Shows this engine's cards to CUDA programs that start from now on, or hides them (--exclusive-cuda).
+bool show_cards(bool show, std::string& err) {
+    if (show) {
+        qwada::platform::cuda_release();
+        return true;
+    }
+    int n = 0;
+    cudaGetDeviceCount(&n);
+    for (int d = 0; d < n; ++d) {
+        std::string bus, note;
+        err = "the card has no PCI bus id";
+        if (!qwada::core::device_pci_bus_id(d, bus) || !qwada::platform::cuda_claim(bus, note, err)) return false;
+    }
+    return true;
+}
 }  // namespace
 
 uint64_t picture_hash(int64_t n, int64_t nx, int64_t ny, const float* rows, size_t count) {
@@ -141,22 +157,40 @@ Flow Runtime::dispatch() {
         std::fflush(stdout);
         return Flow::next;
     }
+    if (line == "CUDA hide" || line == "CUDA show") {   // --exclusive-cuda turned on or off; reply: CUDA hidden=0|1
+        std::string cerr;
+        const bool hide = line == "CUDA hide";
+        if (show_cards(!hide, cerr)) {
+            o.exclusive_cuda = hide;
+            std::printf("CUDA hidden=%d\n", (int) hide);
+        } else {
+            std::printf("ERR CUDA: %s\n", cerr.c_str());
+        }
+        std::fflush(stdout);
+        return Flow::next;
+    }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
     // expert keeps a RAM copy and the slot it held is remembered), so the process can be suspended with little
     // VRAM left to save; WAKE maps the cache again and puts each expert back in its slot.  Reply: a VRAM line.
-    if (line == "SLEEP" || line == "WAKE") {
+    // `SLEEP cache`: nothing suspends the process after it, so what else it holds stays ready.
+    if (line == "SLEEP" || line == "SLEEP cache" || line == "WAKE") {
         std::string verr;
-        const bool down = line == "SLEEP";
+        const Sleep to = line == "WAKE" ? Sleep::awake : line == "SLEEP" ? Sleep::suspended : Sleep::cache;
         ckd_finish();
         if (batch_on()) {
             verr = line + ": not while batch slots are decoding";
         } else {
-            sleep_command(down, verr);
+            // other CUDA programs may use the cards while the engine sleeps, and not once its VRAM comes back
+            std::string cerr;
+            if (o.exclusive_cuda && to == Sleep::awake && !show_cards(false, cerr))
+                qwada::log::warn("qwada serve", "WAKE: --exclusive-cuda: %s", cerr.c_str());
+            sleep_command(to, verr);
+            if (o.exclusive_cuda && to != Sleep::awake && verr.empty()) show_cards(true, cerr);
         }
         // asleep, the driver holds the engine's GPU state in RAM until the wake: the RAM guard judges no reading
         // then (no shed, no admission wait from it), and judges a fresh one at the wake
-        if (down && verr.empty()) qwada::platform::ram_guard_pause(true);
-        if (!down) qwada::platform::ram_guard_pause(false);
+        if (to == Sleep::suspended && verr.empty()) qwada::platform::ram_guard_pause(true);
+        if (to == Sleep::awake) qwada::platform::ram_guard_pause(false);
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         return Flow::next;

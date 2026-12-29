@@ -126,12 +126,14 @@ class ConfigFile(unittest.TestCase):
             model_settings(build_parser(), ["--config", p, "--video-max-tokens", "2047"])
 
     def test_paths_are_relative_to_the_file(self):
-        p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
+        p = conf({"server": {"tokenizer": "tok"}, "engine": {"dflash2": "d"}, "models": [{"model": "m/x.basalt", "dflash2": "m/e"}]})
         cfg = load_config_file(p, build_parser())
         here = Path(p).resolve().parent
         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
+        self.assertEqual((cfg.models[0].shared_words, cfg.models[0].own_words),
+                         (["--dflash2", str(here / "d")], ["--dflash2", str(here / "m" / "e")]))
 
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},

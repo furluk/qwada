@@ -35,7 +35,7 @@ class SwapEngine(ProcessEngine):
         self.name, self.events = name, log
         self.reply = MockEngine(tok, reply or f"Thinking.</think>answer of {name}", max_context=4096)
         self.max_context, self.info, self.last = 4096, {}, {}
-        self.asleep, self.unloaded, self.progress, self.restore_s = False, True, None, 0.0
+        self.asleep, self.unloaded, self.progress = False, True, None
         self.up, self.fail, self.batch = False, None, 0
         self.load_status = {}
         self.gate = threading.Event()                   # a start waits for it when `hold_start`

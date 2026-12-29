@@ -2,7 +2,7 @@
 
 [English](../../configuration/index.md)
 
-全部设置：服务器选项、引擎标志和采样字段。对速度与精度的影响见[运行](../running.md)和[精度](../precision/index.md)。
+全部设置：服务器选项、引擎标志和采样字段。[设置向导](../setup.md)会写出适合本机的配置文件，[网页界面](../running.md#网页界面中的设置)可在服务器运行时更改常用设置。对速度与精度的影响见[运行](../running.md)和[精度](../precision/index.md)。
 
 - [设置如何给出](#设置如何给出) · [自动设置](#自动设置) · [服务器](#服务器) · [模型与 GPU](#模型与-gpu)
 - [上下文与 KV](#上下文与-kv-缓存) · [专家缓存](#专家缓存与内存) · [提示词](#提示词处理) · [drafting](#drafting)
@@ -29,7 +29,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 - 设置写在配置文件的哪里：`server` 指 `server` 块，`entry` 指一个模型条目或顶层 `engine`，`engine`（引擎标志）同样这两处，
   `model entry` 只指模型条目。
 - 键名是去掉短横线的标志名。开关写 `true`。可重复的选项（`allowed-host`、`cors-origin`、`image-url-host`、`image-dir`）取一个列表。
-  `model` 路径相对于配置文件。
+  `model` 和 `dflash2` 路径相对于配置文件。
 - 两个 Qwen 模型共用 `qwen4exp` 引擎选项。部分选项还取决于模型包、平台或 GPU 布局。配置文件中的引擎标志会在启动时检查。[启动时的检查](models.md#启动时的检查)
 - 命令行设置优先于配置文件和默认值。使用 `--config` 时，`--model NAME` [选择启动时加载的模型](models.md)，`--alias` 应写在模型条目中。块写错或名字未知会让启动停止。
   `api-key` 不能写进文件。
@@ -66,7 +66,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | `open` | server | 开关 | 关闭 | 就绪后打开网页。 |
 | `lazy` | server | 开关 | 关闭 | 首次请求时加载模型。单模型配置在此模式下关闭独立图像编码器，动态视觉仍可用。多模型配置会在加载目标模型时启动其独立编码器。 |
 | `idle-unload` | 条目 | 秒 | 关闭 | 空闲这么久后卸载。为其他程序让出 VRAM。 |
-| `idle-sleep` | 条目 | 秒 | 关闭 | 空闲这么久后睡眠：VRAM 释放、RAM 保留，几秒内唤醒。仅 Linux。[运行](../running.md#睡眠--idle-sleep) |
+| `idle-sleep` | 条目 | 秒 | 关闭 | 空闲这么久后睡眠：VRAM 释放（Windows 上为专家缓存的部分）、RAM 保留，几秒内唤醒。[运行](../running.md#睡眠--idle-sleep) |
 | `min-free-vram-mib` | 条目 | 整数 | 关闭 | 只有空闲 VRAM 达到这个量才加载未加载的模型；否则 503。 |
 | `grammar` | 条目 | 开关（`--no-grammar`） | 开启 | 在引擎内把工具调用和 JSON 格式（`json_object`、`json_schema`）约束到 schema。关闭时其他 JSON 格式以 400 拒绝。 |
 | `max-payload-mib` | server | MiB | `256` | 服务器读取的最大请求体；更大的得到 413。 |

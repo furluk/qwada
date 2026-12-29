@@ -11,6 +11,15 @@
 
 namespace qwada::program::cli {
 
+int release_gpu_subcommand() {
+    const std::vector<std::string> notes = qwada::platform::cuda_recover();
+    for (const std::string& s : notes) std::printf("%s\n", s.c_str());
+    if (notes.empty())
+        std::printf("no engine has a GPU hidden. A card that CUDA programs still do not see is switched off in the NVIDIA "
+                    "Control Panel, Manage 3D settings, CUDA - GPUs\n");
+    return 0;
+}
+
 std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_cards, int max_expert_tiers) {
     namespace bp = qwada::program;
     bp::GpuSpec spec;

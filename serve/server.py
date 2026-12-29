@@ -18,6 +18,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
@@ -29,6 +30,7 @@ from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           sampling_items, shared_line, slot_share, start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
+from serve.engine.gpu_claim import Watch  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
@@ -41,6 +43,7 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, expose
                             lan_addresses, origins_of)
 from serve.router import Router  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.settings import Settings  # noqa: E402
 from serve.util import native_tokenizer  # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.console import LEGEND, tagged  # noqa: E402
@@ -50,10 +53,18 @@ from serve.util.text import ByteTokenizer  # noqa: E402
 SWAP_START_TRIES = 2      # a swap's load: a second try for VRAM still being released, not a third for clients to wait on
 
 
+class Refused(SystemExit):
+    """Settings the server cannot run with: exit status 2 at the start, an answer to the settings page later."""
+
+    def __init__(self, why: str):
+        super().__init__(2)
+        self.why = why
+
+
 def fail(msg: str) -> None:
     """Print a startup error and exit with status 2."""
     print(f"[server] error: {msg}", file=sys.stderr)
-    raise SystemExit(2)
+    raise Refused(msg)
 
 
 def warn_tight_ram(arena_mib) -> None:
@@ -175,9 +186,57 @@ def drop_sidecar_vision(cfg: dict) -> None:
     del cfg["vision"]
 
 
-def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
-    """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
-    turn too."""
+def read_settings(ap, argv: list[str]) -> list[tuple]:
+    """model_settings() of a command line, with the engine's word on which model takes which flag."""
+    engine_bin = ap.parse_known_args(argv)[0].engine_bin
+    try:
+        return model_settings(ap, argv, (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None)
+    except ValueError as e:
+        fail(f"--config: {e}")
+
+
+def read_models(ap, argv: list[str], known) -> list[tuple]:
+    """(options, checked model) of each model a command line and its config file name."""
+    return [(a, check_model(a, file_engine, cli_engine, used, known))
+            for a, used, file_engine, cli_engine in read_settings(ap, argv)]
+
+
+def model_sampling(a, cfg: dict) -> dict:
+    return {**sampling_defaults_from_config(cfg), **a.sampling_launch}
+
+
+def spawn_args(cfg: dict, known) -> list[str]:
+    """The engine's command line."""
+    return engine_args(cfg) + grammar_words(known)
+
+
+def set_options(svc: Service, a) -> None:
+    """The options that take effect on a running model."""
+    svc.idle_unload_s = a.idle_unload or 0
+    svc.idle_sleep_s = a.idle_sleep or 0
+    svc.min_free_vram_mib = a.min_free_vram_mib or 0
+    svc.default_max_tokens = a.max_tokens
+    svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
+    svc.answer_room = a.answer_room
+    svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.fit_max_tokens = a.fit_max_tokens
+
+
+def make_vision(a, cfg: dict, engine, start: bool) -> Vision | None:
+    """The model's image encoder; `start`: a sidecar starts now, not with the model."""
+    if not cfg.get("vision"):
+        return None
+    mode = cfg["vision"].get("mode")
+    if mode == "dynamic":
+        vision = EngineVision(cfg["vision"])
+        vision.attach(engine)
+        return vision
+    return Vision(cfg["vision"], log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                  env=vision_env(child_env(cfg), mode), start=start)
+
+
+def build_model(a, cfg: dict, logs, multi: bool, known, start: bool) -> Service:
+    """The Service of one checked model, unloaded; `start`: a numbered vision sidecar starts now, not with the model."""
     from serve.engine import modelfile
     files = cfg.get("tokenizer")
     if files is None:                                   # the mock engine: a directory, or the byte tokenizer without one
@@ -202,9 +261,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                 print(tagged("tokenizer", f"in Python, slower ({why})"), flush=True)
     has_grammar = False
     if not a.mock_engine:
-        vision = None
-        env = child_env(cfg)
-        sampling_defaults = {**sampling_defaults_from_config(cfg), **a.sampling_launch}
+        sampling_defaults = model_sampling(a, cfg)
         if a.lazy and not multi:
             drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
@@ -212,31 +269,25 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
         for line in cfg["start_lines"]:
             print(line, flush=True)
-        if cfg.get("vision"):
-            mode = cfg["vision"].get("mode")
-            if mode == "dynamic":
-                vision = EngineVision(cfg["vision"])
-            else:
-                vision = Vision(cfg["vision"], log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                                env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
-        if cfg.get("log"):                              # follow the engine's log file
+        if cfg.get("log") in logs.followed:
+            pass
+        elif cfg.get("log"):                            # follow the engine's log file
+            logs.followed.add(cfg["log"])
             threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"), daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         has_grammar = known is not None and "--grammar" in known
         if a.grammar and not has_grammar:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
-        gwords = grammar_words(known)
         cdir = flag_value(engine_args(cfg), "--conversation-cache-dir")
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], engine_args(cfg) + gwords, log=cfg.get("log"), env=env, lazy=True)
-        if isinstance(vision, EngineVision):
-            vision.attach(engine)
+        engine = ProcessEngine(cfg["engine_bin"], spawn_args(cfg, known), log=cfg.get("log"), env=child_env(cfg), lazy=True)
+        vision = make_vision(a, cfg, engine, start)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
@@ -252,17 +303,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             fail(f"chat template unreadable: {a.chat_template}: {e}")
     svc = Service(engine, tok, renderer,
                   model_name=cfg.get("model_name", "qwada"), vision=vision,
-                  sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
+                  sampling_defaults=sampling_defaults, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect)
     svc.logs = logs
     svc.local_tool_review = a.local_tool_review
-    svc.idle_unload_s = a.idle_unload or 0
-    svc.idle_sleep_s = a.idle_sleep or 0
-    svc.min_free_vram_mib = a.min_free_vram_mib or 0
-    svc.default_max_tokens = a.max_tokens
-    svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
-    svc.answer_room = a.answer_room
-    svc.thinking_loop_tokens = a.thinking_loop_tokens
+    set_options(svc, a)
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     if multi:
@@ -286,15 +331,42 @@ def check_models(services: list[Service]) -> None:
             fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
+def put_to_work(svc: Service, a, many: bool, backend, announce_sleep: bool) -> None:
+    """What runs beside a service: idle unload and sleep, the review backend and the lines after its loads."""
+    svc.review_backend = backend
+    svc.start_idle_unload()
+    svc.start_idle_sleep(announce=announce_sleep, name=svc.model if many else None)
+    first_load = [True]
+
+    def announce():
+        """After every weights load: the slot table once, then the weights line (no URL)."""
+        engine = svc.engine
+        if first_load[0]:
+            first_load[0] = False
+            if not a.mock_engine:
+                warn_tight_ram(engine.info.get("arena_mib"))
+            if getattr(engine, "batch", 0):
+                print(tagged("slots", f"par={engine.batch} ctx/slot={engine.max_context}"
+                             + (" (slot-full-context)" if a.slot_full_context else "") + ", others queue"), flush=True)
+        print(tagged("weights", f"loaded{f' {svc.model}' if many else ''}, ctx={engine.max_context} "
+                                f"images={'on' if svc.vision else 'off'}"), flush=True)
+    svc.on_loaded = announce
+
+
+def make_services(models: list[tuple], logs, known, backend) -> list[Service]:
+    """The services of another config file's checked models, for a running server."""
+    many = len(models) > 1
+    services = [build_model(a, cfg, logs, many, known, start=False) for a, cfg in models]
+    check_models(services)
+    for svc, (a, _) in zip(services, models):
+        put_to_work(svc, a, many, backend, announce_sleep=True)
+    return services
+
+
 def main() -> int:
     ap = build_parser()
     cli = ap.parse_known_args(sys.argv[1:])[0]
-    engine_bin = cli.engine_bin
-    try:
-        settings = model_settings(ap, sys.argv[1:], (lambda path, group: flag_refused(engine_bin, path, group))
-                                  if engine_bin else None)
-    except ValueError as e:
-        fail(f"--config: {e}")
+    settings = read_settings(ap, sys.argv[1:])
     a = settings[0][0]                                  # the options every model shares read the same in each
     try:
         backend = review_backend(a)
@@ -326,7 +398,7 @@ def main() -> int:
         print(tagged("engine", line), flush=True)
     for c in cfgs:
         c["shared_items"], c["name_width"] = shared, width
-    services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
+    services = [build_model(m[0], cfg, logs, multi, known, start=not multi) for m, cfg in zip(settings, cfgs)]
     check_models(services)
     router = Router(services)
     svc = router.front
@@ -366,34 +438,22 @@ def main() -> int:
         print(tagged("cors", ",".join(svc.cors_origins)), flush=True)
         if "*" in svc.cors_origins and not svc.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
-    for model_service in services:
-        model_service.review_backend = backend
     if a.permivox_dashboard:
         svc.review_dashboard = start_dashboard(backend)
+    if a.config:
+        router.settings = Settings(
+            SimpleNamespace(fail=fail, read_models=read_models, spawn_args=spawn_args, set_options=set_options,
+                            model_sampling=model_sampling, make_vision=make_vision,
+                            make_services=lambda models: make_services(models, logs, known, backend)),
+            router, sys.argv[1:], known, [(m[0], c) for m, c in zip(settings, cfgs)])
+    if sys.platform == "win32" and not a.mock_engine:   # --exclusive-cuda exists there only
+        router.gpu_watch = Watch(router, a.engine_bin)
+        router.gpu_watch.start()
     httpd = serve(router, host=a.host, port=a.port)
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
 
-    def announcer(s: Service, m):
-        first_load = [True]
-
-        def announce():
-            """After every weights load: the slot table once, then the weights line (no URL)."""
-            engine = s.engine
-            if first_load[0]:
-                first_load[0] = False
-                if not a.mock_engine:
-                    warn_tight_ram(engine.info.get("arena_mib"))
-                if getattr(engine, "batch", 0):
-                    print(tagged("slots", f"par={engine.batch} ctx/slot={engine.max_context}"
-                                 + (" (slot-full-context)" if m.slot_full_context else "") + ", others queue"), flush=True)
-            print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
-                                    f"images={'on' if s.vision else 'off'}"), flush=True)
-        return announce
-
     for s, m in zip(services, (x[0] for x in settings)):
-        s.start_idle_unload()
-        s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
-        s.on_loaded = announcer(s, m)
+        put_to_work(s, m, multi, backend, announce_sleep=not shared_sleep)
 
     # the one place the addresses and the APIs are printed: the server listens before the model loads
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
@@ -438,13 +498,13 @@ def main() -> int:
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         closers = [router.stop, httpd.shutdown]
-        for s in services:
+        for s in router.services:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in services:
+                for s in router.services:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
         print("[server] stopped", flush=True)

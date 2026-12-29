@@ -1,0 +1,86 @@
+/* The setup page: the form on the left, what it takes and the finish on the right. The settings dialog has its fields too */
+.su { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 16px; padding: 0 28px 28px; max-width: 1400px; margin: 0 auto; align-items: start; }
+.su-form, .su-side, #cards { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.su-side { position: sticky; top: 16px; }
+.su select, .su input:not([type="checkbox"]) { width: 100%; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; color: var(--fg); font: 500 13px/1.3 var(--font-mono); }
+.su select:hover, .su input:hover { border-color: var(--raised); }
+.su input::placeholder { color: var(--fg-3); }
+.su input:invalid { border-color: var(--err); }
+.su input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; margin: 2px 0 0; flex: none; }
+.su small { display: block; margin-top: 4px; font: 400 12px/1.45 var(--font-sans); color: var(--fg-3); }
+.su summary { cursor: pointer; list-style: none; }
+.su summary::-webkit-details-marker { display: none; }
+.su summary::before { content: "+"; margin-right: 8px; font: 500 14px/1 var(--font-mono); color: var(--fg-3); }
+.su [open] > summary::before { content: "−"; }
+.su summary.hd { justify-content: flex-start; }
+.su summary.hd > span { margin-left: auto; }
+.su details:not([open]) > summary.hd { border-bottom: 0; }
+.su-body { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 16px 20px; padding: 16px 20px 20px; }
+.su-body.col { display: flex; flex-direction: column; gap: 14px; }
+.su-body .wide { grid-column: 1 / -1; }
+.su-body > details { grid-column: 1 / -1; }
+.su-body > details > summary { color: var(--fg-2); font-size: 13px; }
+.su-body > details > .su-body { padding: 14px 0 0; }
+.fd > span { display: block; margin-bottom: 6px; font-size: 13px; color: var(--fg-2); }
+.su-ck { display: flex; gap: 10px; cursor: pointer; font-size: 13.5px; }
+.su-models { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; padding: 16px 20px 20px; }
+.su-model { display: flex; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; font-weight: 500; }
+.su-model:hover { border-color: var(--raised); }
+.su-model:has(:checked) { border-color: var(--accent); background: var(--surface); }
+.su-mem + .su-mem { padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.su-mem h3 { display: flex; justify-content: space-between; gap: 12px; margin: 0 0 10px; font: 500 14px/1.2 var(--font-sans); }
+.su-mem h3 span { font: 500 12.5px/1.2 var(--font-mono); color: var(--accent); }
+.su-mem[data-s="close"] h3 span { color: var(--warn); }
+.su-mem[data-s="over"] h3 span { color: var(--err); }
+.su-bar { margin-bottom: 10px; }
+.su-bar p { display: flex; justify-content: space-between; margin: 0 0 5px; font: 400 12.5px/1 var(--font-mono); color: var(--fg-3); }
+.su-bar p b { color: var(--fg); font-weight: 500; }
+.su-track { position: relative; display: flex; gap: 2px; height: 10px; border-radius: 3px; background: var(--raised); overflow: hidden; }
+.su-track i { height: 100%; min-width: 0; }
+.su-track u { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--warn); }
+.su-leg { display: flex; flex-wrap: wrap; gap: 3px 12px; margin-top: 7px; font: 400 11.5px/1.5 var(--font-sans); color: var(--fg-3); }
+.su-leg span::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 2px; background: var(--c); }
+.su-mem ul, .su-warn { margin: 0; padding-left: 17px; font-size: 12.5px; line-height: 1.5; color: var(--fg-2); }
+.su-warn { padding: 14px 20px 16px 37px; }
+.su-warn li + li { margin-top: 8px; }
+.su .go { padding: 11px 16px; border-radius: 6px; background: var(--accent); color: var(--bg); font-weight: 600; }
+.su .go:disabled { opacity: .45; cursor: default; }
+.su .quiet { padding: 7px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; }
+.su .quiet:disabled { opacity: .45; cursor: default; }
+.su-err { margin: 0; color: #F07A92; font-size: 13px; }
+.su pre { margin: 6px 0 8px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 400 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.su-log { max-height: 260px; overflow: auto; color: var(--fg-2); }
+.su-steps div { overflow-wrap: anywhere; display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; font-size: 13px; color: var(--fg-3); }
+.su-steps div[data-s="running"] { color: var(--fg); }
+.su-steps div[data-s="done"] b { color: var(--accent); }
+.su-steps div[data-s="failed"] b { color: #F07A92; }
+.su-steps b { font: 500 12.5px/1.5 var(--font-mono); white-space: nowrap; }
+#serve > span { font-size: 13px; color: var(--fg-2); }
+@media (max-width: 1000px) { .su { grid-template-columns: minmax(0, 1fr); padding: 0 16px 20px; } .su-side { position: static; } }
+
+.fd > .su-pick { display: flex; gap: 8px; margin: 0; }
+.su-pick button { flex: none; color: var(--fg); }
+/* The setup page's file dialog */
+.su-files { flex: 1 1 auto; min-height: 240px; overflow: auto; padding: 8px; }
+.su-files button { display: block; width: 100%; padding: 8px 12px; border-radius: 6px; background: none; color: var(--fg-2); text-align: left; font: 400 13px/1.4 var(--font-mono); overflow-wrap: anywhere; }
+.su-files button:hover, .su-files button:focus-visible { background: var(--raised); color: var(--fg); }
+.su-files [data-kind="folder"]::after { content: "/"; color: var(--fg-3); }
+.su-files [data-kind="file"] { color: var(--accent); }
+
+/* The settings dialog: its form scrolls between the title and the save button */
+.su-dlg { width: min(860px, calc(100vw - 32px)); max-height: min(860px, calc(100dvh - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); overflow: hidden; }
+.su-dlg[open] { display: flex; flex-direction: column; }
+.su-dlg::backdrop { background: rgba(0, 0, 0, .6); }
+.su-dlg > .hd { align-items: center; background: var(--panel); }
+.su-dlg > .hd > span { margin-right: auto; font: 400 13px/1 var(--font-mono); }
+.su-dlg > .hd > button { padding: 6px 12px; border-radius: 6px; background: var(--raised); color: var(--fg); }
+.su.one { display: flex; flex-direction: column; align-items: stretch; flex: 1 1 auto; min-height: 0; padding: 16px; overflow: auto; }
+.su.one .card { flex: none; }
+.su.one #set-takes { padding-top: 0; }
+.su input:disabled, .su select:disabled { opacity: .5; }
+.set-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 20px; background: var(--panel); border-top: 1px solid var(--line); font-size: 13px; }
+.set-foot p { flex: 1 0 100%; margin: 0; }
+.set-foot p:empty { display: none; }
+.set-foot span { flex: 1 1 0; min-width: 0; font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); overflow-wrap: anywhere; }
+.set-foot .go { padding: 9px 18px; border-radius: 6px; background: var(--accent); color: var(--bg); font-weight: 600; }
+.set-foot .go:disabled { opacity: .45; cursor: default; }

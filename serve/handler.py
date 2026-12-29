@@ -216,8 +216,13 @@ def make_handler(target: Service | Router):
             if self.turn is not None:
                 return
             self.turn = router.join(self.svc)
-            if router.wait(self.turn, 0):
-                return
+            if not router.wait(self.turn, 0):
+                self._wait_turn(stream)
+            if self.turn.svc is not self.svc:                # a switch to another config file replaced it
+                self.svc = self.turn.svc
+                self.svc.request_ctx.path, self.svc.request_ctx.model = request_path(self.path), self.svc.model
+
+        def _wait_turn(self, stream: bool) -> None:
             cancel, beat = self._client_cancel(), time.monotonic()
             while not router.wait(self.turn, TURN_POLL_S):
                 if cancel.is_set():
@@ -434,6 +439,9 @@ def make_handler(target: Service | Router):
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/v1/settings":
+                if self._authorized():
+                    self._settings(parse_qs(urlsplit(self.path).query).get("model", [None])[0])
             elif path == "/slots":
                 if self._authorized():
                     shown = router.shown()
@@ -499,10 +507,11 @@ def make_handler(target: Service | Router):
                             raise ModelBusy("a request is running or queued")
                     elif target.loading:                 # a load in progress: wait for it like any request
                         self._take_turn()
-                        target.load()
+                        self.svc.load()
                         result = "loaded"
                     else:
                         self._take_turn()                # another model's turn: this load waits for it
+                        target = self.svc
                         if not target.fifo.acquire(blocking=False):
                             raise ModelBusy("a request is running or queued")
                         try:
@@ -515,6 +524,40 @@ def make_handler(target: Service | Router):
                             target.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
+                    return
+                if path == "/v1/sleep":                      # now, or the idle time that does it
+                    if not self._own_page("the model can be put to sleep"):
+                        return
+                    if "idle_seconds" in req:
+                        seconds = req["idle_seconds"]
+                        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds < 1e9:
+                            raise ValueError("idle_seconds: a number of seconds, 0 for no idle sleep")
+                        router.idle_sleep(seconds)
+                        print(f"[server] idle sleep {f'after {seconds:g} s' if seconds else 'off'}", flush=True)
+                        self._json(200, {"idle_seconds": seconds})
+                        return
+                    result = router.shown().sleep()
+                    if result == "busy":
+                        raise ModelBusy("a request is running or queued")
+                    self._json(200, {"status": result})
+                    return
+                if path == "/v1/gpu":                        # reserve the cards against other CUDA programs, or not
+                    if not self._own_page("the GPU can be reserved"):
+                        return
+                    if not isinstance(req.get("reserve"), bool):
+                        raise ValueError("reserve: true or false")
+                    try:
+                        self._json(200, {"status": router.shown().hide_gpu(req["reserve"])})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path in ("/v1/settings", "/v1/settings/preview", "/v1/settings/open"):
+                    if not self._own_page("the settings can be changed"):
+                        return
+                    if router.settings is None:
+                        raise ValueError("start the server with --config FILE to change settings")
+                    do = {"/v1/settings": router.settings.change, "/v1/settings/preview": router.settings.preview}
+                    self._json(200, do.get(path, router.settings.open)(req))
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):
@@ -665,6 +708,15 @@ def make_handler(target: Service | Router):
             if not complete:
                 self._json(400, {"error": {"message": "incomplete control request body"}})
             return complete
+
+        def _settings(self, name):
+            """GET /v1/settings: the config file's settings for a model."""
+            try:
+                if router.settings is None:
+                    raise ValueError("start the server with --config FILE to change settings")
+                self._json(200, router.settings.view(name))
+            except (ValueError, OSError) as e:
+                self._json(400, {"error": {"message": str(e)}})
 
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""

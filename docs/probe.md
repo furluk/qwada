@@ -19,6 +19,8 @@ qwada-probe --model PACK.basalt -- ENGINE FLAGS...
 
 ## Tune a serving config
 
+[Setup](setup.md) can run the tuner for you and write its picks into your config file. To run it yourself:
+
 Build the current engine and run the tuner from the source checkout with
 the server's Python environment. Unload the serving model first so the
 benchmark has the GPU to itself. Add `--dry-run` to check the configured
@@ -28,8 +30,9 @@ models and fixtures without loading weights or writing the output.
 python tools/tune.py --config example_tuned_qwada_config.json --ple-io ram --output local.tuned.json
 ```
 
-The tool loads models one at a time. It needs a single GPU and slot, the CPU
-pool and at least 6,208 context tokens. It preserves exclusive CUDA, the
+The tool loads models one at a time and skips Mistral, which has no tuning
+commands. It needs a single GPU, the CPU pool and at least 6,208 context
+tokens. With `parallel`, the trials send one request at a time. It preserves exclusive CUDA, the
 expert mirror and KV format. Trials disable prompt and conversation caching,
 use temporary cache storage and suppress profile saves. `--ple-io ram` applies
 only to the trials. Use the same override when serving the tuned file.
@@ -90,10 +93,15 @@ a shared-memory rise of at least half the drop. Where those counters are
 unavailable, low headroom and sustained slowdowns are indirect warnings.
 The tuner leaves driver settings alone.
 
+### Several slots
+
+With `parallel` above 1, the picks of all stages are compared with the
+original settings once more, with every slot decoding at once. If they are
+more than 3% slower there, the original settings stay.
+
 The output is a candidate config. Review changed continuations and
 [check quality](precision/quality.md#expert-placement-and-quality) before
-deployment. These are short, single-slot workloads. Retest at typical KV
-occupancy and concurrency. A short run cannot prove that paging never occurs.
+deployment. These are short workloads. Retest at typical KV occupancy. A short run cannot prove that paging never occurs.
 
 ## What it does
 

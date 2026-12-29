@@ -21,7 +21,7 @@
 | 层拆分 | 支持，需要匹配的卡，启动时定价 | 未测试 | 不支持 |
 | 并行槽位 | 支持；每个槽位都会 drafting | 支持；每个槽位都会 drafting | 支持；每个槽位都会 drafting |
 | 有损标志 | `--relaxed-drafting`、`--route-prior`、`--route-tail-skip`（关闭） | 相同的标志（关闭），未测试 | 无 |
-| 空闲睡眠与唤醒 | 支持（Linux） | 未测试 | 未测试 |
+| 空闲睡眠与唤醒 | 支持 | 支持；已在 Windows 上测试 | 支持；已在 Windows 上测试 |
 | `qwada-bench --quality` | 支持 | 支持 | 不支持（[评分方式](../precision/mistral5-nano.md#与参考基准相比的质量)） |
 | 指南 | [指南](qwen38-flash-next.md) | [指南](qwen4-35b-a3b.md) | [指南](mistral5-nano.md) |
 | 精度 | [精度](../precision/qwen38-flash-next.md) | [精度](../precision/qwen4-35b-a3b.md) | [精度](../precision/mistral5-nano.md) |

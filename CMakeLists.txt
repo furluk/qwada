@@ -324,6 +324,8 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q6k_head.cu
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
+    src/models/qwen4exp/kernels/shared_gate_up.cu
+    src/models/qwen4exp/kernels/draft_projection.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
 # ---- engine -----------------------------------------------------
@@ -808,6 +810,10 @@ add_executable(shared_expert_parity tests/models/qwen4exp/kernels/shared_expert_
 target_include_directories(shared_expert_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(shared_expert_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 qwada_gpu_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
+add_executable(shared_gate_up_parity tests/models/qwen4exp/kernels/shared_gate_up_parity.cpp)
+target_include_directories(shared_gate_up_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(shared_gate_up_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+qwada_gpu_test(NAME shared_gate_up_parity COMMAND shared_gate_up_parity)
 
 # the MoE half of a decode layer: the engine's launch sequence against the persistent experts kernel (GPU, synthetic)
 add_executable(pk_moe_bench tests/models/qwen4exp/kernels/pk_moe_bench.cpp)

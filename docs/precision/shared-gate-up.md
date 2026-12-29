@@ -20,7 +20,7 @@ No additional workspace or persistent memory is needed.
 
 ## Parity and timing · RTX 4090 at 450 W, development A/B
 
-Run `mmvq_multi_parity --exclusive-cuda --bench`. For each format and
+Run `shared_gate_up_parity --exclusive-cuda --bench`. For each format and
 window width, compare two random matrices against independent multi-column
 and single-column calls, and a CPU reference using dequantized weights
 and a double-precision dot product. Check repeated and distinct tokens,

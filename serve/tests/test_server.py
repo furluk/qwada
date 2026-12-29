@@ -1838,6 +1838,26 @@ class LoadProgress(unittest.TestCase):
         bars.say("[server] warning: x")
         self.assertIn("\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K[server] warning: x\n", out.getvalue())
 
+    def test_the_percentage_counts_planned_copies_and_never_falls(self):
+        from serve.engine.progress import LoadBars
+        bars = LoadBars(Tty())
+        seen = []
+        def at(target, done, total, **kw):
+            bars.update(target, done << 30, total << 30, **kw)
+            seen.append(bars.progress()["percent"])
+        self.assertIsNone(bars.progress()["percent"])
+        bars.set_total(60 << 30)
+        bars.set_plan("cuda0", 40 << 30, copy=True)                    # the most the copies can take
+        at("ram", 50, 50)
+        at("cuda0", 10, 10)
+        bars.set_plan("cuda0", 20 << 30, copy=True)                    # what they take
+        at("cuda0", 10, 20, copy=True)
+        bars.set_plan("cuda1", 60 << 30, copy=True)                    # one more, told late
+        at("cuda0", 20, 20, copy=True)
+        at("cuda1", 60, 60, copy=True)
+        self.assertEqual(seen, [50, 60, 87, 87, 99])
+        self.assertEqual(bars.progress()["gib"], {"ram": 50.0, "cuda0": 10.0})
+
     def test_bars_follow_the_order_targets_start_loading(self):
         from serve.engine.progress import LoadBars
         out = Tty()

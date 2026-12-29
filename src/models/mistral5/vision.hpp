@@ -8,6 +8,7 @@
 // embeddings; the other two keep their own.
 #pragma once
 
+#include "qwada/core/load_progress.hpp"
 #include "qwada/vision/preprocess.hpp"
 
 #include <cstddef>
@@ -48,8 +49,8 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Reads the pack's image tensors from `fd`.
-    bool load(const Pack& pack, int fd, int max_rows, std::string& err);
+    /// Reads the pack's image tensors from `fd`; `progress` counts their bytes.
+    bool load(const Pack& pack, int fd, int max_rows, core::LoadProgress& progress, std::string& err);
     bool loaded() const { return impl_ != nullptr; }
     uint64_t weight_bytes() const;
     /// A picture file decoded (a transparent one over white) and preprocessed.

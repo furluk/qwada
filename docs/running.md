@@ -128,9 +128,16 @@ the time saved by accepting more proposals.
 
 ## Sleep: `--idle-sleep`
 
-After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
-RAM copy of the experts stay. The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
-free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
+After the given seconds without requests, the engine frees VRAM for other programs. The process, its RAM copy of the experts and the
+conversations stay, and the next request wakes it in seconds.
+
+- **Linux:** all of its VRAM. The driver moves the GPU state to host memory; the server stays awake when that would not fit in free RAM
+  with 8 GiB to spare.
+- **Windows:** the expert cache, most of its VRAM. Dense weights, KV and buffers stay on the card, because the driver cannot suspend a
+  process there.
+
+With `--exclusive-cuda`, CUDA programs that start during the sleep see the GPU. VRAM they still hold at the wake is missing from the
+expert cache until the next sleep or restart. `--idle-unload` ends the process instead, which frees everything on both.
 
 ## Memory floors
 
@@ -175,7 +182,7 @@ reserve of 0 or more; a negative reserve uses most of it.
 
 `--exclusive-cuda` hides the engine's GPUs from CUDA programs that start while it runs, such as another inference server or PyTorch.
 Once the engine has started CUDA, it adds its cards to the NVIDIA driver's global "CUDA - GPUs" setting, and it takes them out when
-it ends. Those programs see no GPU and run on the CPU or fail. Programs already running keep their GPU. Graphics programs (games,
+it ends or [sleeps](#sleep---idle-sleep). Those programs see no GPU and run on the CPU or fail. Programs already running keep their GPU. Graphics programs (games,
 browsers, the desktop) and CUDA programs in WSL2 or Docker containers do not read the setting. A vision sidecar on the same GPU must
 start before the engine. An engine that is killed leaves the setting in place; the next engine start removes it, as does NVIDIA
 Control Panel > Manage 3D settings > CUDA - GPUs. Windows only.

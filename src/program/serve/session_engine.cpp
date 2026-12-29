@@ -172,10 +172,10 @@ public:
         }
         return memory_reply(reserve, slots, reply);
     }
-    void sleep_command(bool down, std::string& e) override {
+    void sleep_command(Sleep to, std::string& e) override {
         std::string reply;
         int64_t slots = 0;
-        if (const qwada::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
+        if (const qwada::model::Result r = session().set_low_memory(to != Sleep::awake, slots); !r.ok()) {
             e = r.message;
             return;
         }

@@ -143,6 +143,8 @@ public:
     bool ahead(int reader, int64_t rows, std::string& err);
     /// Whether they still can, for a window each.
     bool beside(int reader) const;
+    /// Between requests: the experts' copies give their VRAM to the driver, or have it back.
+    bool set_low(bool low, std::string& err);
     /// While `still`, no cells move: some of the experts' copies are lent.
     void keep_still(bool still) { still_ = still; }
 

@@ -395,8 +395,7 @@ class Service:
         except (ValueError, EngineDied) as e:
             print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
             return
-        print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
-              flush=True)
+        print(f"[server] model awake in {time.time() - t:.1f} s", flush=True)
 
     sleep_refused_at = None                              # the request an idle sleep was last refused after
     SLEEP_RAM_MARGIN_MIB = 8192                          # RAM left free once the GPU state is in host memory
@@ -404,7 +403,7 @@ class Service:
     def sleep(self, idle_for: float | None = None) -> str:
         """Put the engine to sleep between requests: its VRAM released, its process and RAM state kept, the next
         request wakes it. "asleep", "not loaded", "busy", "no ram" or "unsupported"."""
-        if not hasattr(self.engine, "sleep") or not self.engine.can_sleep():
+        if not hasattr(self.engine, "sleep"):
             return "unsupported"
         if self.stopping.is_set():                      # shutdown: the engine is being ended, not put to sleep
             return "busy"
@@ -429,14 +428,16 @@ class Service:
                 return "unsupported"
             t = time.time()
             try:
-                self.engine.sleep(ram_check=self._sleep_fits)
+                out = self.engine.sleep(ram_check=self._sleep_fits)
             except ValueError as e:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
                 print(f"[server] warning: the model stays awake ({e})", flush=True)
                 return "no ram" if "RAM" in str(e) else "unsupported"
+            held = "its VRAM is free" if getattr(self.engine, "suspended", False) else \
+                f"its expert cache is off the card, {out.get('vram_free_mib', '?')} MiB free"
             print(f"[server] model asleep{f' after {idle_for:.0f} s idle' if idle_for else ''} in {time.time() - t:.1f} s: "
-                  "its VRAM is free, the next request wakes it", flush=True)
+                  f"{held}, the next request wakes it", flush=True)
             return "asleep"
         finally:
             if ctl is not None:
@@ -473,10 +474,6 @@ class Service:
     def start_idle_sleep(self, announce: bool = True, name: str | None = None):
         """Put the model to sleep after idle_sleep_s; `announce` prints the line, naming `name` when given."""
         if not self.idle_sleep_s or not hasattr(self.engine, "sleep"):
-            return
-        if not self.engine.can_sleep():
-            print("[server] warning: idle sleep is not available here (the driver cannot suspend a process); "
-                  "use idle_unload", flush=True)
             return
         if announce:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)

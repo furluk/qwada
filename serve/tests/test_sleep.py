@@ -1,5 +1,6 @@
 """Idle sleep: the engine sleeps between requests (its VRAM released, its process kept) and the next request wakes it."""
 import json
+import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -19,13 +20,10 @@ class SleepyEngine(ProcessEngine):
     def __init__(self, tok):
         self.reply = MockEngine(tok, "Hello.", max_context=4096)
         self.max_context, self.info, self.last = 4096, {}, {}
-        self.asleep, self.unloaded, self.progress, self.restore_s = False, False, None, 0.0
+        self.asleep, self.unloaded, self.progress = False, False, None
         self.sleeps, self.wakes, self.closes = 0, 0, 0
 
     def alive(self):
-        return True
-
-    def can_sleep(self):
         return True
 
     def sleep(self, ram_check=None, timeout=120.0):
@@ -102,9 +100,50 @@ class IdleSleep(unittest.TestCase):
             self.assertEqual(self.svc.sleep(), "busy")
         self.assertEqual(self.engine.sleeps, 0)
 
-    def test_unsupported_without_the_driver(self):
-        with mock.patch.object(self.engine, "can_sleep", return_value=False):
+    def test_stays_awake_when_the_engine_refuses(self):
+        with mock.patch.object(self.engine, "sleep", side_effect=ValueError("not while batch slots are decoding")):
             self.assertEqual(self.svc.sleep(), "unsupported")
+
+
+class SleepCommands(unittest.TestCase):
+    """What sleep and wake ask of the engine and of the driver."""
+
+    def engine(self):
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.sleep_lock, e.asleep, e.suspended = threading.RLock(), False, False
+        e.proc = mock.Mock(pid=7)
+        e._vram_command = mock.Mock(return_value={"vram_free_mib": 13000})
+        return e
+
+    def sent(self, e):
+        return [c.args[0] for c in e._vram_command.call_args_list]
+
+    def test_only_the_cache_where_the_driver_cannot_suspend(self):
+        e = self.engine()
+        with mock.patch("serve.engine.process.suspend") as driver:
+            driver.available.return_value = False
+            ram = mock.Mock(return_value="RAM: too little")          # nothing moves to RAM: not asked
+            self.assertEqual(e.sleep(ram_check=ram)["vram_free_mib"], 13000)
+            self.assertEqual((e.asleep, e.suspended), (True, False))
+            e.wake()
+        self.assertFalse(e.asleep)
+        self.assertEqual(self.sent(e), ["SLEEP cache", "WAKE"])
+        ram.assert_not_called()
+        driver.suspend.assert_not_called()
+        driver.resume.assert_not_called()
+
+    def test_the_whole_process_where_it_can(self):
+        e = self.engine()
+        with mock.patch("serve.engine.process.suspend") as driver:
+            driver.available.return_value = True
+            driver.suspend.return_value = driver.resume.return_value = None
+            e.sleep()
+            self.assertEqual((e.asleep, e.suspended), (True, True))
+            e.wake()
+        self.assertEqual((e.asleep, e.suspended), (False, False))
+        self.assertEqual(self.sent(e), ["SLEEP", "WAKE"])
+        driver.suspend.assert_called_once_with(7)
+        driver.resume.assert_called_once_with(7)
 
 
 if __name__ == "__main__":

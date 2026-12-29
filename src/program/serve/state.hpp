@@ -66,6 +66,8 @@ std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
 
 enum class Flow { proceed, next, quit, error };
+/// What an idle engine keeps on the card: everything, all but the expert cache, or that and the driver suspends it next.
+enum class Sleep { awake, cache, suspended };
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
 // a driver that pages GPU memory do so, and a graph spinning on a host flag then never finishes.  A driver that
@@ -131,7 +133,7 @@ public:
     virtual void script_command(const std::string& line) = 0;
     virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
-    virtual void sleep_command(bool down, std::string& e) = 0;
+    virtual void sleep_command(Sleep to, std::string& e) = 0;
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     /// The most unread tokens a joint read of several slots' prompts may hold (0: the model has none).

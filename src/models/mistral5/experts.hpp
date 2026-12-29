@@ -77,6 +77,10 @@ public:
     /// What give_up() took and `pages` holds goes back behind the copies, filled again beside the next windows.
     bool take_back(core::vmm::Transfer& pages, std::string& err);
 
+    /// Between requests: what give_up() can take goes back to the driver, or comes back with experts in it, less what other
+    /// programs have taken since.
+    bool set_low(bool low, int64_t least, std::string& err);
+
     // ---- the slots a prompt borrows, the last ones; the streams idle
     /// The slots that can be lent (not the drafter's), and the most halves of a layer without a copy while `slots` are.
     int64_t lendable() const;

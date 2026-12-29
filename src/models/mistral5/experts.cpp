@@ -51,6 +51,7 @@ struct Experts::Impl {
     std::vector<uint8_t> layer_off;        // [layer]
     Placement where;
     bool lent = false;                     // slots are lent: the copies stay where they are
+    int64_t given = 0, free_low = 0;       // set_low(): the VRAM the driver has back, and what was free then
     int64_t draft_slots = 0;               // the drafter's slots, the first ones
     std::vector<Placement::Move> coming;   // the copies on their way, until arrived
     cudaStream_t copy = nullptr;
@@ -566,6 +567,37 @@ bool Experts::take_back(core::vmm::Transfer& pages, std::string& err) {
     const bool ok = p.cache.grow(p.cache.mapped_bytes() + (int64_t) pages.bytes(), err, &pages);
     p.where.resize(p.cache.slots());
     return ok;
+}
+
+bool Experts::set_low(bool low, int64_t least, std::string& err) {
+    Impl& p = *impl_;
+    if (!p.cache.valid()) return true;
+    size_t free_b = 0, total_b = 0;
+    const int64_t had = p.cache.mapped_bytes();
+    if (low) {
+        core::vmm::Transfer none(core::vmm::granularity(), 0);
+        if (const uint64_t bytes = spare(least); bytes > 0 && !give_up(bytes, least, none, err)) return false;
+        p.given += had - p.cache.mapped_bytes();
+        cudaMemGetInfo(&free_b, &total_b);
+        p.free_low = (int64_t) free_b;
+        return true;
+    }
+    if (p.given == 0) return true;
+    cudaMemGetInfo(&free_b, &total_b);
+    const int64_t taken = std::max<int64_t>(p.free_low - (int64_t) free_b, 0);
+    std::string why;
+    if (taken < p.given) p.cache.grow(had + p.given - taken, why);
+    p.given -= p.cache.mapped_bytes() - had;
+    p.free_low = (int64_t) free_b - (p.cache.mapped_bytes() - had);
+    if (p.given > 0)
+        log::warn(kArea, "experts: %.2f GiB of VRAM did not come back, other programs hold it", (double) p.given / 1073741824.0);
+    p.where.resize(p.cache.slots());
+    for (;;) {
+        std::vector<Placement::Move> m = p.where.fills(kFills);
+        if (m.empty()) return true;
+        p.start(std::move(m));
+        if (!settle(err)) return false;
+    }
 }
 
 uint8_t* Experts::lend(int64_t slots) {

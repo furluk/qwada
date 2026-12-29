@@ -100,6 +100,19 @@ bool Windows::change(uint64_t takes, uint64_t gives, const std::function<bool(co
     return false;
 }
 
+bool Windows::set_low(bool low, std::string& err) {
+    if (prompt_ && !prompt_->end(err)) return false;
+    if (still()) {
+        err = "a read holds the experts' VRAM";
+        return false;
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "the stream failed";
+        return false;
+    }
+    return m_.experts().set_low(low, prompt_ ? prompt_->least_slots() : 0, err);
+}
+
 // The slot's first `positions` backed and no more.
 bool Windows::move_cells(int slot, int64_t positions, std::string& err) {
     const size_t had = cells_.granules_of(slot), need = cells_.granules(positions);

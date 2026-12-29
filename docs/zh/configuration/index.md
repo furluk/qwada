@@ -66,7 +66,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | `open` | server | 开关 | 关闭 | 就绪后打开网页。 |
 | `lazy` | server | 开关 | 关闭 | 首次请求时加载模型。单模型配置在此模式下关闭独立图像编码器，动态视觉仍可用。多模型配置会在加载目标模型时启动其独立编码器。 |
 | `idle-unload` | 条目 | 秒 | 关闭 | 空闲这么久后卸载。为其他程序让出 VRAM。 |
-| `idle-sleep` | 条目 | 秒 | 关闭 | 空闲这么久后睡眠：VRAM 释放、RAM 保留，几秒内唤醒。仅 Linux。[运行](../running.md#睡眠--idle-sleep) |
+| `idle-sleep` | 条目 | 秒 | 关闭 | 空闲这么久后睡眠：VRAM 释放（Windows 上为专家缓存的部分）、RAM 保留，几秒内唤醒。[运行](../running.md#睡眠--idle-sleep) |
 | `min-free-vram-mib` | 条目 | 整数 | 关闭 | 只有空闲 VRAM 达到这个量才加载未加载的模型；否则 503。 |
 | `grammar` | 条目 | 开关（`--no-grammar`） | 开启 | 在引擎内把工具调用和 JSON 格式（`json_object`、`json_schema`）约束到 schema。关闭时其他 JSON 格式以 400 拒绝。 |
 | `max-payload-mib` | server | MiB | `256` | 服务器读取的最大请求体；更大的得到 413。 |

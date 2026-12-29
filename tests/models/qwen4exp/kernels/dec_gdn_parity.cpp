@@ -1019,7 +1019,7 @@ void bench_seg(cudaStream_t s) {
     const size_t SF = (size_t) S * HV * S + (size_t) C * 3;
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    for (const auto& [nseg, per] : {std::pair{1, 1}, {2, 1}, {5, 1}, {8, 1}, {4, 2}, {2, 4}, {1, 8}}) {
+    for (const auto& [nseg, per] : {std::pair{1, 1}, {2, 1}, {5, 1}, {8, 1}, {4, 2}, {2, 4}, {1, 8}, {3, 5}, {4, 4}}) {
         const int R = nseg * per;
         float* st = upload(randn(NL * nseg * SF, 0.1f, rng));
         float *d_qkv = upload(randn((size_t) R * C, 1.f, rng)), *d_z = upload(randn((size_t) R * ZV, 1.f, rng)),

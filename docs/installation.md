@@ -98,4 +98,4 @@ The programs are in `bin/`. `bin/qwada --help` lists the options and needs no GP
 - **Memory:** `-j` runs one compiler per CPU thread. If the build runs out of RAM, give a lower number, such as `-j 8`.
 - **Tests:** see [building and testing](building.md#tests).
 
-Continue with the [Python dependencies](../README.md#install-python-dependencies) in the README.
+Continue with the [Python dependencies](../README.md#install-python-dependencies) in the README, then run the [setup](setup.md).

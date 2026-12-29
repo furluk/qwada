@@ -2,7 +2,7 @@
 
 [简体中文](../zh/configuration/index.md)
 
-Every setting: server options, engine flags, and the sampling fields. Effects on speed and precision: [running](../running.md),
+Every setting: server options, engine flags, and the sampling fields. [Setup](../setup.md) writes a config file that fits the machine. Effects on speed and precision: [running](../running.md),
 [precision](../precision/index.md).
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)

@@ -139,6 +139,17 @@ py -3 -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
+### 设置模型
+
+`qwada setup` 会打开一个页面，为你的机器写出配置文件。选择模型、槽位和上下文，查看它们占用多少 RAM 和 VRAM，然后让它下载模型并调优引擎。
+最后它会给出启动服务器的命令。[设置向导](docs/zh/setup.md)
+
+```sh
+bin/qwada setup
+```
+
+接下来的两节是手动完成同样步骤的方法。
+
 ### 构建 Qwen4 模型包
 
 下载 UD-IQ4_XS GGUF 分片和 BF16 视觉投影器。获取 BF16 张量及 MTP 草稿模型，然后构建 `.basalt` 模型包。请为下载文件和输出模型包留出磁盘空间。[模型文件指南](docs/zh/model-file.md#qwen4-35b-a3b-pack)
@@ -203,7 +214,7 @@ bin\qwada.exe serve --config qwada_config.json
 部分简体中文文档沿用自 Adamant，后续更新借助了 AI。我不会中文，无法核对中文版中的事实是否准确，也无法判断措辞和语气是否得体。
 如有错漏或措辞不当，敬请谅解。
 
-- **运行：**[运行](docs/zh/running.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
+- **运行：**[设置向导](docs/zh/setup.md)、[运行](docs/zh/running.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
   [采样](docs/zh/configuration/sampling.md)、[图像来源](docs/zh/configuration/image-sources.md)、
   [诊断](docs/zh/configuration/diagnostics.md)、[qwada-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
 - **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、[Mistral 5 Nano](docs/zh/models/mistral5-nano.md)、

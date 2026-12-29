@@ -19,6 +19,8 @@ qwada-probe --model PACK.basalt -- ENGINE FLAGS...
 
 ## Tune a serving config
 
+[Setup](setup.md) can run the tuner for you and write its picks into your config file. To run it yourself:
+
 Build the current engine and run the tuner from the source checkout with
 the server's Python environment. Unload the serving model first so the
 benchmark has the GPU to itself. Add `--dry-run` to check the configured

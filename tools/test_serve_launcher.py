@@ -57,6 +57,13 @@ class ServeLauncher(unittest.TestCase):
         self.assertEqual(self.served("--max-context", "4096", "--parallel", "4", "--config", "c.json"),
                          ["--max-context", "4096", "--parallel", "4", "--config", str(self.dir / "c.json")])
 
+    def test_setup_gets_its_flags_and_the_folder_it_was_typed_in(self):
+        r = subprocess.run([str(ENGINE), "setup", "--slots", "2", "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.out.read_text().splitlines()
+        self.assertEqual(argv[:3], ["-m", "serve.setup", "--engine-bin"])
+        self.assertEqual(argv[4:], ["--base", str(self.dir), "--slots", "2"])
+
 
 if __name__ == "__main__":
     unittest.main()

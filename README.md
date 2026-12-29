@@ -142,6 +142,17 @@ Install the requirements in the active environment. They include the Hugging Fac
 python -m pip install -r requirements.txt
 ```
 
+### Set up a model
+
+`qwada setup` opens a page that writes a config file for your machine. Pick the models, slots and context, see what they take in RAM
+and VRAM, and let it download the model and tune the engine. It ends with the command that starts the server. [Setup](docs/setup.md)
+
+```sh
+bin/qwada setup
+```
+
+The next two sections do the same by hand.
+
 ### Build the Qwen4 model pack
 
 Download the UD-IQ4_XS GGUF shards and BF16 vision projector. Fetch the BF16 tensors and MTP drafter, then build the `.basalt` pack. Allow disk space for both the downloads and the output pack. [Model file guide](docs/model-file.md#qwen4-35b-a3b-pack)
@@ -209,7 +220,7 @@ Q5_K formats use the same kernels. A pack can be built locally from a GGUF, draf
 Parts of the Simplified Chinese documentation were inherited from Adamant and have been updated with AI assistance.
 I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chinese text. I'm sorry for any errors or awkward wording.
 
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+- **Run:** [setup](docs/setup.md), [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [diagnostics](docs/configuration/diagnostics.md), [qwada-probe](docs/probe.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [Mistral 5 Nano](docs/models/mistral5-nano.md),

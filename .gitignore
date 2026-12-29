@@ -15,6 +15,7 @@ __pycache__/
 /packs/
 /mtp/
 /tmp/
+/qwada_local*.json*
 /third_party/cutlass/
 /.ccache/
 .DS_Store

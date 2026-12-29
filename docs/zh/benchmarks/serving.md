@@ -97,7 +97,7 @@
 
 ## 方法
 
-- **设置：**[调优配置](../../../example_tuned_qwada_config.json)，不启用 `exclusive-cuda` 和磁盘缓存。单个请求使用 `parallel` 1，四个请求使用
+- **设置：**[调优配置](../../../example_tuned_qwada_config.json)，不启用 `exclusive-cuda`、`prefill_hybrid_max` 和磁盘缓存。单个请求使用 `parallel` 1，四个请求使用
   `parallel` 4 和 `slot-full-context`。Flash-Next 的 `kv-ram-mib` 为 12,672，Mistral 为 21,504，足够四个完整的上下文。
 - **提示词：**英文维基百科文本（WikiText-2），比标明的上下文最多短 4 %，为回复留出空间。每个请求从不同位置开始，最长的提示词之间内容有重叠。温度为 0，推理强度为最低。
 - **预填充**为提示词 token 总数除以最后一个请求得到首个 token 的时间。**解码**在下一条消息上测量，再生成 512 个 token，只计所有回复同时生成的时段。

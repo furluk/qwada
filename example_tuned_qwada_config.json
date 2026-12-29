@@ -9,6 +9,7 @@
       "vision-max-tokens": 16384,
       "video-max-tokens": 64000,
       "kv": "int8",
+      "exp": "prefill_hybrid_max=6656",
       "max-context": 262144,
       "parallel": 4,
       "slot-full-context": true,

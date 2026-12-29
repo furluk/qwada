@@ -18,6 +18,17 @@ namespace mx = qwada::prefill::mxfp4;
 
 namespace {
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
+// n in even parts, each rounded up to whole kMinChunks
+int64_t part(int64_t n, int64_t parts) {
+    constexpr int64_t step = PromptPath::kMinChunk;
+    return (n + parts * step - 1) / (parts * step) * step;
+}
+int64_t key_bound(int64_t last, int64_t context) {
+    constexpr int64_t step = PromptPath::kKeyStep;
+    return std::min((last + step - 1) / step * step, context);
+}
+// the longest of all chunks cost more slots than one pass earns back
+int widest(int64_t rows) { return rows > PromptPath::kPassRows ? PromptPath::kMaxChunk : PromptPath::kMaxChosen; }
 constexpr int kScoreRows = 32;   // rows a pass of the indexer's scores takes at least
 constexpr const char* kArea = "qwada mistral5";
 }  // namespace
@@ -186,12 +197,29 @@ int64_t PromptPath::least_slots() {
     return least_ = m_.experts().slots() - m_.experts().lendable() + (bytes(kLeastChunk, 1, g_.n_expert * Experts::kParts) + slot - 1) / slot;
 }
 
+void PromptPath::longest(int64_t rows, int& R, int& S) {
+    const int64_t pass = part(rows, (rows + kPassRows - 1) / kPassRows);
+    S = (int) ((pass + widest(rows) - 1) / widest(rows)), R = (int) part(pass, S);
+}
+
+int64_t PromptPath::most_slots(int64_t rows, int64_t last) {
+    int R = 0, S = 0;
+    longest(rows, R, S);
+    last_ = key_bound(last, m_.context());
+    const int64_t slot = m_.experts().slot_bytes();
+    return m_.experts().slots() - m_.experts().lendable() + (bytes(R, S, g_.n_expert * Experts::kParts) + slot - 1) / slot;
+}
+
+bool PromptPath::serves(int64_t rows, int64_t last) const {
+    const bool chosen = rows <= kMaxChosen;
+    return open_ && last <= last_ && chosen == chosen_ && (chosen ? rows <= R_ : std::min<int64_t>(rows, kPassRows) <= (int64_t) R_ * S_);
+}
+
 bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err) {
     room = true;
-    const bool chosen = rows <= kMaxChosen, serves = chosen ? rows <= R_ : std::min<int64_t>(rows, kPassRows) <= (int64_t) R_ * S_;
-    if (open_ && last <= last_ && chosen == chosen_ && serves) return true;
+    if (serves(rows, last)) return true;
     if (!end(err)) return false;
-    last_ = std::min((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
+    last_ = key_bound(last, m_.context());
     Experts& ex = m_.experts();
     if (cudaStreamSynchronize(windows_) != cudaSuccess || !wait()) {
         err = "the stream failed";
@@ -200,7 +228,6 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     ex.turn();
     if (!ex.settle(err)) return false;
     const int64_t slot = ex.slot_bytes(), most = ex.lendable();
-    const auto part = [](int64_t n, int64_t parts) { return (n + parts * kMinChunk - 1) / (parts * kMinChunk) * kMinChunk; };
     int R = 0, S = 0;
     int64_t lent = 0;
     const auto fits = [&] {
@@ -209,11 +236,10 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
         for (lent = 0; lent <= most && lent * slot < need(lent);) lent = (need(lent) + slot - 1) / slot;
         return lent <= most;
     };
-    // the longest passes there is room for, of the longest chunks: the longest of all cost more slots than one pass earns back
-    const int widest = rows > kPassRows ? kMaxChunk : kMaxChosen;
+    // the longest passes there is room for, of the longest chunks
     bool found = false;
     for (int64_t pass = part(rows, (rows + kPassRows - 1) / kPassRows); !found; pass = part(pass, 2)) {
-        for (int chunk = widest; !found && chunk >= kLeastChunk; chunk /= 2) {
+        for (int chunk = widest(rows); !found && chunk >= kLeastChunk; chunk /= 2) {
             S = (int) ((pass + chunk - 1) / chunk), R = (int) part(pass, S);
             found = fits();
         }

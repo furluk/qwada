@@ -942,6 +942,7 @@ Flow SessionRequest::read_to(int64_t to) {
             progress_line("PL", base + k);
         };
         pr.stop = [this] { return runtime_.halted(); };
+        pr.alone = !rt_.batch_on();
         pr.between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable {
             rt_.take_read_commands();
             return rt_.windows_beside(done, waiting, from, last);
@@ -1024,6 +1025,7 @@ Flow SessionRuntime::read_joint(std::vector<JointRead>& reads) {
     }
     req[0].live = [](int) { qwada::core::progress_beat(); };
     req[0].stop = [this] { return halted(); };
+    req[0].alone = !batch_on();
     req[0].between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable {
         take_read_commands();
         return windows_beside(done, waiting, from, last);

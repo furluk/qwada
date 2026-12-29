@@ -141,25 +141,34 @@ expert cache until the next sleep or restart.
 
 The web UI's **Sleep** panel turns idle sleep on and off, sets its time and puts the model to sleep or wakes it now. Over HTTP, `POST
 /v1/sleep` does the same: `{"idle_seconds": 300}` sets the time (0: off), `{}` sleeps now, and `POST /v1/load` wakes. Both change
-every model until the server restarts; the config's `idle-sleep` is what a start uses. `--idle-unload` ends the process instead, which frees everything on both.
+every model until the server restarts, or for good once [saved](#settings-in-the-web-ui); the config's `idle-sleep` is what a start uses. `--idle-unload` ends the process instead, which frees everything on both.
 
 ## Settings in the web UI
 
-With `--config`, the page's **Settings** button changes the shown model's settings and saves them to the config file. The file from before
-the first change stays beside it as `.bak`. A setting given on the command line wins over the file, so the page does not change it.
+With `--config`, the page's **Settings** button opens a draft of the config. You can try settings without touching the file, and save
+them when they work. The **i** beside a setting explains it, and a dot marks one that differs from what is running.
 
-- **At once:** sampling defaults, the default answer and thinking lengths, idle sleep and idle unload. New requests use them.
+| Button | What it does |
+| --- | --- |
+| **Load** | Fills the draft from a config file in the same folder, or from the running settings. Nothing else changes. |
+| **Apply** | Puts the draft to work and leaves the file alone. It reads **Reload and apply** when the model has to start again. |
+| **Save** | Writes the draft to its file, applied or not. The file from before the first change stays beside it as `.bak`. |
+| **Save as…** | Writes a new file and goes on with that one. The page shows the command that starts the server with it. |
+
+- **At once:** sampling defaults, the default answer and thinking lengths, idle sleep, idle unload, exclusive CUDA.
 - **After a reload:** slots, context, image and video tokens, the n-gram table, drafter, K/V format, RAM and disk for conversations, the VRAM
-  reserve. The running requests end first, then the engine restarts, and requests that arrive meanwhile wait for it. If the engine does not
-  start with the new settings, the server goes back to the old ones and the page shows the reason.
+  reserve, and most settings the page does not show. The running requests end first, and requests that arrive meanwhile wait. If the
+  engine does not start, the server goes back to what ran before; the draft stays, and the page shows the reason.
+- **After a server restart:** the file's `server` settings, such as the port and [PermiVox](configuration/tool-review.md). The page names those that differ.
 
-**Config file** switches to another config file in the same folder, with other models too, or reads the present one again after you edited it.
-It works like a reload, with the same way back. Waiting requests go to the model of the same name, and fail when the new file has none. The
-file's `server` settings, such as the port and the API key, need a server restart; the page names those that differ.
+A file may list other models. Waiting requests then go to the model of the same name, and fail when there is none. The page names the
+settings it does not show when they differ from the running ones. It does not change settings given on the command line. **Save** asks first
+when another program changed the file, and refuses settings that would not start. The page's **Sleep** and **Exclusive CUDA** panels act at
+once; **Save** keeps their changes too.
 
-Over HTTP: `GET /v1/settings` reads them, `POST /v1/settings` changes them (`{"model": NAME, "live": {"temperature": 0.7}, "load": {"slots":
-2}}`), `POST /v1/settings/preview` tells what the `load` part would take and `POST /v1/settings/open` switches files (`{"config":
-"other.json"}`).
+Over HTTP, `GET /v1/settings` reads the draft and `POST /v1/settings` changes it (`{"model": NAME, "values": {"temperature": 0.7, "slots":
+2}}`). `POST` to `/v1/settings/load` (`{"config": "other.json"}`), `/apply`, `/save` (`{"name": "new.json", "overwrite": true}`, both
+optional) and `/preview`, which tells what the draft takes, do the rest.
 
 ## Stopping the server
 
@@ -222,7 +231,7 @@ browsers, the desktop) and CUDA programs in WSL2 or Docker containers do not rea
 start before the engine. Windows only.
 
 The web UI's **Exclusive CUDA** panel shows whether the engine has the GPU reserved. **Give back** and **Reserve** change that between
-requests until the server restarts; over HTTP, `POST /v1/gpu` takes `{"reserve": false}`.
+requests until the server restarts, or for good once [saved](#settings-in-the-web-ui); over HTTP, `POST /v1/gpu` takes `{"reserve": false}`.
 
 An engine that crashes leaves its cards hidden. The server gives them back within seconds and the panel says so. When the server ended too,
 run `bin/qwada release-gpu`, which prints what it gave back; the next engine start does the same. By hand: NVIDIA Control Panel > Manage

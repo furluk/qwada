@@ -542,6 +542,8 @@ def make_handler(target: Service | Router):
                         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds < 1e9:
                             raise ValueError("idle_seconds: a number of seconds, 0 for no idle sleep")
                         router.idle_sleep(seconds)
+                        if router.settings is not None:
+                            router.settings.note("idle-sleep", seconds)
                         print(f"[server] idle sleep {f'after {seconds:g} s' if seconds else 'off'}", flush=True)
                         self._json(200, {"idle_seconds": seconds})
                         return
@@ -556,17 +558,15 @@ def make_handler(target: Service | Router):
                     if not isinstance(req.get("reserve"), bool):
                         raise ValueError("reserve: true or false")
                     try:
-                        self._json(200, {"status": router.shown().hide_gpu(req["reserve"])})
+                        status = router.shown().hide_gpu(req["reserve"])
+                        if router.settings is not None:
+                            router.settings.note("exclusive-cuda", req["reserve"])
+                        self._json(200, {"status": status})
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/settings", "/v1/settings/preview", "/v1/settings/open"):
-                    if not self._own_page("the settings can be changed"):
-                        return
-                    if router.settings is None:
-                        raise ValueError("start the server with --config FILE to change settings")
-                    do = {"/v1/settings": router.settings.change, "/v1/settings/preview": router.settings.preview}
-                    self._json(200, do.get(path, router.settings.open)(req))
+                if path == "/v1/settings" or path.startswith("/v1/settings/"):
+                    self._change_settings(path, req)
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):
@@ -720,13 +720,28 @@ def make_handler(target: Service | Router):
             return complete
 
         def _settings(self, name):
-            """GET /v1/settings: the config file's settings for a model."""
+            """GET /v1/settings: the page's draft of a config, seen from a model."""
             try:
                 if router.settings is None:
                     raise ValueError("start the server with --config FILE to change settings")
                 self._json(200, router.settings.view(name))
             except (ValueError, OSError) as e:
                 self._json(400, {"error": {"message": str(e)}})
+
+        def _change_settings(self, path, req):
+            """POST /v1/settings: the page's draft of a config, and what is done with it."""
+            if not self._own_page("the settings can be changed"):
+                return
+            if router.settings is None:
+                raise ValueError("start the server with --config FILE to change settings")
+            do = {"/v1/settings": "edit", **{f"/v1/settings/{x}": x for x in ("preview", "load", "apply", "save")}}.get(path)
+            if do is None:
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            try:
+                self._json(200, getattr(router.settings, do)(req))
+            except OSError as e:
+                raise ValueError(f"the config file: {e.strerror or e}") from None
 
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""

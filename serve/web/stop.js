@@ -11,7 +11,7 @@ function drawStop() {
   $("#open-stop").hidden = !M || !!stopping;
   text($("#stop-title"), gone ? "Server stopped" : stopping ? "Stopping the server" : "Stop the server?");
   text($("#stop-text"), stopError || (gone ? "Start it again from the terminal."
-    : !stopping ? `${running ? `${s} ` : ""}New requests are refused from then on. Conversations are saved if the disk cache is on.`
+    : !stopping ? `${running ? `${s} ` : ""}New requests are refused from then on. Conversations are saved if the disk cache is on.${M?.settings?.saved === false ? " The running settings are not saved in a file: Settings can do that." : ""}`
     : stopping.now || !running ? "The engine is shutting down and gives its memory back."
     : `${s} The server stops when ${running === 1 ? "it ends" : "they end"}.`));
   $("#stop-wait").hidden = !!stopping || !running;

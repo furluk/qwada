@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,10 +195,16 @@ def read_settings(ap, argv: list[str]) -> list[tuple]:
         fail(f"--config: {e}")
 
 
+def check_all(settings: list[tuple], known) -> list[dict]:
+    """check_model() of each model of read_settings(), side by side: the engine answers for each on its own."""
+    with ThreadPoolExecutor() as pool:
+        return list(pool.map(lambda m: check_model(m[0], m[2], m[3], m[1], known), settings))
+
+
 def read_models(ap, argv: list[str], known) -> list[tuple]:
     """(options, checked model) of each model a command line and its config file name."""
-    return [(a, check_model(a, file_engine, cli_engine, used, known))
-            for a, used, file_engine, cli_engine in read_settings(ap, argv)]
+    settings = read_settings(ap, argv)
+    return [(m[0], cfg) for m, cfg in zip(settings, check_all(settings, known))]
 
 
 def model_sampling(a, cfg: dict) -> dict:
@@ -378,8 +385,7 @@ def main() -> int:
                               TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
     known = engine_flags_of(a.engine_bin) if a.engine_bin else None
-    cfgs = [check_model(m, file_engine, cli_engine, used_argv, known)
-            for m, used_argv, file_engine, cli_engine in settings]
+    cfgs = check_all(settings, known)
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:

@@ -1,6 +1,6 @@
 """Bind PermiVox to QwAda's inference loop and Anthropic event stream."""
 from contextlib import closing
-from functools import partial
+from functools import lru_cache, partial
 
 from serve.api.grammar import REQUEST_KEY
 
@@ -15,6 +15,17 @@ def require_permivox():
             or not all(callable(getattr(permivox, name, None)) for name in ("review", "review_context"))):
         raise RuntimeError("--local-tool-review requires a compatible PermiVox installation")
     return permivox
+
+
+@lru_cache
+def permivox_problem() -> str | None:
+    """Why the page cannot offer local tool review; None: it can."""
+    try:
+        require_permivox()
+    except RuntimeError as e:
+        return "PermiVox is not installed for this server." if isinstance(e.__cause__, ImportError) else \
+            "The installed PermiVox version does not work with this server."
+    return None
 
 
 def review_backend(options):

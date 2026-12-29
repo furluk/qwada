@@ -57,6 +57,9 @@ function reviewFields() {
   lock(out[0], !!V.permivox && !on);
   lock(out[1], !!V.permivox || !on);
   lock(out[2], !!V.permivox || !on || now["permivox-backend"] === "classic");
+  const run = V.runs?.["local-tool-review"] && V.runs["permivox-dashboard"];
+  if (run) out.push(F.el("div", { className: "wide" }, F.el("button", { type: "button", id: "pv-open", textContent: "Open the dashboard", disabled: !PV.online, onclick: openPermiVox }),
+    PV.online ? null : F.el("small", { textContent: ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname) ? "It does not run. The server's log says why." : "Only on the PC that the server runs on." })));
   return V.permivox ? [...out, F.el("p", { className: "su-say wide", textContent: V.permivox })] : out;
 }
 function lockFixed() {

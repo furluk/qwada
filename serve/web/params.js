@@ -7,7 +7,7 @@ const PARAMS = {
   video_tokens: ["Tokens per video", "", "The most that one video may take. With more, long videos keep more frames or sharper ones, and reading takes longer."],
   table_in_ram: ["n-gram table", "", "A large lookup table that belongs to the model. In RAM, long prompts are read faster. On the SSD the RAM stays free, and replies are nearly as fast."],
   drafter: ["Drafter", "", "A small helper model guesses the next few tokens and the main model checks them. Good guesses make replies faster; the quality stays the same, because wrong guesses are thrown away. MTP is part of the model file."],
-  kv: ["K/V format", "", "How exactly the model stores its memory of a conversation, the K/V cache. fp16 is the most exact. The 8-bit formats need about half the space and come very close. q4_0 and k8v4 are smaller still and lose a little more."],
+  kv: ["K/V format", "", "How exactly the model stores its memory of a conversation, the K/V cache. The engine is optimized for int8: its fastest attention code runs with it, it needs about half the space of fp16 and comes very close in quality. fp16 is the most exact. q4_0 and k8v4 are smaller still and lose a little more."],
   kv_ram_mib: ["RAM for long conversations", "MiB", "When conversations need more video memory than there is, parts of them move to this RAM. All slots share it. When it is full as well, new requests wait until another one ends."],
 
   temperature: ["Temperature", "", "How freely the model picks its words. 0 always takes the likeliest token, which suits code and facts. Around 1 gives more varied text; much higher becomes erratic."],
@@ -39,5 +39,5 @@ const PARAMS = {
 
   local_tool_review: ["Local tool review", "", "Before an agent such as Claude Code runs a command, the model on this server checks it and marks what looks dangerous. It needs PermiVox, and it can miss dangerous commands or stop harmless ones. Do not rely on it for projects you do not trust."],
   permivox_backend: ["Reviewer", "", "Embedded learns from your decisions and keeps them on this computer. Classic judges each command on its own and remembers nothing. Automatic follows PermiVox's own environment settings."],
-  permivox_dashboard: ["Dashboard", "", "Opens PermiVox's own page on this computer, where you see its suggestions and change its rules. It keeps running when the server ends."],
+  permivox_dashboard: ["Dashboard", "", "Starts PermiVox's own page on this computer, where you see its suggestions and change its rules. Open it from here or from the top of this page. It keeps running when the server ends."],
 };

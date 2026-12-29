@@ -506,7 +506,7 @@ function draw() {
   setState(live.state || "idle", weights ? "Loading" : ld ? "Waking up" : live.queued > 0 ? `${name} · ${live.queued} queued` : none ? models.some(m => m.status.value === "failed") ? "Load failed" : "No model" : name);
   const pct = weights && num(ld.percent) ? ld.percent : null;
   text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
-  $("#pbar").hidden = !weights; $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
+  $("#pbar").hidden = !weights; $("#pbar").classList.toggle("wait", !pct); $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
   text($("#model"), eng.model || "");
   drawModels(models, eng.model);
   drawSide(M.hardware || {}, M.hardware_static || {}, hist, eng, reqs[0]);
@@ -571,19 +571,21 @@ $("#auth").onsubmit = e => {
   e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("qwada.key", apiKey);
 };
 
+let PV = {};                                                 // the PermiVox dashboard as last asked: {online, port, pending}, or {} without one
+function openPermiVox() { window.open(`http://127.0.0.1:${PV.port}/#suggestions`, "_blank", "popup,noopener,width=1200,height=860"); }
+$("#permivox").onclick = openPermiVox;
 async function pollPermiVox() {
   const link = $("#permivox");
   try {
-    const status = await get("api/permivox");
+    const status = PV = await get("api/permivox");
     link.hidden = typeof status.online !== "boolean";
     const count = status.pending || 0;
     link.toggleAttribute("data-pending", count > 0);
     text($("#pv-count"), status.online ? String(count) : "!");
-    link.title = status.online ? `PermiVox · ${count} pending suggestions` : "PermiVox dashboard offline";
+    link.title = status.online ? `Open the PermiVox dashboard · ${count} pending suggestions` : "The PermiVox dashboard does not run";
     link.setAttribute("aria-label", link.title);
-    if (status.online && status.port === 8765) link.href = "http://127.0.0.1:8765/#suggestions";
-    else link.removeAttribute("href");
-  } catch { link.hidden = true; }
+    link.disabled = !status.online;
+  } catch { link.hidden = true; PV = {}; }
   setTimeout(pollPermiVox, 2000);
 }
 if (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) pollPermiVox();

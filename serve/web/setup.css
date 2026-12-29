@@ -99,7 +99,7 @@ div.su-ck > label { cursor: pointer; }
 #set-notes ul { margin: 0 0 6px; padding-left: 17px; font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
 #set-notes code { font: 400 12px/1.5 var(--font-mono); overflow-wrap: anywhere; user-select: all; }
 .su.one [data-diff] label::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; }
-#set-notes button, .su-mem > button { padding: 8px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; font-weight: 500; }
+#set-notes button, .su-mem > button, #pv-open { padding: 8px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; font-weight: 500; }
 .su input:disabled, .su select:disabled { opacity: .5; }
 .su-ck:has(input:disabled) label { opacity: .5; cursor: default; }
 .set-foot { flex: none; padding: 12px 20px; background: var(--panel); border-top: 1px solid var(--line); font-size: 13px; }

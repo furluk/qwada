@@ -105,7 +105,7 @@ on it: a second card drives the monitors. Ryzen 9 3950X, 128 GB DDR4-3200, NVMe 
 
 - An x86-64 CPU with AVX2, FMA, and F16C. The engine uses AVX-512 kernels where the required extensions are available.
 - An NVIDIA Ada Lovelace (compute capability 8.9) or Ampere (8.6) GPU and an NVIDIA driver compatible with the CUDA version used to build QwAda. Ampere is a build target awaiting runtime validation on this fork.
-- For source builds: CUDA Toolkit 13.0 or newer, CMake 3.24 or newer, Ninja, and GCC 13 or newer on Linux or a CUDA-compatible MSVC toolset on Windows. The CUTLASS headers are optional but needed for the measured prompt and image speeds.
+- For source builds: CUDA Toolkit 13.0 or newer, CMake 3.24 or newer, Ninja, and GCC 13 or newer on Linux or a CUDA-compatible MSVC toolset on Windows. The CUTLASS headers are optional and speed up prompts and images on Qwen4.
 - Python 3.10 or newer for the server and Python tools, and enough system RAM for the experts that do not fit in VRAM. Video input also needs ffmpeg.
 
 [Platform and toolchain details](docs/platforms.md)

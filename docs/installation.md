@@ -13,7 +13,7 @@ This page builds QwAda from source on Ubuntu 24.04 or Windows 11 x64. For a preb
 | CUDA Toolkit | 13.0 | 13.3 | Building, and its runtime libraries for running |
 | C++ compiler | GCC 13 | MSVC 14.51 | Building |
 | CMake, Ninja, Git | from Ubuntu | winget | Building |
-| CUTLASS headers | 4.9.0 | 4.9.0 | Fast prompt reading and image encoding |
+| CUTLASS headers | 4.9.0 | 4.9.0 | Fastest prompt reading and image encoding |
 | Python | 3.12 | 3.13 | Server and model tools |
 | ffmpeg, optional | from Ubuntu | winget | Video input |
 
@@ -90,7 +90,8 @@ cmake --build build -j
 The programs are in `bin/`. `bin/qwada --help` lists the options and needs no GPU.
 
 - **CUTLASS:** the first `cmake` command prints `Fused prefill: CUTLASS` when it found the headers. Without them the build
-  still works, but prompts and images are processed by slower kernels. Headers in another folder: add
+  still works, with separate kernels: Qwen4 reads prompts 3–5% slower and encodes images 10% slower, and Flash-Next reads
+  prompts at the same speed (development A/B, RTX 4090 at 450 W). For headers in another folder, add
   `-DQWADA_CUTLASS_ROOT=/path/to/cutlass`.
 - **GPU generation:** the build targets Ada (`sm_89`). Add `-DCMAKE_CUDA_ARCHITECTURES=86` for Ampere, or
   `-DCMAKE_CUDA_ARCHITECTURES="86;89"` for both. [Ada and Ampere validation](precision/ada.md)

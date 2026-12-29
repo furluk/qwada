@@ -13,7 +13,7 @@
 | CUDA Toolkit | 13.0 | 13.3 | 构建；其运行时库也用于运行 |
 | C++ 编译器 | GCC 13 | MSVC 14.51 | 构建 |
 | CMake、Ninja、Git | 来自 Ubuntu | winget | 构建 |
-| CUTLASS 头文件 | 4.9.0 | 4.9.0 | 快速读取提示词和编码图片 |
+| CUTLASS 头文件 | 4.9.0 | 4.9.0 | 以最快速度读取提示词和编码图片 |
 | Python | 3.12 | 3.13 | 服务器和模型工具 |
 | ffmpeg（可选） | 来自 Ubuntu | winget | 视频输入 |
 
@@ -88,7 +88,8 @@ cmake --build build -j
 
 程序位于 `bin/`。`bin/qwada --help` 列出所有选项，不需要 GPU。
 
-- **CUTLASS：**第一条 `cmake` 命令找到头文件时会输出 `Fused prefill: CUTLASS`。没有这些头文件也能完成构建，但提示词和图片会由较慢的内核处理。
+- **CUTLASS：**第一条 `cmake` 命令找到头文件时会输出 `Fused prefill: CUTLASS`。没有这些头文件也能完成构建，但会改用分开的内核：
+  Qwen4 读取提示词慢 3–5%，编码图片慢 10%；Flash-Next 读取提示词的速度不变（开发阶段 A/B 对比，RTX 4090，450 W）。
   头文件在其他目录时，请加上 `-DQWADA_CUTLASS_ROOT=/path/to/cutlass`。
 - **GPU 架构：**默认面向 Ada（`sm_89`）构建。Ampere 请加上 `-DCMAKE_CUDA_ARCHITECTURES=86`，同时构建两种架构请加上
   `-DCMAKE_CUDA_ARCHITECTURES="86;89"`。[Ada 和 Ampere 的验证情况](precision/ada.md)

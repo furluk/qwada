@@ -102,7 +102,7 @@ Ryzen 9 3950X、128 GB DDR4-3200、PCIe 3.0 x4 上的 NVMe SSD、Windows 11。
 
 - 支持 AVX2、FMA 和 F16C 的 x86-64 CPU。具备所需的 AVX-512 扩展时，引擎会使用相应的内核。
 - NVIDIA Ada Lovelace（计算能力 8.9）或 Ampere（8.6）GPU，以及与构建 QwAda 时所用 CUDA 版本兼容的 NVIDIA 驱动。Ampere 是构建目标，在此分支上仍待运行验证。
-- 从源码构建需要 CUDA Toolkit 13.0 或更新版本、CMake 3.24 或更新版本和 Ninja；Linux 使用 GCC 13 或更新版本，Windows 使用与 CUDA 兼容的 MSVC 工具集。CUTLASS 头文件是可选的，但要达到实测的提示词和图片处理速度则必须安装。
+- 从源码构建需要 CUDA Toolkit 13.0 或更新版本、CMake 3.24 或更新版本和 Ninja；Linux 使用 GCC 13 或更新版本，Windows 使用与 CUDA 兼容的 MSVC 工具集。CUTLASS 头文件是可选的，可加快 Qwen4 的提示词读取和图片编码。
 - 服务器和 Python 工具需要 Python 3.10 或更新版本。系统内存须足以容纳放不进显存的专家权重。视频输入还需要 ffmpeg。
 
 [平台与工具链详情](docs/zh/platforms.md)

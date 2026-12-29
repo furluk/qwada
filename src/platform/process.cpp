@@ -346,10 +346,18 @@ int exec_replacing(const std::vector<std::string>& argv) {
     if (argv.empty()) { errno = EINVAL; return -1; }
 #if defined(_WIN32)
     // No exec here. The child runs in the process's place as far as the caller and its supervisor can see: this
-    // process stays until the child ends, then ends with the child's exit code.
-    const int code = spawn_and_wait(argv);
-    if (code >= 0) std::exit(code);
-    return -1;
+    // process stays until the child ends, then ends with the child's exit code. Ctrl+C, Ctrl+Break and a closed window
+    // are the child's to answer; Windows ends this process soon after the window closed, whatever the handler does.
+    const HANDLE h = start(argv);
+    if (h == nullptr) return -1;
+    SetConsoleCtrlHandler([](DWORD event) -> BOOL {
+        if (event == CTRL_CLOSE_EVENT) Sleep(INFINITE);
+        return TRUE;
+    }, TRUE);
+    WaitForSingleObject(h, INFINITE);
+    DWORD code = 1;
+    (void) GetExitCodeProcess(h, &code);
+    std::exit((int) code);
 #else
     std::vector<std::string> args = argv;
     std::vector<char*> av = c_argv(args);

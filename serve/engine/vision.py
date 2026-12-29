@@ -56,26 +56,32 @@ def model_plan(engine_bin: str, path: str, value, words: list[str]) -> dict:
     return plan
 
 
+_model_flags: dict[tuple, dict[str, bool]] = {}    # (engine, model file) as they are on disk -> {flag: the model has it}
+
+
 def refused_flags(engine_bin: str, path: str, groups: list[list[str]]) -> set[str]:
-    """The flags of `groups` ([flag, value, ...] each) that the model in the file `path` does not have. The engine reads
-    them in order and names the first unknown one, so it is asked again without that one."""
-    left, out = list(groups), set()
+    """The flags of `groups` ([flag, value, ...] each) that the model in the file `path` does not have, as the engine
+    names them. An answer holds while neither file changes."""
+    try:
+        has = _model_flags.setdefault(tuple((f, os.stat(f).st_mtime_ns) for f in (engine_bin, path)), {})
+    except OSError:
+        has = {}
+    left = [g for g in groups if g[0] not in has]
     while left:
         try:
             run = subprocess.run([engine_bin, "--model", path, *(w for g in left for w in g), "--gpu-plan"], capture_output=True,
                                  text=True, encoding="utf-8", errors="replace", timeout=60)
         except (OSError, subprocess.SubprocessError):
-            return out
-        lines = [line.strip() for line in run.stderr.splitlines()]
-        flag = next((g[0] for g in left if any(line.endswith(f"unknown argument: {g[0]}") for line in lines)), None)
-        if flag is not None:
-            out.add(flag)
-            left = [g for g in left if g[0] != flag]
-        elif run.returncode and len(left) > 1:          # it stopped at a bad value: what comes after it was not read
-            return out.union(*(refused_flags(engine_bin, path, [g]) for g in left))
-        else:
             break
-    return out
+        named = {line.strip().rpartition("unknown argument: ")[2] for line in run.stderr.splitlines() if "unknown argument: " in line}
+        lacks = named & {g[0] for g in left}
+        if not lacks and run.returncode and len(left) > 1:    # it stopped at a bad value: what comes after it was not read
+            lacks = set().union(*(refused_flags(engine_bin, path, [g]) for g in left))
+            has.update((g[0], g[0] not in lacks) for g in left)
+            break
+        has.update(dict.fromkeys(lacks, False) if lacks else {g[0]: True for g in left})
+        left = [g for g in left if g[0] not in has]
+    return {g[0] for g in groups if has.get(g[0]) is False}
 
 
 class Vision:

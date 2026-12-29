@@ -2,7 +2,7 @@
 
 [English](../building.md)
 
-克隆、要求和构建命令见 [README](../../README.zh-CN.md)；Windows 见[平台](platforms.md)。本页是其余内容。
+依赖和构建命令见[安装指南](installation.md)。本页是其余内容。
 
 ## 仓库里有什么
 
@@ -11,13 +11,13 @@
 - `tools/`：转换器（`tools/convert/convert.py`）、`.basalt` 读写器（`model_file.py`）、质量关卡（`ppl_gate.py`）、贪心一致性检查和分词器。
 - `tests/`：一致性与单元测试。`data/`：专家 profile（`data/profiles`）和基准 fixture（`data/bench`）。
 
-构建不拉取任何东西。QwAda 用到的 ggml 与 llama.cpp 部分（量化格式、CPU 点积、MMQ）位于 `src/` 和 `include/qwada/ggml/`，以 `THIRD_PARTY_LICENSES` 中的 MIT 许可证发布。
+构建不拉取任何东西；可选的 CUTLASS 头文件需[事先克隆](installation.md)。QwAda 用到的 ggml 与 llama.cpp 部分（量化格式、CPU 点积、MMQ）位于 `src/` 和 `include/qwada/ggml/`，以 `THIRD_PARTY_LICENSES` 中的 MIT 许可证发布。
 
 `-DWERROR=ON` 会把项目警告变成错误（CI 在 Linux 上开启）。
 
 ## 测试
 
-用 `-DBUILD_TESTING=ON` 配置、构建，然后运行 `ctest --test-dir build`。
+用 `-DBUILD_TESTING=ON` 配置、构建，然后运行 `ctest --test-dir build`。若 Windows 上的测试创建 fixture 失败，把 `TEMP` 与 `TMP` 指向构建目录树内。
 
 - 使用 `ctest --test-dir build -L cpu` 运行 CPU 测试，使用 `ctest --test-dir build -L gpu` 运行 GPU 测试。`pool_native_test` 对照串行参考验证 CPU 线程池输出。`native_expert_parity --experts PACK.basalt` 检查实际的 NVFP4 专家权重。
 - 服务器测试：先 `pip install -r requirements-test.txt`，再运行 `python -m unittest discover -s serve/tests -t .`。

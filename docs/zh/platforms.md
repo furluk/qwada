@@ -17,7 +17,7 @@ CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GP
 | CUDA、Python | CUDA 13.0+，服务器与工具需要 Python 3.10+ | CUDA 13.0+，服务器与工具需要 Python 3.10+ |
 | GPU | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） | NVIDIA Ada Lovelace（sm_89）或 Ampere（sm_86）；可选第二张 GPU 作为对等专家层（`gpu 0,1`） |
 
-本机 Windows 构建使用 CUDA 13.3 和 Visual Studio 2026 生成工具中的 MSVC 19.51 工具集。NVIDIA 将 Windows 10 22H2 列为 CUDA 13.3
+两个系统的步骤见[安装](installation.md)。本机 Windows 构建使用 CUDA 13.3 和 Visual Studio 2026 生成工具中的 MSVC 14.51 工具集。NVIDIA 将 Windows 10 22H2 列为 CUDA 13.3
 支持的系统。维护者是在 Windows 11 上测试 QwAda 的。[NVIDIA CUDA 13.3 Windows 安装指南](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-microsoft-windows/index.html#system-requirements)
 
 ## 发布归档
@@ -58,19 +58,6 @@ CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GP
 - 另一个程序在已满的卡上分配内存，会让 Windows 把引擎内存移到系统 RAM，直到引擎重启。`exclusive-cuda` 让之后启动的 CUDA
   程序不使用引擎的 GPU，WSL2 或容器中的除外（[运行](running.md#gpu-上的其他程序--exclusive-cuda)）。
 - 当前版本的 Windows 结果属于开发测试，发布前的全面质量验证仍待完成。报告 Windows 问题时请加上 `windows` 标签。[Qwen4 初次适配的质量测量结果](precision/qwen4-35b-a3b.md#质量)
-
-## 在 Windows 上构建
-
-在 Developer 命令提示符中运行（或先调用 `vcvarsall.bat x64`）：
-
-```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build -j
-ctest --test-dir build -L cpu -j 8 --output-on-failure
-```
-
-若测试创建 fixture 失败，把 `TEMP` 与 `TMP` 指向构建目录树内。CUDA 13.2+ 的头文件需要 `/Zc:preprocessor`；CMakeLists
-会给 nvcc 的主机编译器传这个 flag。
 
 ## 早期跨平台测试结果
 

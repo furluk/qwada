@@ -102,8 +102,8 @@ Ryzen 9 3950X、128 GB DDR4-3200、PCIe 3.0 x4 上的 NVMe SSD、Windows 11。
 
 - 支持 AVX2、FMA 和 F16C 的 x86-64 CPU。具备所需的 AVX-512 扩展时，引擎会使用相应的内核。
 - NVIDIA Ada Lovelace（计算能力 8.9）或 Ampere（8.6）GPU，以及与构建 QwAda 时所用 CUDA 版本兼容的 NVIDIA 驱动。Ampere 是构建目标，在此分支上仍待运行验证。
-- 从源码构建需要 CUDA Toolkit 13.0 或更新版本，以及 CMake 3.24 或更新版本。Windows 使用与 CUDA 兼容的 MSVC 工具集，Linux 使用 GCC 13 或更新版本。快速开始使用 Ninja。
-- 服务器和 Python 工具需要 Python 3.10 或更新版本。系统内存须足以容纳放不进显存的专家权重。
+- 从源码构建需要 CUDA Toolkit 13.0 或更新版本、CMake 3.24 或更新版本和 Ninja；Linux 使用 GCC 13 或更新版本，Windows 使用与 CUDA 兼容的 MSVC 工具集。CUTLASS 头文件是可选的，可加快 Qwen4 的提示词读取和图片编码。
+- 服务器和 Python 工具需要 Python 3.10 或更新版本。系统内存须足以容纳放不进显存的专家权重。视频输入还需要 ffmpeg。
 
 [平台与工具链详情](docs/zh/platforms.md)
 
@@ -113,16 +113,7 @@ Ryzen 9 3950X、128 GB DDR4-3200、PCIe 3.0 x4 上的 NVMe SSD、Windows 11。
 
 解压[发布归档](https://github.com/furluk/qwada/releases)，进入解压后的顶层目录，直接从[安装 Python 依赖](#安装-python-依赖)开始。运行要求见[发布归档](docs/zh/platforms.md#发布归档)。
 
-若从源码构建，请在 Linux 的 shell 中运行以下命令。Windows 上请使用 Visual Studio 的 x64 开发人员命令提示符。
-
-```
-git clone https://github.com/furluk/qwada.git
-cd qwada
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-```
-
-可执行文件输出到 `bin/`。源码构建默认面向 Ada（`sm_89`）。若要面向 Ampere，请在配置命令中加上 `-DCMAKE_CUDA_ARCHITECTURES=86`。若要同时构建两种架构，请加上 `-DCMAKE_CUDA_ARCHITECTURES="86;89"`。[Ada 和 Ampere 的验证情况](docs/zh/precision/ada.md)
+若从源码构建，请按[安装指南](docs/zh/installation.md)操作。其中列出了 Ubuntu 24.04 和 Windows 11 所需的全部依赖及相应命令。可执行文件输出到 `bin/`。
 
 ### 安装 Python 依赖
 
@@ -219,7 +210,7 @@ bin\qwada.exe serve --config qwada_config.json
   [`.basalt` 文件](docs/zh/model-file.md)、[文件格式变更](docs/zh/basalt-file-changelog.md)。
 - **速度：**[服务速度](docs/zh/benchmarks/serving.md)、[长上下文预填充与解码](docs/zh/benchmarks/long-context.md)。
 - **质量：**[精度](docs/zh/precision/index.md)、[方法](docs/zh/precision/quality.md)。
-- **构建与开发：**[构建与测试](docs/zh/building.md)、[新增模型](docs/zh/adding-a-model.md)、[社区实测](docs/zh/community.md)、
+- **构建与开发：**[安装](docs/zh/installation.md)、[构建与测试](docs/zh/building.md)、[新增模型](docs/zh/adding-a-model.md)、[社区实测](docs/zh/community.md)、
   [更新日志](docs/zh/changelog/index.md)、[贡献指南](CONTRIBUTING.zh-CN.md)。
 
 ## 致谢

@@ -2,7 +2,7 @@
 
 [简体中文](zh/building.md)
 
-Clone, requirements and the build commands are in the [README](../README.md); Windows: [platforms](platforms.md). This page has the rest.
+Dependencies and the build commands are in the [installation guide](installation.md). This page has the rest.
 
 ## What is in the repository
 
@@ -12,14 +12,14 @@ Clone, requirements and the build commands are in the [README](../README.md); Wi
   greedy-identity check and the tokenizer.
 - `tests/`: parity and unit tests. `data/`: expert profiles (`data/profiles`) and benchmark fixtures (`data/bench`).
 
-The build fetches nothing. The ggml and llama.cpp parts QwAda uses (quantization formats, CPU dot products, MMQ) are in `src/` and
+The build fetches nothing; the optional CUTLASS headers are [cloned beforehand](installation.md). The ggml and llama.cpp parts QwAda uses (quantization formats, CPU dot products, MMQ) are in `src/` and
 `include/qwada/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
 
 `-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
 
 ## Tests
 
-Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
+Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`. If tests fail to create fixtures on Windows, point `TEMP` and `TMP` into the build tree.
 
 - Use `ctest --test-dir build -L cpu` for CPU checks and `ctest --test-dir build -L gpu` for GPU checks. `pool_native_test` compares CPU pool output with a serial reference. `native_expert_parity --experts PACK.basalt` checks real NVFP4 expert weights.
 - Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.

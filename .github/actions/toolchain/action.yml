@@ -1,5 +1,5 @@
 name: toolchain
-description: CUDA 13 toolkit, the MSVC environment on Windows and the ccache cache, as the build jobs of ci and release use them.
+description: CUDA 13 toolkit, the CUTLASS headers, the MSVC environment on Windows and the ccache cache, as the build jobs of ci and release use them.
 
 inputs:
   cuda-version:
@@ -32,6 +32,14 @@ runs:
         method: network
         sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev", "visual_studio_integration"]'
         use-github-cache: true
+
+    - name: CUTLASS headers
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        repository: NVIDIA/cutlass
+        ref: 0383f97e16189dd5872503395e2f9be7dcf26c3f # v4.9.0
+        path: third_party/cutlass
+        persist-credentials: false
 
     - name: MSVC environment
       if: runner.os == 'Windows'

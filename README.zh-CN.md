@@ -11,6 +11,8 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 | 一块 450 W 的 RTX 4090，每个对话 64K token 上下文 | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
 |---|---:|---:|---:|
 | 模型文件 | 32 GiB | 91 GiB | 55 GiB |
+| 量化格式 | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
+| KV 缓存 | int8 | int8 | int8 |
 | 读取提示词 | **16,211 token/秒** | **7,906 token/秒** | **8,415 token/秒** |
 | 生成一个回复 | 397 token/秒 | 143 token/秒 | 172 token/秒 |
 | 同时生成四个回复，合计 | **726 token/秒** | **164 token/秒** | **299 token/秒** |

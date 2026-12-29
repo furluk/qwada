@@ -15,6 +15,20 @@
 | SSD | PCIe 3.0 x4 上的 NVMe |
 | 操作系统 | Windows 11 x64 |
 
+## 格式
+
+| | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+|---|---|---|---|
+| 量化格式 | UD-IQ4_XS，来自 Unsloth 的 GGUF | UD-IQ4_XS，来自 Unsloth 的 GGUF | MXFP4，与官方发布一致 |
+| 专家，gate 和 up | IQ4_XS | IQ3_XXS、IQ4_XS 或 IQ2_S，因层而异 | MXFP4（无 gate） |
+| 专家，down | Q4_K | Q5_0、IQ4_NL 或 Q2_0，因层而异 | MXFP4 |
+| 专家每个权重的平均位数 | 4.33 | 4.00 | 4.25 |
+| 注意力和共享专家 | Q5_K 和 Q8_0 | Q6_K 和 Q8_0 | MXFP8 |
+| n-gram 表 | IQ4_NL | IQ4_NL | 无 |
+| KV 缓存 | **int8** | **int8** | **int8** |
+
+各模型的舍入和质量：[精度](../precision/index.md)。
+
 ## 结果
 
 均为中位数，分别对应一个请求（1）和同时发送的四个请求（4）。*预填充*和*解码*以每秒 token 数计，为所有请求的合计。

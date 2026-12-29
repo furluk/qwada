@@ -15,6 +15,20 @@ Each request behind the tables: [serving-data.csv](serving-data.csv).
 | SSD | NVMe on PCIe 3.0 x4 |
 | OS | Windows 11 x64 |
 
+## Formats
+
+| | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+|---|---|---|---|
+| Quantization | UD-IQ4_XS, from Unsloth's GGUF | UD-IQ4_XS, from Unsloth's GGUF | MXFP4, as released |
+| Experts, gate and up | IQ4_XS | IQ3_XXS, IQ4_XS or IQ2_S by layer | MXFP4 (no gate) |
+| Experts, down | Q4_K | Q5_0, IQ4_NL or Q2_0 by layer | MXFP4 |
+| Bits per expert weight, on average | 4.33 | 4.00 | 4.25 |
+| Attention and shared experts | Q5_K and Q8_0 | Q6_K and Q8_0 | MXFP8 |
+| N-gram table | IQ4_NL | IQ4_NL | none |
+| KV cache | **int8** | **int8** | **int8** |
+
+Rounding and quality, model by model: [precision](../precision/index.md).
+
 ## Results
 
 Medians, for one request (1) and four sent at the same moment (4). *Prefill* and *decode* are tokens per second, for all requests together.

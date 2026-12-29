@@ -11,6 +11,8 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 | One RTX 4090 at 450 W, 64K tokens of context per chat | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
 |---|---:|---:|---:|
 | Model file | 32 GiB | 91 GiB | 55 GiB |
+| Quantization | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
+| KV cache | int8 | int8 | int8 |
 | Reads a prompt | **16,211 tok/s** | **7,906 tok/s** | **8,415 tok/s** |
 | Writes one reply | 397 tok/s | 143 tok/s | 172 tok/s |
 | Writes four replies at once, together | **726 tok/s** | **164 tok/s** | **299 tok/s** |

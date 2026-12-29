@@ -1,5 +1,6 @@
 """The settings page's server side: the config file, what applies at once, reloads, and the GPU's reservation."""
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -17,8 +18,9 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.router import Router
 from serve.service import Service
-from serve.settings import Settings
+from serve.settings import SHOWN, Settings
 from serve.setup.catalog import MODELS
+from serve.setup.plan import ModelSettings, SharedSettings
 from serve.tests.test_sleep import SleepyEngine
 from serve.util.text import ByteTokenizer
 
@@ -114,40 +116,69 @@ class SettingsTest(unittest.TestCase):
         end = time.time() + 10
         while self.settings.status()["phase"] in ("waiting", "reloading") and time.time() < end:
             time.sleep(.01)
-        return self.settings.status()
+        out = self.settings.status()
+        out.pop("saved")
+        return out
 
-    def raw(self):
-        return json.loads(self.config.read_text())
+    def raw(self, name="c.json"):
+        return json.loads(self.config.with_name(name).read_text())
+
+    def edit(self, model=FLASH, **values):
+        return self.settings.edit({"model": model, "values": {k.replace("__", "-"): v for k, v in values.items()}})
+
+    def state(self):
+        v = self.settings.view()
+        return v["applied"], v["saved"], v["running_saved"]
 
     def test_view(self):
         v = self.settings.view(FLASH)
-        self.assertEqual((v["load"]["slots"], v["load"]["context"], v["load"]["cache_ram_mib"]), (4, 65536, 4096))
-        self.assertEqual((v["live"]["temperature"], v["defaults"]["temperature"], v["live"]["idle-sleep"]), (None, 1.0, 60))
+        self.assertEqual((v["values"]["slots"], v["values"]["context"], v["values"]["cache_ram_mib"]), (4, 65536, 4096))
+        self.assertEqual((v["values"]["temperature"], v["defaults"]["temperature"], v["values"]["idle-sleep"]), (None, 1.0, 60))
+        self.assertEqual((v["models"], v["model"], v["others"], v["command"], v["reload"]), ([FLASH, QWEN4], FLASH, [], None, False))
+        self.assertEqual(self.state(), (True, True, True))
 
-    def test_live_options_apply_without_a_reload(self):
+    def test_an_edit_changes_the_draft_only(self):
         self.load(self.flash)
-        out = self.settings.change({"model": FLASH, "live": {"temperature": 0.25, "max-tokens": 500, "idle-sleep": 120}})
-        self.assertEqual(out, {"status": "applied"})
+        v = self.edit(temperature=0.25, slots=2)
+        self.assertEqual((v["values"]["temperature"], v["values"]["slots"], v["reload"]), (0.25, 2, True))
+        self.assertEqual(self.state(), (False, False, True))
+        self.assertEqual((self.raw(), hasattr(self.flash, "sampling_defaults")), (self.CONFIG, False))
+        self.assertFalse(self.edit(slots=4)["reload"])
+        self.edit(temperature=None)                                  # back to what the file says
+        self.assertEqual((self.settings.draft, self.state()), (self.CONFIG, (True, True, True)))
+
+    def test_apply_leaves_the_file_and_save_leaves_the_engine(self):
+        self.load(self.flash)
+        self.edit(temperature=0.25, max__tokens=500, idle__sleep=120)
+        self.assertEqual(self.settings.apply({}), {"status": "applied"})
         self.assertEqual((self.flash.sampling_defaults["temperature"], self.flash.default_max_tokens), (0.25, 500))
         self.assertEqual((self.flash.idle_sleep_s, self.qwen4.idle_sleep_s), (120, 120))
-        self.assertEqual(self.qwen4.sampling_defaults["temperature"], 1.0)
-        self.assertEqual(len(self.flash.engine.starts), 1)
+        self.assertEqual((self.qwen4.sampling_defaults["temperature"], len(self.flash.engine.starts)), (1.0, 1))
+        self.assertEqual((self.raw(), self.state()), (self.CONFIG, (True, False, False)))
+        self.assertFalse(self.settings.status()["saved"])
+        self.assertEqual(self.settings.save({}), {"status": "saved", "name": "c.json"})
         raw = self.raw()
         self.assertEqual((raw["models"][0]["temperature"], raw["engine"]["idle-sleep"]), (0.25, 120))
         self.assertNotIn("idle-sleep", raw["models"][0])
-        self.settings.change({"model": FLASH, "live": {"temperature": None}})
-        self.assertNotIn("temperature", self.raw()["models"][0])
-        self.assertEqual(self.flash.sampling_defaults["temperature"], 1.0)
+        self.assertEqual(self.state(), (True, True, True))
+        self.edit(temperature=0.5)
+        self.settings.save({})
+        self.assertEqual((self.flash.sampling_defaults["temperature"], self.raw()["models"][0]["temperature"]), (0.25, 0.5))
+        self.assertEqual(self.state(), (False, True, False))
+        self.settings.load({"config": None})                         # what runs
+        self.assertEqual((self.settings.view()["values"]["temperature"], self.state()), (0.25, (True, False, False)))
 
     def test_an_engine_setting_reloads_when_the_running_requests_end(self):
         self.load(self.flash)
         turn = self.router.join(self.flash)
-        self.assertEqual(self.settings.change({"model": FLASH, "load": {"slots": 2, "image_tokens": 1024}}), {"status": "reload"})
+        self.edit(slots=2, image_tokens=1024)
+        self.assertEqual(self.settings.apply({}), {"status": "reload"})
         time.sleep(.1)
-        self.assertEqual(self.settings.status(), {"phase": "waiting", "running": 1})
+        self.assertEqual(self.settings.status(), {"phase": "waiting", "running": 1, "saved": False})
         self.assertEqual(len(self.flash.engine.starts), 1)
+        self.edit(temperature=0.5)
         with self.assertRaises(ModelBusy):
-            self.settings.change({"model": FLASH, "live": {"temperature": 0.5}})
+            self.settings.apply({})
         behind = self.router.join(self.flash)                        # gets the new settings
         self.assertFalse(self.router.wait(behind, 0))
         self.router.leave(turn)
@@ -156,38 +187,68 @@ class SettingsTest(unittest.TestCase):
         self.router.leave(behind)
         self.assertEqual(flag_value(self.flash.engine.starts[-1], "--batch"), "2")
         self.assertEqual(self.flash.vision.cfg["max_tokens"], 1024)
+        self.settings.save({})
         entry = self.raw()["models"][0]
         self.assertEqual((entry["parallel"], entry["vision-max-tokens"], entry["adapt-swaps"]), (2, 1024, 160))
         self.assertEqual(self.raw()["models"][1], self.CONFIG["models"][1])
 
-    def test_a_failed_reload_goes_back(self):
+    def test_a_failed_reload_goes_back_and_keeps_the_draft(self):
         self.load(self.flash)
-        before = self.raw()
         self.flash.engine.refuse = "32768"
-        self.settings.change({"model": FLASH, "load": {"context": 32768}, "live": {"temperature": 0.5}})
+        self.edit(context=32768, temperature=0.5)
+        self.settings.apply({})
         behind = self.router.join(self.flash)
-        status = self.done()
-        self.assertEqual((status["phase"], status["error"]), ("failed", "no room"))
+        self.assertEqual(self.done(), {"phase": "failed", "error": "no room"})
         self.assertTrue(self.router.wait(behind, 5))
         self.router.leave(behind)
         self.assertTrue(self.flash.loaded())
         self.assertIn("65536", self.flash.engine.spawn[1])
-        self.assertEqual(self.raw(), before)
         self.assertEqual(self.flash.sampling_defaults["temperature"], 1.0)
+        self.assertEqual((self.settings.view()["values"]["context"], self.state()), (32768, (False, False, True)))
         self.flash.engine.refuse = None                              # and the page works on
-        self.settings.change({"model": FLASH, "load": {"context": 32768}})
+        self.settings.apply({})
         self.assertEqual(self.done(), {"phase": None})
+        self.assertEqual(self.state(), (True, False, False))
 
     def test_an_unloaded_model_takes_it_at_its_next_load(self):
         self.load(self.flash)
-        self.assertEqual(self.settings.change({"model": QWEN4, "load": {"slots": 3}}), {"status": "applied"})
+        self.assertFalse(self.edit(QWEN4, slots=3)["reload"])
+        self.assertEqual(self.settings.apply({}), {"status": "applied"})
         self.assertEqual(self.qwen4.engine.starts, [])
         self.assertEqual(flag_value(self.qwen4.engine.spawn[1], "--batch"), "3")
         self.assertEqual(self.qwen4.engine.max_context, 65536)
 
-    def other(self, refuse=None, **engine):
+    def test_exclusive_cuda_needs_no_reload(self):
+        self.load(self.flash)
+        hidden = []
+        self.flash.hide_gpu = hidden.append
+        self.assertFalse(self.edit(**{"exclusive-cuda": True})["reload"])
+        self.assertEqual(self.settings.apply({}), {"status": "applied"})
+        end = time.time() + 5
+        while not hidden and time.time() < end:
+            time.sleep(.01)
+        self.assertEqual((hidden, self.flash.gpu_hidden, len(self.flash.engine.starts)), ([True], True, 1))
+        self.assertIn("--exclusive-cuda", self.qwen4.engine.spawn[1])
+
+    def test_the_side_panels_changes_wait_to_be_saved(self):
+        self.load(self.flash)
+        self.edit(slots=2)
+        self.settings.note("exclusive-cuda", True)
+        self.settings.note("idle-sleep", 300)
+        v = self.settings.view(FLASH)
+        self.assertEqual((v["values"]["exclusive-cuda"], v["values"]["idle-sleep"], v["values"]["slots"]), (True, 300, 2))
+        self.assertEqual((self.state(), self.settings.running["models"][0]["parallel"]), ((False, False, False), 4))
+        self.assertTrue(all("--exclusive-cuda" in s.engine.spawn[1] for s in self.services))
+        self.assertFalse(self.edit(slots=4)["reload"])
+        self.assertEqual(self.state(), (True, False, False))
+        self.settings.save({})
+        self.assertEqual((self.raw()["engine"]["exclusive-cuda"], self.raw()["engine"]["idle-sleep"], self.state()), (True, 300, (True, True, True)))
+        self.settings.note("exclusive-cuda", False)
+        self.assertNotIn("--exclusive-cuda", self.flash.engine.spawn[1])
+
+    def other(self, refuse=None, name="other.json", **engine):
         """A second config beside the first, with Qwen4 only; `refuse`: its engine does not start with this word."""
-        path = self.config.with_name("other.json")
+        path = self.config.with_name(name)
         path.write_text(json.dumps({"version": 2, "server": {"port": 9000}, "models": [{**self.CONFIG["models"][1], "max-context": 32768}],
                                     "engine": engine}))
         make = self.settings.server.make_services
@@ -205,11 +266,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(self.settings.view()["files"], ["c.json", "other.json"])
         self.load(self.qwen4)
         turn = self.router.join(self.qwen4)
-        self.assertEqual(self.settings.open({"config": "other.json"}), {"status": "reload"})
+        v = self.settings.load({"config": "other.json"})             # it only fills the draft
+        self.assertEqual((v["file"], v["model"], v["values"]["context"], v["reload"]), ("other.json", QWEN4, 32768, True))
+        self.assertEqual((v["removed"], v["added"], v["restart"]), ([FLASH], [], ["port"]))
+        self.assertIn(str(path), v["command"])
+        self.assertEqual((self.router.services, self.state()), ([self.flash, self.qwen4], (False, True, True)))
+        self.assertEqual(self.settings.apply({}), {"status": "reload"})
         behind, lost = self.router.join(self.qwen4), self.router.join(self.flash)
         unnamed = self.router.join(self.router.service_for(None), named=False)
         with self.assertRaises(ModelBusy):
-            self.settings.open({"config": "c.json"})
+            self.settings.apply({})
         self.assertFalse(self.router.wait(behind, .1))
         self.router.leave(turn)
         self.assertTrue(self.router.wait(behind, 5))
@@ -225,74 +291,150 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual((self.qwen4.stopped, self.flash.stopped, self.qwen4.loaded(), new.stopped), (True, True, False, False))
         self.router.leave(behind)
         v = self.settings.view()
-        self.assertEqual((v["config"], v["model"], v["load"]["context"], v["restart"]), (str(path), QWEN4, 32768, ["port"]))
+        self.assertEqual((v["model"], v["applied"], v["saved"], v["restart"]), (QWEN4, True, True, ["port"]))
         late = self.router.join(self.qwen4)                          # it looked its model up before the switch
         self.assertIs(late.svc, new)
         self.router.leave(late)
-        self.settings.change({"model": QWEN4, "live": {"temperature": 0.5}})
-        self.assertEqual(json.loads(path.read_text())["models"][0]["temperature"], 0.5)
+        self.edit(QWEN4, temperature=0.5)
+        self.settings.save({})
+        self.assertEqual(self.raw("other.json")["models"][0]["temperature"], 0.5)
         self.assertEqual(self.raw(), self.CONFIG)
+
+    def test_settings_the_page_does_not_show_are_named(self):
+        self.config.with_name("more.json").write_text(json.dumps({**self.CONFIG, "engine": {**self.CONFIG["engine"], "adapt_decay": 0.95}}))
+        v = self.settings.load({"config": "more.json"})
+        self.assertEqual(v["others"], [{"name": "adapt-decay", "value": 0.95, "was": None}])
+        self.settings.apply({})
+        self.assertEqual(flag_value(self.flash.engine.spawn[1], "--adapt_decay") or flag_value(self.flash.engine.spawn[1], "--adapt-decay"), "0.95")
+        self.assertEqual(self.settings.view()["others"], [])
 
     def test_a_config_that_does_not_start_goes_back(self):
         self.other(refuse="32768")
         self.load(self.qwen4)
-        self.settings.open({"config": "other.json"})
+        self.settings.load({"config": "other.json"})
+        self.settings.apply({})
         behind = self.router.join(self.qwen4)
         self.assertEqual(self.done(), {"phase": "failed", "error": "no room"})
         self.assertTrue(self.router.wait(behind, 5))
         self.assertIs(behind.svc, self.qwen4)
         self.assertEqual((self.router.services, self.router.current), ([self.flash, self.qwen4], self.qwen4))
-        self.assertEqual((self.qwen4.loaded(), self.qwen4.stopped, self.settings.config), (True, False, self.config))
+        self.assertEqual((self.qwen4.loaded(), self.qwen4.stopped, self.settings.running), (True, False, self.CONFIG))
+        self.assertEqual((self.settings.view()["file"], self.state()), ("other.json", (False, True, True)))
 
     def test_an_engine_that_does_not_end_keeps_the_services(self):
         self.other()
         self.load(self.qwen4)
+        self.settings.load({"config": "other.json"})
         with mock.patch.object(self.qwen4, "swap_out", side_effect=RuntimeError("stuck")):
-            self.settings.open({"config": "other.json"})
+            self.settings.apply({})
             self.assertEqual(self.done()["phase"], "failed")
         self.assertEqual((self.router.services, self.qwen4.stopped, self.flash.stopped), ([self.flash, self.qwen4], False, False))
 
     def test_another_config_with_nothing_loaded_loads_nothing(self):
         self.other()
-        self.assertEqual(self.settings.open({"config": "other.json"}), {"status": "applied"})
+        self.settings.load({"config": "other.json"})
+        self.assertEqual(self.settings.apply({}), {"status": "applied"})
         new, = self.router.services
         self.assertEqual((new.engine.starts, self.router.current), ([], new))
 
     def test_a_config_file_that_cannot_be_used(self):
-        (self.config.parent / "bad.json").write_text('{"version": 2, "models": [{"model": "x", "nonsense-flag": []}], "server": {"port": "x"}}')
-        for name in ("none.json", "../c.json", str(self.config), None, "bad.json"):
+        self.config.with_name("bad.json").write_text('{"version": 2, "models": [{"model": "x", "nonsense-flag": []}], "server": {"port": "x"}}')
+        self.config.with_name("kind.json").write_text(json.dumps({"version": 2, "models": [{**self.CONFIG["models"][0], "parallel": "x"}]}))
+        for name in ("none.json", "../c.json", str(self.config), 7, "bad.json", "kind.json"):
             with self.assertRaises(ValueError, msg=name), mock.patch("sys.stderr"):
-                self.settings.open({"config": name})
-        self.assertEqual(self.router.services, [self.flash, self.qwen4])
+                self.settings.load({"config": name})
+        self.assertEqual((self.settings.view()["file"], self.router.services), ("c.json", [self.flash, self.qwen4]))
 
-    def test_a_file_with_other_models_can_be_read_again(self):
-        self.load(self.flash)
-        self.config.write_text(json.dumps({**self.CONFIG, "models": self.CONFIG["models"][:1]}))
+    def test_save_as(self):
+        self.edit(slots=2)
+        self.assertEqual(self.settings.save({"name": "fast"}), {"status": "saved", "name": "fast.json"})
+        self.assertEqual((self.raw("fast.json")["models"][0]["parallel"], self.raw()), (2, self.CONFIG))
         v = self.settings.view()
-        self.assertEqual((v["live"], v["files"]), (None, ["c.json"]))
-        self.assertIn("load it again", v["error"])
-        self.settings.open({"config": "c.json"})
-        self.assertEqual(self.done(), {"phase": None})
-        self.assertEqual((len(self.router.services), self.settings.view()["model"]), (1, FLASH))
+        self.assertEqual((v["file"], v["saved"], v["files"]), ("fast.json", True, ["c.json", "fast.json"]))
+        self.assertIn("fast.json", v["command"])
+        self.edit(slots=3)
+        self.settings.save({})                                       # the draft belongs to the new file now
+        self.assertEqual((self.raw("fast.json")["models"][0]["parallel"], self.raw()), (3, self.CONFIG))
+        self.assertEqual(self.settings.save({"name": "c.json"}), {"status": "exists", "name": "c.json"})
+        self.assertEqual(self.raw(), self.CONFIG)
+        self.settings.save({"name": "c.json", "overwrite": True})
+        self.assertEqual((self.raw()["models"][0]["parallel"], self.settings.view()["command"]), (3, None))
+        self.config.with_name("tokenizer.json").write_text("{}")
+        for name in ("../x", "a/b", "a\\b", "", ".", "x:y", 5, "tokenizer.json"):
+            with self.assertRaises(ValueError, msg=name):
+                self.settings.save({"name": name, "overwrite": True})
+
+    def test_a_file_changed_by_someone_else_is_not_overwritten(self):
+        self.edit(slots=2)
+        theirs = {**self.CONFIG, "models": self.CONFIG["models"][:1]}
+        self.config.write_text(json.dumps(theirs))
+        self.assertTrue(self.settings.view()["outside"])
+        self.assertEqual(self.settings.save({}), {"status": "changed", "name": "c.json"})
+        self.assertEqual(self.raw(), theirs)
+        self.settings.save({"overwrite": True})
+        self.assertEqual((self.raw()["models"][0]["parallel"], self.settings.view()["outside"]), (2, False))
+
+    def test_what_would_not_start_is_not_saved(self):
+        self.edit(slots=2)
+        with mock.patch.object(self.settings.server, "read_models", side_effect=server.Refused("no such pack")):
+            for do in (self.settings.save, self.settings.apply):
+                with self.assertRaisesRegex(ValueError, "no such pack"):
+                    do({})
+        self.assertEqual((self.raw(), self.settings.view()["values"]["slots"]), (self.CONFIG, 2))
 
     def test_bad_values_change_nothing(self):
         before = self.config.read_text()
-        for data in ({"load": {"slots": 9}}, {"load": {"slots": "2"}}, {"load": {"gpu": "1"}}, {"live": {"top-p": 2}}, {"live": {"host": 1}},
-                     {"live": {"temperature": "x"}}, {"model": "none", "live": {}}):
-            with self.assertRaises(ValueError, msg=data), mock.patch("sys.stderr"):
-                self.settings.change({"model": FLASH, **data})
+        for model, values in ((FLASH, {"slots": 9}), (FLASH, {"slots": "2"}), (FLASH, {"gpu": "1"}), (FLASH, {"host": 1}), (FLASH, {"temperature": "x"}),
+                              (FLASH, {"exclusive-cuda": 1}), (FLASH, {"cache_ram_mib": -1}), (FLASH, {"cache_ram_mib": 1.5}), ("none", {}), (FLASH, None)):
+            with self.assertRaises(ValueError, msg=values):
+                self.settings.edit({"model": model, "values": values})
+        self.assertEqual(self.settings.draft, self.CONFIG)
+        self.edit(top__p=2)                                          # the start's own check refuses it
+        with self.assertRaises(ValueError), mock.patch("sys.stderr"):
+            self.settings.apply({})
         self.assertEqual(self.config.read_text(), before)
         self.assertEqual([p.name for p in self.config.parent.iterdir()], ["c.json"])
 
     def test_one_backup_for_the_file_before_the_first_change(self):
         for t in (0.1, 0.2):
-            self.settings.change({"model": FLASH, "live": {"temperature": t}})
-        self.assertEqual(json.loads((self.config.parent / "c.json.bak").read_text()), self.CONFIG)
+            self.edit(temperature=t)
+            self.settings.save({})
+        self.assertEqual(self.raw("c.json.bak"), self.CONFIG)
         self.assertEqual(sorted(p.name for p in self.config.parent.iterdir()), ["c.json", "c.json.bak"])
 
+    def test_local_tool_review_waits_for_a_restart(self):
+        with mock.patch("serve.settings.permivox_problem", return_value="not there"):
+            self.assertEqual(self.settings.view()["permivox"], "not there")
+            with self.assertRaisesRegex(ValueError, "not there"):
+                self.edit(local__tool__review=True)
+        with mock.patch("serve.settings.permivox_problem", return_value=None):
+            v = self.edit(local__tool__review=True, permivox__backend="embedded", permivox__dashboard=True)
+            self.assertEqual((v["applied"], v["saved"], v["restart"]), (True, False, ["local-tool-review", "permivox-backend", "permivox-dashboard"]))
+            self.assertFalse(self.edit(permivox__backend="classic")["values"]["permivox-dashboard"])
+            self.assertEqual(self.edit(local__tool__review=False)["restart"], [])
+            self.edit(local__tool__review=True, permivox__backend="auto")
+            self.settings.save({})
+        self.assertEqual(self.raw()["server"], {"local-tool-review": True, "permivox-dashboard": True})
+
+    def test_every_setting_is_explained(self):
+        root = Path(__file__).resolve().parents[2]
+        page = (root / "serve/web/params.js").read_text(encoding="utf-8")
+        known = set(re.findall(r'^  (\w+): \["[^"]+", "[^"]*", "[^"]{40}', page, re.M))
+        shown = {k.replace("-", "_") for k in self.settings.view(FLASH)["values"]}
+        self.assertEqual(shown - known, set())
+        self.assertEqual({*ModelSettings.__dataclass_fields__, *SharedSettings.__dataclass_fields__} - known, set())
+        for doc in ("docs/configuration/index.md", "docs/zh/configuration/index.md"):
+            said = (root / doc).read_text(encoding="utf-8")
+            self.assertEqual([k for k in SHOWN if f"`{k}`" not in said], [], doc)
+
     def test_the_command_lines_settings_are_marked(self):
-        self.make("--temperature", "0.7", "--parallel", "2")
+        self.make("--temperature", "0.7", "--parallel", "2", "--api-key", "secret")
         self.assertEqual(self.settings.view(FLASH)["fixed"], ["temperature", "slots"])
+        self.settings.save({"name": "x y"})
+        command = self.settings.view()["command"]
+        self.assertIn('x y.json"', command)
+        self.assertIn("--temperature 0.7 --parallel 2 --api-key YOUR_KEY", command)
+        self.assertNotIn("secret", command)
 
 
 class Routes(unittest.TestCase):
@@ -339,13 +481,23 @@ class Routes(unittest.TestCase):
         self.assertIsNone(self.call("/metrics")[1]["settings"])
 
     def test_settings_over_http(self):
-        self.router.settings = SimpleNamespace(view=lambda name: {"model": name}, change=lambda d: d, preview=lambda d: {"p": d}, open=lambda d: {"o": d}, status=lambda: {"phase": None})
+        ran = lambda name: lambda d: {name: d}
+        self.router.settings = SimpleNamespace(view=lambda name: {"model": name}, status=lambda: {"phase": None}, edit=ran("edit"),
+                                               preview=ran("preview"), load=ran("load"), apply=ran("apply"), save=ran("save"))
         self.assertEqual(self.call("/v1/settings?model=m"), (200, {"model": "m"}))
-        self.assertEqual(self.call("/v1/settings", {"live": {}}), (200, {"live": {}}))
-        self.assertEqual(self.call("/v1/settings/preview", {"load": {}}), (200, {"p": {"load": {}}}))
-        self.assertEqual(self.call("/v1/settings/open", {"config": "c"}), (200, {"o": {"config": "c"}}))
-        self.assertEqual(self.call("/v1/settings", {"live": {}}, Origin="http://elsewhere")[0], 403)
-        self.assertEqual(self.call("/v1/settings/open", {"config": "c"}, Origin="http://elsewhere")[0], 403)
+        self.assertEqual(self.call("/v1/settings", {"values": {}}), (200, {"edit": {"values": {}}}))
+        for name in ("preview", "load", "apply", "save"):
+            self.assertEqual(self.call(f"/v1/settings/{name}", {"a": 1}), (200, {name: {"a": 1}}))
+            self.assertEqual(self.call(f"/v1/settings/{name}", {}, Origin="http://elsewhere")[0], 403)
+        self.assertEqual(self.call("/v1/settings/note", {})[0], 404)
+        self.assertEqual(self.call("/v1/settings", {"values": {}}, Origin="http://elsewhere")[0], 403)
+
+    def test_the_side_panel_tells_the_settings(self):
+        noted = []
+        self.router.settings = SimpleNamespace(note=lambda *a: noted.append(a), status=lambda: {"phase": None})
+        self.call("/v1/gpu", {"reserve": False})
+        self.call("/v1/sleep", {"idle_seconds": 60})
+        self.assertEqual(noted, [("exclusive-cuda", False), ("idle-sleep", 60)])
 
 
 class Claims(unittest.TestCase):

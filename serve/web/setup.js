@@ -14,26 +14,20 @@ async function call(path, body) {
 }
 const { el, gib, count, field, number, select, check, contexts, imageSizes, bar, STATUS } = formFields(() => changed());
 
-const PAGING = "When a program allocates on a card that is full, Windows moves some of the engine's memory from the card to system RAM. "
-  + "It stays there, and replies are much slower until the engine restarts. This hides the card from CUDA programs that start while the engine runs, "
-  + "such as PyTorch or another AI server, so they cannot cause that. Games, browsers, WSL2 and Docker still see the card: keep them closed, or "
-  + "connect the monitor to another graphics card. It changes the NVIDIA driver's global \"CUDA - GPUs\" setting. The engine puts it back when it ends or sleeps.";
-
 function modelCard(m) {
   const s = setup().models[m.key];
   const more = [];
-  if (m.table) more.push(field("n-gram table", select(s, "table_in_ram", [[null, "Automatic"], [true, "In RAM"], [false, "On the SSD"]], { path: `${m.key}.table_in_ram` }),
-    `${gib(m.table)}. In RAM, long prompts start sooner.`));
-  if (m.drafters.length) more.push(field("Drafter", select(s, "drafter", [[null, "Automatic"], ["pack", "In the pack (MTP)"], ...m.drafters.map(d => [d.key, d.title])], { path: `${m.key}.drafter` }),
-    "Proposes tokens that the model checks. It changes the speed, not the answers' quality."));
-  more.push(field("K/V format", select(s, "kv", [[null, "Automatic"], ...m.kv.map(k => [k, k])], { path: `${m.key}.kv` }), "How conversations are stored. Fewer bits take less memory and are less exact."));
-  more.push(field("RAM for long conversations", number(s, "kv_ram_mib", { auto: "Automatic", path: `${m.key}.kv_ram_mib` }), "MiB, shared by all slots, for what does not fit on the card."));
-  if (m.video) more.push(field("Tokens per video", number(s, "video_tokens", { min: 2048 }), "The most one video can take."));
+  if (m.table) more.push(field("table_in_ram", select(s, "table_in_ram", [[null, "Automatic"], [true, "In RAM"], [false, "On the SSD"]], { path: `${m.key}.table_in_ram` }),
+    gib(m.table)));
+  if (m.drafters.length) more.push(field("drafter", select(s, "drafter", [[null, "Automatic"], ["pack", "In the pack (MTP)"], ...m.drafters.map(d => [d.key, d.title])], { path: `${m.key}.drafter` })));
+  more.push(field("kv", select(s, "kv", [[null, "Automatic"], ...m.kv.map(k => [k, k])], { path: `${m.key}.kv` })));
+  more.push(field("kv_ram_mib", number(s, "kv_ram_mib", { auto: "Automatic", path: `${m.key}.kv_ram_mib` })));
+  if (m.video) more.push(field("video_tokens", number(s, "video_tokens", { min: 2048 })));
   return el("section", { className: "card" }, el("div", { className: "hd" }, el("b", { textContent: m.title }), el("span", { textContent: P?.models?.[m.key]?.pack ? "Downloaded" : "" , data: { pack: m.key } })),
     el("div", { className: "su-body" },
-      field("Slots", select(s, "slots", [1, 2, 3, 4, 5, 6, 7, 8].map(n => [n, String(n)])), "Requests served at the same time."),
-      field("Tokens per slot", select(s, "context", contexts(m)), "The longest conversation, answers included."),
-      field("Tokens per image", select(s, "image_tokens", imageSizes(m)), "More tokens show the model finer detail."),
+      field("slots", select(s, "slots", [1, 2, 3, 4, 5, 6, 7, 8].map(n => [n, String(n)]))),
+      field("context", select(s, "context", contexts(m))),
+      field("image_tokens", select(s, "image_tokens", imageSizes(m))),
       el("details", {}, el("summary", { textContent: "More for this model" }), el("div", { className: "su-body" }, ...more))));
 }
 
@@ -56,16 +50,16 @@ function build() {
   hosts.oninput = () => { sh.allowed_hosts = hosts.value.split(",").map(x => x.trim()).filter(Boolean); changed(); };
   const minutes = name => number(sh, name, { unit: 60, step: "any" });
   $("#shared").replaceChildren(
-    field("GPU", select(sh, "gpu", gpus)),
-    field("VRAM left to other programs", number(sh, "vram_reserve_mib", { auto: "Automatic (700)", min: m.windows ? -2000 : 0 }), "MiB. More experts fit on the card with less."),
-    m.windows ? check(sh, "exclusive_cuda", "Exclusive CUDA", PAGING) : null,
-    field("RAM for idle conversations", number(sh, "cache_ram_mib", { auto: "Automatic", path: "shared.cache_ram_mib" }), "MiB. Going back to one is instant."),
-    field("Disk for idle conversations", number(sh, "cache_disk_mib"), "MiB. They also survive a restart."),
-    field("Sleep when idle for", minutes("idle_sleep"), "Minutes, 0: never. Frees the card for other programs; the next request wakes the model in about two seconds."),
-    field("Unload when idle for", minutes("idle_unload"), "Minutes, 0: never. Frees all memory; the next request loads the model again."),
-    field("Port", number(sh, "port", { min: 1, max: 65535 })),
-    field("Listen on", select(sh, "host", [["127.0.0.1", "This PC only"], ["0.0.0.0", "The whole network"]])),
-    field("Other host names", hosts, "Names clients use for this server, separated by commas, such as host.docker.internal:8080."));
+    field("gpu", select(sh, "gpu", gpus)),
+    field("vram_reserve_mib", number(sh, "vram_reserve_mib", { auto: "Automatic (700)", min: m.windows ? -2000 : 0 })),
+    field("cache_ram_mib", number(sh, "cache_ram_mib", { auto: "Automatic", path: "shared.cache_ram_mib" })),
+    field("cache_disk_mib", number(sh, "cache_disk_mib")),
+    field("idle_sleep", minutes("idle_sleep")),
+    field("idle_unload", minutes("idle_unload")),
+    field("port", number(sh, "port", { min: 1, max: 65535 })),
+    field("host", select(sh, "host", [["127.0.0.1", "This PC only"], ["0.0.0.0", "The whole network"]])),
+    field("allowed_hosts", hosts),
+    ...(m.windows ? [check(sh, "exclusive_cuda", "exclusive_cuda")] : []));
 }
 const cards = () => $("#cards").replaceChildren(...S.models.filter(m => m.key in setup().models).map(modelCard));
 

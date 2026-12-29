@@ -14,7 +14,24 @@ function formFields(changed) {
   const gib = v => `${v >= 10 ? Math.round(v) : v.toFixed(1)} GiB`;
   const count = n => n >= 1048576 ? `${n / 1048576}M` : n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : n.toLocaleString("en");
 
-  const field = (label, input, note) => el("label", { className: "fd" }, el("span", { textContent: label }), input, note ? el("small", { textContent: note }) : null);
+  // a setting's name, with its explanation behind an "i" that opens on a click or a tap
+  let ids = 0;
+  function info(label, help) {
+    const box = el("div", { className: "tip-box", popover: "auto", textContent: help });
+    const b = el("button", { type: "button", className: "tip", "aria-label": `About ${label}`, popoverTargetElement: box }, el("i", { textContent: "i" }));
+    box.addEventListener("beforetoggle", () => {
+      const at = b.getBoundingClientRect(), low = at.bottom > innerHeight * .6;
+      Object.assign(box.style, { left: `${Math.max(8, Math.min(at.left - 8, innerWidth - 336))}px`, top: low ? "auto" : `${at.bottom + 4}px`, bottom: low ? `${innerHeight - at.top + 4}px` : "auto" });
+    });
+    return [b, box];
+  }
+  // `name`: one of PARAMS
+  function field(name, input, note) {
+    const [label, unit, help] = PARAMS[name], control = input.matches("input, select") ? input : input.querySelector("input, select");
+    control.id = control.id || `f${++ids}`;
+    return el("div", { className: "fd", data: { name } }, el("div", { className: "fd-l" }, el("label", { htmlFor: control.id, textContent: label }), ...info(label, help)),
+      input, note ?? unit ? el("small", { textContent: note ?? unit }) : null);
+  }
   function number(target, name, o = {}) {
     const i = el("input", { type: "number", min: o.min ?? 0, max: o.max, step: o.step ?? 1, placeholder: o.auto || "", required: !o.auto });
     const k = o.unit || 1;
@@ -32,10 +49,10 @@ function formFields(changed) {
     if (o.path) s.dataset.auto = o.path;
     return s;
   }
-  function check(target, name, label, note) {
-    const i = el("input", { type: "checkbox", checked: target[name] });
-    i.onchange = () => { target[name] = i.checked; changed(); };
-    return el("label", { className: "su-ck wide" }, i, el("span", {}, label, note ? el("small", { textContent: note }) : null));
+  function check(target, key, name) {
+    const [label, , help] = PARAMS[name], i = el("input", { type: "checkbox", checked: target[key], id: `f${++ids}` });
+    i.onchange = () => { target[key] = i.checked; changed(); };
+    return el("div", { className: "su-ck", data: { name } }, i, el("label", { htmlFor: i.id, textContent: label }), ...info(label, help));
   }
   const contexts = m => {
     const out = [];

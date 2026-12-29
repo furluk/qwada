@@ -1,9 +1,9 @@
 "use strict";
-// The settings dialog: the config file's settings for the shown model, and the GPU's reservation in the sidebar.
+// The settings dialog, which shows the server's draft of a config, and the GPU's reservation in the sidebar.
 const dlg = $("#settings");
-let V = null, liveNow = {}, loadNow = {}, plan = null, sending = "", inUse = "";    // the file's settings, as edited here, what they take
-const F = formFields(() => { clearTimeout(previewTimer); previewTimer = setTimeout(preview, 150); });
-let previewTimer = 0, previewAsked = 0;
+let V = null, now = {}, bad = false, busy = "", phase = null;    // the draft as last answered, as edited here, an edit refused, what is being done, the reload's state
+let editTimer = 0, editAsked = 0, answerAsk = null;
+const F = formFields(() => { clearTimeout(editTimer); editTimer = setTimeout(sendEdits, 150); drawSettings(); });
 
 async function ask(path, body) {
   const r = await (body ? post(path, body) : fetch(path, { cache: "no-store", headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} }));
@@ -11,120 +11,192 @@ async function ask(path, body) {
   if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
   return data;
 }
-// the settings that differ from the file's
-const edits = (now, was) => Object.fromEntries(Object.entries(now).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(was[k])));
+const differs = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
+const edits = () => Object.fromEntries(Object.entries(now).filter(([k, v]) => differs(v, V.values[k])));
+const key = name => name.replaceAll("-", "_");               // a setting's name in PARAMS
 
-const LIVE_FIELDS = [
-  ["temperature", "Temperature", "0 always takes the likeliest token.", { step: .05, exact: true }],
-  ["top-p", "Top-p", "Keeps the likeliest tokens up to this total probability. 1: off.", { step: .01, min: .01, max: 1, exact: true }],
-  ["top-k", "Top-k", "Keeps this many of the likeliest tokens. 0: off.", { min: -1 }],
-  ["min-p", "Min-p", "Drops tokens this much less likely than the likeliest. 0: off.", { step: .01, max: 1, exact: true }],
-  ["max-tokens", "Tokens per answer", "0: up to the end of the context.", {}],
-  ["reasoning-budget-tokens", "Tokens for thinking", "The answer starts at this many. 0: no limit.", {}],
-  ["idle-sleep", "Sleep when idle for", "Minutes, 0: never. All models.", { unit: 60, step: "any" }],
-  ["idle-unload", "Unload when idle for", "Minutes, 0: never. All models.", { unit: 60, step: "any" }],
-];
-function fixed(name, field) {
-  if (V.fixed.includes(name)) {
-    const i = field.querySelector("input, select");
-    i.disabled = true; field.title = "Set on the server's command line";
-  }
-  return field;
-}
-function liveFields() {
-  return LIVE_FIELDS.map(([name, label, note, o]) => {
-    const d = V.defaults[name] / (o.unit || 1);
-    return fixed(name, F.field(label, F.number(liveNow, name, { ...o, auto: `Default (${num(d) ? +d.toFixed(3) : "-"})` }), note));
-  });
-}
+/* ---- the fields ---- */
+const LIVE_FIELDS = { "temperature": { step: .05, exact: true }, "top-p": { step: .01, min: .01, max: 1, exact: true }, "top-k": { min: -1 },
+                      "min-p": { step: .01, max: 1, exact: true }, "max-tokens": {}, "reasoning-budget-tokens": {} };
+const IDLE = ["idle-sleep", "idle-unload"];
+const live = (name, o) => {
+  const d = V.defaults ? V.defaults[name] / (o.unit || 1) : NaN;
+  return F.field(key(name), F.number(now, name, { ...o, auto: num(d) ? `Default (${+d.toFixed(3)})` : "Default" }));
+};
 function loadFields() {
-  const m = V.facts, s = loadNow, f = (name, label, input, note) => fixed(name, F.field(label, input, note));
+  const m = V.facts, pick = (name, options, note) => F.field(name, F.select(now, name, options), note);
   return [
-    f("slots", "Slots", F.select(s, "slots", [1, 2, 3, 4, 5, 6, 7, 8].map(n => [n, String(n)])), "Requests served at the same time."),
-    f("context", "Tokens per slot", F.select(s, "context", F.contexts(m)), "The longest conversation, answers included."),
-    f("image_tokens", "Tokens per image", F.select(s, "image_tokens", F.imageSizes(m)), "More tokens show the model finer detail."),
-    m.video ? f("video_tokens", "Tokens per video", F.number(s, "video_tokens", { min: 2048 }), "The most one video can take.") : null,
-    m.table ? f("table_in_ram", "n-gram table", F.select(s, "table_in_ram", [[true, "In RAM"], [false, "On the SSD"]]), `${F.gib(m.table)}. In RAM, long prompts start sooner.`) : null,
-    m.drafters.length ? f("drafter", "Drafter", F.select(s, "drafter", [["pack", "In the pack (MTP)"], ...m.drafters.map(d => [d.key, d.title])]), "Changes the speed, not the answers' quality.") : null,
-    f("kv", "K/V format", F.select(s, "kv", [...(s.kv === null ? [[null, "The model's default"]] : []), ...m.kv.map(k => [k, k])]), "Fewer bits take less memory and are less exact."),
-    f("kv_ram_mib", "RAM for long conversations", F.number(s, "kv_ram_mib", { auto: "Automatic" }), "MiB, for what does not fit on the card."),
-    f("cache_ram_mib", "RAM for idle conversations", F.number(s, "cache_ram_mib"), "MiB. All models."),
-    f("cache_disk_mib", "Disk for idle conversations", F.number(s, "cache_disk_mib"), "MiB. All models."),
-    f("vram_reserve_mib", "VRAM left to other programs", F.number(s, "vram_reserve_mib", { auto: "Default (700)", min: -2000 }), "MiB. More experts fit on the card with less. All models."),
+    pick("slots", [1, 2, 3, 4, 5, 6, 7, 8].map(n => [n, String(n)])),
+    pick("context", F.contexts(m)),
+    pick("image_tokens", F.imageSizes(m)),
+    m.video ? F.field("video_tokens", F.number(now, "video_tokens", { min: 2048 })) : null,
+    m.table ? pick("table_in_ram", [[true, "In RAM"], [false, "On the SSD"]], F.gib(m.table)) : null,
+    m.drafters.length ? pick("drafter", [["pack", "In the pack (MTP)"], ...m.drafters.map(d => [d.key, d.title])]) : null,
+    pick("kv", [...(now.kv === null ? [[null, "The model's default"]] : []), ...m.kv.map(k => [k, k])]),
+    F.field("kv_ram_mib", F.number(now, "kv_ram_mib", { auto: "Automatic" })),
   ].filter(Boolean);
 }
-const openSettings = async () => {
-  setError("");
-  try { V = await ask("v1/settings"); } catch (e) { V = null; setError(e.message); }
-  $("#set-form").hidden = !V;
-  if (V) {
-    liveNow = { ...V.live }; loadNow = { ...V.load }; plan = null;
-    const cut = Math.max(V.config.lastIndexOf("/"), V.config.lastIndexOf("\\")), file = inUse = V.config.slice(cut + 1);
-    text($("#set-model"), V.model); text($("#set-file"), V.config); text($("#set-folder"), V.config.slice(0, cut));
-    $("#set-files").replaceChildren(...[...new Set([file, ...V.files])].map(f => F.el("option", { value: f, textContent: f })));
-    fileChosen();
-    $("#set-restart").hidden = !V.restart.length;
-    text($("#set-restart"), `Restart the server to use this file's ${V.restart.join(", ")}.`);
-    if (V.error) setError(V.error);
-    $("#set-live-card").hidden = !V.live;
-    if (V.live) $("#set-live").replaceChildren(...liveFields());
-    $("#set-load-card").hidden = !V.load;
-    if (V.load) { $("#set-load").replaceChildren(...loadFields()); preview(); }
-  }
-  drawSettings();
-  if (!dlg.open) dlg.showModal();
-};
-function fileChosen() { text($("#set-open"), $("#set-files").value === inUse ? "Read again" : "Switch"); }
-$("#set-files").onchange = fileChosen;
-$("#set-open").onclick = async () => {
-  sending = "Checking the file."; drawSettings(); setError("");
-  try {
-    await ask("v1/settings/open", { config: $("#set-files").value });
-    sending = "Switching.";
-    while (["waiting", "reloading"].includes((await ask("metrics")).settings.phase)) await new Promise(r => setTimeout(r, 500));
-    if (dlg.open) await openSettings();
-  } catch (e) { setError(e.message); }
-  sending = ""; drawSettings();
-};
-function setError(why) { $("#set-error").hidden = !why; text($("#set-error"), why); }
-async function preview() {
-  const n = ++previewAsked;
-  setError("");
-  if (V?.load) {
-    try {
-      const p = await ask("v1/settings/preview", { model: V.model, load: edits(loadNow, V.load) });
-      if (n !== previewAsked) return;
-      plan = p;
-      $("#set-takes").replaceChildren(F.el("div", { className: "su-mem", data: { s: p.status } }, F.el("h3", {}, "What it takes", F.el("span", { textContent: F.STATUS[p.status] })),
-        F.bar("RAM", p.ram, p.machine_ram, p.free_ram), p.vram.length ? F.bar("VRAM", p.vram, p.card_vram) : null,
-        p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null));
-    } catch (e) { if (n === previewAsked) { plan = null; setError(e.message); } }
-  }
-  drawSettings();
+function reviewFields() {
+  const on = now["local-tool-review"], out = [F.check(now, "local-tool-review", "local_tool_review"),
+    F.field("permivox_backend", F.select(now, "permivox-backend", [["auto", "Automatic"], ["embedded", "Embedded"], ["classic", "Classic"]])),
+    F.check(now, "permivox-dashboard", "permivox_dashboard")];
+  const lock = (x, off) => { x.querySelector("input, select").disabled = off; };
+  lock(out[0], !!V.permivox && !on);
+  lock(out[1], !!V.permivox || !on);
+  lock(out[2], !!V.permivox || !on || now["permivox-backend"] === "classic");
+  return V.permivox ? [...out, F.el("p", { className: "su-say wide", textContent: V.permivox })] : out;
 }
-// the button and the reload's progress, on every poll too
+const FIXED = "Set on the server's command line";
+function lockFixed() {
+  for (const name of V.fixed) {
+    const box = dlg.querySelector(`[data-name="${key(name)}"]`);
+    if (box) { box.querySelector("input, select").disabled = true; box.title = FIXED; }
+  }
+}
+function drawFields() {
+  now = { ...V.values }; bad = false;
+  $("#set-models").replaceChildren(...V.models.map(m => F.el("option", { value: m, textContent: m, selected: m === V.model })));
+  $("#set-answers").replaceChildren(...Object.entries(LIVE_FIELDS).map(([name, o]) => live(name, o)));
+  $("#set-idle").replaceChildren(...IDLE.map(name => live(name, { unit: 60, step: "any" })), ...(V.cuda ? [F.check(now, "exclusive-cuda", "exclusive_cuda")] : []));
+  $("#set-memory").hidden = $("#set-shared").hidden = !V.facts;
+  $("#set-load").replaceChildren(...(V.facts ? loadFields() : []));
+  $("#set-cache").replaceChildren(...(V.facts ? [F.field("cache_ram_mib", F.number(now, "cache_ram_mib")), F.field("cache_disk_mib", F.number(now, "cache_disk_mib")),
+    F.field("vram_reserve_mib", F.number(now, "vram_reserve_mib", { auto: "Default (700)", min: -2000 }))] : []));
+  $("#set-review").replaceChildren(...reviewFields());
+  $("#set-files").replaceChildren(...[...new Set([V.file, ...V.files])].map(f => F.el("option", { value: f, textContent: f })), F.el("option", { value: "", textContent: "The running settings" }));
+  text($("#set-folder"), V.folder);
+  lockFixed();
+}
+
+/* ---- what the draft is, beside its fields ---- */
+const said = v => v === undefined || v === null ? "not set" : typeof v === "string" ? v : JSON.stringify(v);
+function drawNotes() {
+  const p = (...x) => F.el("p", {}, ...x), out = [];
+  if (V.outside) out.push(p("Another program changed this file. Load reads it again."));
+  if (V.command && V.applied) out.push(p("To start the server with this file next time: ", F.el("code", { textContent: V.command })));
+  if (V.added.length) out.push(p(`Models that are not served yet: ${V.added.join(", ")}.`));
+  if (V.removed.length) out.push(p(`Models that this config does not have: ${V.removed.join(", ")}.`));
+  if (V.others.length) out.push(p(`Other settings of ${V.model} that differ from the running ones:`),
+    F.el("ul", {}, ...V.others.map(o => F.el("li", { textContent: `${o.name}: ${said(o.value)} (running: ${said(o.was)})` }))));
+  if (V.restart.length) out.push(p(`${V.saved ? "Restart" : "Save, then restart"} the server to use the changed ${V.restart.join(", ")}.`));
+  $("#set-notes").replaceChildren(...out);
+}
+function took(answer) {                                      // an answer to an edit: the fields stay, for what is typed meanwhile
+  const sent = V?.values;
+  V = answer;
+  for (const [k, v] of Object.entries(V.values)) if (!sent || !differs(now[k], sent[k]) || k.startsWith("permivox")) now[k] = v;
+  $("#set-review").replaceChildren(...reviewFields());
+  lockFixed(); drawNotes();
+}
+let sending = Promise.resolve();                             // one edit after the other: each tells what changed since the last answer
+function sendEdits() {
+  clearTimeout(editTimer); editTimer = 0;
+  return sending = sending.then(async () => {
+    if (!V || !bad && !Object.keys(edits()).length) return;
+    const sent = { ...now };
+    editAsked++; setError("");
+    try {
+      const answer = await ask("v1/settings", { model: V.model, values: edits() });
+      V.values = sent; bad = false; took(answer);
+    } catch (e) { bad = true; setError(e.message); }
+    drawSettings();
+    if (!bad) preview();
+  });
+}
+async function preview() {
+  const n = editAsked, model = V.model;
+  if (!V.facts) return $("#set-takes").replaceChildren();
+  try {
+    const p = await ask("v1/settings/preview", { model });
+    if (n !== editAsked || model !== V.model || !p.ram) return;
+    $("#set-takes").replaceChildren(F.el("div", { className: "su-mem", data: { s: p.status } }, F.el("h3", {}, "What it takes", F.el("span", { textContent: F.STATUS[p.status] })),
+      F.bar("RAM", p.ram, p.machine_ram, p.free_ram), p.vram.length ? F.bar("VRAM", p.vram, p.card_vram) : null,
+      p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null));
+  } catch (e) { setError(e.message); }
+}
+function show(answer) { V = answer; drawFields(); drawNotes(); preview(); drawSettings(); }
+const refresh = async model => show(await ask(`v1/settings${model ? `?model=${encodeURIComponent(model)}` : ""}`));
+function setError(why) { $("#set-error").hidden = !why; text($("#set-error"), why); }
+
+// the footer's state and buttons, on every poll too
 function drawSettings() {
   $("#open-settings").hidden = !M?.settings;
-  const st = M?.settings || {}, waiting = st.phase === "waiting" || st.phase === "reloading";
-  const running = st.running || 0;
-  text($("#set-status"), st.phase === "waiting" ? `Reloads when ${running === 1 ? "the running request ends" : `the ${running} running requests end`}.`
-    : st.phase === "reloading" ? "Reloading the model." : sending ? sending : st.phase === "failed" ? `The model did not start with the new settings, so the old ones are back. ${st.error}` : "");
+  const st = M?.settings || {}, waiting = st.phase === "waiting" || st.phase === "reloading", running = st.running || 0;
+  if (phase !== st.phase) {                                  // a reload began or ended
+    phase = st.phase;
+    if (dlg.open && V && !waiting && !editTimer) ask(`v1/settings?model=${encodeURIComponent(V.model)}`).then(a => { took(a); drawSettings(); }, () => {});
+  }
   if (!V) return;
-  $("#set-open").disabled = waiting || sending;
-  const changed = Object.keys(edits(liveNow, V.live || {})).length + Object.keys(edits(loadNow, V.load || {})).length;
-  text($("#set-save"), plan?.reload ? "Save and reload" : "Save");
-  $("#set-save").disabled = !changed || waiting || sending;
+  const pending = editTimer !== 0, wrong = bad || !!$("#set-form").querySelector("input:invalid"), ready = !waiting && !busy && !wrong;
+  const { applied, saved } = V;
+  text($("#set-file"), V.file);
+  text($("#set-status"), busy || (st.phase === "waiting" ? `Reloads when ${running === 1 ? "the running request ends" : `the ${running} running requests end`}.`
+    : st.phase === "reloading" ? "Reloading the model."
+    : (st.phase === "failed" && !applied ? `The model did not start with these settings, so the ones from before run again. ${st.error} ` : "")
+      + (applied ? saved ? "Running and saved." : V.restart.length ? "Not saved." : "Running, not saved." : saved ? "Saved, not applied." : "Not applied, not saved.")));
+  text($("#set-apply"), V.reload ? "Reload and apply" : "Apply");
+  $("#set-apply").disabled = !ready || applied && !pending;
+  $("#set-save").disabled = !!busy || wrong || saved && !pending;
+  $("#set-save-as").disabled = !!busy || wrong;
+  $("#set-load-file").disabled = !!busy || waiting;
+  for (const box of dlg.querySelectorAll("[data-name]")) {
+    const name = Object.keys(now).find(k => key(k) === box.dataset.name);
+    if (V.runs && differs(now[name], V.runs[name])) box.dataset.diff = ""; else delete box.dataset.diff;
+  }
 }
-$("#set-form").onsubmit = async e => {
-  e.preventDefault();
-  sending = "Saving."; drawSettings(); setError("");
+
+/* ---- a question in the footer: yes, no, or a file name ---- */
+function question(what, yes, then, name) {
+  answerAsk = then;
+  $("#set-ask").hidden = !what; $("#set-do").hidden = !!what;
+  if (!what) return;
+  text($("#set-question"), what); text($("#set-yes"), yes);
+  $("#set-name").hidden = name === undefined; $("#set-name").required = name !== undefined; $("#set-name").value = name || "";
+  (name === undefined ? $("#set-yes") : $("#set-name")).focus();
+}
+$("#set-ask").onsubmit = e => { e.preventDefault(); const then = answerAsk, name = $("#set-name").value.trim(); question(""); then(name); };
+$("#set-no").onclick = () => question("");
+
+/* ---- what the buttons do ---- */
+async function work(what, run, anyway) {                       // `anyway`: also when the last edit was refused
+  busy = what; drawSettings();
   try {
-    await ask("v1/settings", { model: V.model, live: edits(liveNow, V.live || {}), load: edits(loadNow, V.load || {}) });
-    await openSettings();
-  } catch (err) { setError(err.message); }
-  sending = ""; drawSettings();
+    await sendEdits();
+    if (!bad || anyway) { setError(""); await run(); }
+  } catch (e) { setError(e.message); }
+  busy = ""; drawSettings();
+}
+const loadFile = file => work("Reading the file.", async () => show(await ask("v1/settings/load", { config: file || null })), true);
+$("#set-load-file").onclick = () => {
+  const file = $("#set-files").value;
+  if (V.applied || V.saved) return loadFile(file);
+  question("The changes here are neither running nor saved. Loading replaces them.", "Load anyway", () => loadFile(file));
 };
-$("#open-settings").onclick = openSettings;
+$("#set-apply").onclick = () => work("Checking the settings.", async () => {
+  const r = await ask("v1/settings/apply", { model: V.model });
+  if (r.status === "reload" && M?.settings) M.settings = { ...M.settings, phase: phase = "waiting", running: M.running };
+  await took(await ask(`v1/settings?model=${encodeURIComponent(V.model)}`));
+});
+const saveFile = (name, overwrite) => work("Saving.", async () => {
+  const r = await ask("v1/settings/save", { name, overwrite });
+  if (r.status === "exists") return question(`${r.name} exists already.`, "Replace it", () => saveFile(name, true));
+  if (r.status === "changed") return question(`Another program changed ${r.name} in the meantime. Saving overwrites that.`, "Overwrite", () => saveFile(name, true));
+  await refresh(V.model);
+});
+$("#set-save").onclick = () => saveFile();
+$("#set-save-as").onclick = () => question("New file:", "Save", name => saveFile(name), V.file.replace(/\.json$/i, " 2.json"));
+$("#set-models").onchange = () => work("Reading the model's settings.", () => refresh($("#set-models").value), true);
+$("#set-form").onsubmit = e => e.preventDefault();
+$("#set-form").addEventListener("input", () => drawSettings());
+$("#set-form").onscroll = () => dlg.querySelector(":popover-open")?.hidePopover();
+$("#open-settings").onclick = async () => {
+  setError(""); question("");
+  try { await refresh(V?.model); } catch (e) {
+    try { await refresh(); } catch (again) { setError(again.message); }
+  }
+  $("#set-form").hidden = $("#set-do").hidden = !V;
+  if (!dlg.open) dlg.showModal();
+};
 $("#set-close").onclick = () => dlg.close();
 dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });    // beside the dialog
 

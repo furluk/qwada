@@ -28,6 +28,10 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 
 - 设置写在配置文件的哪里：`server` 指 `server` 块，`entry` 指一个模型条目或顶层 `engine`，`engine`（引擎标志）同样这两处，
   `model entry` 只指模型条目。
+- 更改在运行中的服务器里何时生效：`server` 设置在重启服务器后；采样、空闲和回答长度设置以及 `exclusive-cuda` 立即生效；其余设置在重新加载模型后。
+- [网页界面](../running.md#网页界面中的设置)显示 `parallel`、`max-context`、`vision-max-tokens`、`video-max-tokens`、`ple-io`、`dflash2`、`kv`、
+  `kv-ram-mib`、`temperature`、`top-p`、`top-k`、`min-p`、`max-tokens`、`reasoning-budget-tokens`、`idle-sleep`、`idle-unload`、
+  `exclusive-cuda`、`conversation-cache-mib`、`conversation-cache-disk-mib`、`vram-reserve-mib` 以及 PermiVox 设置。其余设置保持文件中的原样。
 - 键名是去掉短横线的标志名。开关写 `true`。可重复的选项（`allowed-host`、`cors-origin`、`image-url-host`、`image-dir`）取一个列表。
   `model` 和 `dflash2` 路径相对于配置文件。
 - 两个 Qwen 模型共用 `qwen4exp` 引擎选项。部分选项还取决于模型包、平台或 GPU 布局。配置文件中的引擎标志会在启动时检查。[启动时的检查](models.md#启动时的检查)

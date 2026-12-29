@@ -84,6 +84,8 @@ directory, while saved counts and tokens refer to the loaded model. Evictions co
 up to 50 cache events in the log, including restore times and reused blocks. Without engine inventory the tab shows the last
 logged RAM reading when available.
 
+**Test chat** opens a plain text chat with the running model, to see that it answers. Closing the window discards it.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
@@ -159,7 +161,8 @@ them when they work. The **i** beside a setting explains it, and a dot marks one
 - **After a reload:** slots, context, image and video tokens, the n-gram table, drafter, K/V format, RAM and disk for conversations, the VRAM
   and RAM reserves, the GPU, and most settings the page does not show. The running requests end first, and requests that arrive meanwhile wait. If the
   engine does not start, the server goes back to what ran before; the draft stays, and the page shows the reason.
-- **After a server restart:** the file's `server` settings, such as the port, the address and [PermiVox](configuration/tool-review.md). The page names those that differ.
+- **After a server restart:** the file's `server` settings, such as the port, the address and [PermiVox](configuration/tool-review.md). The page names those that differ
+  and offers the [restart](#stopping-and-restarting-the-server).
 
 A file may list other models. Waiting requests then go to the model of the same name, and fail when there is none. The page names the
 settings it does not show when they differ from the running ones. It does not change settings given on the command line. **Save** asks first
@@ -170,18 +173,42 @@ Over HTTP, `GET /v1/settings` reads the draft and `POST /v1/settings` changes it
 2}}`). `POST` to `/v1/settings/load` (`{"config": "other.json"}`), `/apply`, `/save` (`{"name": "new.json", "overwrite": true}`, both
 optional) and `/preview`, which tells what the draft takes, do the rest.
 
-## Stopping the server
+## Stopping and restarting the server
 
-Press Ctrl+C or Ctrl+Break in the terminal, or **Stop server** on the page. New requests get a 503 from then on, and so do requests that wait
+Press Ctrl+C or Ctrl+Break in the terminal, or **Stop** on the page. New requests get a 503 from then on, and so do requests that wait
 for another model. The engine writes its conversations to the disk cache if that is on, and gives a reserved GPU back.
 
 - **Ctrl+C, Ctrl+Break, SIGTERM:** running replies end with an error. Press again and everything ends at once: conversations not yet on disk
   are lost.
-- **Stop server:** the page asks whether running requests may finish first. Ctrl+C cuts that wait short.
+- **Stop:** the page asks whether running requests may finish first. Ctrl+C cuts that wait short.
+- **Restart:** the same, and the server then starts again in the same terminal, with the model that was running. It takes the config file that
+  **Settings** shows, as saved. A file that would not start is refused while the server still runs. Refused requests are told to come back
+  (`Retry-After`). The page returns by itself, also on a changed port. Ctrl+C meanwhile leaves it at the stop.
 - **Closed terminal:** like Ctrl+C. Windows ends the server after about 5 seconds; an engine that needs longer finishes by itself.
 
-Over HTTP, `POST /v1/stop` stops after the running requests and `{"now": true}` at once. Web pages other than the server's own are refused,
-as for loading a model.
+Over HTTP, `POST /v1/stop` and `POST /v1/restart` wait for the running requests, and with `{"now": true}` they do not. Web pages other than
+the server's own are refused, as for loading a model.
+
+## Making room in RAM
+
+On Windows, **Free up…** in the web UI's **RAM** row moves the memory of the other open programs to the page file. Use it before you load a
+model that needs almost all of the RAM. The programs, and a model that is already loaded, answer slowly at first, and Windows forgets the
+model files it had cached, so the next load reads them from the SSD.
+
+It runs [RAMMap](https://learn.microsoft.com/en-us/sysinternals/downloads/rammap) from Microsoft (Empty Working Sets, System Working Sets,
+Modified Page List and Standby List). If RAMMap is not on the PC, the page offers to download it from Microsoft and checks its signature.
+Windows asks once for administrator rights, so the button works only in a browser on the PC that the server runs on, for the person signed in
+there, and only while no request runs. The **i** beside it shows the size of the page file and how to set it. Half of the installed RAM, as
+a fixed size on the fastest SSD, is a good start.
+
+Linux needs no such tool for most cases: it swaps idle programs out while the engine allocates, if there is enough swap. The engine sizes
+its expert tiers by the RAM that is available at its start, though. To make room before that, ask the kernel (5.19 or newer, cgroup v2):
+
+```bash
+echo 8G | sudo tee /sys/fs/cgroup/user.slice/memory.reclaim
+```
+
+Dropping the page cache does not help, because cached files already count as available.
 
 ## Memory floors
 

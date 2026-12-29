@@ -27,6 +27,7 @@ from serve.frontend import anthropic_to_messages, forced_call, openai_to_message
 from serve.api.openai import checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
+from serve.restart import command as restart_command
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.security import LOOPBACK_NAMES, host_name, loopback_peer
 from serve.router import Router
@@ -39,6 +40,7 @@ from serve.util.text import stop_strings
 CONTROL_BODY_MAX = 64 << 10                 # the unused body of /load and /unload
 STREAM_WRITE_TIMEOUT_S = 60.0               # a stream write stuck with no progress this long is OSError: the client
                                             # stopped reading; the request is cancelled (0: wait forever)
+RESTART_S = 10                              # when a request refused by a restart is told to come back
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
@@ -328,6 +330,8 @@ def make_handler(target: Service | Router):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
+            if code == 503 and router.stopper is not None and router.stopper.again:
+                self.send_header("Retry-After", str(RESTART_S))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -382,8 +386,7 @@ def make_handler(target: Service | Router):
             if path == "/api/permivox":
                 if not self._authorized():
                     return
-                local = (loopback_peer(peer_of(self.client_address))
-                         and host_name(self.headers.get("Host")) in LOOPBACK_NAMES
+                local = (self._nearby()
                          and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
                          and not self.headers.get("Origin"))
                 if not local or svc.review_dashboard is None:
@@ -440,6 +443,9 @@ def make_handler(target: Service | Router):
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/v1/ram":
+                if self._authorized():
+                    self._json(200, router.free_ram.view(self._nearby()))
             elif path == "/v1/settings":
                 if self._authorized():
                     self._settings(parse_qs(urlsplit(self.path).query).get("model", [None])[0])
@@ -466,7 +472,7 @@ def make_handler(target: Service | Router):
             if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
                 return
             if path in ("/unload", "/load") and router.refusing:
-                self._json(503, {"error": {"type": "server_error", "message": "the server is stopping"}})
+                self._json(503, {"error": {"type": "server_error", "message": router.refusal}})
                 return
             if path == "/unload":                            # unload between requests
                 try:
@@ -493,11 +499,11 @@ def make_handler(target: Service | Router):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
-                if path == "/v1/stop":                       # end the server
-                    self._stop(req)
+                if path in ("/v1/stop", "/v1/restart"):
+                    self._stop(req, path == "/v1/restart")
                     return
                 if router.refusing:
-                    raise EngineDied("the server is stopping")
+                    raise EngineDied(router.refusal)
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -567,6 +573,15 @@ def make_handler(target: Service | Router):
                     return
                 if path == "/v1/settings" or path.startswith("/v1/settings/"):
                     self._change_settings(path, req)
+                    return
+                if path in ("/v1/ram/free", "/v1/ram/download"):
+                    if self._own_page("the RAM can be freed"):
+                        do = router.free_ram.free if path == "/v1/ram/free" else router.free_ram.download
+                        try:
+                            done = do(self._nearby())
+                        except OSError as e:
+                            raise ValueError(f"RAMMap: {e.strerror or e}") from None
+                        self._json(200, done)
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):
@@ -743,6 +758,11 @@ def make_handler(target: Service | Router):
             except OSError as e:
                 raise ValueError(f"the config file: {e.strerror or e}") from None
 
+        def _nearby(self) -> bool:
+            """Whether the request comes from this machine, and not through a proxy on it."""
+            return (loopback_peer(peer_of(self.client_address)) and host_name(self.headers.get("Host")) in LOOPBACK_NAMES
+                    and not any(self.headers.get(h) for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP")))
+
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""
             if not self.headers.get("Content-Type", "").startswith("application/json"):
@@ -756,18 +776,28 @@ def make_handler(target: Service | Router):
                 return False
             return True
 
-        def _stop(self, req):
-            """POST /v1/stop {"now": bool}: refuse new requests and end the server, by default after the running ones."""
-            if not self._own_page("the server can be stopped"):
+        def _stop(self, req, again: bool):
+            """POST /v1/stop, /v1/restart {"now": bool}: refuse new requests and end the server, by default after the running
+            ones; then start it again, with its config file as it is now."""
+            if not self._own_page(f"the server can be {'restarted' if again else 'stopped'}"):
                 return
-            now = req.get("now", False)
+            now, out = req.get("now", False), {}
             if not isinstance(now, bool):
                 raise ValueError("now: true or false")
             if router.stopper is None:
                 raise ValueError("this server cannot be stopped over HTTP")
+            if again:
+                options, out["port"] = router.settings.next_start() if router.settings else ({}, self.server.server_address[1])
+                if out["port"] != self.server.server_address[1]:
+                    try:
+                        socket.create_server(("127.0.0.1", out["port"])).close()
+                    except OSError:
+                        raise ValueError(f"port {out['port']} is in use") from None
+                router.stopper.restart(restart_command(options), now)
+            else:
+                router.stopper.ask(now)
             router.refuse()
-            router.stopper.ask(now)
-            self._json(200, {"status": "stopping", **router.stopper.status()})
+            self._json(200, {"status": "restarting" if again else "stopping", **out, **router.stopper.status()})
 
         def _logs(self):
             """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""

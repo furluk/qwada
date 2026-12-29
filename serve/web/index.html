@@ -15,6 +15,8 @@
 <script defer src="web/app.js"></script>
 <script defer src="web/settings.js"></script>
 <script defer src="web/stop.js"></script>
+<script defer src="web/chat.js"></script>
+<script defer src="web/ram.js"></script>
 </head>
 <body>
 
@@ -35,8 +37,12 @@
   </span>
   <span class="where" id="host"></span>
   <span class="where" id="keyed" hidden>API key</span>
-  <button type="button" class="set-open" id="open-settings" hidden>Settings</button>
-  <button type="button" class="set-open" id="open-stop" hidden>Stop server</button>
+  <span class="tools">
+    <button type="button" class="set-open" id="open-chat">Test chat</button>
+    <button type="button" class="set-open" id="open-settings" hidden>Settings</button>
+    <button type="button" class="set-open" id="open-restart" hidden>Restart</button>
+    <button type="button" class="set-open" id="open-stop" hidden>Stop</button>
+  </span>
 </header>
 
 <form class="auth" id="auth" hidden>
@@ -68,6 +74,10 @@
     <div class="sb-sleep" id="claim" hidden>
       <div class="sb-h">Exclusive CUDA<span id="claim-note" aria-live="polite"></span></div>
       <div class="sb-body"><p class="sb-say" id="claim-text"></p><button type="button" id="claim-set"></button></div>
+    </div>
+    <div class="sb-sleep" id="ram" hidden>
+      <div class="sb-h"><b>RAM<span id="ram-info"></span></b><span id="ram-note"></span><button type="button" id="ram-open">Free up…</button></div>
+      <div class="sb-body"><p class="sb-say" id="ram-text" aria-live="polite"></p></div>
     </div>
   </aside>
 
@@ -158,8 +168,31 @@
   <div class="ask-foot">
     <button type="button" id="stop-close"></button>
     <button type="button" id="stop-now"></button>
-    <button type="button" class="go" id="stop-wait">Stop when they end</button>
+    <button type="button" class="go" id="stop-wait"></button>
   </div>
+</dialog>
+
+<dialog class="su-dlg ask" id="ram-ask" aria-labelledby="ram-title">
+  <h2 id="ram-title"></h2>
+  <p id="ram-what" aria-live="polite"></p>
+  <p id="ram-terms">By using RAMMap you accept <a href="https://learn.microsoft.com/en-us/sysinternals/license-terms" target="_blank" rel="noopener noreferrer">its licence terms</a>.</p>
+  <div class="ask-foot">
+    <button type="button" id="ram-close" autofocus></button>
+    <button type="button" class="go" id="ram-go"></button>
+  </div>
+</dialog>
+
+<dialog class="su-dlg" id="chat" aria-labelledby="chat-title">
+  <div class="hd"><b id="chat-title">Test chat</b><span>Not kept</span><button type="button" id="chat-close">Close</button></div>
+  <div class="ch-log" id="chat-log" role="log"></div>
+  <form class="set-foot ch-form" id="chat-form">
+    <textarea id="chat-text" rows="3" aria-label="Message" placeholder="Ask the running model. Enter sends, Shift+Enter starts a new line."></textarea>
+    <div class="ask-foot">
+      <button type="button" id="chat-clear">Clear</button>
+      <button type="button" id="chat-stop" hidden>Stop</button>
+      <button class="go" id="chat-send">Send</button>
+    </div>
+  </form>
 </dialog>
 
 </body>

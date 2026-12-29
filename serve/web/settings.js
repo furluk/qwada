@@ -96,8 +96,9 @@ function drawNotes() {
   if (V.others.length) out.push(p(`Other settings of ${V.model} that differ from the running ones:`),
     F.el("ul", {}, ...V.others.map(o => F.el("li", { textContent: `${o.name}: ${said(o.value)} (running: ${said(o.was)})` }))));
   if (V.exposed) out.push(p("With this address, every device in the network can use the model. Start the server with --api-key and a key of your own."));
-  if (V.restart.length) out.push(p(`${V.saved ? "Restart" : "Save, then restart"} the server to use the changed ${V.restart.join(", ")}.`));
-  $("#set-notes").replaceChildren(...out);
+  if (V.restart.length) out.push(p(`${V.saved ? "Restart" : "Save, then restart"} the server to use the changed ${V.restart.join(", ")}.`),
+    V.saved ? F.el("button", { type: "button", textContent: "Restart…", onclick: () => askStop(true) }) : null);
+  $("#set-notes").replaceChildren(...out.filter(Boolean));
 }
 function took(answer) {                                      // an answer to an edit: the fields stay, for what is typed meanwhile
   const sent = V?.values;
@@ -130,7 +131,8 @@ async function preview() {
     if (differs(cards, p.cards)) { cards = p.cards; dlg.querySelector('[data-name="gpu"]').replaceWith(gpuField()); lockFixed(); drawSettings(); }
     $("#set-takes").replaceChildren(F.el("div", { className: "su-mem", data: { s: p.status } }, F.el("h3", {}, "What it takes", F.el("span", { textContent: F.STATUS[p.status] })),
       F.bar("RAM", p.ram, p.machine_ram, p.free_ram), p.vram.length ? F.bar("VRAM", p.vram, p.card_vram) : null,
-      p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null));
+      p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null,
+      p.status === "close" && R?.here ? F.el("button", { type: "button", textContent: "Free up RAM…", onclick: openRam }) : null));
   } catch (e) { setError(e.message); }
 }
 function show(answer) { V = answer; drawFields(); drawNotes(); preview(); drawSettings(); }

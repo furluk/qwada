@@ -18,6 +18,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
+from serve.free_ram import FreeRam
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
@@ -54,9 +55,11 @@ class Router:
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.last = self.front                          # the model used last: what a request that names none gets
         self.refusing = self.stopping = False           # no new requests; then also no engine
+        self.refusal = "the server is stopping"        # what the refused ones are told
         self.stopper = None                             # ends the server, where it runs as a program
         self.worker = None
         self.settings = None                            # the page's settings, for a server with a config file
+        self.free_ram = FreeRam(self)
         self.gpu_watch = None                           # who has the GPU reserved, where the engine can do that
 
     @property
@@ -133,7 +136,7 @@ class Router:
                 self._follow(turn)
             svc = turn.svc
             if self.refusing:
-                turn.state, turn.error = FAILED, EngineDied("the server is stopping")
+                turn.state, turn.error = FAILED, EngineDied(self.refusal)
             elif turn.state == FAILED:
                 pass
             elif self.current is svc and not self.swap and not self.queue:
@@ -219,7 +222,7 @@ class Router:
         with self.cv:
             self.refusing = True
             for turn in self.queue:
-                turn.state, turn.error = FAILED, EngineDied("the server is stopping")
+                turn.state, turn.error = FAILED, EngineDied(self.refusal)
             self.queue.clear()
             self.cv.notify_all()
 

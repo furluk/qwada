@@ -3,7 +3,7 @@
 [English](../../precision/index.md)
 
 **QwAda：** 本移植的执行路径及其验证状态见 [Ada 的执行与验证](ada.md)，其中也列出 Ampere（sm_86）上未完成的工作。提示词路径的块选择见[两遍块评分](two-pass.md)。
-[README](../../../README.zh-CN.md#ada-上的实测) 记录了 Windows 11 上的开发基准测试。Flash-Next 精度页面包含 Basalt 在 Blackwell 上的历史测量，
+[长上下文预填充与解码](../benchmarks/long-context.md) 记录了 Windows 11 上的开发基准测试。Flash-Next 精度页面包含 Basalt 在 Blackwell 上的历史测量，
 Qwen4 精度页面包含该模型在 Adamant 中初次适配时的测量结果。
 
 每个模型一页，说明它以什么精度计算、每种舍入要付出多少代价。方法是共用的。

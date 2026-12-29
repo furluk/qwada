@@ -4,7 +4,7 @@
 
 The `runs` list contains community submissions, including historical Basalt and Blackwell results inherited with the fork. Use the recorded engine revision, model, preset, hardware, and power limit when interpreting a row. [Benchmark data](community/benchmarks.json)
 
-The `development_runs` list records the maintainer's warmed long-context measurements. It gives the prompt and context lengths in tokens and records direct engine timings alongside the prefill and per-fixture decode rates from `qwada-bench`. [Development benchmark method](../README.md#measured-on-ada)
+The `development_runs` list records the maintainer's warmed long-context measurements. It gives the prompt and context lengths in tokens and records direct engine timings alongside the prefill and per-fixture decode rates from `qwada-bench`. [Development benchmark method](benchmarks/long-context.md)
 
 ## Add your run
 

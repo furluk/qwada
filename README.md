@@ -2,33 +2,89 @@
 
 [简体中文](README.zh-CN.md)
 
-QwAda is a local inference engine for running mixture-of-experts models on one workstation.
-It runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** and **Mistral 5 Nano**, and optimizes inference on Ada Lovelace GPUs.
+**Large mixture-of-experts models on one gaming GPU, for several people or agents at once.**
 
-I forked Adamant to improve inference performance on my older workstation. Adamant is a fork of Basalt, which is a fork of Strata.
-[Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
+QwAda is a local inference engine for **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** and **Mistral 5 Nano**, tuned for NVIDIA's Ada Lovelace
+GPUs. Experts that do not fit in VRAM live in system RAM, so a 91 GiB model runs on a 24 GB card. Programs talk to it through
+an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Strata ([credits](#credits)).
 
-Development and optimization focus on the maintainer's PC with an **NVIDIA GeForce RTX 4090**,
-an **AMD Ryzen 9 3950X**, and **128 GB of DDR4 RAM**. The maintainer has no access to other
-hardware for testing and has limited time. Build reports, correctness checks, benchmarks, and patches
-from other systems are welcome. See the [contribution guide](CONTRIBUTING.md#other-ways-to-help).
+| One RTX 4090 at 450 W, 64K tokens of context per chat | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+|---|---:|---:|---:|
+| Model file | 32 GiB | 91 GiB | 55 GiB |
+| Reads a prompt | **16,211 tok/s** | **7,906 tok/s** | **8,415 tok/s** |
+| Writes one reply | 397 tok/s | 143 tok/s | 172 tok/s |
+| Writes four replies at once, together | **726 tok/s** | **164 tok/s** | **299 tok/s** |
+| First token of the next message in a chat | 0.05 s | 0.36 s | 0.44 s |
 
-> **Early development.** End-to-end inference and the development benchmarks below were run on the maintainer's Windows 11 x64
-> workstation with an RTX 4090. Linux remains a build target, and selected CPU tests have run in WSL2 on that same machine.
-> Native Linux inference, other Windows versions, and other GPUs are outside the maintainer's current validation coverage.
-> Numerical quality and headline performance validation are still open. [Ada execution and validation](docs/precision/ada.md)
+## What it does
 
-Experts that do not fit in VRAM live in system RAM, and optionally on a second GPU used as a peer expert tier.
-A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compatible API.
+- **Serves up to eight requests at once.** Each can use the full context if the RAM allows it: 256K tokens on Flash-Next, 1M on Qwen4 and
+  Mistral. The replies share their passes through the model, and each one drafts ahead. [Concurrent requests](docs/running.md#concurrent-requests---parallel-n)
+- **Keeps writing while it reads.** A long prompt does not stop the replies in progress, and a short message joins them almost
+  unnoticed. Prompts that wait together are read together when experts have to come from RAM.
+- **Remembers conversations.** Only new tokens are read, also after thinking, after a change of slot and, with the disk cache, after a restart.
+- **Shares VRAM by itself.** Context memory grows with each conversation and goes back to the experts afterwards. The most used
+  experts move to the GPU while the model runs.
+- **Drafts ahead.** Every model comes with an MTP drafter. The Qwen models can use DFlash2 instead, and Qwen4 also DMTP. The model
+  checks every draft. [Drafting on Qwen4](docs/models/qwen4-35b-a3b.md)
+- **Sees pictures and videos.** The vision encoder runs inside the engine and takes no VRAM at rest. The Qwen models watch
+  videos, whole or in part, and OpenAI's `video_read` tool lets a model pick the parts itself. [Video](docs/configuration/video.md)
+
+## Measured on an RTX 4090
+
+One request, and four at once with a full-length context each, through the API as a client sees it.
 
 <picture>
-  <source media="(prefers-reduced-motion: no-preference)" srcset="assets/pelican-bicycle.svg">
-  <img src="assets/pelican-bicycle-still.svg" alt="A pelican riding a bicycle">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
+  <img src="assets/speed-q4-light.svg" alt="Qwen4-35B-A3B: prefill and decode speed and the times to the first and last token, from 1K to 1M tokens of context, for one and four requests">
 </picture>
 
-> This pelican was created with [Open WebUI](https://github.com/open-webui/open-webui) using a single prompt ("Please create an animated SVG of a pelican riding a bicycle.") with Qwen4-35B-A3B UD-IQ4_XS through QwAda with reasoning set to `xhigh`.
-> Open WebUI had access to [Open Terminal](https://github.com/open-webui/open-terminal).
-> The observed decode rate ranged from **292 to 403 tokens/s** on the maintainer's Windows 11 workstation with an RTX 4090 at a **450 W** power limit.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-fn-dark.svg">
+  <img src="assets/speed-fn-light.svg" alt="Qwen3.8-Flash-Next: prefill and decode speed and the times to the first and last token, from 1K to 256K tokens of context, for one and four requests">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-mi-dark.svg">
+  <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano: prefill and decode speed and the times to the first and last token, from 1K to 1M tokens of context, for one and four requests">
+</picture>
+
+### Reading and writing at the same time
+
+A long prompt takes most of the GPU, but the replies in progress go on, and all four share the full speed again once it is read.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/mixed-dark.svg">
+  <img src="assets/mixed-light.svg" alt="Tokens per second over time while a 64K prompt arrives beside three running replies, on all three models">
+</picture>
+
+### Pictures and videos
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/vision-dark.svg">
+  <img src="assets/vision-light.svg" alt="Time to the first token with a new picture of three sizes, with a one-minute video, and for the next question">
+</picture>
+
+### The n-gram table: SSD or RAM
+
+Flash-Next can leave its 27 GiB n-gram table on the SSD, and the charts above were measured this way. Over PCIe 3.0, replies are 1 to 4 %
+slower than with the table in RAM, and prompts are read 4 to 17 % slower.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">
+  <img src="assets/ngram-light.svg" alt="Flash-Next prefill and decode speed with the n-gram table on the SSD and in RAM">
+</picture>
+
+**The PC.** GeForce RTX 4090 24 GB at a **450 W** power limit, ECC off, its VRAM overclocked to 23 Gbps (stock: 21), with nothing else running
+on it: a second card drives the monitors. Ryzen 9 3950X, 128 GB DDR4-3200, NVMe SSD on PCIe 3.0 x4, Windows 11.
+[Method, tables and data](docs/benchmarks/serving.md)
+
+> **Early development.** Inference is tested on this one PC. The Linux build compiles with GCC 13 and CUDA 13.0 and its CPU tests run in a
+> container, but inference on Linux, other Windows versions and other GPUs is untested. The quality measurements on Ada are not
+> complete. [Ada execution and validation](docs/precision/ada.md)
+>
+> Build reports, correctness checks, benchmarks and patches from other systems are welcome: the maintainer has no other
+> hardware and limited time. [How to help](CONTRIBUTING.md#other-ways-to-help)
 
 ## Requirements
 
@@ -93,10 +149,10 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
 
 ### Start the server
 
-Both configurations use Qwen4-35B-A3B on GPU 0 and resolve the model path relative to the configuration file.
+Both configurations use GPU 0 and resolve model paths relative to the configuration file. The standard one serves Qwen4-35B-A3B.
 
 - **Standard** uses the default 8,192-token context and platform memory settings. To enable images, add `"vision": "dynamic"` to the model entry. [qwada_config.json](qwada_config.json)
-- **Tuned** uses the maintainer's dedicated RTX 4090 configuration for Windows, with four parallel slots of up to 262,144 tokens, dynamic vision, and int8 KV. It uses negative VRAM reserve and `exclusive-cuda`, which changes a global NVIDIA driver setting. [example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [Memory and GPU sharing](docs/running.md#memory-floors)
+- **Tuned** is the maintainer's configuration for a dedicated RTX 4090 on Windows: all three models, four parallel slots of up to 256K tokens (1M on Mistral), dynamic vision and int8 KV. It uses negative VRAM reserve and `exclusive-cuda`, which changes a global NVIDIA driver setting. [example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [Memory and GPU sharing](docs/running.md#memory-floors)
 
 **Linux**
 
@@ -122,57 +178,6 @@ The web UI and both APIs share port `8080` by default.
 
 Use `"model": "qwen4-35b-a3b"` in API requests. `GET /v1/models` lists the configured aliases and their load status.
 [Configuration reference](docs/configuration/index.md) · [Models and the router](docs/configuration/models.md)
-
-## Measured on Ada
-
-### Long-context prefill and decode
-
-Windows x64 Release development runs on one RTX 4090 at a **450 W** power limit, with a Ryzen 9 3950X and
-128 GB of DDR4 RAM. The RTX 4090 was dedicated to inference with ECC disabled. A separate small GPU drove
-the monitors, leaving the RTX 4090's full usable VRAM available for inference.
-
-These runs served one request at a time. Model accuracy and performance with concurrent requests remain untested.
-
-**Hugging Face sources for the local benchmark packs**
-
-- `Qwen3.8-FN-UD-IQ4_XS.basalt` was built from Unsloth's four UD-IQ4_XS GGUF shards. [Qwen3.8-Flash-Next UD-IQ4_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ4_XS)
-- `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` was built from Unsloth's UD-IQ4_XS GGUF and BF16 vision projector, with BF16 tensors and the MTP drafter from Qwen's original checkpoint. [Qwen4-35B-A3B UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) · [Vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) · [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B)
-
-Both methods used the engine settings in `example_tuned_qwada_config.json`.
-
-```text
---vram-reserve-mib -550 --exclusive-cuda --prefill auto
---conversation-cache-mib 8192 --conversation-cache-slots 4 --resident-experts
---prefill-cpu-share 0.45 --pool-workers 16 --pool-affinity auto
---adapt-every 1 --adapt-swaps 160 --adapt-decay 0.85
-```
-
-Both also used `--gpu 0 --kv int8 --spec 8 --ple-io ram --prompt-cache 0`, with elastic KV and automatic expert cache sizing.
-Each row averages three measured repetitions in the same loaded process with expert-cache adaptation enabled.
-Rates use the engine's prefill and decode timers. Warm-up and model loading are excluded.
-
-**Direct engine timing.** Each session warmed up with a 16,384-token prompt and 32 generated tokens. The GPU's SM clock
-reached 2,730–2,745 MHz before the first timed request. The timed prompts repeated the model's `prefill.ids` body, each
-followed by 128 greedy decode tokens with end-of-sequence stopping disabled (`--eos-ids 2147483647`).
-
-| Model | Context limit | Prompt tokens | Prefill (s) | Prefill (tok/s) | Decode after long prompt (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next | 256K | 261,888 | 34.26 | 7,646 | 158.3 |
-| Qwen4-35B-A3B | 256K | 261,888 | 18.53 | 14,131 | 279.4 |
-| Qwen4-35B-A3B | 512K | 524,032 | 39.62 | 13,230 | 238.2 |
-| Qwen4-35B-A3B | 1M | 1,048,320 | 89.06 | 11,782 | 150.3 |
-
-**Integrated `qwada-bench`.** Used `-t conv,struct,prose -r 4 --seed 1` and averaged repetitions 2–4 after the first
-repetition warmed up the GPU. In table order, `-p` used `257722`, `257711`, `515714`, and `1031719` to match the actual long
-prompt lengths above. The decode columns time the separate `conv`, `struct`, and `prose` fixture prompts at each configured
-context limit.
-
-| Model | Context limit | Prefill (tok/s) | Conv decode (tok/s) | Struct decode (tok/s) | Prose decode (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next | 256K | 7,512 | 109.0 | 203.6 | 114.0 |
-| Qwen4-35B-A3B | 256K | 14,073 | 323.8 | 472.0 | 292.5 |
-| Qwen4-35B-A3B | 512K | 13,148 | 295.1 | 429.6 | 259.0 |
-| Qwen4-35B-A3B | 1M | 11,750 | 292.9 | 432.4 | 259.4 |
 
 ## Models
 
@@ -203,11 +208,15 @@ I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chi
   [diagnostics](docs/configuration/diagnostics.md), [qwada-probe](docs/probe.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [Mistral 5 Nano](docs/models/mistral5-nano.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
+- **Speed:** [serving](docs/benchmarks/serving.md), [long-context prefill and decode](docs/benchmarks/long-context.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality.md).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 
 ## Credits
+
+I forked Adamant to get more speed out of my older workstation. Adamant is a fork of Basalt, which is a fork of Strata.
+[Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
 
 Thank you to the developers of Qwen, Strata, Adamant, Basalt, and Unsloth for your incredible work and for sharing it under
 licenses that let projects like QwAda build on it.

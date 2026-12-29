@@ -2,31 +2,86 @@
 
 [English](README.md)
 
-QwAda 是一个在单台工作站上运行混合专家模型的本地推理引擎。
-它支持 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next** 和 **Mistral 5 Nano**，并针对 Ada Lovelace GPU 优化了推理。
+**在一块游戏显卡上运行大型混合专家模型，可同时服务多个用户或智能体。**
 
-我从 Adamant 创建了这个分支，希望提升自己那台较老工作站上的推理性能。Adamant 源自 Basalt，Basalt 则源自 Strata。
-[Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
+QwAda 是 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next** 和 **Mistral 5 Nano** 的本地推理引擎，针对 NVIDIA 的 Ada Lovelace GPU 调优。
+放不进显存的专家驻留在系统内存中，因此 24 GB 的显卡也能运行 91 GiB 的模型。程序通过兼容 OpenAI 和 Anthropic 的 API 与它通信。
+QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 
-开发和优化主要基于维护者的电脑，配置为 **NVIDIA GeForce RTX 4090**、**AMD Ryzen 9 3950X** 和 **128 GB DDR4 内存**。
-维护者没有其他硬件可供测试，测试时间也有限。欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
-详见[贡献指南](CONTRIBUTING.zh-CN.md#其他贡献方式)。
+| 一块 450 W 的 RTX 4090，每个对话 64K token 上下文 | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+|---|---:|---:|---:|
+| 模型文件 | 32 GiB | 91 GiB | 55 GiB |
+| 读取提示词 | **16,211 token/秒** | **7,906 token/秒** | **8,415 token/秒** |
+| 生成一个回复 | 397 token/秒 | 143 token/秒 | 172 token/秒 |
+| 同时生成四个回复，合计 | **726 token/秒** | **164 token/秒** | **299 token/秒** |
+| 对话中下一条消息的首个 token | 0.05 秒 | 0.36 秒 | 0.44 秒 |
 
-> **早期开发阶段。** 端到端推理测试和下文的开发基准测试均在维护者的 Windows 11 x64 工作站上运行，使用 RTX 4090。
-> Linux 仍是构建目标，部分 CPU 测试已在同一台机器的 WSL2 中运行。原生 Linux 推理、其他 Windows 版本和其他 GPU 尚不在维护者目前的验证范围内。
-> 数值质量验证和正式性能评估仍待完成。[Ada 平台的执行与验证](docs/zh/precision/ada.md)
+## 功能
 
-放不进 VRAM 的专家驻留在系统 RAM 中，并且可以可选地使用第二块 GPU 作为对等专家层。
-一台工作站就能运行大型 MoE 模型，对外提供 OpenAI 和 Anthropic 兼容的 API。
+- **同时处理最多八个请求。**只要内存足够，每个请求都可以使用完整的上下文：Flash-Next 为 256K token，Qwen4 和 Mistral 为 1M。
+  各个回复共用模型的前向计算，并各自提前起草。[并发请求](docs/zh/running.md#并发请求--parallel-n)
+- **边读边写。**长提示词不会中断正在生成的回复，短消息加入时几乎察觉不到。需要从内存取专家时，同时等待的提示词会一起读取。
+- **记住对话。**只读取新的 token，即使对话包含思考内容、换了槽位也是如此；启用磁盘缓存后，重启后同样有效。
+- **自动分配显存。**上下文内存随每个对话增长，用完后归还给专家。模型运行时，最常用的专家会移到 GPU 上。
+- **提前起草。**每个模型都自带 MTP 草稿模型。Qwen 模型可以改用 DFlash2，Qwen4 还可以使用 DMTP。模型会检查每个草稿。
+  [Qwen4 的草稿生成](docs/zh/models/qwen4-35b-a3b.md)
+- **能看图片和视频。**视觉编码器在引擎内运行，空闲时不占显存。Qwen 模型可以观看整段或部分视频，
+  OpenAI 的 `video_read` 工具则让模型自己挑选片段。[视频](docs/zh/configuration/video.md)
+
+## RTX 4090 上的实测
+
+一个请求，以及同时发送、各有完整上下文的四个请求，通过 API 从客户端一侧测得。图表文字为英文。
 
 <picture>
-  <source media="(prefers-reduced-motion: no-preference)" srcset="assets/pelican-bicycle.svg">
-  <img src="assets/pelican-bicycle-still.svg" alt="一只鹈鹕骑自行车">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
+  <img src="assets/speed-q4-light.svg" alt="Qwen4-35B-A3B：1K 至 1M token 上下文下，一个和四个请求的预填充与解码速度，以及到首个和末个 token 的时间">
 </picture>
 
-> 这只鹈鹕使用 [Open WebUI](https://github.com/open-webui/open-webui) 创作，只用了一条提示词（“Please create an animated SVG of a pelican riding a bicycle.”），通过 QwAda 调用 Qwen4-35B-A3B UD-IQ4_XS，推理强度设为 `xhigh`。
-> Open WebUI 可以访问 [Open Terminal](https://github.com/open-webui/open-terminal)。
-> 在维护者的 Windows 11 工作站上，RTX 4090 的功耗限制为 **450 W**，观察到的解码速度为 **292 至 403 token/s**。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-fn-dark.svg">
+  <img src="assets/speed-fn-light.svg" alt="Qwen3.8-Flash-Next：1K 至 256K token 上下文下，一个和四个请求的预填充与解码速度，以及到首个和末个 token 的时间">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-mi-dark.svg">
+  <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano：1K 至 1M token 上下文下，一个和四个请求的预填充与解码速度，以及到首个和末个 token 的时间">
+</picture>
+
+### 同时读取和生成
+
+长提示词会占用大部分 GPU，但正在生成的回复不会停下；读取完成后，四个请求重新共享全部速度。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/mixed-dark.svg">
+  <img src="assets/mixed-light.svg" alt="64K 提示词在三个回复生成期间到达时，三个模型每秒 token 数随时间的变化">
+</picture>
+
+### 图片和视频
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/vision-dark.svg">
+  <img src="assets/vision-light.svg" alt="三种尺寸的新图片和一分钟视频的首个 token 时间，以及下一个问题的首个 token 时间">
+</picture>
+
+### n-gram 表：SSD 还是内存
+
+Flash-Next 可以把 27 GiB 的 n-gram 表留在 SSD 上，上面的图表就是这样测得的。使用 PCIe 3.0 时，与表在内存中相比，回复慢 1 至 4 %，
+提示词读取慢 4 至 17 %。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">
+  <img src="assets/ngram-light.svg" alt="n-gram 表在 SSD 上和在内存中时，Flash-Next 的预填充与解码速度">
+</picture>
+
+**测试电脑。**GeForce RTX 4090 24 GB，功耗限制 **450 W**，关闭 ECC，显存超频至 23 Gbps（默认 21），不运行其他任务，显示器由另一块显卡驱动。
+Ryzen 9 3950X、128 GB DDR4-3200、PCIe 3.0 x4 上的 NVMe SSD、Windows 11。
+[方法、表格和数据](docs/zh/benchmarks/serving.md)
+
+> **早期开发阶段。**推理只在这一台电脑上测试过。Linux 版本可用 GCC 13 和 CUDA 13.0 编译，其 CPU 测试在容器中运行，但 Linux、
+> 其他 Windows 版本和其他 GPU 上的推理尚未测试。Ada 上的质量测量尚未完成。[Ada 平台的执行与验证](docs/zh/precision/ada.md)
+>
+> 维护者没有其他硬件，时间也有限，因此欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。
+> [如何提供帮助](CONTRIBUTING.zh-CN.md#其他贡献方式)
 
 ## 环境要求
 
@@ -91,10 +146,10 @@ python tools/convert/convert.py --gguf models/qwen4-gguf/UD-IQ4_XS/Qwen4-35B-A3B
 
 ### 启动服务器
 
-两份配置都在 GPU 0 上运行 Qwen4-35B-A3B，模型路径相对于配置文件。
+两份配置都使用 GPU 0，模型路径相对于配置文件。标准配置运行 Qwen4-35B-A3B。
 
 - **标准配置**使用默认的 8,192 token 上下文和平台内存设置。要启用图像输入，请在模型条目中添加 `"vision": "dynamic"`。[qwada_config.json](qwada_config.json)
-- **调优配置**用于维护者运行 Windows 的专用 RTX 4090，设有四个并行槽位（每个最多 262,144 token）、动态视觉和 int8 KV。它采用负值显存预留，并启用会修改 NVIDIA 驱动全局设置的 `exclusive-cuda`。[example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [内存与 GPU 共享](docs/zh/running.md#内存下限)
+- **调优配置**是维护者在 Windows 上为专用 RTX 4090 准备的配置：包含全部三个模型，四个并行槽位（每个最多 256K token，Mistral 为 1M）、动态视觉和 int8 KV。它采用负值显存预留，并启用会修改 NVIDIA 驱动全局设置的 `exclusive-cuda`。[example_tuned_qwada_config.json](example_tuned_qwada_config.json) · [内存与 GPU 共享](docs/zh/running.md#内存下限)
 
 **Linux**
 
@@ -120,55 +175,6 @@ bin\qwada.exe serve --config qwada_config.json
 
 在 API 请求中使用 `"model": "qwen4-35b-a3b"`。`GET /v1/models` 会列出已配置的模型别名及其加载状态。
 [配置参考](docs/zh/configuration/index.md) · [模型与路由](docs/zh/configuration/models.md)
-
-## Ada 上的实测
-
-### 长上下文预填充与解码
-
-开发性测试使用 Windows x64 Release 构建，测试机配备一块功耗限制为 **450 W** 的 RTX 4090、Ryzen 9 3950X 和
-128 GB DDR4 内存。RTX 4090 专用于推理，关闭了 ECC。显示器由另一块小型 GPU 驱动，RTX 4090 的全部可用显存均留给推理。
-
-这些测试每次只处理一个请求。模型在并发请求下的准确性和性能尚未测试。
-
-**本地测试模型包的 Hugging Face 来源**
-
-- `Qwen3.8-FN-UD-IQ4_XS.basalt` 由 Unsloth 的四个 UD-IQ4_XS GGUF 分片构建。[Qwen3.8-Flash-Next UD-IQ4_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ4_XS)
-- `Qwen4-35B-A3B-UD-IQ4_XS-vl.basalt` 由 Unsloth 的 UD-IQ4_XS GGUF 和 BF16 视觉投影器构建，并使用了 Qwen 原始检查点中的 BF16 张量及 MTP 草稿模型。[Qwen4-35B-A3B UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) · [视觉投影器](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) · [Qwen 检查点](https://huggingface.co/Qwen/Qwen4-35B-A3B)
-
-两种测试方法均使用 `example_tuned_qwada_config.json` 中的引擎设置。
-
-```text
---vram-reserve-mib -550 --exclusive-cuda --prefill auto
---conversation-cache-mib 8192 --conversation-cache-slots 4 --resident-experts
---prefill-cpu-share 0.45 --pool-workers 16 --pool-affinity auto
---adapt-every 1 --adapt-swaps 160 --adapt-decay 0.85
-```
-
-两种方法均额外使用 `--gpu 0 --kv int8 --spec 8 --ple-io ram --prompt-cache 0`，启用弹性 KV 和自动专家缓存容量。
-每行是在同一个已加载模型的进程中测得的三次平均值，测试期间启用专家缓存自适应。
-速率根据引擎的预填充和解码计时计算，模型加载和预热时间不计入。
-
-**引擎直接计时。** 每个会话先用 16,384 个 token 的提示词预热，再生成 32 个 token。首次计时请求前，GPU 的 SM 时钟
-达到 2,730–2,745 MHz。计时提示词通过重复该模型的 `prefill.ids` 测试样本正文构成，随后贪心解码 128 个 token，
-并通过 `--eos-ids 2147483647` 关闭遇到序列结束符时的停止行为。
-
-| 模型 | 上下文上限 | 提示词 token 数 | 预填充（秒） | 预填充（token/秒） | 长提示词后解码（token/秒） |
-|---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next | 256K | 261,888 | 34.26 | 7,646 | 158.3 |
-| Qwen4-35B-A3B | 256K | 261,888 | 18.53 | 14,131 | 279.4 |
-| Qwen4-35B-A3B | 512K | 524,032 | 39.62 | 13,230 | 238.2 |
-| Qwen4-35B-A3B | 1M | 1,048,320 | 89.06 | 11,782 | 150.3 |
-
-**内置 `qwada-bench`。** 使用 `-t conv,struct,prose -r 4 --seed 1`，第一轮用于 GPU 预热，取第 2–4 轮的平均值。
-按表格顺序，`-p` 分别设为 `257722`、`257711`、`515714` 和 `1031719`，以匹配上表的实际长提示词长度。
-解码列测量各上下文上限下 `conv`、`struct` 和 `prose` 测试样本各自的独立提示词。
-
-| 模型 | 上下文上限 | 预填充（token/秒） | Conv 解码（token/秒） | Struct 解码（token/秒） | Prose 解码（token/秒） |
-|---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next | 256K | 7,512 | 109.0 | 203.6 | 114.0 |
-| Qwen4-35B-A3B | 256K | 14,073 | 323.8 | 472.0 | 292.5 |
-| Qwen4-35B-A3B | 512K | 13,148 | 295.1 | 429.6 | 259.0 |
-| Qwen4-35B-A3B | 1M | 11,750 | 292.9 | 432.4 | 259.4 |
 
 ## 模型
 
@@ -196,11 +202,15 @@ bin\qwada.exe serve --config qwada_config.json
   [诊断](docs/zh/configuration/diagnostics.md)、[qwada-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
 - **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、[Mistral 5 Nano](docs/zh/models/mistral5-nano.md)、
   [`.basalt` 文件](docs/zh/model-file.md)、[文件格式变更](docs/zh/basalt-file-changelog.md)。
+- **速度：**[服务速度](docs/zh/benchmarks/serving.md)、[长上下文预填充与解码](docs/zh/benchmarks/long-context.md)。
 - **质量：**[精度](docs/zh/precision/index.md)、[方法](docs/zh/precision/quality.md)。
 - **构建与开发：**[构建与测试](docs/zh/building.md)、[新增模型](docs/zh/adding-a-model.md)、[社区实测](docs/zh/community.md)、
   [更新日志](docs/zh/changelog/index.md)、[贡献指南](CONTRIBUTING.zh-CN.md)。
 
 ## 致谢
+
+我从 Adamant 创建了这个分支，希望提升自己那台较老工作站上的推理性能。Adamant 源自 Basalt，Basalt 则源自 Strata。
+[Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
 
 衷心感谢 Qwen、Strata、Adamant、Basalt 和 Unsloth 的开发者。感谢你们出色的工作，也感谢你们以允许他人继续开发和使用的许可分享成果，让 QwAda 这样的项目成为可能。
 

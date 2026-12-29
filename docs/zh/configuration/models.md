@@ -48,8 +48,9 @@ bin/qwada serve --config qwada_config.json --model Flash-Next-Q8
 
 ## 请求与轮次
 
-请求的 `model` 是 alias 或文件的文件名，在任何 API 上都一样。其他名字都是 404；配置了多个模型时，不带名字也是 404。
-只配置一个模型时，请求可以省略 `model` 或把它设为 null，由那个模型应答。`/v1/models` 显示 `loaded`、
+请求的 `model` 是 alias 或文件的文件名，在任何 API 上都一样。其他名字都是 404。省略 `model`、
+或把它设为 null 或空字符串的请求，由轮到它时正在运行的模型应答：已加载的模型，或排队中的切换要加载的模型。没有加载模型时，使用上次用过的那个；
+服务器刚启动时，使用启动所选的模型。`/v1/models` 显示 `loaded`、
 `loading`、`unloaded` 或 `failed`。
 
 客户端会等待换模型，不会因此得到 503。等待期间流式响应每 10 秒发一条 keep-alive 注释。

@@ -186,7 +186,7 @@ class Routing(Base):
 
     def test_a_wrong_name_is_the_normal_error_with_no_swap(self):
         for path in ROUTES:
-            for name in ("C", None, 3):
+            for name in ("C", 3):
                 status, _ = self.post(path, {**ROUTES[path], "model": name})
                 self.assertEqual(status, 404, (path, name))
         self.assertEqual(self.events, [])
@@ -490,6 +490,39 @@ class Turns(Base):
         self.assertNotIn("restarts it", later["B"][1])
         self.engines["A"].release.set()
         t.join(10)
+
+    def test_a_request_that_names_no_model_takes_the_one_running_at_its_turn(self):
+        out, t = self.run_with_a_running_request()
+        later = {}
+        tb = self.chat_later("B", later)
+        self.wait_until(lambda: self.queued() == ["B"])
+        tn = self.chat_later(None, later)                   # behind B: it does not bring A back
+        self.wait_until(lambda: self.queued() == ["B", "B"])
+        self.engines["A"].release.set()
+        for x in (t, tb, tn):
+            x.join(10)
+        self.assertIn("answer of B", later[None][1])
+        self.assertEqual(self.order(), [("end", "A"), ("start", "B")])
+
+    def test_a_server_that_refuses_ends_its_running_request(self):
+        out, t = self.run_with_a_running_request()
+        later = {}
+        tb = self.chat_later("B", later)
+        self.wait_until(lambda: self.queued() == ["B"])
+        self.router.refuse()
+        tb.join(10)
+        for path in ROUTES:
+            self.assertEqual(self.chat("A", path)[0], 503)
+        for path in ("/v1/messages/count_tokens", "/v1/unload", "/v1/load", "/v1/sleep", "/unload", "/load"):
+            status, body = self.post(path, {"model": "A", "messages": MSGS})
+            self.assertEqual(status, 503, path)
+            self.assertIn("the server is stopping", body)
+        self.assertEqual(later["B"][0], 503)
+        self.assertEqual(self.get("/metrics")[1]["running"], 1)
+        self.engines["A"].release.set()
+        t.join(10)
+        self.assertEqual(out["first"][0], 200)
+        self.assertEqual(self.order(), [])
 
     def test_a_stop_ends_the_running_request_with_the_stopping_error(self):
         out, t = self.run_with_a_running_request()

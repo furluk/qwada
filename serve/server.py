@@ -12,10 +12,8 @@ context are rejected with a 400, never truncated.
 from __future__ import annotations
 
 import json
-import signal
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +42,7 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, expose
 from serve.router import Router  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.settings import Settings  # noqa: E402
+from serve.stopping import Stopper  # noqa: E402
 from serve.util import native_tokenizer  # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.console import LEGEND, tagged  # noqa: E402
@@ -449,7 +448,10 @@ def main() -> int:
     if sys.platform == "win32" and not a.mock_engine:   # --exclusive-cuda exists there only
         router.gpu_watch = Watch(router, a.engine_bin)
         router.gpu_watch.start()
+    router.last = startup
+    stopper = Stopper(router, a.engine_bin)
     httpd = serve(router, host=a.host, port=a.port)
+    stopper.listen()                                    # before a load starts
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
 
     for s, m in zip(services, (x[0] for x in settings)):
@@ -478,36 +480,8 @@ def main() -> int:
     if a.open:
         open_when_ready(startup, f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/",
                         now=bool(a.mock_engine or a.lazy))
-    # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
-    def on_sigterm(signum, frame):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short
-        raise KeyboardInterrupt
-    try:
-        signal.signal(signal.SIGTERM, on_sigterm)
-    except (ValueError, OSError, AttributeError):         # not the main thread
-        pass
-    rc = 0
-    try:
-        while True:
-            time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
-            if svc.boot_error is not None:              # the start-up load failed: requests waiting on it get the error
-                time.sleep(2)
-                rc = 1
-                raise KeyboardInterrupt
-    except KeyboardInterrupt:
-        if not rc:
-            print("[server] stopping (Ctrl+C again to force)", flush=True)
-        closers = [router.stop, httpd.shutdown]
-        for s in router.services:
-            closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
-        for close in filter(None, closers):
-            try:
-                close()
-            except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in router.services:
-                    if getattr(s.engine, "proc", None):
-                        s.engine.proc.kill()
-        print("[server] stopped", flush=True)
+    rc = stopper.wait(lambda: svc.boot_error is not None)
+    stopper.finish(httpd, quiet=bool(rc))
     return rc
 
 

@@ -80,6 +80,7 @@ def make_handler(target: Service | Router):
         watch_done = None                                   # stops this request's disconnect watcher
         cancel = None                                       # set when the client left
         turn = None                                         # this request's router turn
+        named = True                                        # it says which model it wants
         sse_open = False                                    # the stream's headers went out
 
         def log_message(self, fmt, *args):
@@ -215,7 +216,7 @@ def make_handler(target: Service | Router):
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             if self.turn is not None:
                 return
-            self.turn = router.join(self.svc)
+            self.turn = router.join(self.svc, self.named)
             if not router.wait(self.turn, 0):
                 self._wait_turn(stream)
             if self.turn.svc is not self.svc:                # a switch to another config file replaced it
@@ -333,7 +334,7 @@ def make_handler(target: Service | Router):
 
         def _died(self, e) -> str:
             """An engine error's message; the restart hint applies while the server runs."""
-            return str(e) if router.stopping else f"{e}; the next request restarts it"
+            return str(e) if router.refusing else f"{e}; the next request restarts it"
 
         def _authorized(self) -> bool:
             if not svc.api_key:
@@ -464,6 +465,9 @@ def make_handler(target: Service | Router):
             # own page and JSON only: a form POST from any site must not control the model
             if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
                 return
+            if path in ("/unload", "/load") and router.refusing:
+                self._json(503, {"error": {"type": "server_error", "message": "the server is stopping"}})
+                return
             if path == "/unload":                            # unload between requests
                 try:
                     r = router.shown().unload()
@@ -489,6 +493,11 @@ def make_handler(target: Service | Router):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path == "/v1/stop":                       # end the server
+                    self._stop(req)
+                    return
+                if router.refusing:
+                    raise EngineDied("the server is stopping")
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -585,6 +594,7 @@ def make_handler(target: Service | Router):
                     finally:
                         self.svc.request_ctx.path = None
                 requested = req.get("model")
+                self.named = requested not in (None, "")
                 self.svc = router.service_for(requested)
                 if self.svc is None:
                     self._unknown_model(path, requested)
@@ -731,6 +741,19 @@ def make_handler(target: Service | Router):
                 return False
             return True
 
+        def _stop(self, req):
+            """POST /v1/stop {"now": bool}: refuse new requests and end the server, by default after the running ones."""
+            if not self._own_page("the server can be stopped"):
+                return
+            now = req.get("now", False)
+            if not isinstance(now, bool):
+                raise ValueError("now: true or false")
+            if router.stopper is None:
+                raise ValueError("this server cannot be stopped over HTTP")
+            router.refuse()
+            router.stopper.ask(now)
+            self._json(200, {"status": "stopping", **router.stopper.status()})
+
         def _logs(self):
             """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""
             query = parse_qs(urlsplit(self.path).query)
@@ -763,13 +786,9 @@ def make_handler(target: Service | Router):
                     pass
 
         def _unknown_model(self, path, name):
-            """404 for a name that serves nothing, or no name where several models are configured, in the shape of the
-            API called. A request naming no model reaches here only through `Router.service_for`."""
+            """404 for a name that serves nothing, in the shape of the API called."""
             anthropic = path.startswith("/v1/messages")
-            if name is None:
-                text = "model: required" if anthropic else "model is required"
-            else:
-                text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
+            text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
             if anthropic:
                 self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
             else:

@@ -207,6 +207,7 @@ class SettingsTest(unittest.TestCase):
         turn = self.router.join(self.qwen4)
         self.assertEqual(self.settings.open({"config": "other.json"}), {"status": "reload"})
         behind, lost = self.router.join(self.qwen4), self.router.join(self.flash)
+        unnamed = self.router.join(self.router.service_for(None), named=False)
         with self.assertRaises(ModelBusy):
             self.settings.open({"config": "c.json"})
         self.assertFalse(self.router.wait(behind, .1))
@@ -215,6 +216,9 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(self.done(), {"phase": None})
         new, = self.router.services
         self.assertIs(behind.svc, new)                               # the model of the same name
+        self.assertTrue(self.router.wait(unnamed, 5))
+        self.assertIs(unnamed.svc, new)
+        self.router.leave(unnamed)
         with self.assertRaisesRegex(ValueError, "not served any more"):
             self.router.wait(lost, 5)
         self.assertEqual((new.engine.max_context, flag_value(new.engine.starts[0], "--max-context")), (0, "32768"))

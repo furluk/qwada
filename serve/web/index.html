@@ -13,6 +13,7 @@
 <script defer src="web/fields.js"></script>
 <script defer src="web/app.js"></script>
 <script defer src="web/settings.js"></script>
+<script defer src="web/stop.js"></script>
 </head>
 <body>
 
@@ -34,6 +35,7 @@
   <span class="where" id="host"></span>
   <span class="where" id="keyed" hidden>API key</span>
   <button type="button" class="set-open" id="open-settings" hidden>Settings</button>
+  <button type="button" class="set-open" id="open-stop" hidden>Stop server</button>
 </header>
 
 <form class="auth" id="auth" hidden>
@@ -130,6 +132,16 @@
     <p id="set-status" aria-live="polite"></p>
     <span id="set-file"></span>
     <button class="go" id="set-save" form="set-form" disabled>Save</button>
+  </div>
+</dialog>
+
+<dialog class="su-dlg ask" id="stop" aria-labelledby="stop-title">
+  <h2 id="stop-title"></h2>
+  <p id="stop-text" aria-live="polite"></p>
+  <div class="ask-foot">
+    <button type="button" id="stop-close"></button>
+    <button type="button" id="stop-now"></button>
+    <button type="button" class="go" id="stop-wait">Stop when they end</button>
   </div>
 </dialog>
 

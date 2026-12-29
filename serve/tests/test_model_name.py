@@ -1,5 +1,4 @@
-"""A request names the model it wants. With one model configured, a request may name none and gets that model; with
-several, no name is a 404. A name that serves nothing is a 404 in the API's own shape either way (mock engines)."""
+"""A request names the model it wants. One that names none, or an empty name, gets the model that runs. A name that serves nothing is a 404 in the API's own shape either way (mock engines)."""
 from __future__ import annotations
 
 import http.client
@@ -65,17 +64,6 @@ class Base(unittest.TestCase):
             self.assertEqual(err, {"error": {"message": want, "type": "invalid_request_error",
                                              "param": "model", "code": "model_not_found"}})
 
-    def assert_no_name_404(self, path, body):
-        """No name of any kind: the request says which model it wants, and here it does not."""
-        status, raw = self.post(path, {**body, **PATHS[path]})
-        self.assertEqual(status, 404, raw)
-        err = json.loads(raw)
-        if path.startswith("/v1/messages"):
-            self.assertEqual(err["error"], {"type": "not_found_error", "message": "model: required"})
-        else:
-            self.assertEqual(err["error"]["message"], "model is required")
-            self.assertEqual(err["error"]["param"], "model")
-
 
 class ModelName(Base):
     def test_the_listed_name_and_the_file_name_are_served(self):
@@ -90,14 +78,10 @@ class ModelName(Base):
             with self.subTest(path=path):
                 self.assert_name_404(path, "gpt-x")
 
-    def test_an_empty_name_is_not_a_name(self):
-        for path in PATHS:
-            with self.subTest(path=path):
-                self.assert_name_404(path, "")
 
     def test_no_name_or_a_null_one_goes_to_the_only_model(self):
         for path, body in PATHS.items():
-            for extra in ({}, {"model": None}):
+            for extra in ({}, {"model": None}, {"model": ""}):
                 with self.subTest(path=path, extra=extra):
                     status, raw = self.post(path, {**extra, **body})
                     self.assertEqual(status, 200, raw)
@@ -127,16 +111,22 @@ class SeveralModels(Base):
                     status, raw = self.post(path, {"model": name, **body})
                     self.assertEqual(status, 200, raw)
 
-    def test_missing_or_null_is_404(self):
-        for path in PATHS:
-            for body in ({}, {"model": None}):
-                with self.subTest(path=path, body=body):
-                    self.assert_no_name_404(path, body)
+    def test_no_name_goes_to_the_model_that_ran_last(self):
+        for path, body in PATHS.items():
+            if path == "/v1/messages/count_tokens":             # it loads nothing
+                continue
+            for name in ("Second", "First"):
+                for extra in ({}, {"model": None}, {"model": ""}):
+                    with self.subTest(path=path, name=name, extra=extra):
+                        self.assertEqual(self.post(path, {"model": name, **body})[0], 200)
+                        status, raw = self.post(path, {**extra, **body})
+                        self.assertEqual(status, 200, raw)
+                        self.assertIn(f'"model": "{name}"', raw)
 
-    def test_an_empty_name_is_not_a_name(self):
-        for path in PATHS:
-            with self.subTest(path=path):
-                self.assert_name_404(path, "")
+    def test_no_name_before_any_load_goes_to_the_first(self):
+        status, raw = self.post("/v1/chat/completions", PATHS["/v1/chat/completions"])
+        self.assertEqual(status, 200, raw)
+        self.assertIn('"model": "First"', raw)
 
 
 if __name__ == "__main__":

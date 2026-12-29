@@ -84,3 +84,11 @@
 .set-foot span { flex: 1 1 0; min-width: 0; font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); overflow-wrap: anywhere; }
 .set-foot .go { padding: 9px 18px; border-radius: 6px; background: var(--accent); color: var(--bg); font-weight: 600; }
 .set-foot .go:disabled { opacity: .45; cursor: default; }
+
+/* A question with its answers */
+.su-dlg.ask { width: min(460px, calc(100vw - 32px)); padding: 20px; gap: 12px; }
+.ask h2 { margin: 0; font: 600 16px/1.3 var(--font-sans); }
+.ask p { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--fg-2); overflow-wrap: anywhere; }
+.ask-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.ask-foot button { padding: 9px 14px; border-radius: 6px; background: var(--raised); font-size: 13px; font-weight: 500; }
+.ask-foot .go { background: var(--accent); color: var(--bg); font-weight: 600; }

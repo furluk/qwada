@@ -22,29 +22,29 @@ constexpr float kRoutePriorDefault = 0.5f;
 
 bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& code) {
     if (a == "--rope-scaling") o.rope_scaling = args.next("--rope-scaling");
-    else if (a == "--rope-scale") o.rope_scale = std::atof(args.next("--rope-scale"));
-    else if (a == "--rope-freq-base") o.rope_freq_base = std::atof(args.next("--rope-freq-base"));
-    else if (a == "--rope-freq-scale") o.rope_freq_scale = std::atof(args.next("--rope-freq-scale"));
-    else if (a == "--yarn-orig-ctx") o.yarn_orig_ctx = std::atof(args.next("--yarn-orig-ctx"));
-    else if (a == "--yarn-ext-factor") o.yarn_ext_factor = std::atof(args.next("--yarn-ext-factor"));
-    else if (a == "--yarn-attn-factor") o.yarn_attn_factor = std::atof(args.next("--yarn-attn-factor"));
-    else if (a == "--yarn-beta-fast") o.yarn_beta_fast = std::atof(args.next("--yarn-beta-fast"));
-    else if (a == "--yarn-beta-slow") o.yarn_beta_slow = std::atof(args.next("--yarn-beta-slow"));
-    else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
+    else if (a == "--rope-scale") o.rope_scale = args.number<double>("--rope-scale");
+    else if (a == "--rope-freq-base") o.rope_freq_base = args.number<double>("--rope-freq-base");
+    else if (a == "--rope-freq-scale") o.rope_freq_scale = args.number<double>("--rope-freq-scale");
+    else if (a == "--yarn-orig-ctx") o.yarn_orig_ctx = args.number<double>("--yarn-orig-ctx");
+    else if (a == "--yarn-ext-factor") o.yarn_ext_factor = args.number<double>("--yarn-ext-factor");
+    else if (a == "--yarn-attn-factor") o.yarn_attn_factor = args.number<double>("--yarn-attn-factor");
+    else if (a == "--yarn-beta-fast") o.yarn_beta_fast = args.number<double>("--yarn-beta-fast");
+    else if (a == "--yarn-beta-slow") o.yarn_beta_slow = args.number<double>("--yarn-beta-slow");
+    else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max<int64_t>(0, args.number<int64_t>("--prompt-cache-every"));
     else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");
     else if (a == "--dump-routing") o.dump_routing = args.next("--dump-routing");
     else if (a == "--ple-gguf") o.ple_gguf = args.next("--ple-gguf");
     else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
-    else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(args.next("--ple-row-cache"));
-    else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
-    else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(args.next("--ple-delay-us"));
+    else if (a == "--ple-row-cache") o.ple_row_cache = args.number<int64_t>("--ple-row-cache");
+    else if (a == "--ple-inflight") o.ple_inflight = args.number<int>("--ple-inflight");
+    else if (a == "--ple-delay-us") o.ple_delay_us = args.number<double>("--ple-delay-us");
     else if (a == "--kv") o.kv = args.next("--kv");
     else if (a == "--kv-resident") {
         const std::string v = args.next("--kv-resident");
-        o.kv_resident = v == "auto" ? qwada::program::kKvResidentAuto : std::atoll(v.c_str());
+        o.kv_resident = v == "auto" ? qwada::program::kKvResidentAuto : model::flag_number<int64_t>("--kv-resident", v, "auto or ");
     }
-    else if (a == "--kv-ram-mib") o.kv_ram_mib = std::atoll(args.next("--kv-ram-mib"));
+    else if (a == "--kv-ram-mib") o.kv_ram_mib = args.number<int64_t>("--kv-ram-mib");
     else if (a == "--no-capture") o.no_capture = true;
     else if (a == "--no-pool") o.no_pool = true;
     else if (a == "--stage-timing") o.stage_timing = true;
@@ -55,23 +55,23 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.prefill_given = true;
         o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
         // auto:N (N = 16384 or 32768) lets auto take chunks above 8192
-        const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5) : 8192;
+        const long long want_max = v.rfind("auto:", 0) == 0 ? model::flag_number<int64_t>("--prefill auto:N", v.substr(5)) : 8192;
         o.prefill_auto_fit = v == "auto";
         o.prefill_auto_max = o.prefill_auto_fit || want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
-        o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+        o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : model::flag_number<int64_t>("--prefill", v, "auto or ");
     }
     else if (a == "--vram-elastic") o.vram_elastic = true;
-    else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(args.next("--vram-segment-mib"));
-    else if (a == "--prefill-until") o.prefill_until = std::atoll(args.next("--prefill-until"));
+    else if (a == "--vram-segment-mib") o.vram_segment_mib = args.number<int64_t>("--vram-segment-mib");
+    else if (a == "--prefill-until") o.prefill_until = args.number<int64_t>("--prefill-until");
     else if (a == "--dump-final-r") o.dump_final_r = args.next("--dump-final-r");
-    else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
+    else if (a == "--spec") { o.spec = args.number<int>("--spec"); o.spec_given = true; }
     else if (a == "--dflash2") o.dflash2 = args.next("--dflash2");
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-    else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
-    else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
-    else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
-    else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
-    else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
+    else if (a == "--spec-corrupt") o.spec_corrupt = args.number<int>("--spec-corrupt");
+    else if (a == "--mtp-window") o.mtp_window = args.number<int64_t>("--mtp-window");
+    else if (a == "--adapt-every") { o.adapt_every = args.number<int>("--adapt-every"); o.adapt_every_given = true; }
+    else if (a == "--adapt-decay") { o.adapt_decay = args.number<float>("--adapt-decay"); o.adapt_decay_set = true; }
+    else if (a == "--prefill-cpu-share") o.prefill_cpu_share = args.number<double>("--prefill-cpu-share");
     else if (a == "--relaxed-drafting") {   // the value is optional: a number in (0, 1] when one follows
         o.relaxed_drafting = kRelaxedDraftingDefault;
         if (args.peek() != nullptr) {
@@ -108,15 +108,15 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             }
         }
     }
-    else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
+    else if (a == "--short-read") o.short_read = std::max<int64_t>(0, args.number<int64_t>("--short-read"));
     else if (a == "--read-beside") o.read_beside = true;
     else if (a == "--read-decode-share") {
-        const double f = std::atof(args.next("--read-decode-share"));
+        const double f = args.number<double>("--read-decode-share");
         if (f < 0.0 || f > 1.0) { qwada::log::error("qwada", "--read-decode-share needs 0 to 1"); { code = 2; return true; } }
         o.read_decode_share = f;
     }
     else if (a == "--read-live-chunk") {
-        const long long n = std::atoll(args.next("--read-live-chunk"));
+        const long long n = args.number<int64_t>("--read-live-chunk");
         if (n < 256 || n % 256 != 0) {
             qwada::log::error("qwada", "--read-live-chunk needs a multiple of 256, at least 256");
             { code = 2; return true; }
@@ -133,8 +133,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
         qwada::core::draft_cum_user_scale() = f;
     }
-    else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-    else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
+    else if (a == "--suffix-draft") o.suffix_draft = std::max(0, args.number<int>("--suffix-draft"));
+    else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, args.number<int>("--mtp-max-t"));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
     else if (a == "--control-vector-scaled") {
         // FILE:SCALE, comma-separated; the LAST colon splits
@@ -152,8 +152,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--control-vector-layer-range") {
-        o.cvec_first = std::atoi(args.next("--control-vector-layer-range"));
-        o.cvec_last = std::atoi(args.next("--control-vector-layer-range"));
+        o.cvec_first = args.number<int>("--control-vector-layer-range");
+        o.cvec_last = args.number<int>("--control-vector-layer-range");
     }
     else if (a == "--cvec-mode") {
         const std::string m = args.next("--cvec-mode");
@@ -164,16 +164,16 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--cvec-dir") {
         const std::string d = args.next("--cvec-dir");
         if (d == "per-layer") o.cvec_single = -1;
-        else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+        else if (d.rfind("single:", 0) == 0) o.cvec_single = model::flag_number<int>("--cvec-dir single:L", d.substr(7));
         else { qwada::log::error("qwada", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
     }
-    else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(args.next("--adapt-swaps"));
+    else if (a == "--adapt-swaps") o.adapt_swaps = args.number<int>("--adapt-swaps");
     else if (a == "--peer-exclusive") { o.peer_exclusive = true; o.peer_exclusive_given = true; }
-    else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(args.next("--peer-adapt-swaps"));
+    else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = args.number<int>("--peer-adapt-swaps");
     else if (a == "--no-peer-prefill") o.no_peer_prefill = true;
     else if (a == "--expert-profile-save") o.expert_profile_save = args.next("--expert-profile-save");
     else if (a == "--expert-profile-save-every")
-        o.expert_profile_save_min = std::atof(args.next("--expert-profile-save-every"));
+        o.expert_profile_save_min = args.number<double>("--expert-profile-save-every");
     else if (a == "--gpu-stages") o.gpu_stages = true;
     else if (a == "--mmap-experts") o.mmap_experts = true;
     else if (a == "--shared-expert-arena") o.shared_expert_arena = args.next("--shared-expert-arena");
@@ -208,7 +208,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { qwada::log::error("qwada generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            qwada::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            const std::string name = kv.substr(0, eq);
+            qwada::core::diagnostics().exp[name] = model::flag_number<double>(("--exp " + name).c_str(), kv.substr(eq + 1));
         }
     }
     else return false;

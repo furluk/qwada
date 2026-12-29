@@ -142,6 +142,15 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .sb-agg .sb-gt { font-size: 13px; }
 .sb-none { padding: 14px 20px; font-size: 13px; color: var(--fg-3); }
 .sb-sys, .sb-exp { flex: none; border-top: 1px solid var(--line); }
+.sb-sleep { flex: none; border-top: 1px solid var(--line); }
+.sl-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font: 400 13px/1.2 var(--font-sans); color: var(--fg-3); }
+.sl-row input[type="number"] { width: 72px; padding: 5px 8px; text-align: right; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 500 13px/1 var(--font-mono); color: var(--fg); }
+.sl-row input[role="switch"] { appearance: none; position: relative; width: 34px; height: 20px; margin: 0; border-radius: 10px; background: var(--raised); cursor: pointer; transition: background .15s; }
+.sl-row input[role="switch"]::before { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--fg-2); transition: transform .15s; }
+.sl-row input[role="switch"]:checked { background: var(--accent); }
+.sl-row input[role="switch"]:checked::before { transform: translateX(14px); background: var(--bg); }
+.sb-sleep button { padding: 8px 12px; border-radius: 6px; background: var(--raised); font-weight: 500; }
+.sb-sleep button:disabled { cursor: default; opacity: .5; }
 .sb-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 20px 16px; }
 .sb-foot { font: 400 11.5px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; }
 .sb-exp .sb-body { display: block; padding: 14px 20px 18px; }

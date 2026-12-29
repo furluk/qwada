@@ -409,10 +409,9 @@ function setPicker(open) {
   open ? root.setAttribute("data-open", "") : root.removeAttribute("data-open");
   root.firstElementChild.setAttribute("aria-expanded", String(open));
 }
-function loadModel(id) {
-  fetch("v1/load", { method: "POST", headers: { "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-                     body: JSON.stringify({ model: id }) }).catch(() => {});
-}
+const post = (path, body) => fetch(path, { method: "POST", body: JSON.stringify(body),
+  headers: { "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) } });
+function loadModel(id) { post("v1/load", { model: id }).catch(() => {}); }
 function buildPicker(root) {
   const btn = document.createElement("button"); btn.type = "button"; btn.setAttribute("aria-haspopup", "true"); btn.setAttribute("aria-expanded", "false");
   btn.append(document.createElement("span"));
@@ -465,6 +464,36 @@ function drawModels(models, shown) {
   if (focused) [...pop.children].find(b => b.dataset.v === focused && !b.disabled)?.focus();
 }
 
+/* ---- sleep: the idle time that does it, for every model until the server restarts, and now ---- */
+let sleepSent = 0;                  // the page's own change shows until the server's next answer
+function drawSleep(live, eng) {
+  const after = eng.idle_sleep_s, state = live.state;
+  $("#sleep").hidden = !num(after);
+  if (!num(after)) return;
+  if (Date.now() - sleepSent > 2000) {
+    $("#sleep-on").checked = after > 0;
+    if (after > 0 && document.activeElement !== $("#sleep-min")) $("#sleep-min").value = +(after / 60).toFixed(2);
+  }
+  const asleep = state === "asleep", b = $("#sleep-now");
+  text(b, asleep ? "Wake up" : "Sleep now");
+  b.disabled = !(asleep || state === "idle");
+  text($("#sleep-note"), asleep ? "Asleep" : "");
+}
+async function setSleep() {
+  const min = Number($("#sleep-min").value);
+  if (!$("#sleep-min").checkValidity() || !min) return $("#sleep-min").reportValidity();
+  sleepSent = Date.now();
+  await post("v1/sleep", { idle_seconds: $("#sleep-on").checked ? Math.round(min * 60) : 0 }).catch(() => {});
+}
+$("#sleep").onsubmit = e => { e.preventDefault(); setSleep(); };
+$("#sleep-on").onchange = setSleep;
+$("#sleep-min").onchange = () => { if ($("#sleep-on").checked) setSleep(); };
+$("#sleep-now").onclick = async () => {
+  const wake = M?.live?.state === "asleep";
+  $("#sleep-now").disabled = true;
+  await post(wake ? "v1/load" : "v1/sleep", {}).catch(() => {});
+};
+
 /* ---- the whole page ---- */
 function draw() {
   if (!M) return;
@@ -481,6 +510,7 @@ function draw() {
   text($("#model"), eng.model || "");
   drawModels(models, eng.model);
   drawSide(M.hardware || {}, M.hardware_static || {}, hist, eng, reqs[0]);
+  drawSleep(live, eng);
   drawHero(live, hist, reqs, M.best || {}, M.averages, slots, total);
   drawMain(live, hist, reqs, slots, total);
 }

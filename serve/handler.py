@@ -516,6 +516,22 @@ def make_handler(target: Service | Router):
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
                     return
+                if path == "/v1/sleep":                      # now, or the idle time that does it
+                    if not self._own_page("the model can be put to sleep"):
+                        return
+                    if "idle_seconds" in req:
+                        seconds = req["idle_seconds"]
+                        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds < 1e9:
+                            raise ValueError("idle_seconds: a number of seconds, 0 for no idle sleep")
+                        router.idle_sleep(seconds)
+                        print(f"[server] idle sleep {f'after {seconds:g} s' if seconds else 'off'}", flush=True)
+                        self._json(200, {"idle_seconds": seconds})
+                        return
+                    result = router.shown().sleep()
+                    if result == "busy":
+                        raise ModelBusy("a request is running or queued")
+                    self._json(200, {"status": result})
+                    return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):
                         return

@@ -472,17 +472,21 @@ class Service:
             return None
 
     def start_idle_sleep(self, announce: bool = True, name: str | None = None):
-        """Put the model to sleep after idle_sleep_s; `announce` prints the line, naming `name` when given."""
-        if not self.idle_sleep_s or not hasattr(self.engine, "sleep"):
+        """Put the model to sleep after idle_sleep_s, which may change while this runs (0: never); `announce` prints the
+        line, naming `name` when given."""
+        if not hasattr(self.engine, "sleep"):
             return
-        if announce:
+        if announce and self.idle_sleep_s:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)
 
         def loop():
             while True:
-                time.sleep(max(1.0, min(30.0, self.idle_sleep_s / 4)))
+                time.sleep(1.0)
+                after = self.idle_sleep_s
+                if not after or time.time() - (self.last_request_at or self.started_at) < after:
+                    continue
                 try:
-                    self.sleep(idle_for=self.idle_sleep_s)
+                    self.sleep(idle_for=after)
                 except EngineDied as e:                 # the next request starts it again
                     print(f"[server] warning: idle sleep failed ({e})", flush=True)
         threading.Thread(target=loop, daemon=True).start()
@@ -671,6 +675,7 @@ class Service:
                   "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}
+        engine["idle_sleep_s"] = self.idle_sleep_s if hasattr(self.engine, "sleep") else None
         return {"engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "totals": totals, "best": best,
                 "averages": self._averages(hist[-AVERAGE_REQUESTS:]),
                 "hardware": tel["now"], "hardware_static": tel["static"], "history": tel["history"]}

@@ -1,7 +1,9 @@
 """Idle sleep: the engine sleeps between requests (its VRAM released, its process kept) and the next request wakes it."""
 import json
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -87,6 +89,37 @@ class IdleSleep(unittest.TestCase):
             self.assertEqual(self.svc.sleep(), "no ram")
         self.assertEqual(self.engine.sleeps, 0)
         self.assertFalse(self.engine.asleep)
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, {}
+
+    def test_sleep_and_wake_over_http(self):
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            self.assertEqual(self.post("/v1/sleep", {}), (200, {"status": "asleep"}))
+        self.assertTrue(self.engine.asleep)
+        self.assertEqual(self.post("/v1/load", {})[0], 200)
+        self.assertFalse(self.engine.asleep)
+
+    def test_the_idle_time_changes_while_it_runs(self):
+        self.svc.start_idle_sleep(announce=False)
+        self.assertEqual(self.svc.metrics()["engine"]["idle_sleep_s"], 0)
+        self.assertEqual(self.post("/v1/sleep", {"idle_seconds": 0.1}), (200, {"idle_seconds": 0.1}))
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            for _ in range(40):
+                if self.engine.asleep:
+                    break
+                time.sleep(0.1)
+        self.assertTrue(self.engine.asleep)
+        self.assertEqual(self.post("/v1/sleep", {"idle_seconds": 0})[0], 200)
+        self.assertEqual(self.svc.idle_sleep_s, 0)
+        for bad in (-1, True, "5", None):
+            self.assertEqual(self.post("/v1/sleep", {"idle_seconds": bad})[0], 400)
+        self.assertEqual(self.svc.idle_sleep_s, 0)
 
     def test_unload_wakes_it_first(self):
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):

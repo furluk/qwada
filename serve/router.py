@@ -173,6 +173,11 @@ class Router:
                 svc.vram_reserve = reserve_mib
         return active.vram(reserve_mib)
 
+    def idle_sleep(self, seconds: float) -> None:
+        """POST /v1/sleep with idle_seconds: every model sleeps after that long without requests, 0: none does."""
+        for svc in self.services:
+            svc.idle_sleep_s = seconds
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.front, "telemetry", None)

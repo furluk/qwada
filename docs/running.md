@@ -137,7 +137,11 @@ conversations stay, and the next request wakes it in seconds.
   process there.
 
 With `--exclusive-cuda`, CUDA programs that start during the sleep see the GPU. VRAM they still hold at the wake is missing from the
-expert cache until the next sleep or restart. `--idle-unload` ends the process instead, which frees everything on both.
+expert cache until the next sleep or restart.
+
+The web UI's **Sleep** panel turns idle sleep on and off, sets its time and puts the model to sleep or wakes it now. Over HTTP, `POST
+/v1/sleep` does the same: `{"idle_seconds": 300}` sets the time (0: off), `{}` sleeps now, and `POST /v1/load` wakes. Both change
+every model until the server restarts; the config's `idle-sleep` is what a start uses. `--idle-unload` ends the process instead, which frees everything on both.
 
 ## Memory floors
 

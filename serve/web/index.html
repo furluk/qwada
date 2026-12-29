@@ -50,6 +50,14 @@
       <div class="sb-h">Experts<span id="exp-note">Last request</span></div>
       <div class="sb-body" id="experts"></div>
     </div>
+    <form class="sb-sleep" id="sleep" hidden>
+      <div class="sb-h">Sleep<span id="sleep-note" aria-live="polite"></span></div>
+      <div class="sb-body">
+        <label class="sl-row"><span>Sleep when idle</span><input type="checkbox" role="switch" id="sleep-on"></label>
+        <label class="sl-row"><span>After</span><span><input type="number" id="sleep-min" min="0.5" max="1440" step="any" value="5"> min</span></label>
+        <button type="button" id="sleep-now">Sleep now</button>
+      </div>
+    </form>
   </aside>
 
   <section class="a-hero card" aria-label="Speed">

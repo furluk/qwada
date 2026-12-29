@@ -205,12 +205,13 @@ class PickSlot(unittest.TestCase):
         e.slot_order = list(range(n))
         e.slot_busy = [False] * n
         e.slot_held = [[] for _ in range(n)]
+        e.slot_turn = [0] * n
         e.slot_used = [0.0] * n
         return e
 
     def test_the_slot_that_holds_the_conversation(self):
         e = self.engine(3)
-        e.slot_held = [[1, 2, 3], [], [1, 2, 3, 4, 5]]
+        e.slot_held, e.slot_turn = [[1, 2, 3], [], [1, 2, 3, 4, 5]], [3, 0, 5]
         e.slot_used = [5.0, 0.0, 9.0]
         self.assertEqual(e.pick_slot([1, 2, 3, 4, 5, 6]), 2)       # the longest held start
         self.assertEqual(e.pick_slot([1, 2, 3, 9]), 0)
@@ -219,8 +220,27 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([7, 8]), 0)                    # then the one used longest ago
         e.slot_busy = [True] * 3
         self.assertIsNone(e.pick_slot([7, 8]))
-        e.slot_busy = [False] * 3
-        self.assertEqual(e.pick_slot([1, 2, 3]), 1)                 # a held prompt is never the WHOLE prompt
+
+    def test_a_reply_that_comes_back_without_its_thinking(self):
+        e = self.engine(3)
+        e.info = {"turn_token": 9}
+        first = [9, 1, 5, 5, 5, 9, 2, 3]                            # system, user, then the reply's header: 9 2 3
+        e._hold(1, first + [7, 7, 7, 4, 4], first)                  # it thought 7 7 7 and said 4 4
+        e.slot_used[1] = 9.0
+        self.assertEqual(e.pick_slot([9, 1, 5, 5, 5, 9, 2, 4, 4, 9, 1, 6, 9, 2, 3]), 1)
+        self.assertEqual(e.pick_slot(first), 1)                     # the same request again
+        self.assertEqual(e.pick_slot([9, 1, 5, 5, 6, 9, 2, 3]), 0)  # another chat with the same beginning
+        self.assertFalse(e._goes_on(1, [9, 1, 5, 5]))
+
+    def test_the_turn_ends_before_a_short_turn_of_the_tail_role(self):
+        e = self.engine(1)
+        ids = [9, 1, 5, 9, 8, 6, 9, 2, 3]
+        e.info = {"turn_token": 9, "tail_role_token": -1}
+        self.assertEqual(e._turn_end(ids), 6)
+        e.info = {"turn_token": 9, "tail_role_token": 8}
+        self.assertEqual(e._turn_end(ids), 3)
+        e.info = {}                                                 # a checkpoint before the last token
+        self.assertEqual(e._turn_end(ids), 8)
 
 
 class ParallelService(unittest.TestCase):

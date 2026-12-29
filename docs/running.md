@@ -30,7 +30,8 @@ The start-up plan sets aside about 54 MiB per slot for window graphs, and 108 Mi
 
 Each slot keeps three checkpoints: the end of the system prompt, so requests that share a long one read it once, and the ends of the last two
 prompts, so a last message that is sent again changed is all that is read. A follow-up reads only its new message, whether the earlier prompts
-were read alone, beside replies or together with others.
+were read alone, beside replies or together with others. It goes back to the slot that holds its conversation when that slot is free, also when
+the client sends the last reply back without its thinking; otherwise the conversation is copied into another slot.
 
 ### Prompts beside decoding slots
 

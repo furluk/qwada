@@ -24,6 +24,7 @@
 #include "qwada/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "qwada/kernels/quantize_act.hpp"
 #include "qwada/models/qwen4exp/kernels/shared_expert.hpp"
+#include "qwada/models/qwen4exp/kernels/shared_gate_up.hpp"
 #include "qwada/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "qwada/models/qwen4exp/kernels/dec_moe.hpp"
 #include <algorithm>
@@ -368,7 +369,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 // Multi-token resident windows keep the paired launch, including the generic short pair.
                 const bool pair = (res_rows && n > 1) ||
                                   (nsw.gate_type == nsw.up_type &&
-                                   native_mmvq_prefer_pair(nsw.gate_type, (int) N, (int) g.n_ff, n));
+                                   shared_gate_up_fitted(nsw.gate_type, (int) N, (int) g.n_ff, n));
                 cudaStream_t up_stream = pair ? nullptr : v_.sh_hi2_;
                 if (up_stream) cudaStreamWaitEvent(up_stream, v_.ev_fork_, 0);
                 row_groups(n, [&](int t, int m) {

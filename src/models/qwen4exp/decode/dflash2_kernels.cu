@@ -2,6 +2,7 @@
 
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
+#include "qwada/models/qwen4exp/kernels/draft_projection.hpp"
 #include "qwada/log.hpp"
 
 #include <cuda_bf16.h>
@@ -389,7 +390,7 @@ void project(const uint16_t* w, const uint16_t* x, uint16_t* y, int rows, int n,
 void project_q4_k(const uint8_t* w, const uint16_t* x, uint16_t* y, int rows, int n, int in,
                   uint8_t* scratch_q8, cudaStream_t s) {
     kernels::native_quantize_q8_1_bf16(x, scratch_q8, in, rows, s);
-    kernels::native_q4_k_mmvq_bf16(w, scratch_q8, y, in, n, rows, s);
+    kernels::draft_q4_k_mmvq(w, scratch_q8, y, in, n, rows, s);
 }
 
 void capture_mean(const float* residual, uint16_t* out, int count, int slot, cudaStream_t s) {

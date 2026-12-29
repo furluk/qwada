@@ -15,7 +15,7 @@ FP32 门控及上投影输出。SwiGLU 与输出量化保持不变，无需额�
 
 ## 一致性与计时 · RTX 4090，功率上限 450 W，开发对比
 
-运行 `mmvq_multi_parity --exclusive-cuda --bench`。针对每种格式和窗口宽度，
+运行 `shared_gate_up_parity --exclusive-cuda --bench`。针对每种格式和窗口宽度，
 用两个随机矩阵分别与独立的多列、单列调用，以及用反量化权重和双精度点积计算的
 CPU 参考结果对比。检查重复和不同的 token、列顺序、输出边界保护值和分派选择。
 CPU 最大相对误差的分母下限为 1e-30。

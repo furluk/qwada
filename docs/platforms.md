@@ -4,7 +4,7 @@
 
 QwAda targets Linux and Windows on x86-64, with NVIDIA Ada Lovelace (`sm_89`) and Ampere (`sm_86`) build targets.
 The maintainer's end-to-end inference tests and benchmarks use Windows 11 x64 and an RTX 4090. The Linux
-build compiles in an Ubuntu 24.04 container on the same machine with GCC 13.3, CUDA 13.0 and the CI's settings, and its CPU tests pass there, except the source check `model_layering`. The CI workflow is configured to build both architectures and run CPU tests on Ubuntu 24.04
+build compiles in an Ubuntu 24.04 container on the same machine with GCC 13.3, CUDA 13.0 and the CI's settings, and its CPU tests pass there. The CI workflow is configured to build both architectures and run CPU tests on Ubuntu 24.04
 and Windows Server 2022. Native Linux inference, other Windows versions, and other GPUs are outside the maintainer's current
 validation coverage. [Ada execution and validation](precision/ada.md)
 

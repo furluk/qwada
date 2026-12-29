@@ -52,9 +52,6 @@ void native_quantize_q8_1_bf16(const uint16_t* x, void* x_q8_1, int n_in, int nc
                               void* stream);
 void native_q4_k_mmvq_bf16(const void* weights, const void* x_q8_1, uint16_t* y, int n_in, int n_out,
                           int ncols, void* stream);
-// Exact draft projections in groups of eight columns, up to 256. Input width 2048 or 10240, output a multiple of four.
-void native_q4_k_prompt_bf16(const void* weights, const void* x_q8_1, uint16_t* y, int n_in, int n_out,
-                            int ncols, void* stream);
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
@@ -122,9 +119,6 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
-
-/// Prefer the shared expert's paired kernel over two independent streams.
-bool native_mmvq_prefer_pair(int type, int n_in, int n_out, int ncols) noexcept;
 
 /// Two same-format Q8_0 or Q6_K projections from the same Q8_1 columns in one exact-layout launch.
 /// Returns false without launching when the pair cannot use the current multi-column arithmetic path.

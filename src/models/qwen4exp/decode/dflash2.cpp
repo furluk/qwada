@@ -5,6 +5,7 @@
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/sampler.hpp"
+#include "qwada/models/qwen4exp/kernels/draft_projection.hpp"
 #include "qwada/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "qwada/models/qwen4exp/decode/verify.hpp"
 
@@ -189,7 +190,7 @@ void DFlash2::State::append(Conversation& c, const uint16_t* features, int64_t p
             const int n = left < B ? left : std::min(limit, left / B * B);
             // The unused tail of the KV output buffer holds the packed prompt columns.
             auto* packed = n > B ? reinterpret_cast<uint8_t*>(out.kv + batch * 2 * dmtp_kv) : w.x_q8;
-            const auto project_rows = n > B ? kernels::native_q4_k_prompt_bf16 : kernels::native_q4_k_mmvq_bf16;
+            const auto project_rows = n > B ? kernels::draft_q4_k_prompt : kernels::draft_q4_k_mmvq;
             kernels::native_quantize_q8_1_bf16(features + (size_t) r * taps * H, packed, n * taps * H, 1, s);
             project_rows(dmtp->fc, packed, out.hidden, taps * H, H, n, s);
             norm(out.hidden, hidden_norm, out.hidden, n, s, true);
@@ -222,7 +223,7 @@ void DFlash2::State::append(Conversation& c, const uint16_t* features, int64_t p
                 for (int i = 0; i < taps; ++i) {
                     const auto& l = layers[i];
                     const auto* weight = static_cast<const uint8_t*>(l.qkv) + offset;
-                    if (q4_projections) kernels::native_q4_k_mmvq_bf16(weight, w.x_q8, out.kv, h, 2 * keys, n, s);
+                    if (q4_projections) kernels::draft_q4_k_mmvq(weight, w.x_q8, out.kv, h, 2 * keys, n, s);
                     else project(out.hidden + r * h, weight, out.kv, n, 2 * keys, h, w.x_q8, s);
                     store_kv(out.kv, l.k_norm, c.k[i], c.v[i], n, pos + r, flash_next, s);
                 }

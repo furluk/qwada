@@ -5,6 +5,7 @@
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/sampler.hpp"
+#include "qwada/models/qwen4exp/kernels/draft_projection.hpp"
 #include "qwada/models/qwen4exp/kernels/fused_gr.hpp"
 #include "qwada/models/qwen4exp/shape.hpp"
 
@@ -887,7 +888,7 @@ void dmtp_prompt_projection(Check& c, int out, int in, uint64_t expected) {
     c.ok &= hash == expected;
     auto run = [&](int n, int offset) {
         qwada::kernels::native_quantize_q8_1_bf16(input.gpu + offset * in, q8.gpu, n * in, 1, stream);
-        qwada::kernels::native_q4_k_prompt_bf16(packed.gpu, q8.gpu, batched.gpu, in, out, n, stream);
+        qwada::kernels::draft_q4_k_prompt(packed.gpu, q8.gpu, batched.gpu, in, out, n, stream);
     };
     for (int n : {16, 120, 128, 248, rows}) {
         check(cudaMemsetAsync(batched.gpu, 0, rows * out * sizeof(uint16_t), stream));
@@ -1017,7 +1018,7 @@ void draft_q4_rows(Check& c, int in, std::initializer_list<int> sizes, uint64_t 
     ref.download();
     q8.download();
     auto run = [&](int n, int width) {
-        native_q4_k_mmvq_bf16(w.gpu, q8.gpu, out.gpu, in, n, width, stream);
+        draft_q4_k_mmvq(w.gpu, q8.gpu, out.gpu, in, n, width, stream);
     };
     uint64_t hash = 14695981039346656037ull;
     bool same = true;
@@ -1066,7 +1067,7 @@ void draft_q4_rows(Check& c, int in, std::initializer_list<int> sizes, uint64_t 
     check(cudaStreamSynchronize(stream));
     out.download();
     for (int j = 0; j < B; ++j)
-        native_q4_k_mmvq_bf16(w.gpu, q8.gpu + j * q8.cpu.size() / B, out.gpu + j * rows, in, rows, 1, stream);
+        draft_q4_k_mmvq(w.gpu, q8.gpu + j * q8.cpu.size() / B, out.gpu + j * rows, in, rows, 1, stream);
     check(cudaStreamSynchronize(stream));
     const auto full = out.cpu;
     out.download();
@@ -1080,7 +1081,7 @@ void draft_q4_rows(Check& c, int in, std::initializer_list<int> sizes, uint64_t 
         BF result(B);
         check(cudaMemcpyAsync(w.gpu, zero.data(), stride, cudaMemcpyHostToDevice, stream));
         native_q4_k_mmvq(w.gpu, q8.gpu, ref.gpu, in, 1, B, stream);
-        native_q4_k_mmvq_bf16(w.gpu, q8.gpu, result.gpu, in, 1, B, stream);
+        draft_q4_k_mmvq(w.gpu, q8.gpu, result.gpu, in, 1, B, stream);
         check(cudaStreamSynchronize(stream));
         ref.download();
         result.download();

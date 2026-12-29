@@ -25,6 +25,7 @@
 #include "qwada/kernels/quantize_act.hpp"
 #include "qwada/models/qwen4exp/kernels/s2_gemv_q8.hpp"
 #include "qwada/models/qwen4exp/kernels/s_gemv.hpp"
+#include "qwada/models/qwen4exp/kernels/shared_gate_up.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
 #include "qwada/kernels/pdl.hpp"
 
@@ -109,7 +110,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
     const bool paired = nw.gate_type == nw.up_type &&
-                        native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1,
+                        shared_gate_up_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1,
                                          gate, up, (int) n_embd, (int) n_ff, n_tok, stream);
     if (!paired) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
@@ -137,7 +138,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         throw std::invalid_argument("shared_expert_multi_rows: needs 1..8 tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     const bool paired = stream2 == nullptr && nw.gate_type == nw.up_type &&
-                        native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, nw.q8_1,
+                        shared_gate_up_pair(nw.gate_type, nw.gate_data, nw.up_data, nw.q8_1,
                                          gate, up, (int) n_embd, (int) n_ff, n_tok, stream);
     if (!paired) {
         native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);

@@ -73,15 +73,17 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .sp:has(.pbar:not([hidden])) .lab { justify-content: space-between; }
 #pct { font-variant-numeric: tabular-nums; }
 .pbar { width: 100%; height: 3px; border-radius: 2px; background: var(--raised); overflow: hidden; }
-.pbar > i { display: block; width: 0; height: 100%; border-radius: 2px; background: var(--accent); transition: width .8s linear; }
+.pbar > i { display: block; width: 0; height: 100%; border-radius: 2px; background: var(--accent); transition: width .8s linear; animation: pulse 1.6s ease-in-out infinite; }
+.pbar.wait > i { width: 100% !important; animation-name: faint; }
+@keyframes pulse { 50% { opacity: .55; } }
+@keyframes faint { 0%, 100% { opacity: .12; } 50% { opacity: .4; } }
 .where { font: 400 13px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
 .pv-link { display: inline-flex; align-items: center; flex: none; gap: 7px; font: 500 13px var(--font-sans);
            color: var(--fg-2); text-decoration: none; padding: 5px 8px; border-radius: 6px; background: var(--surface); }
-.pv-link[href]:hover, .pv-link[data-pending] { color: var(--accent); }
+.pv-link:hover, .pv-link[data-pending] { color: var(--accent); }
 .pv-link b { background: var(--raised); color: var(--fg); font: 500 12px var(--font-mono);
              min-width: 19px; padding: 2px 5px; border-radius: 10px; text-align: center; }
 .pv-link[data-pending] b { color: var(--bg); background: var(--accent); }
-.pv-link:not([href]) b { color: var(--warn); }
 
 .set-open { flex: none; padding: 6px 12px; border-radius: 6px; background: var(--surface); color: var(--fg-2); font: 500 13px/1.2 var(--font-sans); }
 .tools { display: flex; flex: none; gap: 6px; }

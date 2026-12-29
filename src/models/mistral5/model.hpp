@@ -6,6 +6,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
+#include "qwada/core/load_progress.hpp"
 #include "qwada/model/adapter.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 
@@ -117,7 +118,7 @@ private:
     bool sdsa(const std::string& b, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, MoeWeights& w, std::string& err);
     bool block(BlockWeights& w, int& n_gdp, int& n_sdsa, std::string& err);
-    bool dense(bool draft, std::string& err);
+    bool dense(bool draft, uint64_t bytes, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -135,6 +136,7 @@ private:
     int64_t ctx_ = 0;
     int fd_ = -1;
     uint8_t* staging_ = nullptr;   // pinned, while the weights load
+    core::LoadProgress* progress_ = nullptr;   // what read() counts, while the weights load
     mutable Experts experts_;
     ImageEncoder encoder_;
     std::unique_ptr<Windows> windows_;

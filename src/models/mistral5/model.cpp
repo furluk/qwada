@@ -64,6 +64,7 @@ const void* Mistral5Model::read(const std::string& name, int type, uint64_t byte
             err = "reading " + name + " failed";
             return nullptr;
         }
+        if (progress_) progress_->add(n);
     }
     weight_bytes_ += bytes;
     return p;
@@ -142,7 +143,8 @@ bool Mistral5Model::block(BlockWeights& w, int& n_gdp, int& n_sdsa, std::string&
                            (w.moe.read = S("moe_read", kStreams)) && moe(b, w.b.moe, w.moe, err));
 }
 
-bool Mistral5Model::dense(bool draft, std::string& err) {
+// `bytes`: what the tensors on the card add up to.
+bool Mistral5Model::dense(bool draft, uint64_t bytes, std::string& err) {
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, V = g.n_vocab;
     const TensorRef* t = pack_.find("token_embd");
@@ -158,10 +160,24 @@ bool Mistral5Model::dense(bool draft, std::string& err) {
         return false;
     }
     embd_dev_ = static_cast<const uint16_t*>(dev);
-    if (!platform::pread_all(fd_, embd_host_, t->bytes, t->offset)) {
-        err = "reading token_embd failed";
-        return false;
+    core::LoadProgress embd("ram", t->bytes);
+    for (uint64_t at = 0; at < t->bytes; at += kStaging) {
+        const uint64_t n = std::min(kStaging, t->bytes - at);
+        if (!platform::pread_all(fd_, reinterpret_cast<uint8_t*>(embd_host_) + at, n, t->offset + at)) {
+            err = "reading token_embd failed";
+            return false;
+        }
+        embd.add(n);
     }
+    embd.finish();
+    int device = 0;
+    cudaGetDevice(&device);
+    core::LoadProgress card(core::LoadProgress::cuda(device), bytes);
+    progress_ = &card;
+    struct Done {
+        core::LoadProgress*& p;
+        ~Done() { p = nullptr; }
+    } reset{progress_};
     if (!mx8("output", V, E, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, err)) ||
         !(readout_ = small("readout", kStreams, err)))
         return false;
@@ -171,11 +187,16 @@ bool Mistral5Model::dense(bool draft, std::string& err) {
         blocks_[i].b = g.blocks[i];
         if (!block(blocks_[i], n_gdp, n_sdsa, err)) return false;
     }
-    if (!draft) return true;
+    if (!draft) {
+        card.finish();
+        return true;
+    }
     const auto S = [&](const char* n) { return small(std::string("mtp.") + n, (uint64_t) E, err); };
-    return (mtp_.enorm = S("enorm")) && (mtp_.hnorm = S("hnorm")) && (mtp_.norm = S("norm")) && (mtp_.attn_norm = S("attn_norm")) &&
+    const bool ok = (mtp_.enorm = S("enorm")) && (mtp_.hnorm = S("hnorm")) && (mtp_.norm = S("norm")) && (mtp_.attn_norm = S("attn_norm")) &&
            (mtp_.ffn_norm = S("ffn_norm")) && mx8("mtp.eh_proj", E, 2 * E, mtp_.eh, err) && sdsa("mtp.", mtp_.sdsa, err) &&
            moe("mtp.", g.n_moe, mtp_.moe, err);
+    if (ok) card.finish();
+    return ok;
 }
 
 model::Result Mistral5Model::load(const model::LoadRequest& req) {
@@ -214,17 +235,6 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
     if (cudaHostAlloc((void**) &staging_, kStaging, cudaHostAllocDefault) != cudaSuccess) return fail("cannot pin the staging");
-    if (!dense(drafts_ > 0, err)) return fail(err);
-    if (req.vision) {
-        if (g.v_layers < 1) return fail("the pack has no image encoder");
-        if (!encoder_.load(pack_, fd_, req.vision_max_tokens, err)) return fail(err);
-        log::info(kArea, "image encoder: %.2f GiB in pinned RAM", (double) encoder_.weight_bytes() / 1073741824.0);
-    }
-    cudaFreeHost(staging_);
-    staging_ = nullptr;
-    log::info(kArea, "dense weights: %.2f GiB in VRAM, embedding %.2f GiB in RAM", (double) weight_bytes_ / 1073741824.0,
-              (double) g.n_vocab * g.n_embd * 2 / 1073741824.0);
-
     ExpertOptions o;
     o.pool_workers = req.pool_workers;
     o.pool_affinity = req.pool_affinity_given ? req.pool_affinity : kernels::cpu::PoolAffinity::All;
@@ -233,6 +243,37 @@ model::Result Mistral5Model::load(const model::LoadRequest& req) {
     o.frozen = req.diag_tier_frozen;
     o.elastic = core::vmm::supported();
     o.reserve_bytes = kGraphRoom + ((int64_t) req.vram_reserve_mib << 20);
+    uint64_t card = 0, host = 0, image = 0, experts = 0;
+    for (const auto& [name, t] : pack_.tensors) {
+        if (name == "token_embd") host += t.bytes;
+        else if (name.starts_with("v.")) image += t.bytes;
+        else if (drafts_ > 0 || !name.starts_with("mtp.")) card += t.bytes;
+    }
+    if (req.vision) host += image;
+    for (const ExpertLayer& e : pack_.experts) experts += e.blob_bytes * (uint64_t) g.n_expert;
+    int device = 0;
+    size_t free_b = 0, total_b = 0;
+    cudaGetDevice(&device);
+    cudaMemGetInfo(&free_b, &total_b);
+    core::LoadProgress::announce_total(card + host + experts);
+    core::LoadProgress::plan(core::LoadProgress::cuda(device), card);
+    core::LoadProgress::plan("ram", host + experts);
+    // the most the experts' copies can take; place() knows the number
+    core::LoadProgress::plan(core::LoadProgress::cuda(device),
+                             std::min(experts, (uint64_t) std::max<int64_t>(0, (int64_t) free_b - (int64_t) card - o.reserve_bytes)), true);
+    if (!dense(drafts_ > 0, card, err)) return fail(err);
+    if (req.vision) {
+        if (g.v_layers < 1) return fail("the pack has no image encoder");
+        core::LoadProgress progress("ram", image);
+        if (!encoder_.load(pack_, fd_, req.vision_max_tokens, progress, err)) return fail(err);
+        progress.finish();
+        log::info(kArea, "image encoder: %.2f GiB in pinned RAM", (double) encoder_.weight_bytes() / 1073741824.0);
+    }
+    cudaFreeHost(staging_);
+    staging_ = nullptr;
+    log::info(kArea, "dense weights: %.2f GiB in VRAM, embedding %.2f GiB in RAM", (double) weight_bytes_ / 1073741824.0,
+              (double) g.n_vocab * g.n_embd * 2 / 1073741824.0);
+
     if (!experts_.load(path, pack_, o, err)) return fail(err);
     windows_ = std::make_unique<Windows>(*this);
     if (!windows_->init(req.sessions, err)) return fail(err);

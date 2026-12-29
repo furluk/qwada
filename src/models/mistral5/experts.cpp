@@ -430,7 +430,8 @@ bool Experts::place(int draft_layer, std::string& err) {
         if (!p.cache.open(slots, p.n_layers, p.n_expert * kParts, (int64_t) p.half, err)) return false;
         int device = 0;
         cudaGetDevice(&device);
-        core::LoadProgress prog("cuda" + std::to_string(device), (uint64_t) filled * p.half, true);
+        core::LoadProgress::plan(core::LoadProgress::cuda(device), (uint64_t) filled * p.half, true);
+        core::LoadProgress prog(core::LoadProgress::cuda(device), (uint64_t) filled * p.half, true);
         std::vector<const uint8_t*> from((size_t) slots, nullptr);
         for (int l = 0; l < p.n_layers; ++l)
             for (int i = 0; i < p.n_expert * kParts; ++i)

@@ -144,7 +144,13 @@ bool read_ram_runs(const RamLoad& L, RamLoadStats& stats, std::string& err) {
                     copied.fetch_add(r.bytes);
                     continue;
                 }
-                uint64_t done = 0;
+                uint64_t done = 0, told = 0;
+                const auto tell = [&] {   // the run's progress so far, by the bytes that landed
+                    if (L.progress == nullptr) return;
+                    const uint64_t at = done >= r.bytes ? r.progress : (uint64_t) ((double) r.progress * (double) done / (double) r.bytes);
+                    if (at > told) L.progress->add(at - told);
+                    told = std::max(told, at);
+                };
                 if (direct >= 0) {
                     const bool aligned = r.file_pos % kAlign == 0 && ((uintptr_t) r.dst) % kAlign == 0 && r.bytes % kAlign == 0;
                     if (aligned) {   // straight into RAM
@@ -153,6 +159,7 @@ bool read_ram_runs(const RamLoad& L, RamLoadStats& stats, std::string& err) {
                             const int64_t got = platform::pread(direct, r.dst + done, (size_t) n, r.file_pos + done);
                             if (got <= 0 || (uint64_t) got % kAlign != 0) break;   // the rest takes the fallback
                             done += (uint64_t) got;
+                            tell();
                         }
                     } else {   // block-aligned reads into the staging, then the wanted bytes are copied out
                         take_stage();
@@ -165,6 +172,7 @@ bool read_ram_runs(const RamLoad& L, RamLoadStats& stats, std::string& err) {
                             if (got <= 0 || (uint64_t) got < pos + n - a0) break;
                             std::memcpy(r.dst + done, stage + (pos - a0), (size_t) n);
                             done += n;
+                            tell();
                         }
                     }
                     unbuffered.fetch_add(done);
@@ -182,7 +190,8 @@ bool read_ram_runs(const RamLoad& L, RamLoadStats& stats, std::string& err) {
                     }
                 }
                 copied.fetch_add(r.bytes);
-                if (L.progress != nullptr && r.progress > 0) L.progress->add(r.progress);
+                done = r.bytes;
+                tell();
             }
             const int64_t done_groups = groups_done.fetch_add(1) + 1;
             if (L.after_group && !L.after_group(g, done_groups, copied.load(), fell_back, e)) {

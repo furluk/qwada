@@ -270,6 +270,17 @@ class SettingsTest(unittest.TestCase):
         v = self.edit(port=8080, host="127.0.0.1", allowed__host=[], lazy=False)
         self.assertEqual((v["restart"], v["exposed"], self.settings.draft.get("server")), ([], False, None))
 
+    def test_the_dashboard_switched_off_in_the_draft(self):
+        self.assertTrue(self.settings.dashboard_off())
+        on = {"local-tool-review": True, "permivox-dashboard": True}
+        self.settings.draft["server"] = dict(on)
+        self.assertFalse(self.settings.dashboard_off())
+        for k in on:
+            self.settings.draft["server"] = {**on, k: False}
+            self.assertTrue(self.settings.dashboard_off())
+        self.settings.fixed |= {*on}                    # the command line wins
+        self.assertFalse(self.settings.dashboard_off())
+
     def test_what_a_restart_takes(self):
         here = str(self.config)
         self.assertEqual(self.settings.next_start(), ({"config": here, "model": None}, 8080))

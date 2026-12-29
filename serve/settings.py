@@ -300,6 +300,11 @@ class Settings:
         a, b = self._server(self.running), self._server(self.draft)
         return sorted(k for k in {*a, *b} if a.get(k) != b.get(k) and k not in self.fixed)
 
+    def dashboard_off(self) -> bool:
+        """Whether the draft switches the PermiVox dashboard off."""
+        server = self._server(self.draft)
+        return any(k not in self.fixed and not server.get(k, SERVER.get(k)) for k in ("local-tool-review", "permivox-dashboard"))
+
     def _will_reload(self) -> bool:
         """Whether the loaded model starts again when the draft is applied."""
         now, new, shown = effective(self.running), effective(self.draft), self.router.shown()

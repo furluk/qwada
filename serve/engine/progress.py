@@ -141,6 +141,7 @@ class LoadBars:
         self.gpus = list(gpus or [])                   # CUDA ordinal -> nvidia-smi number
         self.tty = self.out.isatty()
         self.total = 0                                 # announced total bytes (0: none)
+        self.percent = None                            # as last given by progress()
         self.targets: dict[tuple[str, bool], dict] = {}   # (target, copy) -> {plan, done, last, seen, start, ...}
         self._beat_seen: dict[tuple[str, bool], int] = {}  # bytes each row showed at the previous busy heartbeat
         self.started = 0                               # targets begun
@@ -233,13 +234,18 @@ class LoadBars:
         return out
 
     def progress(self) -> dict:
-        """The load so far: {"percent": int | None, "gib": {target: GiB}} over the weight targets (copies apart)."""
+        """The load so far: {"percent": int | None, "gib": {target: GiB}}. The percentage counts planned copies too and never
+        falls when a plan comes later; the GiB are the weights' own."""
         with self.lock:
             want = self.total or sum(t["plan"] for (tg, c), t in self.targets.items() if not c and tg != self.TABLE)
+            copies = [t for (_, c), t in self.targets.items() if c and t["plan"] > 0]
+            want += sum(t["plan"] for t in copies)
+            done = self.done() + sum(min(t["done"] + t["last"], t["plan"]) for t in copies)
             have = {self.key(tg): round((t["done"] + t["last"]) / 2**30, 1)
                     for (tg, c), t in self.targets.items() if not c and tg != self.TABLE and t["start"] is not None}
-            pct = min(99, int(100 * self.done() / want)) if want > 0 else None
-            return {"percent": pct, "gib": have}
+            if want > 0:
+                self.percent = max(self.percent or 0, min(99, int(100 * done / want)))
+            return {"percent": self.percent, "gib": have}
 
     def lines(self) -> list[str]:
         return [text for _, text in self._rows()]

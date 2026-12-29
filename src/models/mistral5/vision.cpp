@@ -189,7 +189,7 @@ ImageEncoder::~ImageEncoder() = default;
 uint64_t ImageEncoder::weight_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 uint64_t ImageEncoder::region_bytes(const ImagePlan& p) const { return impl_->carve(nullptr, p.cols * p.rows * 4).bytes; }
 
-bool ImageEncoder::load(const Pack& pack, int fd, int max_rows, std::string& err) {
+bool ImageEncoder::load(const Pack& pack, int fd, int max_rows, core::LoadProgress& progress, std::string& err) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
     m->W = g.v_width;
@@ -256,6 +256,7 @@ bool ImageEncoder::load(const Pack& pack, int fd, int max_rows, std::string& err
             err = "reading " + name + " failed";
             return false;
         }
+        progress.add(bytes);
         return true;
     };
     for (const Want& w : globals) {

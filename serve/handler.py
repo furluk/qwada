@@ -389,7 +389,7 @@ def make_handler(target: Service | Router):
                 local = (self._nearby()
                          and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
                          and not self.headers.get("Origin"))
-                if not local or svc.review_dashboard is None:
+                if not local or svc.review_dashboard is None or router.settings and router.settings.dashboard_off():
                     self._json(200, {})
                     return
                 try:

@@ -263,6 +263,7 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
         if isinstance(act, argparse._AppendAction) and getattr(a_cli, act.dest) != act.default:
             setattr(a, act.dest, getattr(a_cli, act.dest))
+    check_counts(file_words + cli_words)
     if a.parallel and a.parallel > 1:
         for flag in ("--batch", "--slots"):
             if flag in file_words or flag in cli_words:
@@ -274,8 +275,6 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
             # engine's default is shared, once the server has asked the engine for it (split_default).
             src = cli_words if "--max-context" in cli_words or "--max-context" not in file_words else file_words
             at = flag_index(src, "--max-context")
-            if at is not None and at + 1 >= len(src):
-                raise ValueError("--max-context needs a value")
             if at is None:
                 a.split_default = True
             else:
@@ -283,6 +282,16 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
                 src[at + 1] = str(slot_share(ctx, a.parallel))
                 a.shared_context = ctx                     # the total, for the startup line
     return a, file_argv + cli, file_words, cli_words
+
+
+def check_counts(words: list[str]) -> None:
+    """ValueError when an engine flag that the server reads too is not a whole number."""
+    for flag, *values in engine_groups(words):
+        if flag in ("--max-context", "--batch", "--slots"):
+            if not values:
+                raise ValueError(f"{flag} needs a value")
+            if not re.fullmatch(r"[0-9]+", values[0]):
+                raise ValueError(f"{flag[2:]}: expected a whole number, not {values[0]!r}")
 
 
 def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> None:

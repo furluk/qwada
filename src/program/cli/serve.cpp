@@ -21,6 +21,11 @@ int run_module(const char* who, const char* module, std::string python, const st
     const std::string src_dir = qwada::platform::install_root();
     if (src_dir.empty()) { qwada::log::error(who, "cannot find the directory above this binary"); return 1; }
     if (python.empty()) python = qwada::platform::python_interpreter(src_dir);
+    // A path is relative to the caller's directory. Only its folder is resolved: a virtual environment's interpreter is a
+    // link that must keep its own place. A bare name is looked up.
+    std::string folder;
+    if (const auto cut = python.find_last_of("/\\"); cut != std::string::npos &&
+        qwada::platform::absolute_path(python.substr(0, cut + 1), folder)) python = folder + "/" + python.substr(cut + 1);
     if (qwada::platform::set_working_dir(src_dir) != 0) {
         qwada::log::error(who, "cannot enter %s", src_dir.c_str());
         return 1;
@@ -59,10 +64,10 @@ int serve_subcommand(int argc, char** argv) {
     std::vector<std::size_t> model_options;
     bool have_config = false;
     // the working directory changes below: the paths the server reads must not depend on it
-    auto absolute = [](const std::string& path) {
+    auto absolute = [](const std::string& path, const char* hint = "") {
         std::string real;
         if (!qwada::platform::absolute_path(path, real)) {
-            qwada::log::error("qwada serve", "cannot open %s", path.c_str());
+            qwada::log::error("qwada serve", "cannot open %s%s", path.c_str(), hint);
             std::exit(1);
         }
         return real;
@@ -81,7 +86,7 @@ int serve_subcommand(int argc, char** argv) {
         }
         else if (a == "--config" || a.starts_with("--config=")) {
             have_config = true;
-            extra.insert(extra.end(), {"--config", absolute(a == "--config" ? value() : a.substr(9))});
+            extra.insert(extra.end(), {"--config", absolute(a == "--config" ? value() : a.substr(9), " (bin/qwada setup writes one)")});
         }
         // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
         else if (i == 2 && !a.empty() && a[0] != '-') extra.insert(extra.end(), {"--model", absolute(a)});
@@ -95,6 +100,7 @@ int serve_subcommand(int argc, char** argv) {
     }
     if (extra.empty()) {
         qwada::log::error("qwada", "usage: qwada serve --config FILE [--model NAME] | MODEL.basalt [--python PY] [server args...]");
+        qwada::log::error("qwada", "no config file yet: bin/qwada setup writes one");
         return 2;
     }
     return run_module("qwada serve", "serve.server", python, extra);

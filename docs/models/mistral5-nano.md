@@ -54,7 +54,8 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **How much of each:** `--kv-resident N` keeps N positions instead. `--kv-ram-mib` limits the pinned RAM. Without it, there is room for
   every slot's whole context, 5.1 GiB for 1,048,576 positions.
 - **Long reads:** a read of at least one token for every 50 whose rows wait in RAM first brings those rows back to VRAM, as
-  far as there is room.
+  far as there is room. The rows of conversations that are not replying move to RAM first when the read would otherwise have to run
+  in shorter passes.
 
 ## Prompts
 

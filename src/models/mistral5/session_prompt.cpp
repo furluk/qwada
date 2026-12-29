@@ -103,7 +103,7 @@ model::Result Session::read(const model::PrefillRequest& r, const float* embeddi
     const int rows = std::max(r.n_tokens, r.total_tokens);
     const int64_t end = std::min(r.pos + rows, m_.context());
     if (!win_.hold(st_.id, end, err)) return fail(err);
-    if (room && (!settle(r.pos, err) || !win_.bring(st_.id, r.pos, rows, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
+    if (room && (!settle(r.pos, err) || !win_.make_way({st_.id}, r.n_tokens, rows, end, r.alone, err) || !win_.bring(st_.id, r.pos, rows, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
                  !win_.prompt().begin(r.n_tokens, end, room, err)))
         return fail(err);
     if (!win_.prompt().follow()) return fail("the prompt's stream failed");
@@ -134,6 +134,9 @@ model::Result Session::read_joint(Session* const* s, const model::PrefillRequest
     if (!m.place_experts(err) || (r[0].between && !win.ahead(kNoReader, kBeside, err))) return fail(err);
     for (int i = 0; i < n; ++i)
         if (!win.hold(s[i]->st_.id, r[i].pos + r[i].n_tokens, err)) return fail(err);
+    std::vector<int> readers;
+    for (int i = 0; i < n; ++i) readers.push_back(s[i]->st_.id);
+    if (!win.make_way(readers, rows, rows, last, r[0].alone, err)) return fail(err);
     for (int i = 0; i < n; ++i)
         if (!s[i]->settle(r[i].pos, err) || !win.bring(s[i]->st_.id, r[i].pos, r[i].n_tokens, err)) return fail(err);
     bool room = false;

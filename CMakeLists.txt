@@ -457,6 +457,10 @@ if(BUILD_TESTING)
   target_link_libraries(kv_arena_test PRIVATE model_qwen4exp_engine)
   qwada_gpu_test(NAME kv_arena_test COMMAND kv_arena_test)
   set_tests_properties(kv_arena_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  add_executable(prompt_space_test tests/models/qwen4exp/prompt_space_test.cpp)
+  target_link_libraries(prompt_space_test PRIVATE model_qwen4exp_engine)
+  qwada_gpu_test(NAME prompt_space_test COMMAND prompt_space_test)
+  set_tests_properties(prompt_space_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
 
 # `qwada` (generate.cpp): the engine program that composes the components into a token.  The prompt arrives as

@@ -78,6 +78,10 @@ public:
     bool begin(int64_t rows, int64_t last, bool& room, std::string& err);
     /// The experts' slots a read of one chunk needs at any position.
     int64_t least_slots();
+    /// Those with which such a read runs in the longest passes. Not while the buffers are open.
+    int64_t most_slots(int64_t rows, int64_t last);
+    /// Whether the open buffers serve such a read.
+    bool serves(int64_t rows, int64_t last) const;
     /// Gives the slots back: before anything decodes. Inside a pass (a window of another conversation in step()) they stay lent.
     bool end(std::string& err);
     bool open() const { return open_; }
@@ -130,6 +134,8 @@ private:
         uint16_t *x = nullptr, *h = nullptr;
         float* v = nullptr;
     };
+    /// The first shape begin() tries: chunks a pass and rows a chunk.
+    static void longest(int64_t rows, int& R, int& S);
     void lay(GdpBuf& b, Bump& a, int64_t R) const;
     void lay(SdsaBuf& b, Bump& a, int64_t R) const;
     void lay(MoeBuf& b, Bump& a, int64_t R) const;

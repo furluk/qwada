@@ -131,7 +131,11 @@ public:
     bool room(int slot, int64_t positions, bool& ok, std::string& err);
     /// The slot's conversation is gone, and its cells with it.
     bool release(int slot, std::string& err);
-    /// Before a read of `rows` rows from position `pos` on in passes: the slot's rows the read uses most come back to VRAM.
+    /// Before a read of `rows` rows in passes, of `all` the prompts still have, that ends at position `last`: the other slots'
+    /// rows go to RAM until the readers' own fit in VRAM and the copies can lend what the longest passes take. First those
+    /// whose place is there, then any of a slot that does not decode (`alone`: none does).
+    bool make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, bool alone, std::string& err);
+    /// Then, for a slot that reads `rows` rows from position `pos` on: its rows the read uses most come back to VRAM.
     bool bring(int slot, int64_t pos, int64_t rows, std::string& err);
     /// Copies to or from cells, on `stream` or at once without one.
     bool copy_cells(void* to, const void* from, size_t n, cudaStream_t stream = nullptr) const { return cells_.copy(to, from, n, stream); }

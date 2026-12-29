@@ -159,6 +159,31 @@ bool Windows::make_room(size_t need, std::string& err) {
     return true;
 }
 
+bool Windows::make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, bool alone, std::string& err) {
+    if (!cells_.has_ram() || prompt_->serves(rows, last)) return true;
+    if (!prompt_->end(err)) return false;
+    Experts& ex = m_.experts();
+    const auto reads = [&](int s) { return std::find(readers.begin(), readers.end(), s) != readers.end(); };
+    const uint64_t granule = cells_.granule(), slot = (uint64_t) ex.slot_bytes();
+    uint64_t own = 0;
+    for (const int s : readers) own += cells_.ram_of(s) * granule;
+    const int64_t had = ex.slots(), want = prompt_->most_slots(rows, last) + (int64_t) ((own + slot - 1) / slot);
+    for (const bool any : {false, true})
+        for (int s = 0; s < slots_ && ex.slots() < want; ++s) {
+            if (reads(s) || (any && !alone && lately(s))) continue;
+            const size_t need = (size_t) (((uint64_t) (want - ex.slots()) * slot + granule - 1) / granule);
+            if (all < kReadBack * (int64_t) need) return true;
+            std::vector<size_t> out;
+            for (size_t i = 0, end = any ? cells_.rows_of(s) : to_ram_before(s), n = std::min(need, cells_.ram_free()); i < end && out.size() < n; ++i)
+                if (!cells_.in_ram(s, i)) out.push_back(i);
+            if (!rows_out(s, out, err)) return false;
+        }
+    if (ex.slots() > had)
+        log::info(kArea, "K/V: rows to RAM before a read, %lld -> %lld experts' copies", (long long) had / Experts::kParts,
+                  (long long) ex.slots() / Experts::kParts);
+    return true;
+}
+
 bool Windows::bring(int slot, int64_t pos, int64_t rows, std::string& err) {
     if (!cells_.has_ram()) return true;
     const size_t first = rows >= kReadBack * (int64_t) cells_.ram_of(slot) ? 0 : to_ram_before(slot), most = std::min(spare(), cells_.ram_of(slot));

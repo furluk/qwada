@@ -52,6 +52,8 @@ int QfnRuntime::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fai
     sp.set_dflash2(dflash2);
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
+    if (!multi_gpu && stages.empty() && borrow != nullptr)
+        prompt_range.open(qwada::prefill::Prefill::bytes_needed(g, ss, read_cap()));
     return 0;
 }
 
@@ -127,7 +129,6 @@ bool QfnRequest::refill(std::string& e) {
         keep_prompt(prompt_bytes, runtime_.o.vram_reserve_mib) &&
         (!runtime_.dflash2 || !runtime_.dflash2->prefix_bytes(runtime_.ss.max_cells))) {
         runtime_.idle_prompt = std::move(prompt_space);
-        runtime_.idle_bytes = prompt_bytes;
     }
     prompt_space.reset();
     prompt_bytes = 0;
@@ -151,46 +152,47 @@ bool QfnRequest::reserve_prompt(const PfPart& p, int64_t chunk, bool resident_on
     // A partial cache still needs staging when the whole scratch allocation fits outside it.
     uint64_t need = Prefill::bytes_needed(runtime_.g, *p.ses, chunk, resident_only);
     if (whole_prompt_space && need <= prompt_bytes) return true;
-    prompt_space.reset();
     prompt_bytes = 0;
     whole_prompt_space = false;
     if (runtime_.idle_prompt) {
-        if (need <= runtime_.idle_bytes && keep_prompt(runtime_.idle_bytes, runtime_.o.vram_reserve_mib)) {
-            prompt_space = std::move(runtime_.idle_prompt);
-            prompt_bytes = runtime_.idle_bytes;
+        prompt_space = std::move(runtime_.idle_prompt);
+        const uint64_t kept = prompt_space->bytes();
+        if (need <= kept && keep_prompt(kept, runtime_.o.vram_reserve_mib)) {
+            prompt_bytes = kept;
             whole_prompt_space = true;
             return true;
         }
-        runtime_.idle_prompt.reset();
     }
+    // what is held already counts as free: only the difference is mapped
+    const uint64_t held = prompt_space ? prompt_space->bytes() : 0;
     const uint64_t reserve = (uint64_t) std::max(512, runtime_.o.vram_reserve_mib) << 20;
     size_t avail = 0, total = 0;
     auto status = cudaMemGetInfo(&avail, &total);
     if (status == cudaSuccess) {
+        avail += held;
         uint64_t budget = avail > reserve ? avail - reserve : 0;
         if (budget < need && runtime_.o.vram_reserve_mib < 0 && avail > 0) {
             // Keep the reserve on the card and stay within the driver's allocation limit.
             int dev = 0;
             uint64_t card = 0;
             if (cudaGetDevice(&dev) == cudaSuccess && qwada::core::device_card_free(dev, card))
-                budget = card > reserve ? std::min<uint64_t>(avail, card - reserve) : 0;
+                budget = card + held > reserve ? std::min<uint64_t>(avail, card + held - reserve) : 0;
         }
-        if (budget == 0) return true;
+        if (budget == 0) { prompt_space.reset(); return true; }
         uint64_t remaining = 0;
         if (need > budget) {
             need = budget;
             remaining = Prefill::bytes_needed(runtime_.g, *p.ses, chunk, false, &need);
-            if (!need) return true;
+            if (!need) { prompt_space.reset(); return true; }
         }
-        void* ptr = nullptr;
-        status = cudaMalloc(&ptr, need);
-        if (status == cudaSuccess) {
-            prompt_space.reset(ptr);
+        if (!prompt_space) prompt_space.reset(&runtime_.prompt_range);
+        if (prompt_space->resize(need, status)) {
             prompt_bytes = need;
             whole_prompt_space = remaining == 0;
             loan_bytes = remaining;
             return true;
         }
+        prompt_space.reset();
         if (status == cudaErrorMemoryAllocation) {
             (void) cudaGetLastError();
             return true;
@@ -269,7 +271,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (try_spare && !reserve_prompt(p, want, resident, loan_bytes, e)) return false;
             if (try_spare && whole_prompt_space) {
                 p.first_now = -1;   // force the next cache loan to rebind the layout
-                return p.sp->relayout(want, prompt_space.get(), prompt_bytes, e, resident);
+                return p.sp->relayout(want, prompt_space->data(), prompt_bytes, e, resident);
             }
         }
         const int64_t slots = loan_bytes ? serve_loans::cache_slots_for(*p.cache, loan_bytes) : runtime_.part_slots(p, want);
@@ -302,7 +304,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         }
         if (loan_bytes || want != p.sp->chunk() || !p.sp->stage_holds() || first != p.first_now || p.sp->ring_depth() != ring_now) {
             if (!p.sp->relayout(want, p.cache->device_slot(first), runtime_.part_bytes(p, first), e, false,
-                                loan_bytes ? prompt_space.get() : nullptr, loan_bytes ? prompt_bytes : 0)) return false;
+                                loan_bytes ? prompt_space->data() : nullptr, loan_bytes ? prompt_bytes : 0)) return false;
             p.first_now = loan_bytes ? -1 : first;   // a request's spare allocation ends at refill
         }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only

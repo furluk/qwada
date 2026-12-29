@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "elastic_budget.hpp"
+#include "prompt_space.hpp"
 #include "expert_ranking.hpp"
 #include "loan_moves.hpp"
 #include "qwada/models/qwen4exp/options.hpp"
@@ -187,8 +188,8 @@ private:
     friend class Request;
     qwada::prefill::Prefill sp{};
     // Idle prompt scratch never owns an expert slot. Drop it before changing the memory budget.
-    std::unique_ptr<void, decltype(&cudaFree)> idle_prompt{nullptr, cudaFree};
-    uint64_t idle_bytes{};
+    PromptSpace prompt_range;
+    HeldPromptSpace idle_prompt;
     void* borrow{};
     uint64_t borrow_bytes{};
     int32_t lend_first{};

@@ -133,6 +133,7 @@ struct PrefillRequest {
     /// optional: called between two layers with the share of these tokens done, for windows of the model's other sessions.
     /// `waiting`: the card goes on with the read meanwhile, so a window hardly holds it up.
     std::function<Beside(double, bool waiting)> between;
+    bool alone = false;                  ///< no other session of the model decodes as the read starts
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
 };

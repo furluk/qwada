@@ -98,7 +98,7 @@ class Tuning(unittest.TestCase):
             original.write_text(json.dumps(raw))
             argv = ["tune", "--config", str(original), "--output", str(output), "--model", "one", "--stages", "cpu"]
             plan = {"model": "test", "cards": [{"name": "example"}]}
-            with (patch.object(sys, "argv", argv), patch.object(tune, "flag_refused", return_value=False),
+            with (patch.object(sys, "argv", argv), patch.object(tune, "refused_flags", return_value=set()),
                   patch.object(tune, "prepare", return_value=({}, plan)),
                   patch.object(tune, "session", return_value=nullcontext(None)),
                   patch.object(tune, "set_live", return_value=16),

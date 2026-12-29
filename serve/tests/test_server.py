@@ -1277,6 +1277,25 @@ class GpuChoice(unittest.TestCase):
         self.assertIsNone(vision_card("off"))
         self.assertEqual(vision_card("3"), 3)
 
+    def test_refused_flags(self):
+        from serve.engine.vision import refused_flags
+        groups = [["--kv", "int8"], ["--kv-resident", "auto"], ["--spec", "7"], ["--fit"]]
+
+        def engine(lacks=(), bad=None):
+            def run(cmd, **kw):
+                calls.append(cmd[3:-1])
+                for word in cmd[3:-1]:
+                    if word in lacks or word == bad:
+                        why = f"unknown argument: {word}" if word in lacks else f"{word}: not a value for it"
+                        return subprocess.CompletedProcess(cmd, 2, "", f"[qwada] error: {why}\nusage: qwada\n")
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return run
+        for lacks, bad, asked in ((set(), None, 1), ({"--kv-resident", "--fit"}, None, 3), ({"--fit"}, "--kv", 5)):
+            calls = []
+            with self.subTest(lacks=lacks, bad=bad), mock.patch("serve.engine.vision.subprocess.run", side_effect=engine(lacks, bad)):
+                self.assertEqual(refused_flags("/x/qwada", "/m.basalt", groups), lacks)
+                self.assertEqual(len(calls), asked)
+
     def test_model_plan(self):
         from serve.engine.vision import check_gpu, gpu_text, model_plan
         self.assertEqual(gpu_text([0, 1]), "0,1")

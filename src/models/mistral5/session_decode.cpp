@@ -199,13 +199,13 @@ model::Result Session::draft_joint(Session* const* s, const int32_t* anchors, co
     if (lanes.size() > (size_t) kRuns) return fail("the drafter: too many sessions at once");
     if (!win.prompt().end(err) || !win.settle(lanes.data(), (int) lanes.size(), err)) return fail("the drafter: " + err);
     int64_t drafts = m.drafts();
-    for (size_t i = lanes.size(); i-- > 0;)
-        if (lanes[i].s->mtp_next != lanes[i].pos - 1) {
-            lanes.erase(lanes.begin() + (std::ptrdiff_t) i);
-            own.erase(own.begin() + (std::ptrdiff_t) i);
-        } else {
-            drafts = std::min(drafts, m.context() - lanes[i].pos - 1);
-        }
+    size_t kept = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (lanes[i].s->mtp_next != lanes[i].pos - 1) continue;
+        drafts = std::min(drafts, m.context() - lanes[i].pos - 1);
+        lanes[kept] = lanes[i], own[kept] = own[i], ++kept;
+    }
+    lanes.resize(kept), own.resize(kept);
     if (lanes.empty()) return {};
     if (!win.draft_begin(lanes.data(), (int) lanes.size(), (int) drafts, err)) return fail("the drafter: " + err);
     for (size_t i = 0; i < own.size(); ++i) own[i]->draft_lane_ = (int) i, own[i]->pending_ = (int) drafts;

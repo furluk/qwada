@@ -350,7 +350,7 @@ private:
     bool init_slots(std::string& err);
     void slot_read(const char* name, int first, int T, bool apply, const float* write, const float* write_inj, float* inject,
                    float* out, uint8_t* xq, bool route, cudaStream_t cs);
-    bool record_slot_front(int T, int rec, std::string& err);
+    void record_slot_front(int T, int rec);
     bool record_slot_step(int S, int j, int steps, std::string& err);
     bool capture_slot_rows(int T, std::string& err);
     bool capture_slot_chain(int S, std::string& err);

@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 // Switch between whole and split work on the same pool, including a short final batch.
-                for (const auto [k, whole] : {std::pair<int, bool>{W, false}, {1, false}, {2, false},
+                for (const auto& [k, whole] : {std::pair<int, bool>{W, false}, {1, false}, {2, false},
                                               {std::max(1, W / 2), false}, {W, true}, {1, true}, {W, false}}) {
                     pool.set_active_workers(k);
                     for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);

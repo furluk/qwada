@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     cudaStream_t st;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
     int fail = 0;
-    for (const auto [ne, kt] : {std::pair{512, 10}, std::pair{256, 8}}) {
+    for (const auto& [ne, kt] : {std::pair{512, 10}, std::pair{256, 8}}) {
         std::vector<float> h((size_t) T * ne);
         for (float& x : h) x = nd(rng);
         for (int e = 0; e < 8; ++e) h[(size_t) 3 * ne + 40 + e] = h[(size_t) 3 * ne + 7];   // ties in row 3

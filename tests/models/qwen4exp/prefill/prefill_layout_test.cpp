@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
                 ++cases;
                 if (Prefill::bytes_needed(g, ss, 8192) != large || Prefill::ring_slots_for(8192) != 256) ++fails;
             }
-            for (const auto [rows, prefix] : {std::pair{6143, 0}, {6144, 160}, {6400, 160}, {6401, 192},
+            for (const auto& [rows, prefix] : {std::pair{6143, 0}, {6144, 160}, {6400, 160}, {6401, 192},
                                               {7680, 192}, {7681, 224}, {12288, 224}, {12289, 0}}) {
                 ++cases;
                 const size_t expected = flash && prefix ? (size_t) prefix : SIZE_MAX;

@@ -31,9 +31,9 @@
     <section class="card">
       <div class="hd"><b>Config file</b><span id="config-note"></span></div>
       <div class="su-body">
-        <label class="fd wide"><span>File</span><input id="config" list="configs" spellcheck="false" autocomplete="off"><datalist id="configs"></datalist>
+        <label class="fd wide"><span>File</span><span class="su-pick"><input id="config" list="configs" spellcheck="false" autocomplete="off"><button type="button" class="quiet" id="pick-config">Browse</button></span><datalist id="configs"></datalist>
           <small>An existing file keeps its other settings, and a copy of it stays beside it.</small></label>
-        <label class="fd wide"><span>Models folder</span><input id="models_dir" spellcheck="false" autocomplete="off"></label>
+        <label class="fd wide"><span>Models folder</span><span class="su-pick"><input id="models_dir" spellcheck="false" autocomplete="off"><button type="button" class="quiet" id="pick-models">Browse</button></span></label>
       </div>
     </section>
 
@@ -70,6 +70,12 @@
     </section>
   </aside>
 </main>
+
+<dialog class="su-dlg" id="files" aria-labelledby="files-title">
+  <div class="hd"><b id="files-title"></b><button type="button" id="files-close">Close</button></div>
+  <div class="su-files" id="files-list"></div>
+  <div class="set-foot"><p class="su-err" id="files-error" role="alert" hidden></p><span id="files-folder"></span><button type="button" class="go" id="files-use">Use this folder</button></div>
+</dialog>
 
 </body>
 </html>

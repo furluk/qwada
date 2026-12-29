@@ -9,6 +9,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import psutil
+
 from serve import ROOT
 from serve.setup import plan, steps
 from serve.setup.catalog import MODELS, find_drafter
@@ -70,6 +72,24 @@ class Page:
         config = self.path(data["config"])
         self.setup = plan.read_setup(config, self.path(data["models_dir"]), plan.load(config))
         return self.start()
+
+    def files(self, data: dict) -> dict:
+        """A folder's subfolders and config files, for the page's file dialog; the drives too at the top."""
+        folder = self.path(data["folder"])
+        while not folder.is_dir() and folder != folder.parent:
+            folder = folder.parent
+        found = []
+        with os.scandir(folder) as entries:
+            for e in entries:
+                try:
+                    if e.is_dir() and not e.name.startswith((".", "$")):
+                        found.append(e.name)
+                except OSError:                          # no access
+                    pass
+        top = folder == folder.parent
+        return {"folder": str(folder), "parent": None if top else str(folder.parent), "folders": sorted(found, key=str.casefold),
+                "drives": [p.mountpoint for p in psutil.disk_partitions()] if top and self.machine.windows else [],
+                "configs": [Path(c).name for c in plan.known_configs(folder)]}
 
     def path(self, text: str) -> Path:
         if not str(text).strip():
@@ -150,6 +170,8 @@ def handler(page: Page):
                     return self.json(200, evaluate(page.parse(data), page.refreshed()))
                 if self.path == "/api/open":
                     return self.json(200, page.open(data))
+                if self.path == "/api/files":
+                    return self.json(200, page.files(data))
                 if self.path == "/api/run":
                     return self.json(200, page.run(data))
                 if self.path == "/api/stop":

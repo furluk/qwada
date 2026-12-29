@@ -13,6 +13,7 @@ from serve.setup.machine import Card, Machine
 
 RESERVE = 2.0                       # GiB of RAM the engine leaves free (its --ram-reserve-mib)
 SYSTEM = 4.0                        # GiB of the installed RAM that the system itself keeps
+CONFIG_MAX = 1 << 20                # bytes
 SPARE = 4.0                         # GiB of free RAM that automatic choices leave alone
 ELASTIC_CONTEXT = 32768             # K/V moves between VRAM and RAM in contexts above this
 STREAMED_KV = ("fp16", "int8", "fp8")
@@ -380,8 +381,10 @@ def known_configs(folder: Path) -> list[str]:
     out = []
     for path in sorted(folder.glob("*.json")):
         try:
+            if path.stat().st_size > CONFIG_MAX:         # a tokenizer's or a dataset's
+                continue
             read_config(str(path))
-        except ValueError:
+        except (ValueError, OSError):
             continue
         out.append(str(path))
     return out

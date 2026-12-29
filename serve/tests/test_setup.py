@@ -265,6 +265,18 @@ class Page(Folder):
         self.assertIn("--config conf.json", json.loads(body)["command"])
         self.assertEqual(plan.load(self.config)["models"][0]["alias"], QWEN4)
 
+    def test_the_file_dialog(self):
+        (self.dir / "sub").mkdir()
+        (self.dir / ".hidden").mkdir()
+        (self.dir / "a.json").write_text('{"version": 2, "models": []}')
+        (self.dir / "b.json").write_text('{"version": 3}')
+        d = json.loads(self.call("/api/files", {"folder": str(self.dir / "gone" / "x")})[1])
+        self.assertEqual((d["folder"], d["parent"], d["configs"]), (str(self.dir), str(self.dir.parent), ["a.json"]))
+        self.assertIn("sub", d["folders"])
+        self.assertNotIn(".hidden", d["folders"])
+        self.assertIsNone(json.loads(self.call("/api/files", {"folder": self.dir.anchor})[1])["parent"])
+        self.assertEqual(self.call("/api/files", {"folder": "."}, token="no")[0], 403)
+
     def test_a_bad_setting_writes_nothing(self):
         setup = plan.as_json(self.page.setup)
         setup["models"][QWEN4]["slots"] = 99

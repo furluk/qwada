@@ -24,8 +24,8 @@ address and the host names.
 
 ## Existing files
 
-Choose an existing config file to change it. Settings that the page does not show stay as they are, and the old file is kept beside the
-new one as `.bak`. The default file is `qwada_local.json` in QwAda's folder.
+Choose an existing config file with **Browse**, or enter its path, to change it. Settings that the page does not show stay as they are,
+and the old file is kept beside the new one as `.bak`. The default file is `qwada_local.json` in QwAda's folder.
 
 ## Downloads
 

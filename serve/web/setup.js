@@ -126,6 +126,36 @@ async function openConfig() {
 }
 $("#config").onchange = openConfig;
 $("#models_dir").onchange = () => { setup().models_dir = $("#models_dir").value; changed(); };
+
+/* ---- the file dialog: the setup server lists the folders, since a browser does not tell a file's path ---- */
+let picking = null;                             // the field it fills
+const join = (folder, name) => folder.replace(/[\\/]$/, "") + (folder.includes("\\") ? "\\" : "/") + name;
+function picked(path) {
+  $("#files").close();
+  picking.value = path; picking.dispatchEvent(new Event("change"));
+}
+async function browse(folder) {
+  let d;
+  try { d = await call("files", { folder }); } catch (e) { $("#files-error").hidden = false; $("#files-error").textContent = e.message; return; }
+  $("#files-error").hidden = true;
+  $("#files-folder").textContent = d.folder;
+  const row = (name, kind, go) => { const b = el("button", { type: "button", data: { kind }, textContent: name }); b.onclick = go; return b; };
+  const configs = picking.id === "config" ? d.configs.map(c => row(c, "file", () => picked(join(d.folder, c)))) : [];
+  $("#files-list").replaceChildren(...(d.parent ? [row("Up one folder", "up", () => browse(d.parent))] : d.drives.map(x => row(x, "folder", () => browse(x)))),
+    ...configs, ...d.folders.map(f => row(f, "folder", () => browse(join(d.folder, f)))));
+  $("#files-list").scrollTop = 0;
+}
+async function pick(field, title) {
+  picking = field;
+  $("#files-title").textContent = title; $("#files-use").hidden = field.id === "config";
+  await browse(field.id === "config" ? field.value.replace(/[^\\/]*$/, "") || "." : field.value || ".");
+  $("#files").showModal();
+}
+$("#pick-config").onclick = () => pick($("#config"), "Choose a config file");
+$("#pick-models").onclick = () => pick($("#models_dir"), "Choose the models folder");
+$("#files-use").onclick = () => picked($("#files-folder").textContent);
+$("#files-close").onclick = () => $("#files").close();
+$("#files").addEventListener("click", e => { if (e.target === $("#files")) $("#files").close(); });    // beside the dialog
 $("#form").onsubmit = e => e.preventDefault();
 $("#download").onchange = () => draw();
 

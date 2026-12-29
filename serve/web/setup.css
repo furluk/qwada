@@ -46,6 +46,7 @@
 .su .go { padding: 11px 16px; border-radius: 6px; background: var(--accent); color: var(--bg); font-weight: 600; }
 .su .go:disabled { opacity: .45; cursor: default; }
 .su .quiet { padding: 7px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; }
+.su .quiet:disabled { opacity: .45; cursor: default; }
 .su-err { margin: 0; color: #F07A92; font-size: 13px; }
 .su pre { margin: 6px 0 8px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 400 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .su-log { max-height: 260px; overflow: auto; color: var(--fg-2); }
@@ -56,6 +57,15 @@
 .su-steps b { font: 500 12.5px/1.5 var(--font-mono); white-space: nowrap; }
 #serve > span { font-size: 13px; color: var(--fg-2); }
 @media (max-width: 1000px) { .su { grid-template-columns: minmax(0, 1fr); padding: 0 16px 20px; } .su-side { position: static; } }
+
+.fd > .su-pick { display: flex; gap: 8px; margin: 0; }
+.su-pick button { flex: none; color: var(--fg); }
+/* The setup page's file dialog */
+.su-files { flex: 1 1 auto; min-height: 240px; overflow: auto; padding: 8px; }
+.su-files button { display: block; width: 100%; padding: 8px 12px; border-radius: 6px; background: none; color: var(--fg-2); text-align: left; font: 400 13px/1.4 var(--font-mono); overflow-wrap: anywhere; }
+.su-files button:hover, .su-files button:focus-visible { background: var(--raised); color: var(--fg); }
+.su-files [data-kind="folder"]::after { content: "/"; color: var(--fg-3); }
+.su-files [data-kind="file"] { color: var(--accent); }
 
 /* The settings dialog: its form scrolls between the title and the save button */
 .su-dlg { width: min(860px, calc(100vw - 32px)); max-height: min(860px, calc(100dvh - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); overflow: hidden; }

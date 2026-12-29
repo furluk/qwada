@@ -443,6 +443,9 @@ def make_handler(target: Service | Router):
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/v1/ram":
+                if self._authorized():
+                    self._json(200, router.free_ram.view(self._nearby()))
             elif path == "/v1/settings":
                 if self._authorized():
                     self._settings(parse_qs(urlsplit(self.path).query).get("model", [None])[0])
@@ -570,6 +573,15 @@ def make_handler(target: Service | Router):
                     return
                 if path == "/v1/settings" or path.startswith("/v1/settings/"):
                     self._change_settings(path, req)
+                    return
+                if path in ("/v1/ram/free", "/v1/ram/download"):
+                    if self._own_page("the RAM can be freed"):
+                        do = router.free_ram.free if path == "/v1/ram/free" else router.free_ram.download
+                        try:
+                            done = do(self._nearby())
+                        except OSError as e:
+                            raise ValueError(f"RAMMap: {e.strerror or e}") from None
+                        self._json(200, done)
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):

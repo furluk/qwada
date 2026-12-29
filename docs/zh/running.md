@@ -166,6 +166,25 @@ DFlash2 可将最近的注意力窗口与当前会话及轮次检查点一起保
 
 通过 HTTP：`POST /v1/stop` 和 `POST /v1/restart` 会等待正在运行的请求完成，使用 `{"now": true}` 则不等待。与加载模型一样，服务器自己的页面以外的网页会被拒绝。
 
+## 腾出 RAM
+
+在 Windows 上，网页界面 **RAM** 一行中的 **Free up…** 把其他已打开程序的内存移到页面文件。在加载几乎需要全部 RAM 的模型之前使用它。
+这些程序以及已加载的模型起初响应会变慢；Windows 还会丢弃已缓存的模型文件，因此下一次加载会从 SSD 读取。
+
+它运行 Microsoft 的 [RAMMap](https://learn.microsoft.com/en-us/sysinternals/downloads/rammap)（Empty Working Sets、System Working Sets、
+Modified Page List 和 Standby List）。如果电脑上没有 RAMMap，页面会提供从 Microsoft 下载，并检查其签名。Windows 会请求一次管理员权限，
+因此该按钮只在运行服务器的电脑上的浏览器中、由在该电脑上登录的人使用时有效，并且只在没有请求运行时有效。旁边的 **i** 显示页面文件的大小以及设置方法。
+一般以已安装 RAM 的一半为宜，在最快的 SSD 上设为固定大小。
+
+Linux 在大多数情况下不需要这样的工具：只要交换空间足够，引擎分配内存时系统就会把空闲的程序换出。不过，引擎按启动时可用的 RAM 确定专家层的大小。
+要在此之前腾出空间，可以请求内核回收（5.19 或更新版本，cgroup v2）：
+
+```bash
+echo 8G | sudo tee /sys/fs/cgroup/user.slice/memory.reclaim
+```
+
+清空页面缓存没有帮助，因为缓存的文件本来就算作可用内存。
+
 ## 内存下限
 
 QwAda 会拒绝让机器没有内存可用的设置，并且绝不会缩小你要求的量：

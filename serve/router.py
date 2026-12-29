@@ -18,6 +18,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
+from serve.free_ram import FreeRam
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
@@ -58,6 +59,7 @@ class Router:
         self.stopper = None                             # ends the server, where it runs as a program
         self.worker = None
         self.settings = None                            # the page's settings, for a server with a config file
+        self.free_ram = FreeRam(self)
         self.gpu_watch = None                           # who has the GPU reserved, where the engine can do that
 
     @property

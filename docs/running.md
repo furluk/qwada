@@ -189,6 +189,27 @@ for another model. The engine writes its conversations to the disk cache if that
 Over HTTP, `POST /v1/stop` and `POST /v1/restart` wait for the running requests, and with `{"now": true}` they do not. Web pages other than
 the server's own are refused, as for loading a model.
 
+## Making room in RAM
+
+On Windows, **Free up…** in the web UI's **RAM** row moves the memory of the other open programs to the page file. Use it before you load a
+model that needs almost all of the RAM. The programs, and a model that is already loaded, answer slowly at first, and Windows forgets the
+model files it had cached, so the next load reads them from the SSD.
+
+It runs [RAMMap](https://learn.microsoft.com/en-us/sysinternals/downloads/rammap) from Microsoft (Empty Working Sets, System Working Sets,
+Modified Page List and Standby List). If RAMMap is not on the PC, the page offers to download it from Microsoft and checks its signature.
+Windows asks once for administrator rights, so the button works only in a browser on the PC that the server runs on, for the person signed in
+there, and only while no request runs. The **i** beside it shows the size of the page file and how to set it. Half of the installed RAM, as
+a fixed size on the fastest SSD, is a good start.
+
+Linux needs no such tool for most cases: it swaps idle programs out while the engine allocates, if there is enough swap. The engine sizes
+its expert tiers by the RAM that is available at its start, though. To make room before that, ask the kernel (5.19 or newer, cgroup v2):
+
+```bash
+echo 8G | sudo tee /sys/fs/cgroup/user.slice/memory.reclaim
+```
+
+Dropping the page cache does not help, because cached files already count as available.
+
 ## Memory floors
 
 QwAda refuses settings that would leave the machine without memory, and never shrinks what you asked for:

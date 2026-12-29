@@ -131,7 +131,8 @@ async function preview() {
     if (differs(cards, p.cards)) { cards = p.cards; dlg.querySelector('[data-name="gpu"]').replaceWith(gpuField()); lockFixed(); drawSettings(); }
     $("#set-takes").replaceChildren(F.el("div", { className: "su-mem", data: { s: p.status } }, F.el("h3", {}, "What it takes", F.el("span", { textContent: F.STATUS[p.status] })),
       F.bar("RAM", p.ram, p.machine_ram, p.free_ram), p.vram.length ? F.bar("VRAM", p.vram, p.card_vram) : null,
-      p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null));
+      p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null,
+      p.status === "close" && R?.here ? F.el("button", { type: "button", textContent: "Free up RAM…", onclick: openRam }) : null));
   } catch (e) { setError(e.message); }
 }
 function show(answer) { V = answer; drawFields(); drawNotes(); preview(); drawSettings(); }

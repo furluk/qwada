@@ -16,6 +16,7 @@
 <script defer src="web/settings.js"></script>
 <script defer src="web/stop.js"></script>
 <script defer src="web/chat.js"></script>
+<script defer src="web/ram.js"></script>
 </head>
 <body>
 
@@ -73,6 +74,10 @@
     <div class="sb-sleep" id="claim" hidden>
       <div class="sb-h">Exclusive CUDA<span id="claim-note" aria-live="polite"></span></div>
       <div class="sb-body"><p class="sb-say" id="claim-text"></p><button type="button" id="claim-set"></button></div>
+    </div>
+    <div class="sb-sleep" id="ram" hidden>
+      <div class="sb-h"><b>RAM<span id="ram-info"></span></b><span id="ram-note"></span><button type="button" id="ram-open">Free up…</button></div>
+      <div class="sb-body"><p class="sb-say" id="ram-text" aria-live="polite"></p></div>
     </div>
   </aside>
 
@@ -164,6 +169,16 @@
     <button type="button" id="stop-close"></button>
     <button type="button" id="stop-now"></button>
     <button type="button" class="go" id="stop-wait"></button>
+  </div>
+</dialog>
+
+<dialog class="su-dlg ask" id="ram-ask" aria-labelledby="ram-title">
+  <h2 id="ram-title"></h2>
+  <p id="ram-what" aria-live="polite"></p>
+  <p id="ram-terms">By using RAMMap you accept <a href="https://learn.microsoft.com/en-us/sysinternals/license-terms" target="_blank" rel="noopener noreferrer">its licence terms</a>.</p>
+  <div class="ask-foot">
+    <button type="button" id="ram-close" autofocus></button>
+    <button type="button" class="go" id="ram-go"></button>
   </div>
 </dialog>
 

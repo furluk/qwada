@@ -16,25 +16,32 @@ from serve.api.safeguards import permivox_problem
 from serve.config import SAMPLING_KEYS, build_parser, config_name, load_config_file, read_config, sampling_defaults_from_config
 from serve.engine.errors import ModelBusy
 from serve.engine.flags import flag_value
-from serve.engine.vision import child_env
+from serve.engine.vision import check_gpu, child_env
+from serve.security import allowed_hosts_of, exposed_without_key
 from serve.setup import plan
 from serve.setup.catalog import MODELS
 from serve.setup.machine import read_machine
 
-LIVE = ("temperature", "top-p", "top-k", "min-p", "max-tokens", "reasoning-budget-tokens", "idle-sleep", "idle-unload")
+LIVE = ("temperature", "top-p", "top-k", "min-p", "repetition-penalty", "presence-penalty", "frequency-penalty", "max-tokens",
+        "reasoning-budget-tokens", "thinking-loop-tokens", "idle-sleep", "idle-unload")
+DEFAULTS = {"repetition-penalty": 1, "thinking-loop-tokens": 256}     # where neither the model file nor 0 says it
+FIT = "fit-max-tokens"                                   # a switch of a model
 SWITCH = "exclusive-cuda"                                # applies at once too
 SHARED = ("idle-sleep", "idle-unload", SWITCH)           # the same for every model
 # what the page's reload settings are called in the config file
 LOAD = {"slots": "parallel", "context": "max-context", "image_tokens": "vision-max-tokens", "video_tokens": "video-max-tokens",
         "kv": "kv", "table_in_ram": "ple-io", "drafter": "dflash2", "kv_ram_mib": "kv-ram-mib"}
 LOAD_SHARED = {"vram_reserve_mib": "vram-reserve-mib", "cache_ram_mib": "conversation-cache-mib",
-               "cache_disk_mib": "conversation-cache-disk-mib"}
+               "cache_disk_mib": "conversation-cache-disk-mib", "cache_slots": "conversation-cache-slots", "ram_reserve_mib": "ram-reserve-mib"}
+OPEN = ("vram_reserve_mib", "cache_slots", "ram_reserve_mib")        # may be left to the engine; 0 is a value of its own
 REVIEW = "local-tool-review"
-SERVER = (REVIEW, "permivox-backend", "permivox-dashboard")          # in use after a restart of the server
-SHOWN = {*LIVE, *SHARED, *LOAD.values(), *LOAD_SHARED.values()}
+PERMIVOX = (REVIEW, "permivox-backend", "permivox-dashboard")
+# in use after a restart of the server
+SERVER = {"host": "127.0.0.1", "port": 8080, "allowed-host": [], "lazy": False, REVIEW: False, "permivox-backend": "auto",
+          "permivox-dashboard": False}
+SHOWN = {*LIVE, FIT, "gpu", *SHARED, *LOAD.values(), *LOAD_SHARED.values()}
 # the options a running model takes; a change to any other starts the engine again
-AT_ONCE = {*LIVE, *SHARED, *(k.replace("_", "-") for k in SAMPLING_KEYS), "min-free-vram-mib", "fit-max-tokens", "answer-room",
-           "thinking-loop-tokens"}
+AT_ONCE = {*LIVE, *SHARED, *(k.replace("_", "-") for k in SAMPLING_KEYS), "min-free-vram-mib", FIT, "answer-room"}
 NEW_SERVICE = ("model", "alias", "gpu", "grammar")       # what a service is made with
 
 SLOTS = ("parallel", "max-context", "slot-full-context")
@@ -108,7 +115,7 @@ class Settings:
                 setup.models = {key: setup.models[key]}
                 own = effective(raw)[i]
                 for name, option in LOAD_SHARED.items():
-                    setattr(setup.shared, name, own.get(option, None if name == "vram_reserve_mib" else 0))
+                    setattr(setup.shared, name, own.get(option, None if name in OPEN else 0))
                 return key, setup
         return None
 
@@ -121,9 +128,10 @@ class Settings:
     def _values(self, raw: dict, i: int) -> dict:
         """The page's settings of a model in `raw`."""
         own, server, found = effective(raw)[i], named(raw.get("server", {})), self._setup(raw, i)
-        return {**{k: own.get(k) for k in LIVE}, SWITCH: bool(own.get(SWITCH)), **(self._load_values(found) if found else {}),
-                REVIEW: bool(server.get(REVIEW)), "permivox-backend": server.get("permivox-backend", "auto"),
-                "permivox-dashboard": bool(server.get("permivox-dashboard"))}
+        hosts = server.get("allowed-host", [])
+        return {**{k: own.get(k) for k in LIVE}, FIT: bool(own.get(FIT)), SWITCH: bool(own.get(SWITCH)), "gpu": str(own.get("gpu", "0")),
+                **(self._load_values(found) if found else {}), **{k: server.get(k, v) for k, v in SERVER.items()},
+                "allowed-host": hosts if isinstance(hosts, list) else [hosts]}
 
     def edit(self, data: dict) -> dict:
         """POST /v1/settings: changes `values` of the draft's `model`, and nothing else."""
@@ -135,7 +143,7 @@ class Settings:
             for name, value in values.items():
                 if name not in before:
                     raise ValueError(f"{name}: not a setting")
-                where = (None if name in SHARED or name in LOAD_SHARED or name in SERVER else i, name)
+                where = (i if name in LIVE and name not in SHARED or name in LOAD or name == FIT else None, name)
                 edits.pop(where, None)
                 if value != before[name] or isinstance(value, bool) != isinstance(before[name], bool):
                     edits[where] = value
@@ -153,6 +161,9 @@ class Settings:
                 if k == i and name in LIVE:
                     self._number(name, value)
                     plan.put(raw["models"][i], {name: value})
+                elif k == i and name == FIT:
+                    self._boolean(name, value)
+                    plan.put(raw["models"][i], {name: None if value == bool(named(raw.get("engine", {})).get(name)) else value})
         for (k, name), value in edits.items():
             if k is None and name not in SERVER:
                 self._put_shared(raw, name, value)
@@ -173,6 +184,11 @@ class Settings:
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
             raise ValueError(f"{name}: a number is needed")
 
+    @staticmethod
+    def _boolean(name: str, value) -> None:
+        if not isinstance(value, bool):
+            raise ValueError(f"{name}: true or false")
+
     def _put_load(self, raw: dict, i: int, load: dict) -> dict:
         """The config with the model's reload settings changed; the rest of the file stays as it is written."""
         key, old = self._setup(raw, i)
@@ -190,14 +206,18 @@ class Settings:
     def _put_shared(self, raw: dict, name: str, value) -> None:
         """One value for every model, whatever an entry said before."""
         if name == SWITCH:
-            if not isinstance(value, bool):
-                raise ValueError(f"{name}: true or false")
+            self._boolean(name, value)
+        elif name == "gpu":
+            try:
+                check_gpu(value if isinstance(value, str) and value else "?")
+            except ValueError:
+                raise ValueError("gpu: numbers like 0 or 0,1, or auto") from None
         else:
             self._number(name, value)
         if name in LOAD_SHARED and isinstance(value, float):
             raise ValueError(f"{LOAD_SHARED[name]}: a whole number is needed")
         option = LOAD_SHARED.get(name, name)
-        new = {option: value if name == "vram_reserve_mib" else value or None}
+        new = {option: value if name in OPEN else value or None}
         if name == "cache_ram_mib" and not any("conversation-cache-dynamic" in e for e in effective(raw)) or \
                 name == "cache_ram_mib" and not value:
             new["conversation-cache-dynamic"] = True if value else None
@@ -209,19 +229,23 @@ class Settings:
         if not values:
             return
         block = raw.setdefault("server", {})
-        now = {**named(block), **values}
-        for name in (REVIEW, "permivox-dashboard"):
-            if not isinstance(now.get(name, False), bool):
-                raise ValueError(f"{name}: true or false")
-        if now.get("permivox-backend", "auto") not in ("auto", "embedded", "classic"):
+        now = {**SERVER, **named(block), **values}
+        for name in ("lazy", REVIEW, "permivox-dashboard"):
+            self._boolean(name, now[name])
+        if isinstance(now["port"], bool) or not isinstance(now["port"], int) or not 1 <= now["port"] <= 65535:
+            raise ValueError("port: a number from 1 to 65535")
+        if not isinstance(now["host"], str) or not now["host"].strip():
+            raise ValueError("host: an address to listen on")
+        allowed_hosts_of(now["allowed-host"])
+        if now["permivox-backend"] not in ("auto", "embedded", "classic"):
             raise ValueError("permivox-backend: auto, embedded or classic")
         if values.get(REVIEW) and permivox_problem():
             raise ValueError(permivox_problem())
-        if not now.get(REVIEW):                          # the others mean nothing without it
-            values = dict.fromkeys(SERVER)
-        elif now.get("permivox-backend") == "classic":
-            values["permivox-dashboard"] = None
-        plan.put(block, {k: None if v in (False, "auto") else v for k, v in values.items()})
+        if not now[REVIEW]:                              # the others mean nothing without it
+            values.update({name: SERVER[name] for name in PERMIVOX})
+        elif now["permivox-backend"] == "classic":
+            values["permivox-dashboard"] = False
+        plan.put(block, {k: None if v == SERVER[k] else v for k, v in values.items()})
 
     # ---- reading
 
@@ -243,9 +267,10 @@ class Settings:
         return {
             "file": self.file.name, "folder": str(self.file.parent), "files": self._listed(), "command": self._command(),
             "models": have, "model": have[i], "added": [n for n in have if n not in runs], "removed": [n for n in runs if n not in have],
-            "values": self._values(self.draft, i), "runs": self._values(self.running, k) if cfg else None, "defaults": {k: sampling.get(k.replace("-", "_"), 0) for k in LIVE} if cfg else None,
+            "values": self._values(self.draft, i), "runs": self._values(self.running, k) if cfg else None, "defaults": {k: sampling.get(k.replace("-", "_"), DEFAULTS.get(k, 0)) for k in LIVE} if cfg else None,
             "facts": plan.facts(MODELS[found[0]]) if found else None,
-            "fixed": [k for k in (*LIVE, SWITCH, *options, *SERVER) if options.get(k, k) in self.fixed],
+            "fixed": [k for k in (*LIVE, FIT, SWITCH, "gpu", *options, *SERVER) if options.get(k, k) in self.fixed],
+            "exposed": exposed_without_key(self._server(self.draft).get("host", SERVER["host"]), getattr(self.router.front, "api_key", None)),
             "cuda": self.router.gpu_watch is not None, "permivox": permivox_problem(),
             "others": [{"name": k, "value": own.get(k), "was": was.get(k)} for k in sorted({*own, *was} - SHOWN - {"slot-full-context"})
                        if own.get(k) != was.get(k)] if was is not None else [],
@@ -329,12 +354,13 @@ class Settings:
         self.machine.refresh()
         machine, (key, setup) = self.machine, found
         if held is not None:                             # what the loaded model holds now is free for the reload
-            used = plan.memory(held[0], plan.decided(held[1], machine), machine).ram_total - plan.RESERVE
+            used = plan.memory(held[0], plan.decided(held[1], machine), machine).ram_total - plan.ram_reserve(held[1].shared)
             machine = replace(machine, free_ram=min(machine.free_ram + used, machine.ram))
         now = plan.memory(key, plan.decided(setup, machine), machine)
         card = plan.main_card(setup.shared, machine)
         return {"ram": now.ram, "vram": now.vram, "status": now.status, "notes": now.notes, "machine_ram": machine.ram,
-                "free_ram": machine.free_ram, "card_vram": card.vram if card else 0}
+                "free_ram": machine.free_ram, "card_vram": card.vram if card else 0,
+                "cards": [[str(c.index), c.name] for c in machine.cards]}
 
     # ---- files
 
@@ -416,8 +442,8 @@ class Settings:
                 return {"status": "unchanged"}
             if any(svc.loading for svc in self.router.services):
                 raise ModelBusy("the model is loading; try again when it is ready")
+            raw["server"] = self.running.get("server", {})   # the server keeps its own until it restarts
             models = self._parsed(raw)
-            raw = {**raw, "server": self.running.get("server", {})}
             if self._made_with(models) == self._made_with(self.models):
                 return self._change(raw, models)
             turn, loaded = self._switch(raw, models, i)

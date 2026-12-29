@@ -57,7 +57,7 @@ class Choices(Folder):
 
     def test_the_conversation_cache_takes_what_the_largest_model_leaves(self):
         self.assertEqual(plan.decided(self.setup_of(QWEN4), BIG).shared.cache_ram_mib, 8192)
-        need = plan.total(plan.ram_uses(MODELS[MISTRAL], plan.model_defaults(MODELS[MISTRAL]), 0, False))
+        need = plan.total(plan.ram_uses(MODELS[MISTRAL], plan.model_defaults(MODELS[MISTRAL]), 0, False, plan.RESERVE))
         tight = replace(BIG, free_ram=need + plan.SPARE + 3)
         self.assertEqual(plan.decided(self.setup_of(QWEN4, MISTRAL), tight).shared.cache_ram_mib, 2048)
 

@@ -142,6 +142,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
         128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
     std::string note;
+    if (!for_sleep) held_awake = {};
     if ((int64_t) free_b < want_free) {
         const int64_t floor_b = xcache.bytes_of(floor_slots);
         int64_t keep = mapped - (want_free - (int64_t) free_b);
@@ -152,6 +153,10 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         if (!home_given_up(xcache.slots_after_shrink(keep), "VRAM", e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
         // the homes are committed by now: whatever the shrink left or took is followed from the cache itself
         const bool shrunk = xcache.shrink(keep, e);
+        if (for_sleep && held_awake.cache == 0) {
+            cudaMemGetInfo(&free_b, &total_b);
+            held_awake = {mapped, (int64_t) free_b};
+        }
         const int64_t live = xcache.slots();
         for (size_t i = 0; i < host_res.size(); ++i)
             if (host_res[i] >= live) {
@@ -164,6 +169,10 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         std::string gerr;
         int64_t room = (int64_t) free_b - want_free;
         if (kv_floor > 0) room = std::min(room, std::max<int64_t>(0, kv_room()));
+        // WAKE takes back what SLEEP gave, less what other programs took meanwhile
+        if (for_sleep && held_awake.cache > 0)
+            room = std::max(room, held_awake.cache - mapped - std::max<int64_t>(0, held_awake.free - (int64_t) free_b));
+        held_awake = {};
         if (!xcache.grow(mapped + room, gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
         std::string ferr;

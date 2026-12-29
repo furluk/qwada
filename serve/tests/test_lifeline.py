@@ -36,11 +36,11 @@ SERVER = textwrap.dedent("""
 class Flags(unittest.TestCase):
     """What the Popen gets on each platform, without starting anything."""
 
-    def test_windows_gets_a_process_group_and_a_job(self):
+    def test_windows_gets_a_console_of_its_own_and_a_job(self):
         with mock.patch.object(lifeline, "WINDOWS", True), mock.patch.object(lifeline, "_contain") as contain, \
                 mock.patch.object(subprocess, "Popen") as popen:
             lifeline.popen(["x"], creationflags=0x8)
-        self.assertEqual(popen.call_args.kwargs["creationflags"], 0x8 | lifeline.NEW_PROCESS_GROUP)
+        self.assertEqual(popen.call_args.kwargs["creationflags"], 0x8 | 0x200 | 0x8000000)
         self.assertNotIn("preexec_fn", popen.call_args.kwargs)
         contain.assert_called_once_with(popen.return_value)
 

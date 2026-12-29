@@ -50,7 +50,8 @@ class Router:
         self.swap = None                                # the swap under way: {"from", "to", "phase", "since"}
         self.swaps = 0                                  # swaps done since start
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
-        self.stopping = False
+        self.refusing = self.stopping = False           # no new requests; then also no engine
+        self.stopper = None                             # ends the server, where it runs as a program
         self.worker = None
         self.settings = None                            # the page's settings, for a server with a config file
         self.gpu_watch = None                           # who has the GPU reserved, where the engine can do that
@@ -103,11 +104,13 @@ class Router:
         with self.cv:
             waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
                        for t in self.queue if t.holds]
+            running = self.running
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
         gpu = self.gpu_watch.state(svc) if self.gpu_watch else None
-        return {**m, "models": self.models(), "swap": self.swap_status(), "gpu_claim": gpu,
-                "settings": self.settings.status() if self.settings else None}
+        return {**m, "models": self.models(), "swap": self.swap_status(), "gpu_claim": gpu, "running": running,
+                "settings": self.settings.status() if self.settings else None,
+                "stopping": self.stopper.status() if self.stopper else None}
 
     def join(self, svc) -> Turn:
         """Take a turn for `svc`: granted at once when its model is loaded and nothing waits, else queued."""
@@ -116,7 +119,7 @@ class Router:
             if not self.swap:
                 self._follow(turn)
                 svc = turn.svc
-            if self.stopping:
+            if self.refusing:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             elif turn.state == FAILED:
                 pass
@@ -133,7 +136,7 @@ class Router:
         """Reserve the current vision service without ever joining the swap queue."""
         with self.cv:
             svc = self.current
-            if (self.stopping or self.swap or self.queue or svc is None or svc.vision is None
+            if (self.refusing or self.swap or self.queue or svc is None or svc.vision is None
                     or svc.loading or not svc.loaded() or svc._vision_down() or getattr(svc.engine, "asleep", False)):
                 return None
             turn = Turn(svc)
@@ -198,13 +201,20 @@ class Router:
             turn.state = LEFT
             self.cv.notify_all()
 
-    def stop(self) -> None:
-        """Shutdown: the waiting requests get an error and no swap starts."""
+    def refuse(self) -> None:
+        """The server is about to stop: the waiting and all further requests get an error, the running ones go on."""
         with self.cv:
-            self.stopping = True
+            self.refusing = True
             for turn in self.queue:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             self.queue.clear()
+            self.cv.notify_all()
+
+    def stop(self) -> None:
+        """Shutdown: the waiting requests get an error and no swap starts."""
+        self.refuse()
+        with self.cv:
+            self.stopping = True
             self.cv.notify_all()
         for svc in self.services:
             svc.stop()

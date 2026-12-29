@@ -141,6 +141,17 @@ DFlash2 可将最近的注意力窗口与当前会话及轮次检查点一起保
 通过 HTTP：`GET /v1/settings` 读取设置，`POST /v1/settings` 更改设置（`{"model": NAME, "live": {"temperature": 0.7}, "load": {"slots":
 2}}`），`POST /v1/settings/preview` 给出 `load` 部分会占用多少内存，`POST /v1/settings/open` 切换文件（`{"config": "other.json"}`）。
 
+## 停止服务器
+
+在终端按 Ctrl+C 或 Ctrl+Break，或在页面上点 **Stop server**。从这时起，新请求得到 503，等待其他模型的请求也一样。启用磁盘缓存时，引擎把会话写入磁盘；
+被占用的 GPU 会交还。
+
+- **Ctrl+C、Ctrl+Break、SIGTERM：**正在生成的回复以错误结束。再按一次则立刻结束一切，尚未写入磁盘的会话会丢失。
+- **Stop server：**页面会询问是否先让正在运行的请求完成。按 Ctrl+C 可缩短这段等待。
+- **关闭终端：**与 Ctrl+C 相同。Windows 约 5 秒后结束服务器；需要更长时间的引擎会自行完成。
+
+通过 HTTP：`POST /v1/stop` 在正在运行的请求完成后停止，`{"now": true}` 立刻停止。与加载模型一样，服务器自己的页面以外的网页会被拒绝。
+
 ## 内存下限
 
 QwAda 会拒绝让机器没有内存可用的设置，并且绝不会缩小你要求的量：

@@ -161,6 +161,19 @@ Over HTTP: `GET /v1/settings` reads them, `POST /v1/settings` changes them (`{"m
 2}}`), `POST /v1/settings/preview` tells what the `load` part would take and `POST /v1/settings/open` switches files (`{"config":
 "other.json"}`).
 
+## Stopping the server
+
+Press Ctrl+C or Ctrl+Break in the terminal, or **Stop server** on the page. New requests get a 503 from then on, and so do requests that wait
+for another model. The engine writes its conversations to the disk cache if that is on, and gives a reserved GPU back.
+
+- **Ctrl+C, Ctrl+Break, SIGTERM:** running replies end with an error. Press again and everything ends at once: conversations not yet on disk
+  are lost.
+- **Stop server:** the page asks whether running requests may finish first. Ctrl+C cuts that wait short.
+- **Closed terminal:** like Ctrl+C. Windows ends the server after about 5 seconds; an engine that needs longer finishes by itself.
+
+Over HTTP, `POST /v1/stop` stops after the running requests and `{"now": true}` at once. Web pages other than the server's own are refused,
+as for loading a model.
+
 ## Memory floors
 
 QwAda refuses settings that would leave the machine without memory, and never shrinks what you asked for:

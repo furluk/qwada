@@ -491,6 +491,26 @@ class Turns(Base):
         self.engines["A"].release.set()
         t.join(10)
 
+    def test_a_server_that_refuses_ends_its_running_request(self):
+        out, t = self.run_with_a_running_request()
+        later = {}
+        tb = self.chat_later("B", later)
+        self.wait_until(lambda: self.queued() == ["B"])
+        self.router.refuse()
+        tb.join(10)
+        for path in ROUTES:
+            self.assertEqual(self.chat("A", path)[0], 503)
+        for path in ("/v1/messages/count_tokens", "/v1/unload", "/v1/load", "/v1/sleep", "/unload", "/load"):
+            status, body = self.post(path, {"model": "A", "messages": MSGS})
+            self.assertEqual(status, 503, path)
+            self.assertIn("the server is stopping", body)
+        self.assertEqual(later["B"][0], 503)
+        self.assertEqual(self.get("/metrics")[1]["running"], 1)
+        self.engines["A"].release.set()
+        t.join(10)
+        self.assertEqual(out["first"][0], 200)
+        self.assertEqual(self.order(), [])
+
     def test_a_stop_ends_the_running_request_with_the_stopping_error(self):
         out, t = self.run_with_a_running_request()
         self.router.stop()

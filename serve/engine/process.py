@@ -182,6 +182,7 @@ class ProcessEngine:
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
+    last_start = False                           # the server stops: no further try of a start
 
     # `last`: figures of the last DONE line; per thread with batch slots, since requests run concurrently.
     @property
@@ -523,7 +524,7 @@ class ProcessEngine:
                         self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
-                    if getattr(e, "crashed", False):    # the system ended it: a second try repeats the crash
+                    if self.last_start or getattr(e, "crashed", False):    # the system ended it: a second try repeats the crash
                         raise
                     if i == tries - 1:
                         raise

@@ -7,8 +7,8 @@ none of that runs: SIGKILL, a crash, a closed console, also while the model is s
   not to the process, so every start is made by one long-lived anchor thread; a request thread that starts an engine
   and then finishes would otherwise take the engine down with it.
 * Windows: the child joins a job object that kills its members when the last handle closes; the only handle is ours.
-* Everywhere: the child gets its own process group, so a terminal Ctrl+C reaches the server only, which then ends
-  the engine the clean way.
+* Everywhere: a terminal's signals reach the server only, which then ends the engine the clean way. The child gets its
+  own process group and, on Windows, its own hidden console: Ctrl+Break and a closed window go to a whole console.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import threading
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
-NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+OWN_CONSOLE = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200) | getattr(subprocess, "CREATE_NO_WINDOW", 0x8000000)
 
 PR_SET_PDEATHSIG = 1
 _prctl = None
@@ -85,9 +85,8 @@ _job = None
 _job_lock = threading.Lock()
 
 
-def _contain(child: subprocess.Popen) -> bool:
-    """Windows: put the child in the kill-on-close job. False, harmlessly, when that is not possible."""
-    global _job
+def _limit(job, flags: int) -> bool:
+    """Set the job's limits: 0x2000 (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) or none."""
     import ctypes
     from ctypes import wintypes
 
@@ -100,18 +99,34 @@ def _contain(child: subprocess.Popen) -> bool:
                     ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
                     ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    info = Limits()
+    info.LimitFlags = flags
+    return bool(k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)))
+
+
+def let_go() -> None:
+    """Windows: the children may outlive the server from now on. An engine quits when its stdin closes."""
+    with _job_lock:
+        if _job is not None:
+            _limit(_job, 0)
+
+
+def _contain(child: subprocess.Popen) -> bool:
+    """Windows: put the child in the kill-on-close job. False, harmlessly, when that is not possible."""
+    global _job
+    import ctypes
+    from ctypes import wintypes
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE
         k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
-        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
         k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
         with _job_lock:
             if _job is None:
                 job = k32.CreateJobObjectW(None, None)  # no security attributes: the handle is not inherited
-                info = Limits()
-                info.LimitFlags = 0x2000                # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                if not job or not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                if not job or not _limit(job, 0x2000):
                     return False
                 _job = job
         return bool(k32.AssignProcessToJobObject(_job, int(child._handle)))
@@ -122,7 +137,7 @@ def _contain(child: subprocess.Popen) -> bool:
 def popen(args, **kw) -> subprocess.Popen:
     """``subprocess.Popen(args, **kw)`` for a process that must not outlive the server."""
     if WINDOWS:
-        kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP
+        kw["creationflags"] = kw.get("creationflags", 0) | OWN_CONSOLE
         child = subprocess.Popen(args, **kw)
         _contain(child)
         return child

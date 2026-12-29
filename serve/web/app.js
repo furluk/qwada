@@ -511,7 +511,7 @@ function draw() {
   drawModels(models, eng.model);
   drawSide(M.hardware || {}, M.hardware_static || {}, hist, eng, reqs[0]);
   drawSleep(live, eng);
-  drawClaim(M.gpu_claim, live.state); drawSettings();
+  drawClaim(M.gpu_claim, live.state); drawSettings(); drawStop();
   drawHero(live, hist, reqs, M.best || {}, M.averages, slots, total);
   drawMain(live, hist, reqs, slots, total);
 }
@@ -554,6 +554,7 @@ async function pollMetrics() {
   } catch (e) {
     $("#auth").hidden = !e.locked; M = null;
     setState("offline", e.locked ? "Locked" : "Offline");
+    if (!e.locked) drawStop();
   }
   setTimeout(pollMetrics, 1000);
 }

@@ -333,7 +333,7 @@ def make_handler(target: Service | Router):
 
         def _died(self, e) -> str:
             """An engine error's message; the restart hint applies while the server runs."""
-            return str(e) if router.stopping else f"{e}; the next request restarts it"
+            return str(e) if router.refusing else f"{e}; the next request restarts it"
 
         def _authorized(self) -> bool:
             if not svc.api_key:
@@ -464,6 +464,9 @@ def make_handler(target: Service | Router):
             # own page and JSON only: a form POST from any site must not control the model
             if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
                 return
+            if path in ("/unload", "/load") and router.refusing:
+                self._json(503, {"error": {"type": "server_error", "message": "the server is stopping"}})
+                return
             if path == "/unload":                            # unload between requests
                 try:
                     r = router.shown().unload()
@@ -489,6 +492,11 @@ def make_handler(target: Service | Router):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path == "/v1/stop":                       # end the server
+                    self._stop(req)
+                    return
+                if router.refusing:
+                    raise EngineDied("the server is stopping")
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -730,6 +738,19 @@ def make_handler(target: Service | Router):
                 self._json(403, {"error": {"message": f"{what} only from the server's own page"}})
                 return False
             return True
+
+        def _stop(self, req):
+            """POST /v1/stop {"now": bool}: refuse new requests and end the server, by default after the running ones."""
+            if not self._own_page("the server can be stopped"):
+                return
+            now = req.get("now", False)
+            if not isinstance(now, bool):
+                raise ValueError("now: true or false")
+            if router.stopper is None:
+                raise ValueError("this server cannot be stopped over HTTP")
+            router.refuse()
+            router.stopper.ask(now)
+            self._json(200, {"status": "stopping", **router.stopper.status()})
 
         def _logs(self):
             """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""

@@ -218,6 +218,7 @@ class Service:
 
     def stop(self):
         """Shutdown has begun: a request still in flight no longer restarts the engine."""
+        self.engine.last_start = True
         self.stopping.set()
 
     def load_progress(self) -> dict | None:
@@ -304,6 +305,8 @@ class Service:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
             self.engine.restart(tries=tries) if tries else self.engine.restart()
         except EngineStartError as e:                   # a line, not a traceback
+            if self.stopping.is_set():                  # the stop ended the start
+                raise EngineDied("the server is stopping") from None
             print(f"[server] error: {e}", flush=True)
             if e.log:
                 print(f"[server] engine log: {e.log}", flush=True)
@@ -1259,6 +1262,8 @@ class Service:
                                         break
                         except EngineDied as e:
                             finish = "error"
+                            if self.stopping.is_set():      # its QUIT ended the reply
+                                raise EngineDied("the server is stopping") from None
                             self._say_died(e)
                             raise
                         except ValueError as e:             # the engine's ERR line

@@ -379,7 +379,7 @@ def changed_words(words, changes):
         if key.startswith("exp."):
             args += ["--exp", f"{key[4:]}={value}"]
         else:
-            args += engine_words(key, value)
+            args += engine_words(key, value, Path.cwd())
     return args
 
 

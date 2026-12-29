@@ -32,7 +32,7 @@ A config file is one JSON object. `models` lists the models; `engine` applies to
 - Where a setting goes in a config file: `server` is the `server` block, `entry` a model entry or the top-level `engine`,
   `engine` (an engine flag) the same places, `model entry` a model entry only.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
-  `image-dir`) takes a list. `model` paths are relative to the file.
+  `image-dir`) takes a list. `model` and `dflash2` paths are relative to the file.
 - Both Qwen models use the `qwen4exp` engine options. Some settings depend on the pack, platform, or GPU layout. The engine checks its flags at startup. [Checks at start](models.md#checks-at-start)
 - Command-line settings take precedence over the config file and defaults. With `--config`, `--model NAME` [selects the startup model](models.md) and `--alias` belongs in a model entry.
   A wrong block or an unknown name stops the start. `api-key` cannot be in a file.

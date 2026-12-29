@@ -29,7 +29,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 - 设置写在配置文件的哪里：`server` 指 `server` 块，`entry` 指一个模型条目或顶层 `engine`，`engine`（引擎标志）同样这两处，
   `model entry` 只指模型条目。
 - 键名是去掉短横线的标志名。开关写 `true`。可重复的选项（`allowed-host`、`cors-origin`、`image-url-host`、`image-dir`）取一个列表。
-  `model` 路径相对于配置文件。
+  `model` 和 `dflash2` 路径相对于配置文件。
 - 两个 Qwen 模型共用 `qwen4exp` 引擎选项。部分选项还取决于模型包、平台或 GPU 布局。配置文件中的引擎标志会在启动时检查。[启动时的检查](models.md#启动时的检查)
 - 命令行设置优先于配置文件和默认值。使用 `--config` 时，`--model NAME` [选择启动时加载的模型](models.md)，`--alias` 应写在模型条目中。块写错或名字未知会让启动停止。
   `api-key` 不能写进文件。

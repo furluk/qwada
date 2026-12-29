@@ -70,7 +70,7 @@ struct SlotState {
     int id = 0;
     int64_t win_pos = 0;                  ///< the last window's first position and rows (0 rows: settled)
     int win_rows = 0;
-    std::vector<int32_t> win_tok;
+    std::vector<int32_t> win_tok = {};
     int64_t mtp_next = 0;                 ///< the MTP's caches hold the positions before it
     bool stale = false;                   ///< a failed call left the state unknown
 };

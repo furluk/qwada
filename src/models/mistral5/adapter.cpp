@@ -31,7 +31,7 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
     PreTokenizer pretokenizer() const override { return mistral5::pretokenizers().front(); }
     std::vector<PreTokenizer> pretokenizers() const override { return mistral5::pretokenizers(); }
-    model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]"}; }
+    model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", ""}; }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS]. The model opens its thinking
     // itself.
     program::grammar::ToolForm tool_form() const override {

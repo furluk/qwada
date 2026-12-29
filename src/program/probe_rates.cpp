@@ -482,7 +482,7 @@ bool probe_rates(const ProbeEnv& env, std::FILE* out, std::string& err) {
     if (env.pool == nullptr || !env.ram_blob) { err = "PROBE: no CPU pool or expert source"; return false; }
     const auto t_all = ProbeClock::now();
     cudaDeviceSynchronize();   // between requests: nothing of the engine's is in flight
-    Probe P{env, out, {}, false, {}, {}, {}};
+    Probe P{env, out, {}, false, {}, {}, {}, {}};
     int cur = 0;
     cudaGetDevice(&cur);
     P.devs.push_back(cur);

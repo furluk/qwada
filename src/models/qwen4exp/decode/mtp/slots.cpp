@@ -129,7 +129,7 @@ void MtpDrafter::slot_read(const char* name, int first, int T, bool apply, const
 
 // Rows [0, T) from their tokens and hidden inputs up to the attention's q8_1 rows, and their K/V into the stores on cs2_
 // (joined by the caller). `rec` is their first record.
-bool MtpDrafter::record_slot_front(int T, int rec, std::string& err) {
+void MtpDrafter::record_slot_front(int T, int rec) {
     using namespace qwada::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, HD = g.head_dim, NKV = g.n_head_kv;
@@ -150,7 +150,6 @@ bool MtpDrafter::record_slot_front(int T, int rec, std::string& err) {
     kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = slot_in_->pos + rec * g.n_head; kp.pos_stride = (int) g.n_head;
     kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = slot_in_->step[rec]; kp.eps = EPS; kp.part = 1;
     qsa_dec_kv_post_seg(kp, {slot_kv_, slot_in_->kv + rec, nullptr, T, 1}, T, shapes_of(g), rope_scaling(), cs2_);
-    return true;
 }
 
 // The first graph: the round's inputs and the K/V of T rows.
@@ -167,7 +166,7 @@ bool MtpDrafter::capture_slot_rows(int T, std::string& err) {
         ok = record_embed(T, xq2_, cs2_, err);
         record_hidden(Rin_, T, xq_, cs_);
         join(cs_);
-        ok = ok && record_slot_front(T, 0, err);
+        if (ok) record_slot_front(T, 0);
         join(cs_);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
@@ -181,13 +180,14 @@ bool MtpDrafter::record_slot_step(int S, int j, int steps, std::string& err) {
     using namespace qwada::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
-    const int64_t N = g.n_embd, HC = g.hc, K = ss_->k, NH = g.n_head, HD = g.head_dim;
+    const int64_t N = g.n_embd, K = ss_->k, NH = g.n_head, HD = g.head_dim;
     const int rec = SlotInputs::at(j);
     const cudaStream_t cs = cs_;
     int32_t* const step = slot_in_->step[rec];
     try {
         if (j > 0) {   // the step before left the hidden inputs in h2_
-            if (!record_embed(S, xq2_, cs, err) || !record_slot_front(S, rec, err)) return false;
+            if (!record_embed(S, xq2_, cs, err)) return false;
+            record_slot_front(S, rec);
         }
         native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), S, cs);
         QsaDecQPost qp;

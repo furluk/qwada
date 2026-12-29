@@ -123,6 +123,7 @@ void mxfp4_cols_pack(const uint8_t* rows, size_t row_bytes, int n_in, int n_out,
 }
 
 void mxfp4_cols_part(const uint8_t* cols, int n_in, int n_out, const void* act, int part, float* acc) {
+    static_assert(kMostSummed % 2 == 0);   // an odd count has room for the column that evens it
     struct Sum {   // up to kMostSummed columns of a block
         int block, n, bias;
         float d;
@@ -146,7 +147,7 @@ void mxfp4_cols_part(const uint8_t* cols, int n_in, int n_out, const void* act, 
                 s.c[s.n] = codes_at + (size_t) (32 * b + i) * (kUnit / 2), s.y[s.n] = x[b].qs[i];
                 s.bias += 12 * s.y[s.n];
             }
-            if (s.n % 2) s.c[s.n] = s.c[s.n - 1], s.y[s.n] = 0, ++s.n;
+            if (s.n % 2 && s.n < kMostSummed) s.c[s.n] = s.c[s.n - 1], s.y[s.n] = 0, ++s.n;
         }
     std::memset(acc, 0, (size_t) n_out * sizeof(float));
     const auto fetch = [&](int i) {   // of the part's m units sums in order

@@ -19,7 +19,7 @@ BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--
 
 def engine_flags() -> list[str]:
     out = subprocess.run([str(ENGINE), "--help"], capture_output=True, text=True).stderr
-    return sorted(set(re.findall(r"^\s+(--[a-z0-9][a-z0-9-]*)", out, re.M)))
+    return sorted(set(re.findall(r"^ {2}(--[a-z0-9][a-z0-9-]*)", out, re.M)))
 
 
 @unittest.skipUnless(ENGINE.is_file() and BENCH.is_file(), "build bin/qwada and bin/qwada-bench first")

@@ -190,7 +190,7 @@ private:
     int64_t req_hits{};
     int64_t req_look{};
     int64_t req_offload{};
-    std::unique_ptr<void, decltype(&cudaFree)> prompt_space{nullptr, cudaFree};
+    HeldPromptSpace prompt_space;
     uint64_t prompt_bytes = 0;
     bool whole_prompt_space = false;
     bool reserve_prompt(const PfPart& p, int64_t chunk, bool resident_only, uint64_t& loan_bytes, std::string& e);

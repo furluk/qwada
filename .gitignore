@@ -15,5 +15,6 @@ __pycache__/
 /packs/
 /mtp/
 /tmp/
+/third_party/cutlass/
 /.ccache/
 .DS_Store

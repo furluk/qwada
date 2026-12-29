@@ -12,5 +12,8 @@ if(QWADA_CUTLASS)
   else()
     find_path(_cutlass_include cutlass/gemm/device/gemm.h NO_CACHE
       HINTS ENV CUTLASS_ROOT "${CMAKE_CURRENT_LIST_DIR}/../third_party/cutlass" PATH_SUFFIXES include)
+    if(NOT _cutlass_include)
+      message(WARNING "CUTLASS headers not found: prompts and images will use slower kernels (docs/installation.md)")
+    endif()
   endif()
 endif()

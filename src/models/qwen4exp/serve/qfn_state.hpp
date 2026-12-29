@@ -324,6 +324,8 @@ private:
     bool mrope_identity{};
     std::vector<float> img_rows{};
     std::vector<const float*> row_ptr{};
+    struct Held { int64_t cache = 0, free = 0; };
+    Held held_awake;   ///< SLEEP: the expert cache's bytes before it, and the VRAM free after it
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // RAM homes for the experts the elastic KV displaced with no RAM copy: (layer, expert) waiting for a fill, the
     // fill (filled on homes_thr, adopted at a quiet point)

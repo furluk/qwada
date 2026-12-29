@@ -10,12 +10,13 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
 
 namespace qwada::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
-    bool have_tokens = false;
+    bool have_tokens = false, unknown = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         model::FlagArgs args(argc, argv, i);
@@ -144,13 +145,14 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             int code = 0;
             if (adapter == nullptr || !adapter->parse_flag(a, args, o, code)) {
                 qwada::log::error("qwada", "unknown argument: %s", a.c_str());
-                usage();
-                return 2;
+                unknown = true;   // the rest is read too: one run names every unknown flag
+                while (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) ++i;
             }
             if (code != 0) return code;
         }
         }
     }
+    if (unknown) { usage(); return 2; }
     if (o.vision_max_tokens != 0 && !o.vision_in_engine) {
         qwada::log::error("qwada", "--vision-max-tokens needs --vision");
         return 2;

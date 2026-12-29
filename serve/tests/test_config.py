@@ -81,7 +81,7 @@ def engine_parser_flags() -> dict:
     for chunk in re.split(r"\belse if \(|\bif \(", body):
         names = re.findall(r'a == "(--[a-z0-9-]+)"', chunk)
         for n in names:
-            out[n] = "next(" in chunk or "value(" in chunk
+            out[n] = any(read in chunk for read in ("next(", "value(", "args.number<"))
     return out
 
 

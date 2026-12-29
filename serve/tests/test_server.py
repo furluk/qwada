@@ -1284,17 +1284,31 @@ class GpuChoice(unittest.TestCase):
         def engine(lacks=(), bad=None):
             def run(cmd, **kw):
                 calls.append(cmd[3:-1])
+                errors = ""
                 for word in cmd[3:-1]:
-                    if word in lacks or word == bad:
-                        why = f"unknown argument: {word}" if word in lacks else f"{word}: not a value for it"
-                        return subprocess.CompletedProcess(cmd, 2, "", f"[qwada] error: {why}\nusage: qwada\n")
-                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                    if word in lacks:
+                        errors += f"qwada: error: unknown argument: {word}\n"
+                    elif word == bad:
+                        return subprocess.CompletedProcess(cmd, 2, "", f"{errors}qwada: error: {word}: not a value for it\n")
+                return subprocess.CompletedProcess(cmd, 2 if errors else 0, "" if errors else "{}", errors)
             return run
-        for lacks, bad, asked in ((set(), None, 1), ({"--kv-resident", "--fit"}, None, 3), ({"--fit"}, "--kv", 5)):
+        for lacks, bad, asked in ((set(), None, 1), ({"--kv-resident", "--fit"}, None, 2), ({"--fit"}, "--kv", 5)):
             calls = []
             with self.subTest(lacks=lacks, bad=bad), mock.patch("serve.engine.vision.subprocess.run", side_effect=engine(lacks, bad)):
                 self.assertEqual(refused_flags("/x/qwada", "/m.basalt", groups), lacks)
                 self.assertEqual(len(calls), asked)
+        with tempfile.TemporaryDirectory() as d:             # files on disk: asked once, until one of them changes
+            files = [os.path.join(d, name) for name in ("qwada", "m.basalt")]
+            for f in files:
+                Path(f).write_text("x")
+            calls = []
+            with mock.patch("serve.engine.vision.subprocess.run", side_effect=engine({"--fit"})):
+                for asked in (2, 2):
+                    self.assertEqual(refused_flags(*files, groups), {"--fit"})
+                    self.assertEqual(len(calls), asked)
+                os.utime(files[0], ns=(1, 1))
+                self.assertEqual(refused_flags(*files, groups), {"--fit"})
+                self.assertEqual(len(calls), 4)
 
     def test_model_plan(self):
         from serve.engine.vision import check_gpu, gpu_text, model_plan

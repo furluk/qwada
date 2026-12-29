@@ -73,6 +73,7 @@ void Request::rewind() {
         runtime_.err.clear();
         return;
     }
+    draft_mount(*last);
     last->used = ++runtime_.check_clock;
     runtime_.live = last->ids;
     runtime_.live_imgs = last->imgs;
@@ -88,7 +89,7 @@ Flow Request::complete() {
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
-    } else if (yielded_at < 0 && rewinds()) {
+    } else if (yielded_at < 0) {
         rewind();
     }
     const DoneCounts dc = done_counts();

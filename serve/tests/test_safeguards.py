@@ -122,6 +122,10 @@ class LocalReview(ReviewHTTP):
         for extra in ({"Host": "remote.example"}, {"Origin": "http://other"}, {"Sec-Fetch-Site": "cross-site"}):
             self.assertEqual(fetch({**headers, **extra}), (200, {}))
         svc.review_dashboard.status.assert_called_once()
+        server.router.settings = Mock()
+        for off, want in ((True, {}), (False, svc.review_dashboard.status.return_value)):
+            server.router.settings.dashboard_off.return_value = off
+            self.assertEqual(fetch(headers), (200, want))
 
     def outcomes(self, *args, **kw):
         msg = self.post(*args, **kw)

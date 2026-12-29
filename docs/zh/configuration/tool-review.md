@@ -41,7 +41,8 @@ PermiVox 数据目录（如已设置，则使用 `PERMIVOX_DATA`）。QwAda 启�
 或使用 `permivox stop-dashboard` 停止现有桌面实例。
 
 本地 QwAda 网页界面每 2 秒检查一次待处理数量。页面顶部的 **PermiVox** 和
-**Settings** 中的 **Open the dashboard** 会在新窗口中打开[建议](http://127.0.0.1:8765/#suggestions)。在使用默认数据目录的 Windows 上，
+**Settings** 中的 **Open the dashboard** 会在新窗口中打开[建议](http://127.0.0.1:8765/#suggestions)。
+两者仅在控制面板已启用时显示，前者还要求它正在运行。在使用默认数据目录的 Windows 上，
 请在私有 PowerShell 会话中复制管理员密钥并粘贴到控制面板。
 
 ```powershell

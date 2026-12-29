@@ -578,13 +578,12 @@ async function pollPermiVox() {
   const link = $("#permivox");
   try {
     const status = PV = await get("api/permivox");
-    link.hidden = typeof status.online !== "boolean";
+    link.hidden = !status.online;                            // Settings tells why one that is switched on does not run
     const count = status.pending || 0;
     link.toggleAttribute("data-pending", count > 0);
-    text($("#pv-count"), status.online ? String(count) : "!");
-    link.title = status.online ? `Open the PermiVox dashboard · ${count} pending suggestions` : "The PermiVox dashboard does not run";
+    text($("#pv-count"), String(count));
+    link.title = `Open the PermiVox dashboard · ${count} pending suggestions`;
     link.setAttribute("aria-label", link.title);
-    link.disabled = !status.online;
   } catch { link.hidden = true; PV = {}; }
   setTimeout(pollPermiVox, 2000);
 }

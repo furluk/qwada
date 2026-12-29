@@ -80,12 +80,10 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .where { font: 400 13px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
 .pv-link { display: inline-flex; align-items: center; flex: none; gap: 7px; font: 500 13px var(--font-sans);
            color: var(--fg-2); text-decoration: none; padding: 5px 8px; border-radius: 6px; background: var(--surface); }
-.pv-link:enabled:hover, .pv-link[data-pending] { color: var(--accent); }
-.pv-link:disabled { cursor: default; }
+.pv-link:hover, .pv-link[data-pending] { color: var(--accent); }
 .pv-link b { background: var(--raised); color: var(--fg); font: 500 12px var(--font-mono);
              min-width: 19px; padding: 2px 5px; border-radius: 10px; text-align: center; }
 .pv-link[data-pending] b { color: var(--bg); background: var(--accent); }
-.pv-link:disabled b { color: var(--warn); }
 
 .set-open { flex: none; padding: 6px 12px; border-radius: 6px; background: var(--surface); color: var(--fg-2); font: 500 13px/1.2 var(--font-sans); }
 .tools { display: flex; flex: none; gap: 6px; }

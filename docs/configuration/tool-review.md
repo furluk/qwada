@@ -45,7 +45,8 @@ to stop an existing desktop instance.
 
 The local QwAda web interface checks the pending count every two seconds.
 **PermiVox** at the top of the page and **Open the dashboard** in **Settings**
-open [Suggestions](http://127.0.0.1:8765/#suggestions) in a new window.
+open [Suggestions](http://127.0.0.1:8765/#suggestions) in a new
+window. Both show only while the dashboard is switched on, the first only while it runs.
 On Windows with the default data directory, copy the administrator key in a
 private PowerShell session and paste it into the dashboard.
 

@@ -365,8 +365,10 @@ class ProcessEngine:
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
-        # tokens each slot holds (for prefix reuse by a conversation's next turn) and when it was last used
+        # tokens each slot holds, how many of them come before its last prompt's reply header (where the next turn of
+        # that conversation goes on), and when it was last used
         self.slot_held = [array("i") for _ in range(self.batch)]
+        self.slot_turn = [0] * self.batch
         self.slot_used = [0.0] * self.batch
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
@@ -1028,7 +1030,7 @@ class ProcessEngine:
         got = {int(b): (int(reused), int(held)) for b, reused, held in (x.split(":") for x in f[2:])}
         with self.slot_cv:
             for b, p in members:
-                self.slot_held[b] = p[:got[b][1]] if b in got else array("i")
+                self._hold(b, p[:got[b][1]] if b in got else array("i"), p)
             for t in group:
                 t.read = (got[t.slot][0], float(f[1])) if t.slot in got else None
         return (got[slot][0], float(f[1])) if slot in got else None
@@ -1165,7 +1167,7 @@ class ProcessEngine:
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, reserved = reserved, None     # gave way: the read continues in that slot
                     elif reserved is not None:              # did not give way: release the slot
-                        self._solo_kept(solo_slot, prompt, out[run0:])
+                        self._solo_kept(solo_slot, prompt, out[run0:], ids)
                         with self.slot_cv:
                             self.slot_busy[reserved] = False
                             self.slot_cv.notify_all()
@@ -1186,7 +1188,7 @@ class ProcessEngine:
                             try:
                                 while True:
                                     slot = self.pick_slot(prompt)
-                                    if slot is not None and self.admission.may_go(ticket, self._resumes(slot, prompt)):
+                                    if slot is not None and self.admission.may_go(ticket, self._goes_on(slot, prompt) > 0):
                                         self.slot_busy[slot] = True
                                         break
                                     slot = None
@@ -1207,7 +1209,7 @@ class ProcessEngine:
                             return
                         holding, born = True, self.gen
                     if self._yielded is not None:           # gave way: waiting requests go first
-                        self.slot_held[slot] = prompt[:self._yielded[1]]
+                        self._hold(slot, prompt[:self._yielded[1]], ids)
                         self._yielded = None
                         yields += 1
                         holding = False
@@ -1309,7 +1311,7 @@ class ProcessEngine:
                         self._note_bdone(slot, f)
                         self._bdone_last(f)
                         # the slot holds the prompt and every token fed (all but the last)
-                        self.slot_held[slot] = prompt + out[gen0:-1] if len(out) > gen0 else array("i")
+                        self._hold(slot, prompt + out[gen0:-1] if len(out) > gen0 else array("i"), ids)
                         again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                  and not (out and out[-1] in self.eos_ids()))
                         self._carry_run(carry, first, last0, not again)
@@ -1347,14 +1349,14 @@ class ProcessEngine:
                 self.ctl.release()
             if reserved is not None:
                 if reserved == solo_slot:
-                    self._solo_kept(solo_slot, prompt, out[run0:])
+                    self._solo_kept(solo_slot, prompt, out[run0:], ids)
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
             if slot is not None:
                 self.slot_used[slot] = time.time()
                 if phase == "slot":
-                    self.slot_held[slot] = array("i")
+                    self._hold(slot, array("i"), ids)       # (its tokens follow at its BDONE)
                     stream = prompt + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     f = self._release_slot_when_done(slot, stream, wait_s=self.BDONE_WAIT_S)
                     if f is not None:
@@ -1386,17 +1388,36 @@ class ProcessEngine:
                 beat = time.monotonic()
                 yield None
 
-    def _solo_kept(self, slot, prompt: array, gen: array) -> None:
+    def _solo_kept(self, slot, prompt: array, gen: array, ids: array) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt and every token it fed (all but the last) there."""
         if slot is None:
             return
-        self.slot_held[slot] = prompt + gen[:-1] if gen else array("i")
+        self._hold(slot, prompt + gen[:-1] if gen else array("i"), ids)
         self.slot_used[slot] = time.time()
 
-    def _resumes(self, slot: int, prompt: array) -> bool:
-        """Whether `slot` holds the start of `prompt`."""
+    def _hold(self, slot: int, held: array, ids: array) -> None:
+        """`slot` holds the tokens `held`, of a request with the prompt `ids`."""
+        self.slot_held[slot], self.slot_turn[slot] = held, self._turn_end(ids)
+
+    def _turn_end(self, ids: array) -> int:
+        """Where the engine keeps the checkpoint the next turn goes on from: before the prompt's last turn token (and a
+        short turn of the tail role in front of it), else before its last token."""
+        turn, tail = int(self.info.get("turn_token", -1)), int(self.info.get("tail_role_token", -1))
+
+        def last_before(end):
+            return next((i for i in range(end - 1, 0, -1) if ids[i] == turn), 0) if turn >= 0 else 0
+        at = last_before(len(ids))
+        if at and tail >= 0:
+            before = last_before(at)
+            at = before if before and ids[before + 1] == tail else at
+        return at or len(ids) - 1
+
+    def _goes_on(self, slot: int, prompt: array) -> int:
+        """How many tokens of `prompt` `slot` holds if it is the next turn of the conversation there, else 0.  The reply
+        need not match: a client sends it back without its thinking."""
         h = self.slot_held[slot]
-        return bool(h) and len(h) < len(prompt) and prompt[:len(h)] == h
+        same = common_start(h, prompt)
+        return same if same and same >= min(len(h), self.slot_turn[slot]) else 0
 
     def queue_depth(self) -> int:
         """Requests waiting for the engine or a free slot."""
@@ -1404,13 +1425,13 @@ class ProcessEngine:
             return self.waiting + len(self.admission)
 
     def pick_slot(self, prompt: array) -> int | None:
-        """A free slot for `prompt` (caller holds slot_cv): longest held prefix, else an empty one, then the least
-        recently used; None when none is free."""
+        """A free slot for `prompt` (caller holds slot_cv): the one that holds its conversation, else an empty one, then
+        the least recently used; None when none is free."""
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
-        best = max(free, key=lambda b: len(self.slot_held[b]) if self._resumes(b, prompt) else 0)
-        if self._resumes(best, prompt):
+        held, best = max((self._goes_on(b, prompt), -i, b) for i, b in enumerate(free))[::2]
+        if held:
             return best
         return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
 

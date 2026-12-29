@@ -452,7 +452,8 @@ class JointReads(unittest.TestCase):
         e.batch = 4
         e.__dict__.update(slot_cv=threading.Condition(), turns=ControlQueue(), ctl=threading.Lock(), lines=queue.Queue(),
                           admission=AdmissionQueue(), slot_busy=[True, False, False, False], slot_order=[0, 1, 2, 3],
-                          slot_held=[[] for _ in range(4)], slot_used=[0.0] * 4, info={"joint_rows": 2048},
+                          slot_held=[[] for _ in range(4)], slot_turn=[0] * 4, slot_used=[0.0] * 4,
+                          info={"joint_rows": 2048},
                           max_context=4096, sent=[])
         e.alive = lambda: True
 
@@ -476,12 +477,13 @@ class JointReads(unittest.TestCase):
         self.assertEqual(e.slot_busy, [True, True, True, False])
 
     def test_a_follow_up_counts_only_what_its_conversation_lacks(self):
-        e = self.engine("BREAD 500.0 0:1500:1599 1:1500:1599")
+        e = self.engine("BREAD 500.0 0:1500:1599 2:1500:1599")
         e.slot_held[3] = [1] * 1500 + [2] * 300                     # its last turn, then a reply it is not sent back with
         e.slot_held[2] = [5] * 1500 + [2] * 300
+        e.slot_turn = [0, 0, 1500, 1500]
         t = e.turns.join(e.turns.arrive(), 1600, prompt=[5] * 1600, wants_slot=True)
         self.assertEqual(e._read_joint(0, [1] * 1600), (1500, 500.0))
-        self.assertEqual((t.slot, t.read), (1, (1500, 500.0)))
+        self.assertEqual((t.slot, t.read), (2, (1500, 500.0)))      # its conversation's slot
 
     def test_an_engine_without_joint_reads_gets_no_command(self):
         e = self.engine("")

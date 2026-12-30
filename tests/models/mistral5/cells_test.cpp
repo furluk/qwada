@@ -67,6 +67,16 @@ int main() {
     check(in(0, {0, 2}, 1) && c.ram_of(0) == 0 && holds(0, a, c.granule()), "back to VRAM, only the first one's rows kept");
     check(size(1, 1500) && c.ram_of(1) == 1 && holds(1, a, 1500 * kValue) && c.ram_free() == pool - 1, "a shorter slot gives its RAM back");
     check(size(1, kRows) && c.copy(row(1), b.data(), all, nullptr) && holds(1, b, all), "and grows again");
+    const size_t left = c.ram_free();
+    const auto born = [&](int slot, int64_t n, size_t ram) { Transfer t = pages(); return c.resize(slot, n, t, err, ram); };
+    check(size(0, 1500) && c.ram_of(0) == 0 && born(0, kRows, 7) && c.ram_of(0) == 7 && c.in_ram(0, c.rows(1500)) && c.ram_free() == left - 7,
+          "growth with its first new rows in RAM");
+    check(holds(0, a, 0) && c.copy(row(0), a.data(), all, nullptr) && holds(0, a, all) && holds(1, b, all), "rows written across both");
+    std::vector<size_t> ram;
+    for (size_t i = 0; i < c.rows_of(0); ++i)
+        if (c.in_ram(0, i)) ram.push_back(i);
+    check(in(0, ram, c.rows_of(0)) && c.ram_of(0) == 0 && holds(0, a, all) && c.ram_free() == left, "back to VRAM");
+    check(size(0, 1500) && born(0, kRows, 7) && size(0, 0) && c.ram_free() == left, "given back from RAM");
     cudaStreamDestroy(s);
     std::printf("mistral5_cells_test: %d failures\n", failures);
     return failures ? 1 : 0;

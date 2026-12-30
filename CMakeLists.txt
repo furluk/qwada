@@ -13,6 +13,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+# A release archive carries the CUDA libraries beside the executables; Windows looks there by itself.
+set(CMAKE_BUILD_RPATH "$ORIGIN")
+
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 # Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.

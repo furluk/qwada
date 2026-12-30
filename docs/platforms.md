@@ -44,13 +44,12 @@ A newer CUDA Toolkit does not make the engine faster. Windows development A/B ag
 ## Release archives
 
 The [release page](https://github.com/furluk/qwada/releases) offers `qwada-vX.Y.Z-linux-x64.tar.gz` and `qwada-vX.Y.Z-windows-x64.zip`.
-Each archive contains the executables, server, Python model conversion and migration tools, configurations, profiles, benchmark fixtures,
-and bilingual documentation with its assets. Install the runtimes and download model weights separately.
+Each archive contains the executables with the cuBLAS and CUDA runtime libraries they load, server, Python model conversion and migration tools, configurations, profiles, benchmark fixtures,
+and bilingual documentation with its assets. The CUDA Toolkit is not needed. Download model weights separately.
 
 - An NVIDIA driver compatible with the CUDA version used to build the archive. The release workflow uses CUDA 13.0.x. NVIDIA lists
   580.95.05 as the corresponding Linux driver for CUDA 13.0.2. Windows users install the appropriate NVIDIA driver separately.
   [CUDA 13.0.2 driver notes](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-toolkit-release-notes/index.html#cuda-driver)
-- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
 - On Windows, the x64 Microsoft Visual C++ Redistributable. [Microsoft download](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 - Python 3.10 or newer. The Quick Start installs the Python dependencies, including the Hugging Face CLI for model downloads.
 

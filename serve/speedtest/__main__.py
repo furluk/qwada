@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
             file = (a.base / a.config).resolve()
             raw, found = read_config(str(file)), None
             ask = asked(a, raw)
-        view = plan.view(raw, ask, run.free_ram(), plan.earlier(store.runs()))
+        view = plan.view(raw, ask, run.free_ram(), plan.earlier(store.runs(plan.EARLIER)))
         show_plan(view)
         if a.dry_run:
             return 0

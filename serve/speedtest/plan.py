@@ -18,6 +18,7 @@ LENGTHS = (1024, 4096, 16384, 65536, 262144, 1048576)
 KEEP_FREE = 4.0                             # GiB of RAM left to the system, unless asked otherwise
 TIGHT = 4.0                                 # GiB: with less to spare, another program can make it fail
 MARGIN = 160                                # tokens: the messages around the text
+EARLIER = 20                                # runs that tell how long things take
 WARM_S, LOAD_S = 40, 60
 # not for a test: chats kept on disk, sleep, and what the server block sets
 DROPPED = ("conversation-cache-disk-mib", "conversation-cache-dir", "idle-sleep", "idle-unload")
@@ -246,7 +247,7 @@ def earlier(runs: list[dict]) -> dict:
     """The median seconds in earlier tests on this PC: of a measurement by (model as setup knows it, requests, tokens), of a
     load by the model."""
     found: dict = {}
-    for run in runs[:20]:
+    for run in runs:
         raw = run["config"]["raw"]
         models = {alias: known(raw, entry_of(raw, alias)) for alias in run["ask"]["models"]}
         for r in run["results"]:

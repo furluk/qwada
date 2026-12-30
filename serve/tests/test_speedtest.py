@@ -204,6 +204,22 @@ class Storing(Kept):
             with self.subTest(bad), self.assertRaises(ValueError):
                 store.delete(bad)
 
+    def test_an_ended_run_is_read_once_for_the_list(self):
+        raw = config()
+        ids = [run.new(raw, Path("a.json"), plan.Ask.read({"models": {FLASH: 1024}, "slots": [1]}, raw), "done")["id"] for _ in range(3)]
+        tests = live.SpeedTests(None, "engine")
+        self.assertEqual([x["id"] for x in tests._lines()], sorted(ids, reverse=True))
+        with mock.patch.object(store, "load", side_effect=AssertionError("read again")):
+            self.assertEqual(len(tests._lines()), 3)
+        found = store.load(ids[0])
+        found["results"].append({})
+        time.sleep(.02)
+        store.save(found)
+        self.assertEqual({x["id"]: x["results"] for x in tests._lines()}[ids[0]], 1)
+        store.delete(ids[1])
+        self.assertEqual(len(tests._lines()), 2)
+        self.assertEqual([r["id"] for r in store.runs(1)], [max(ids[0], ids[2])])
+
     def test_medians(self):
         one = {"alias": "a", "slots": 1, "text": "prose", "n": 1024, "prompt": 1000, "prefill": 1, "first": 1, "last": 2, "next": 1}
         rows = run.summary({"results": [{**one, "decode": d} for d in (10, None, 30)]})

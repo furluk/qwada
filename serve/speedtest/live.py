@@ -21,6 +21,7 @@ class SpeedTests:
     def __init__(self, router, engine_bin: str):
         self.router, self.engine_bin = router, engine_bin
         self.lock = threading.Lock()
+        self.lines: dict = {}                           # by run: (store.changed(), its line in the list)
         self.id, self.turn, self.proc, self.stopping = None, None, None, False
         self.ended = threading.Event()
         self.ended.set()
@@ -58,7 +59,19 @@ class SpeedTests:
                 "keep_free_gib": plan.KEEP_FREE, "ram": self.router.settings.ram(), "own": texts.own_texts(),
                 "wiki": {"there": texts.wiki_file().is_file(), "bytes": texts.WIKI_BYTES},
                 "texts": [{"key": k, "title": t.title, "about": t.about} for k, t in texts.KINDS.items()],
-                "running": self.running(), "runs": [self._line(r) for r in store.runs()]}
+                "running": self.running(), "runs": self._lines()}
+
+    def _lines(self) -> list[dict]:
+        """The list of the runs. The page asks often, so an ended run is read only once."""
+        lines = {}
+        for run_id in store.ids():
+            try:
+                mark, known = store.changed(run_id), self.lines.get(run_id)
+                lines[run_id] = known if known and known[0] == mark and known[1]["state"] not in store.ACTIVE else (mark, self._line(store.load(run_id)))
+            except (ValueError, OSError, KeyError):
+                pass
+        self.lines = lines
+        return [line for _, line in lines.values()]
 
     @staticmethod
     def _line(r: dict) -> dict:
@@ -77,7 +90,7 @@ class SpeedTests:
     def plan(self, req: dict) -> dict:
         raw, _, _, ask = self._asked(req)
         ram = self.router.settings.ram()
-        return {**plan.view(raw, ask, ram["free"] + ram["held"], plan.earlier(store.runs())), "ram": ram}
+        return {**plan.view(raw, ask, ram["free"] + ram["held"], plan.earlier(store.runs(plan.EARLIER))), "ram": ram}
 
     # ---- the texts
 

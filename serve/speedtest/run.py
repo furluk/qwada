@@ -203,7 +203,7 @@ class Runner:
         run, state = self.run, "failed"
         run.update(problems=[], left_out=[], machine=machine(plan.card_of(self.raw, next(iter(self.ask.models)))))
         claim(run, "running")
-        self.before = plan.earlier(store.runs())
+        self.before = plan.earlier(store.runs(plan.EARLIER))
         stay_awake(True)
         try:
             self._now("starting")

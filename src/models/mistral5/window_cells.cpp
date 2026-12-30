@@ -6,6 +6,7 @@
 #include "qwada/log.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 namespace qwada::models::mistral5 {
 
@@ -140,13 +141,28 @@ size_t Windows::to_ram_before(int slot) const {
     return std::min(all, cells_.whole_before(std::max<int64_t>(want_[(size_t) slot] - resident_, 0)));
 }
 
+// The slot's granules of rows that its conversation reaches, and those of them in RAM.
+size_t Windows::rows_within(int slot) const {
+    return std::min(cells_.rows_of(slot), cells_.any_before(stepped(want_[(size_t) slot])));
+}
+
+size_t Windows::ram_within(int slot) const {
+    size_t n = 0;
+    for (size_t i = rows_within(slot); i-- > 0;) n += cells_.in_ram(slot, i);
+    return n;
+}
+
+// What the slot holds past its conversation goes back.
+bool Windows::trim(int slot, std::string& err) {
+    const int64_t most = stepped(want_[(size_t) slot]);
+    return cells_.granules_of(slot) <= cells_.granules(most) || move_cells(slot, most, err);
+}
+
 // Tries to leave the copies `need` granules to give: what the slots hold past their conversations, then the rows whose place is
 // in RAM, then the oldest rows of any slot.
 bool Windows::make_room(size_t need, std::string& err) {
-    for (int s = 0; s < slots_; ++s) {
-        const int64_t most = stepped(want_[(size_t) s]);
-        if (cells_.granules_of(s) > cells_.granules(most) && !move_cells(s, most, err)) return false;
-    }
+    for (int s = 0; s < slots_; ++s)
+        if (!trim(s, err)) return false;
     for (const bool any : {false, true})
         for (int s = 0; s < slots_; ++s) {
             const size_t end = any ? cells_.rows_of(s) : to_ram_before(s), have = spare();
@@ -160,14 +176,23 @@ bool Windows::make_room(size_t need, std::string& err) {
 }
 
 bool Windows::make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, bool alone, std::string& err) {
-    if (!cells_.has_ram() || prompt_->serves(rows, last)) return true;
+    if (!cells_.elastic() || prompt_->serves(rows, last)) return true;
     if (!prompt_->end(err)) return false;
     Experts& ex = m_.experts();
     const auto reads = [&](int s) { return std::find(readers.begin(), readers.end(), s) != readers.end(); };
     const uint64_t granule = cells_.granule(), slot = (uint64_t) ex.slot_bytes();
     uint64_t own = 0;
-    for (const int s : readers) own += cells_.ram_of(s) * granule;
-    const int64_t had = ex.slots(), want = prompt_->most_slots(rows, last) + (int64_t) ((own + slot - 1) / slot);
+    for (const int s : readers) own += ram_within(s) * granule;
+    const int64_t before = ex.slots(), want = prompt_->most_slots(rows, last) + (int64_t) ((own + slot - 1) / slot);
+    // conversations that ended leave VRAM behind, and theirs needs no copy: a read holds up what gives it back beside the windows
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < slots_ && ex.slots() < want; ++s)
+        if (!trim(s, err)) return false;
+    const int64_t had = ex.slots();
+    if (had > before)
+        log::info(kArea, "K/V: unused cells back before a read, %lld -> %lld experts' copies, %.0f ms", (long long) before / Experts::kParts,
+                  (long long) had / Experts::kParts, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (!cells_.has_ram()) return true;
     for (const bool any : {false, true})
         for (int s = 0; s < slots_ && ex.slots() < want; ++s) {
             if (reads(s) || (any && !alone && lately(s))) continue;
@@ -186,9 +211,9 @@ bool Windows::make_way(const std::vector<int>& readers, int64_t rows, int64_t al
 
 bool Windows::bring(int slot, int64_t pos, int64_t rows, std::string& err) {
     if (!cells_.has_ram()) return true;
-    const size_t first = rows >= kReadBack * (int64_t) cells_.ram_of(slot) ? 0 : to_ram_before(slot), most = std::min(spare(), cells_.ram_of(slot));
+    const size_t ram = ram_within(slot), first = rows >= kReadBack * (int64_t) ram ? 0 : to_ram_before(slot), most = std::min(spare(), ram);
     std::vector<size_t> in;
-    for (size_t i = cells_.rows_of(slot); i-- > first && in.size() < most;)
+    for (size_t i = rows_within(slot); i-- > first && in.size() < most;)
         if (cells_.in_ram(slot, i)) in.push_back(i);
     return rows_in(slot, in, cells_.any_before(pos), err);
 }

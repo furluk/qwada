@@ -110,6 +110,6 @@ Decode in tokens per second, with 16K tokens of context per request. Each run: [
   least 40 s of requests warm up the GPU. Loading and warm-up are not included.
 - **A prompt beside replies:** three replies of up to 3,000 tokens run for 5 s before a 64K prompt arrives. The diagram shows the run with the median
   time to the first token, of three. The first run on Mistral came right after the four chats of 1M tokens and took 61 s to the first token
-  instead of 11 s, because they still held the VRAM.
+  instead of 11 s, because they still held the VRAM. The engine now gives it back before such a read, which takes 14 s.
 - **Pictures and videos:** JPEG pictures of random shapes, five of each size, and three generated one-minute videos (1080p, 30 fps, H.264), sent
   as `data:` URLs. The time includes the upload, decoding on the CPU, the vision encoder and the prompt. Mistral scales large pictures down.

@@ -47,7 +47,7 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **Context:** up to 1,048,576 tokens. A position takes 6.4 KiB over all layers: 5.1 KiB of attention rows and 1.3 KiB of indexer keys.
   `--kv` takes `fp8` (default) or `int8`, the same size.
 - **Elastic K/V:** a conversation takes VRAM as it grows, 4,096 positions at a time, from the least used experts' copies. They get it
-  back beside the next windows once a shorter conversation has the slot.
+  back beside the next windows once a shorter conversation has the slot, or before a read that needs it for longer passes.
 - **Rows in RAM:** with `--kv-resident auto`, a conversation in use keeps the attention rows of its newest 131,072 positions in VRAM.
   Older rows move to pinned RAM. So do all rows of a conversation of 16,384 positions or more once the others have run 1,024 windows
   without it. The GPU reads the few rows it picks from there, and the result is the same. The indexer keys stay in VRAM.

@@ -64,7 +64,7 @@ Medians, for one request (1) and four sent at the same moment (4). *Prefill* and
 | 4K | 2,938 | 152 | 1.38 | 4.74 | 0.34 | 2,482 | 182 | 6.53 | 17.13 | 1.63 |
 | 16K | 7,222 | 146 | 2.26 | 5.47 | 0.33 | 6,573 | 156 | 9.94 | 20.66 | 1.77 |
 | 64K | 8,262 | 149 | 7.77 | 11.21 | 0.36 | 7,522 | 163 | 34.17 | 42.06 | 1.53 |
-| 256K | 8,678 | 134 | 30.06 | 33.71 | 0.43 | – | – | – | – | – |
+| 256K | 8,678 | 134 | 30.06 | 33.71 | 0.43 | 7,899 | 133 | 132 | 136 | 1.77 |
 
 ### Mistral 5 Nano
 
@@ -100,7 +100,8 @@ Decode in tokens per second, with 16K tokens of context per request. Each run: [
 
 - **Settings:** [the tuned configuration](../../example_tuned_qwada_config.json) without `exclusive-cuda`, the disk cache and `short-read`. One request ran with
   `parallel` 1, four with `parallel` 4 and `slot-full-context`. `kv-ram-mib` was 12,672 on Flash-Next and 21,504 on Mistral, enough for four full
-  contexts. With the n-gram table in RAM, four slots on Flash-Next had 6,336 and `conversation-cache-min-free-mib` 3,072, which is room for 128K each.
+  contexts. With the n-gram table in RAM, four slots on Flash-Next had 6,336 and `conversation-cache-min-free-mib` 3,072 up to 64K;
+  the 256K run had the full 12,672 and followed a restart of the PC, as it needs about 108 GiB of free RAM.
 - **Prompts:** English Wikipedia text (WikiText-2), up to 4 % shorter than the context named, so that the reply fits. Each request starts at
   another place; the texts of the longest ones overlap. Temperature 0, the lowest reasoning effort.
 - **Prefill** is the number of prompt tokens divided by the time to the last request's first token. **Decode** is measured on the next message,

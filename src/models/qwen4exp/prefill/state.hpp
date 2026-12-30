@@ -54,9 +54,10 @@ struct Prefill::Impl {
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     int32_t* sel_ids = nullptr;
-    float* sel_scores = nullptr;          // [sel_batch, max_blocks]
+    float* sel_scores = nullptr;          // [sel_batch, max_blocks], and what the region leaves behind it
     float* tp_ref_sc = nullptr;           // --exp qsa_two_pass_check=1: the 3xTF32 row and ids, on this stage's card
     int32_t* tp_ref_ids = nullptr;
+    int64_t tp_ref_floats = 0;
     int64_t sel_batch = 256, max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;

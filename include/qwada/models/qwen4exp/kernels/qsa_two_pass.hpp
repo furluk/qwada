@@ -80,7 +80,7 @@ constexpr int kSampleStride = 32;             ///< the candidate threshold comes
 /// Blocks on a query's short list (a power of two: the list is sorted in shared memory); more, and its top-k reads
 /// the row.
 constexpr int kListCap = 2048;
-/// The calls (a batch of up to 256 queries) that take the two-pass path: the batch's last query has at least this
+/// The calls that take the two-pass path: the last query of the call has at least this
 /// many blocks (32,768 cells).
 constexpr int64_t kMinBlocks = 8192;
 /// The two-pass calls whose pass 1 lists the candidates (with room in the scratch): the last query has at least this

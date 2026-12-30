@@ -106,3 +106,10 @@ This also occurs below the two-pass threshold. See the [earlier DFlash2 control]
 
 With drafting off, the original and candidate builds matched all 64 logit hashes and greedy token IDs at each of 8,192 and 1,040,384 tokens.
 This separate pair at **450 W** took 77.785 → 76.141 s for the long prefill and 614.4 → 615.3 ms to decode 64 tokens.
+
+## Queries a call
+
+One selection call takes as many queries as the prompt path's idle scratch has rows for, up to 4,096; the ids do not depend on the grouping.
+The kernels after pass 1 run one block per query and one block per multiprocessor, so calls of a few hundred queries leave their last wave mostly idle.
+Development A/B on an RTX 4090 at **450 W**, against calls sized by the scores buffer alone: Qwen4 reads 131,072 and 262,144 tokens 0.7% faster, 524,288 tokens 2.3% and 1,040,000 tokens 2.6%; Flash-Next reads 250,000 tokens 1.3% faster.
+`--exp qsa_two_pass_check=1` found no difference in 2,377,150 queries on Qwen4 (262,144 tokens) and 1,254,312 on Flash-Next (131,072 tokens). It needs room for reference rows as large as the scratch: give it a smaller `--expert-cache`.

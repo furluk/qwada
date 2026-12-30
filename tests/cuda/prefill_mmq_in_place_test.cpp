@@ -48,6 +48,12 @@ struct Dev {
     template <typename T> T* as() const { return (T*) p; }
 };
 
+// Uploads and waits: cudaMemcpy from pageable memory may return before the bytes are on the card, and other streams read them.
+void put(void* to, const void* from, size_t n, const char* what) {
+    ck(cudaMemcpy(to, from, n, cudaMemcpyHostToDevice), what);
+    ck(cudaStreamSynchronize(nullptr), what);
+}
+
 size_t al16(size_t n) { return (n + 15) / 16 * 16; }
 
 // One layer's formats and the blob layout they give: gate rows, up rows, down rows, each 16-byte aligned.
@@ -166,12 +172,12 @@ void layer(Group& g, const std::vector<int32_t>& bounds, cudaStream_t s, mmq::Co
 }
 
 void upload_bounds(Group& g, const std::vector<int32_t>& bounds) {
-    ck(cudaMemcpy(g.bounds.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    put(g.bounds.p, bounds.data(), bounds.size() * 4, "bounds");
     std::vector<int32_t> rel;
     for (int e0 = 0; e0 < g.E; e0 += GROUP)
         for (int q = 0; q <= GROUP; ++q)
             rel.push_back(bounds[(size_t) std::min(g.E, e0 + q)] - bounds[(size_t) e0]);
-    ck(cudaMemcpy(g.rel.p, rel.data(), rel.size() * 4, cudaMemcpyHostToDevice), "rel bounds");
+    put(g.rel.p, rel.data(), rel.size() * 4, "rel bounds");
 }
 
 std::vector<float> fetch(const Dev& d, size_t n) {
@@ -215,11 +221,11 @@ int parity(const Fmt& f0, cudaStream_t s) {
     for (int e = 0; e < GROUP; ++e) {
         host.push_back(make_blob(f, rng));
         g.blob.push_back(new Dev(f.bytes));
-        ck(cudaMemcpy(g.blob.back()->p, host.back().data(), f.bytes, cudaMemcpyHostToDevice), "blob");
+        put(g.blob.back()->p, host.back().data(), f.bytes, "blob");
     }
     upload_bounds(g, bounds);
     Dev xd((size_t) R * N * 4);
-    ck(cudaMemcpy(xd.p, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice), "x");
+    put(xd.p, xs.data(), xs.size() * 4, "x");
     mmq::quantize(xd.as<float>(), nullptr, g.xq.p, f.gt, N, N, R, s);
     mmq::Context ctx;
 
@@ -258,8 +264,8 @@ int parity(const Fmt& f0, cudaStream_t s) {
             std::rotate(row.begin(), row.begin() + K, row.end());
             std::rotate(x.begin(), x.begin() + N, x.end());
             const int nr = tokens * K;
-            ck(cudaMemcpy(xd.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "tokens");
-            ck(cudaMemcpy(ids.p, picks.data(), nr * 4, cudaMemcpyHostToDevice), "ids");
+            put(xd.p, x.data(), x.size() * 4, "tokens");
+            put(ids.p, picks.data(), nr * 4, "ids");
             ck(cudaMemsetAsync(hist.p, 0, GROUP * 4, s), "hist");
             qwada::prefill::fused::group(ids.as<int32_t>(), nr, K, GROUP, g.h.p, slots.as<int32_t>(),
                                          src.as<int32_t>(), s, hist.as<uint32_t>(), &table);
@@ -448,7 +454,7 @@ void bench(const Fmt& f0, cudaStream_t s, int T = 16384) {
     std::vector<uint8_t> b = make_blob(f, rng);
     for (int e = 0; e < E; ++e) {   // distinct blobs: each read once per tile, as the engine's
         g.blob.push_back(new Dev(f.bytes));
-        ck(cudaMemcpy(g.blob.back()->p, b.data(), f.bytes, cudaMemcpyHostToDevice), "blob");
+        put(g.blob.back()->p, b.data(), f.bytes, "blob");
     }
     upload_bounds(g, bounds);
     ck(cudaMemset(g.xq.p, 0, mmq::q8_bytes(R, N)), "xq");
@@ -463,7 +469,7 @@ void bench(const Fmt& f0, cudaStream_t s, int T = 16384) {
         std::vector<int32_t> picks(R);
         for (int i = 0; i < R; ++i) picks[i] = i % E;
         Dev ids(R * 4), slots(R * 4), src(R * 4);
-        ck(cudaMemcpy(ids.p, picks.data(), R * 4, cudaMemcpyHostToDevice), "ids");
+        put(ids.p, picks.data(), R * 4, "ids");
         qwada::prefill::fused::group(ids.as<int32_t>(), R, K, E, g.h.p, slots.as<int32_t>(), src.as<int32_t>(),
                                      s, nullptr, &table);
         for (bool resident : {false, true}) {

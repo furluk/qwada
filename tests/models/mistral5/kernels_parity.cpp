@@ -71,6 +71,18 @@ template <class T>
 bool same(const std::vector<T>& a, const std::vector<T>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
 }
+/// q8_1 blocks of the same values from two kernels: scale and sum equal, and codes that differ by one at most where a value
+/// lies between two of them (the kernels divide with different rounding).
+bool same_codes(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.size() != b.size()) return false;
+    size_t off = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const int d = (int) (int8_t) a[i] - (int) (int8_t) b[i];
+        if (d != 0 && (i % 36 < 4 || std::abs(d) > 1)) return false;
+        off += d != 0;
+    }
+    return off * 5000 <= a.size();
+}
 std::vector<float> normals(size_t n, float sd, uint32_t seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.f, sd);
@@ -179,7 +191,7 @@ void residual() {
         }
     }
     check(es.rel() < 1e-6 && eo.rel() < 1e-6, "stream_step: write " + sci(es.rel()) + ", reads " + sci(eo.rel()));
-    check(same(qa, q8_1(o1, W, R)), "stream_step: the q8_1 codes of a read");
+    check(same_codes(qa, q8_1(o1, W, R)), "stream_step: the q8_1 codes of a read");
     ds.set(s0);
     for (int r = 0; r < R; ++r) {
         const auto rd = reads(r);
@@ -197,7 +209,7 @@ void residual() {
         const double v = std::max(16.0 * std::tanh(x[i] / 16.0), 0.0);
         er.add(yh[i], v * v);
     }
-    check(er.rel() < 1e-6 && same(yq.host(), q8_1(y, W, R)), "relu2_q8_1: " + sci(er.rel()) + " and its codes");
+    check(er.rel() < 1e-6 && same_codes(yq.host(), q8_1(y, W, R)), "relu2_q8_1: " + sci(er.rel()) + " and its codes");
     Dev<uint16_t> yb((size_t) R * W), xh((size_t) R * W), xl((size_t) R * W);
     relu2_bf16(ds.p, yb.p, (int64_t) R * W, 16.f, stream);
     qwada::kernels::f32_to_bf16_bulk(ds.p, xh.p, (int64_t) R * W, stream);
@@ -413,7 +425,7 @@ void gdp() {
     for (size_t i = 0; i < S.size(); ++i) es.add(sh[i], S[i]);
     check(copied && ec.rel() < 1e-6 && ea.rel() < 1e-6, "gdp_conv_prep: " + sci(ec.rel()) + ", decays and betas " + sci(ea.rel()));
     check(eo.rel() < 1e-5 && es.rel() < 1e-5, "gdp_scan: outputs " + sci(eo.rel()) + ", state " + sci(es.rel()));
-    check(ey.rel() < 1e-5 && same(qh, q8_1(y, G, R)), "gdp_gate_norm: " + sci(ey.rel()) + " and its codes");
+    check(ey.rel() < 1e-5 && same_codes(qh, q8_1(y, G, R)), "gdp_gate_norm: " + sci(ey.rel()) + " and its codes");
 
     // a row at a time, the state and the convolution's history moved on after each; then replayed from the records
     dab.set(ab);
@@ -581,7 +593,7 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     }
     check(es.rel() < 1e-6 && top, std::string("indexer ") + std::to_string(keys) + " keys: scores " + sci(es.rel()) + ", top-k exact");
     check(eo.rel() < 2e-2, std::string("attention ") + name + ": " + sci(eo.rel()) + " (BF16 operands)");
-    check(same(qh, q8_1(out, H * kSdsaHeadDim, R)), "attention: the q8_1 form's codes");
+    check(same_codes(qh, q8_1(out, H * kSdsaHeadDim, R)), "attention: the q8_1 form's codes");
     Dev<float> orow(oh.size());
     sdsa_attend_rows(dq.p, H * kSdsaHeadDim, dpos.p, sel.p, R, H, K, 1.f / 16, c, orow.p, stream);
     Err er;

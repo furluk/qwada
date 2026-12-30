@@ -17,6 +17,7 @@
 <script defer src="web/stop.js"></script>
 <script defer src="web/chat.js"></script>
 <script defer src="web/ram.js"></script>
+<script defer src="web/saved.js"></script>
 </head>
 <body>
 
@@ -39,6 +40,7 @@
   <span class="where" id="keyed" hidden>API key</span>
   <span class="tools">
     <button type="button" class="set-open" id="open-chat">Test chat</button>
+    <a class="set-open" id="open-speed" href="speedtest" hidden>Speed test</a>
     <button type="button" class="set-open" id="open-settings" hidden>Settings</button>
     <button type="button" class="set-open" id="open-restart" hidden>Restart</button>
     <button type="button" class="set-open" id="open-stop" hidden>Stop</button>
@@ -78,6 +80,10 @@
     <div class="sb-sleep" id="ram" hidden>
       <div class="sb-h"><b>RAM<span id="ram-info"></span></b><span id="ram-note"></span><button type="button" id="ram-open">Free up…</button></div>
       <div class="sb-body"><p class="sb-say" id="ram-text" aria-live="polite"></p></div>
+    </div>
+    <div class="sb-sleep" id="saved" hidden>
+      <div class="sb-h"><b>Saved chats<span id="saved-info"></span></b><span id="saved-note"></span><button type="button" id="saved-open">Clear…</button></div>
+      <div class="sb-body"><p class="sb-say" id="saved-text" aria-live="polite"></p></div>
     </div>
   </aside>
 
@@ -179,6 +185,15 @@
   <div class="ask-foot">
     <button type="button" id="ram-close" autofocus></button>
     <button type="button" class="go" id="ram-go"></button>
+  </div>
+</dialog>
+
+<dialog class="su-dlg ask" id="saved-ask" aria-labelledby="saved-title">
+  <h2 id="saved-title">Delete all saved chats?</h2>
+  <p id="saved-what"></p>
+  <div class="ask-foot">
+    <button type="button" id="saved-close" autofocus>Cancel</button>
+    <button type="button" class="go" id="saved-go">Delete</button>
   </div>
 </dialog>
 

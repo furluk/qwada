@@ -158,7 +158,7 @@ size_t Cells::granules(int64_t positions) const {
     return granule_ ? count(part_[0], positions) + count(part_[1], positions) : 0;
 }
 
-bool Cells::resize(int slot, int64_t positions, vmm::Transfer& pages, std::string& err) {
+bool Cells::resize(int slot, int64_t positions, vmm::Transfer& pages, std::string& err, size_t ram) {
     if (!granule_) return true;
     for (Part& p : part_) {
         std::vector<unsigned long long>& have = p.pages[(size_t) slot];
@@ -173,6 +173,22 @@ bool Cells::resize(int slot, int64_t positions, vmm::Transfer& pages, std::strin
                 return false;
             }
             have.pop_back();
+        }
+        for (; &p == part_ && have.size() < want && ram > 0; --ram) {
+            uint8_t* const to = at + have.size() * granule_;
+            if (!vmm::map_at(to, granule_, ram_pages_[(size_t) ram_unused_.back()])) {
+                err = "backing a slot's cells with RAM failed";
+                return false;
+            }
+            std::vector<int>& in = ram_[(size_t) slot];
+            in.resize(std::max(in.size(), have.size() + 1), -1);
+            in[have.size()] = ram_unused_.back();
+            ram_unused_.pop_back();
+            have.push_back(0);
+            if (!vmm::allow(to, granule_, vmm::Place::host)) {
+                err = "backing a slot's cells with RAM failed";
+                return false;
+            }
         }
         while (have.size() < want) {
             const unsigned long long h = vmm::map(at + have.size() * granule_, granule_, nullptr, &pages);

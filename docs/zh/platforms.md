@@ -3,7 +3,8 @@
 [English](../platforms.md)
 
 QwAda 面向 x86-64 的 Linux 和 Windows，支持构建 NVIDIA Ada Lovelace（`sm_89`）和 Ampere（`sm_86`）目标。
-维护者在 Windows 11 x64 和 RTX 4090 上进行了端到端推理测试和基准测试，Linux 版本在同一台机器的 Ubuntu 24.04 容器中以 GCC 13.3、CUDA 13.0 和 CI 的设置完成编译，CPU 和 GPU 测试均在其中通过。
+维护者在 Windows 11 x64 和 RTX 4090 上进行了端到端推理测试和基准测试，Linux 版本在同一台机器的
+WSL2 Ubuntu 24.04 容器中以 GCC 13.3、CUDA 13.0 和 CI 的设置完成编译，CPU 和 GPU 测试均在其中通过。Qwen4 也在同一环境中用发布归档回答了文本和图像请求。
 CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GPU 架构的版本并运行 CPU 测试。原生 Linux 推理、其他 Windows 版本
 和其他 GPU 尚不在维护者目前的验证范围内。[Ada 平台的执行与验证](precision/ada.md)
 
@@ -41,12 +42,11 @@ CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GP
 ## 发布归档
 
 [发布页面](https://github.com/furluk/qwada/releases)提供 `qwada-vX.Y.Z-linux-x64.tar.gz` 和 `qwada-vX.Y.Z-windows-x64.zip`。
-每份归档包含可执行文件、服务器、Python 模型转换和迁移工具、配置文件、专家配置数据、基准测试样本，以及双语文档及其资源。
-请另外安装运行时并下载模型权重。
+每份归档包含可执行文件及其加载的 cuBLAS 和 CUDA 运行时库、服务器、Python 模型转换和迁移工具、配置文件、专家配置数据、基准测试样本，以及双语文档及其资源。
+不需要 CUDA Toolkit。请另外下载模型权重。
 
 - 与构建归档时使用的 CUDA 版本兼容的 NVIDIA 驱动。发布工作流使用 CUDA 13.0.x。NVIDIA 为 CUDA 13.0.2 列出的对应 Linux 驱动版本为
   580.95.05。在 Windows 上需单独安装适用的 NVIDIA 驱动。[CUDA 13.0.2 驱动说明](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-toolkit-release-notes/index.html#cuda-driver)
-- 库路径中的 CUDA 13 运行时库（cudart、cuBLAS），Windows 上使用 `PATH`。
 - Windows 还需要 x64 Microsoft Visual C++ Redistributable。[Microsoft 下载](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 - Python 3.10 或更新版本。快速开始会安装 Python 依赖，其中包括用于下载模型的 Hugging Face 命令行工具。
 

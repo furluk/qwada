@@ -42,7 +42,7 @@ async function doRam() {
     if (tool) ramSaid = `${F.gib(Math.max(R.freed, 0))} more free: ${F.gib(R.free)} of ${F.gib(R.total)}.`;
   } catch (e) { ramSaid = `${e.message[0].toUpperCase()}${e.message.slice(1)}.`; }
   ramBusy = ""; drawRam();
-  if (tool && dlg.open && V) preview();
+  if (tool) document.dispatchEvent(new Event("ram-freed"));
 }
 function openRam() { ramSaid = ""; drawRam(); if (!ramDlg.open) ramDlg.showModal(); }
 $("#ram-open").onclick = openRam;

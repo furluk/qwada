@@ -41,11 +41,11 @@ int run_module(const char* who, const char* module, std::string python, const st
 
 }  // namespace
 
-/// Runs the setup tool over this binary. The working directory changes, so it gets the one its paths are relative to.
-int setup_subcommand(int argc, char** argv) {
+/// Runs a Python tool, such as setup, over this binary. The working directory changes, so it gets the one its paths are relative to.
+int tool_subcommand(const char* who, const char* module, int argc, char** argv) {
     std::string python, here;
     if (!qwada::platform::absolute_path(".", here)) {
-        qwada::log::error("qwada setup", "cannot read the working directory");
+        qwada::log::error(who, "cannot read the working directory");
         return 1;
     }
     std::vector<std::string> words = {"--base", here};
@@ -53,7 +53,7 @@ int setup_subcommand(int argc, char** argv) {
         if (std::strcmp(argv[i], "--python") == 0 && i + 1 < argc) python = argv[++i];
         else words.push_back(argv[i]);
     }
-    return run_module("qwada setup", "serve.setup", python, words);
+    return run_module(who, module, python, words);
 }
 
 /// Runs the Python server over this binary. A leading MODEL.basalt stands for `--model MODEL.basalt`.

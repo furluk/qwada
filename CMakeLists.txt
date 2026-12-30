@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "CUDA architectures" FORCE)
 endif()
-project(qwada VERSION 0.7.0 LANGUAGES C CXX CUDA)
+project(qwada VERSION 0.8.0 LANGUAGES C CXX CUDA)
 add_compile_definitions(QWADA_VERSION="${PROJECT_VERSION}")
 
 set(CMAKE_CXX_STANDARD 20)
@@ -12,6 +12,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
+
+# A release archive carries the CUDA libraries beside the executables; Windows looks there by itself.
+set(CMAKE_BUILD_RPATH "$ORIGIN")
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 find_package(Python3 COMPONENTS Interpreter QUIET)

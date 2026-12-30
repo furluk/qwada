@@ -228,6 +228,9 @@ class Page(Folder):
         super().setUp()
         with mock.patch.object(web, "read_machine", return_value=replace(BIG)):
             self.page = web.Page("bin/qwada", self.dir, self.setup_of(QWEN4))
+        same = mock.patch.object(Machine, "refresh")                    # not the free RAM of the PC that runs the test
+        same.start()
+        self.addCleanup(same.stop)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), web.handler(self.page))
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.server_close)

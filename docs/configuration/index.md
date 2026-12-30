@@ -87,6 +87,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `permivox-dashboard` | server | switch | off | Start or reuse the [desktop dashboard](tool-review.md#desktop-dashboard) with embedded review. |
 | `debug` | server | switch | off | One log line per request, and the raw model text. |
 | `request-lines` | server | switch | off | Echo the per-request summary on stdout. |
+| `log-keep-months` | server | months or `0` | 6 | Delete engine logs set aside longer ago than this. 0 keeps all. The log in use always stays. [running](../running.md#the-console-log) |
 | `temperature`, `top-p`, `top-k`, `min-p`, `presence-penalty`, `frequency-penalty`, `repetition-penalty`, `penalty-last-n`, `seed` | entry | number (`top-k`, `penalty-last-n`, `seed`: integer) | the model file's `sampling`, else the engine's | Default for a request that leaves the field out. See [sampling](sampling.md). |
 | `reasoning-budget-tokens` | entry | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `thinking-loop-tokens` | entry | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |

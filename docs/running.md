@@ -70,9 +70,10 @@ Each request ends with one `done` line:
 - `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe.
 
 The engine's own `qwada ...` lines go to `~/.cache/qwada/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
-taken from the file); `[server] engine log: PATH` names it when the engine fails to start. The folder also holds the conversation
-cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `qwada-vision`
-read the vision projector inside it.
+taken from the file); `[server] engine log: PATH` names it when the engine fails to start. Above 16 MiB it is
+set aside as `engine-DATE-TIME.log` at the next start, and `log-keep-months` (6) says when that one is deleted. The folder also holds
+the conversation cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and
+`qwada-vision` read the vision projector inside it.
 
 ## The stats page
 
@@ -87,7 +88,8 @@ directory, while saved counts and tokens refer to the loaded model. Evictions co
 up to 50 cache events in the log, including restore times and reused blocks. Without engine inventory the tab shows the last
 logged RAM reading when available.
 
-**Test chat** opens a plain text chat with the running model, to see that it answers. Closing the window discards it.
+**Test chat** opens a plain text chat with the running model, to see that it answers. Closing the window discards it. **Speed test**
+opens a page that [measures the models of the config](speedtest.md) and keeps the results.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
@@ -95,6 +97,7 @@ Off at 0. With a budget, conversations of at least 8,192 tokens are written to `
 RAM, a session, or at exit. Only the system prompt's and the last three turns' states are stored. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+The web UI's **Saved chats** row shows what the folders of all models take, and **Clear…** deletes the files.
 
 With `--conversation-cache-dynamic`, `--conversation-cache-mib` caps parked RAM (0 still disables the RAM tier).
 The full expert mirror can start without budgeting for the entire cap. Set `--conversation-cache-min-free-mib` to the
@@ -137,7 +140,7 @@ After the given seconds without requests, the engine frees VRAM for other progra
 conversations stay, and the next request wakes it in seconds.
 
 - **Linux:** all of its VRAM. The driver moves the GPU state to host memory; the server stays awake when that would not fit in free RAM
-  with 8 GiB to spare.
+  with 8 GiB to spare. WSL2's driver cannot do this, so the server stays awake there.
 - **Windows:** the expert cache, most of its VRAM. Dense weights, KV and buffers stay on the card, because the driver cannot suspend a
   process there.
 

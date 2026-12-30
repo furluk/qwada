@@ -8,7 +8,7 @@ QwAda is a local inference engine for **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next** 
 GPUs. Experts that do not fit in VRAM live in system RAM, so a 91 GiB model runs on a 24 GB card. Programs talk to it through
 an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Strata ([credits](#credits)).
 
-| One RTX 4090 at 450 W, 64K tokens of Wikipedia text per chat | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+| RTX 4090 at 450 W, Ryzen 9 3950X (AVX2, no AVX-512), 128 GB DDR4-3200<br>64K tokens of Wikipedia text per chat | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
 |---|---:|---:|---:|
 | Model file | 32 GiB | 91 GiB | 55 GiB |
 | Quantization | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
@@ -18,10 +18,15 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 | Writes four replies at once, together | **732 tok/s** | **162 tok/s** | **307 tok/s** |
 | First token of the next message in a chat | 0.06 s | 0.36 s | 0.44 s |
 
+Flash-Next and Mistral compute part of their experts on the CPU, from system RAM. The CPU and the DDR4 RAM of this PC are old and slow for
+that, so a newer CPU with DDR5 should write replies faster on both ([the PC](#measured-on-an-rtx-4090)).
+
 ## What it does
 
 - **Serves up to eight requests at once.** Each can use the full context if the RAM allows it: 256K tokens on Flash-Next, 1M on Qwen4 and
   Mistral. The replies share their passes through the model, and each one drafts ahead. [Concurrent requests](docs/running.md#concurrent-requests---parallel-n)
+  On Flash-Next, four chats write more text in total than eight. Eight fill every row of a pass, which leaves none for drafts, and
+  different texts need more experts from RAM at once. Use eight to keep more chats open.
 - **Keeps writing while it reads.** A long prompt does not stop the replies in progress, and a short message joins them almost
   unnoticed. Prompts that wait together are read together when experts have to come from RAM.
 - **Remembers conversations.** Only new tokens are read, also after thinking, after a change of slot and, with the disk cache, after a restart.
@@ -35,7 +40,18 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 ## Measured on an RTX 4090
 
 One request, and four at once with a full-length context each, through the API as a client sees it. The context is English Wikipedia text
-(WikiText-2), and the replies are essays about it.
+(WikiText-2), and the replies are essays about it. [Method, tables and data](docs/benchmarks/serving.md)
+
+| The PC | |
+|---|---|
+| GPU | GeForce RTX 4090 24 GB on PCIe 4.0 x16, **450 W** power limit, ECC off, VRAM overclocked to 23 Gbps (stock: 21). A second card drives the monitors |
+| CPU | Ryzen 9 3950X from 2019, 16 cores. It has **no AVX-512**, so the experts on the CPU run on the AVX2 kernels |
+| RAM | 128 GB DDR4-3200, two channels |
+| SSD, system | NVMe on PCIe 3.0 x4, Windows 11 |
+
+**On a newer PC,** Flash-Next and Mistral should write faster: the RAM's bandwidth limits the experts that the CPU computes, and DDR5 has
+more of it. The engine also has AVX-512 kernels, which this CPU cannot run. Qwen4 fits in VRAM and depends mostly on the GPU. None of
+this is measured yet.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
@@ -89,10 +105,6 @@ up to 13 % slower than with the table in RAM. Replies are written equally fast, 
   <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">
   <img src="assets/ngram-light.svg" alt="Flash-Next prefill and decode speed with the n-gram table on the SSD and in RAM">
 </picture>
-
-**The PC.** GeForce RTX 4090 24 GB at a **450 W** power limit, ECC off, its VRAM overclocked to 23 Gbps (stock: 21), with nothing else running
-on it: a second card drives the monitors. Ryzen 9 3950X, 128 GB DDR4-3200, NVMe SSD on PCIe 3.0 x4, Windows 11.
-[Method, tables and data](docs/benchmarks/serving.md)
 
 > **Early development.** Inference is tested on this one PC. The Linux build compiles with GCC 13 and CUDA 13.0 and passes its CPU and
 > GPU tests in a container, but inference on Linux, other Windows versions and other GPUs is untested. The quality measurements on Ada are not
@@ -220,7 +232,7 @@ Q5_K formats use the same kernels. A pack can be built locally from a GGUF, draf
 Parts of the Simplified Chinese documentation were inherited from Adamant and have been updated with AI assistance.
 I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chinese text. I'm sorry for any errors or awkward wording.
 
-- **Run:** [setup](docs/setup.md), [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+- **Run:** [setup](docs/setup.md), [running](docs/running.md), [speed test](docs/speedtest.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [diagnostics](docs/configuration/diagnostics.md), [qwada-probe](docs/probe.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [Mistral 5 Nano](docs/models/mistral5-nano.md),

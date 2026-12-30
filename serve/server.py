@@ -27,7 +27,7 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
                           sampling_items, shared_line, slot_share, start_items, with_spec)
-from serve.engine import process as engine_process  # noqa: E402
+from serve.engine import logfile, process as engine_process  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.gpu_claim import Watch  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
@@ -44,6 +44,7 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, expose
 from serve.router import Router  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.settings import Settings  # noqa: E402
+from serve.speedtest.live import SpeedTests  # noqa: E402
 from serve.stopping import Stopper  # noqa: E402
 from serve.util import native_tokenizer  # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
@@ -268,6 +269,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known, start: bool) -> Service:
                 print(tagged("tokenizer", f"in Python, slower ({why})"), flush=True)
     has_grammar = False
     if not a.mock_engine:
+        if cfg.get("log") and cfg["log"] not in logs.followed:
+            logfile.set_aside(cfg["log"])               # while nothing has it open
         sampling_defaults = model_sampling(a, cfg)
         if a.lazy and not multi:
             drop_sidecar_vision(cfg)
@@ -382,7 +385,7 @@ def main() -> int:
     except Exception as exc:
         fail(f"local review: {exc}")
     multi = len(settings) > 1
-    service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    service.DEBUG, engine_process.REQUEST_LINES, logfile.KEEP_MONTHS = a.debug, a.request_lines, a.log_keep_months
     logs = LogBuffer()                                  # this process's and the engine's output
     sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
                               TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
@@ -454,6 +457,8 @@ def main() -> int:
                             model_sampling=model_sampling, make_vision=make_vision,
                             make_services=lambda models: make_services(models, logs, known, backend)),
             router, sys.argv[1:], known, [(m[0], c) for m, c in zip(settings, cfgs)])
+        if not a.mock_engine:
+            router.speedtests = SpeedTests(router, a.engine_bin)
     if sys.platform == "win32" and not a.mock_engine:   # --exclusive-cuda exists there only
         router.gpu_watch = Watch(router, a.engine_bin)
         router.gpu_watch.start()

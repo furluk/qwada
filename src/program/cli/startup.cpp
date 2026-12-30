@@ -89,7 +89,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
-    if (argc >= 2 && std::strcmp(argv[1], "setup") == 0) return setup_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "setup") == 0) return tool_subcommand("qwada setup", "serve.setup", argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "speedtest") == 0) return tool_subcommand("qwada speedtest", "serve.speedtest", argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "release-gpu") == 0) return release_gpu_subcommand();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     qwada::platform::prefer_oom_victim();

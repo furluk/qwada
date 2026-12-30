@@ -345,22 +345,40 @@ class Settings:
             out.update(phase="failed", error=str(turn.error))
         return out
 
-    def preview(self, data: dict) -> dict:
-        """What the draft's model takes."""
+    def in_use(self) -> tuple[dict, Path, bool]:
+        """The running config, the file whose folder its paths start from, and whether a file has it."""
         with self.lock:
-            i = self._at(data.get("model"))
-            found, current, held = self._setup(self.draft, i), self.router.shown(), None
+            files = [self.file, *self.files]
+            return copy.deepcopy(self.running), next((f for f in files if f in self.files and same(self.files[f], self.running)), self.file), \
+                self._running_saved()
+
+    def _now(self):
+        """This machine, and the GiB of RAM that the loaded model holds."""
+        with self.lock:
+            current, held = self.router.shown(), None
             if current.loaded() and current in self.router.services:
                 held = self._setup(self.running, self.router.services.index(current))
-        if found is None:
-            return {}
         if self.machine is None:
             self.machine = read_machine(self.engine_bin)
         self.machine.refresh()
-        machine, (key, setup) = self.machine, found
-        if held is not None:                             # what the loaded model holds now is free for the reload
-            used = plan.memory(held[0], plan.decided(held[1], machine), machine).ram_total - plan.ram_reserve(held[1].shared)
-            machine = replace(machine, free_ram=min(machine.free_ram + used, machine.ram))
+        if held is None:
+            return self.machine, 0.0
+        used = plan.memory(held[0], plan.decided(held[1], self.machine), self.machine).ram_total - plan.ram_reserve(held[1].shared)
+        return self.machine, max(min(used, self.machine.ram - self.machine.free_ram), 0.0)
+
+    def ram(self) -> dict:
+        """GiB of RAM: all, free now, and what the loaded model would give back."""
+        machine, held = self._now()
+        return {"total": machine.ram, "free": machine.free_ram, "held": held}
+
+    def preview(self, data: dict) -> dict:
+        """What the draft's model takes."""
+        with self.lock:
+            found = self._setup(self.draft, self._at(data.get("model")))
+        if found is None:
+            return {}
+        machine, held = self._now()                      # what the loaded model holds is free for the reload
+        machine, (key, setup) = replace(machine, free_ram=machine.free_ram + held), found
         now = plan.memory(key, plan.decided(setup, machine), machine)
         card = plan.main_card(setup.shared, machine)
         return {"ram": now.ram, "vram": now.vram, "status": now.status, "notes": now.notes, "machine_ram": machine.ram,

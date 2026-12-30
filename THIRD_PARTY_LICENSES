@@ -378,3 +378,12 @@ Certain files within this repository are subject to separate licensing terms:
   `skills/cute-dsl-deprecation-migration/LICENSE` for the full terms. This dual
   license applies to that directory only; the rest of the repository remains
   licensed under BSD-3-Clause, except as noted above.
+
+================================================================================
+NVIDIA CUDA runtime and cuBLAS (https://developer.nvidia.com/cuda-toolkit), release archives only
+================================================================================
+
+Release archives contain unmodified copies of cuBLAS and cuBLASLt, on Linux also of the CUDA runtime, beside the
+executables in bin/. They are the property of NVIDIA Corporation, are not covered by QwAda's license, and are
+distributed under the CUDA Toolkit End User License Agreement, for use by QwAda on systems with NVIDIA GPUs only:
+https://docs.nvidia.com/cuda/eula/index.html

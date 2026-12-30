@@ -131,12 +131,17 @@ def gpu_reader(index=0):
 
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
-def _cpu_name():
+def cpu_name():
     if os.path.exists("/proc/cpuinfo"):
         for line in open("/proc/cpuinfo", encoding="utf-8", errors="replace"):
             if line.startswith("model name"):
                 return line.split(":", 1)[1].strip()
-    return platform.processor() or None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+    except (ImportError, OSError):
+        return platform.processor() or None
 
 
 class _CpuRamFallback:
@@ -265,7 +270,7 @@ class Telemetry:
         self.names = {i: g.name() for i, g in self.gpus}
         self.static = {
             "gpus": [{"index": i, "name": self.names[i]} for i, _ in self.gpus],
-            "cpu_name": _cpu_name(),
+            "cpu_name": cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
             "driver": first.driver_version() if hasattr(first, "driver_version") else None,

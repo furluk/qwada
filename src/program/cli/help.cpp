@@ -15,6 +15,8 @@ void usage() {
                  "qwada setup [--help]\n"
                  "    picks settings that fit this machine in a browser page or from flags, writes the config file, downloads\n"
                  "    the model and can run the tuner\n"
+                 "qwada speedtest --config FILE [--help]\n"
+                 "    measures how fast the config's models read and write, for one and several requests and prompts of each length\n"
                  "qwada release-gpu\n"
                  "    Windows: makes the GPU visible to CUDA programs again after an engine with --exclusive-cuda crashed\n"
                  "qwada generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"

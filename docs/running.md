@@ -78,7 +78,8 @@ the conversation cache. Nothing is unpacked from the model file: the server read
 ## The stats page
 
 The server's address serves a page, updated every second from `/metrics`, `/slots` and `/api/logs`: GPU load, power, VRAM and temperature,
-RAM and disk, decode and prefill rates with 60 s charts, slots, the newest requests, and the console lines.
+RAM and disk, decode and prefill rates with 60 s charts, in total and for each slot, the newest requests, and the console lines.
+With several slots the charts stack them, so the top edge is the total; **s1**, **s2** and so on show or hide a slot.
 Beside each **Best**, **Avg** is the mean of the measured rates in the model's last 50 completed requests. Each request
 has equal weight. Prefill counts only newly read tokens and skips fully cached prompts. Hover over **Avg** for the sample count.
 

@@ -22,6 +22,8 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 
 - **Serves up to eight requests at once.** Each can use the full context if the RAM allows it: 256K tokens on Flash-Next, 1M on Qwen4 and
   Mistral. The replies share their passes through the model, and each one drafts ahead. [Concurrent requests](docs/running.md#concurrent-requests---parallel-n)
+  On Flash-Next, four chats write more text in total than eight. Eight fill every row of a pass, which leaves none for drafts, and
+  different texts need more experts from RAM at once. Use eight to keep more chats open.
 - **Keeps writing while it reads.** A long prompt does not stop the replies in progress, and a short message joins them almost
   unnoticed. Prompts that wait together are read together when experts have to come from RAM.
 - **Remembers conversations.** Only new tokens are read, also after thinking, after a change of slot and, with the disk cache, after a restart.

@@ -2,10 +2,10 @@
 """Packs a built tree into the release archive: qwada-<tag>-<platform>.tar.gz (linux-*) or .zip (windows-*).
 
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
-executables, server, model tools, configs, expert profiles, bench fixtures, requirements, licences and docs.
-Install the runtimes and download model weights separately.
+executables with the CUDA libraries they load, server, model tools, configs, expert profiles, bench fixtures,
+requirements, licences and docs. Download model weights separately.
 
-    python tools/package_release.py --tag v0.7.0 --platform linux-x64 [--root DIR] [--out DIR]
+    python tools/package_release.py --tag v0.7.0 --platform linux-x64 --cuda-libs DIR [--root DIR] [--out DIR]
 
 Prints the archive's path.
 """
@@ -19,6 +19,8 @@ import zipfile
 from pathlib import Path
 
 EXECUTABLES = ("qwada", "qwada-bench", "qwada-probe", "qwada-vision")
+# what the executables load, by the names they ask for; NVIDIA's licence lists these files as redistributable
+CUDA_LIBS = {"linux-x64": ("libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"), "windows-x64": ("cublas64_13.dll", "cublasLt64_13.dll")}
 FILES = (
     "requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "README.zh-CN.md",
     "CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md", "qwada_config.json", "example_tuned_qwada_config.json",
@@ -29,9 +31,10 @@ TREES = ("serve", "tools/convert", "tools/migrations", "data/profiles", "data/be
 SKIP_DIRS = {"__pycache__", "tests"}
 
 
-def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
+def members(root: Path, cuda_libs: Path, platform: str) -> list[tuple[Path, str, bool]]:
     """(source, archive path inside the top directory, executable) for every file, in a fixed order."""
     out: list[tuple[Path, str, bool]] = []
+    windows = platform.startswith("windows")
     for name in EXECUTABLES:
         rel = f"bin/{name}{'.exe' if windows else ''}"
         if not (root / rel).is_file():
@@ -41,6 +44,10 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
     if not (root / rel).is_file():
         sys.exit(f"package_release: {root / rel} is missing; build first")
     out.append((root / rel, rel, True))
+    for name in CUDA_LIBS[platform]:
+        if not (cuda_libs / name).is_file():
+            sys.exit(f"package_release: {cuda_libs / name} is missing; give the CUDA toolkit's library folder")
+        out.append(((cuda_libs / name).resolve(), f"bin/{name}", True))     # the file behind the link, under the link's name
     for rel in FILES:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")
@@ -64,6 +71,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--tag", required=True, help="the release tag, v<major>.<minor>.<patch>")
     ap.add_argument("--platform", required=True, choices=("linux-x64", "windows-x64"))
+    ap.add_argument("--cuda-libs", required=True, type=Path, help="the folder of the CUDA toolkit's shared libraries")
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="the built tree")
     ap.add_argument("--out", type=Path, default=Path("dist"))
     a = ap.parse_args()
@@ -77,7 +85,7 @@ def main() -> int:
     top = f"qwada-{a.tag}-{a.platform}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
-    files = members(a.root.resolve(), windows)
+    files = members(a.root.resolve(), a.cuda_libs, a.platform)
     if windows:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for src, rel, _ in files:

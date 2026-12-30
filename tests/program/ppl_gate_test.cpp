@@ -124,10 +124,11 @@ static int reference_test(const std::filesystem::path& dir) {
 int main(int argc, char**) {
     // under ctest's own folder and always the same: the gate keeps its files open, so not every system can delete them here
     const auto dir = std::filesystem::current_path() / (argc > 1 ? "ppl-gate-reference" : "ppl-gate");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);   // rows are appended to a file that is there
     std::filesystem::create_directories(dir);
     if (argc > 1) {
         const int failed = reference_test(dir);
-        std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         if (failed == 0) std::printf("ppl_gate_test reference OK\n");
         return failed == 0 ? 0 : 1;
@@ -179,7 +180,6 @@ int main(int argc, char**) {
         CHECK(moved > same + 0.01);
         CHECK(got[0][6] == "1");
     }
-    std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     if (g_fail == 0) std::printf("ppl_gate_test OK\n");
     return g_fail == 0 ? 0 : 1;

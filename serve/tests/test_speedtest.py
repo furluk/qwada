@@ -146,8 +146,8 @@ class Planning(Kept):
         found = plan.combos(raw, ask, 120)
         before = plan.earlier([{"config": {"raw": raw}, "ask": {"models": {FLASH: 1024}}, "loads": [{"alias": FLASH, "load_s": 20}, {"alias": FLASH, "load_s": None}],
                                 "results": [{"alias": FLASH, "slots": 1, "n": 1024, "took": 50}]}])
-        self.assertEqual(plan.duration(raw, ask, found, before), 20 + plan.WARM_S + 100)
-        self.assertEqual(plan.duration(raw, ask, found, before, {(FLASH, 1, "prose", 1024, i) for i in range(2)}), 0)
+        self.assertEqual(plan.duration(raw, plan.missing(ask, found), before), 20 + plan.WARM_S + 100)
+        self.assertEqual(plan.duration(raw, plan.missing(ask, found, {(FLASH, 1, "prose", 1024, i) for i in range(2)}), before), 0)
 
 
 class Texts(Kept):
@@ -244,7 +244,10 @@ class Measuring(unittest.TestCase):
             self.assertTrue(tokens - max(8, tokens // 500) <= n <= tokens, (n, tokens))
 
     def test_a_measurement(self):
-        got = measure(self.client, texts.Texts(), "json", texts.KINDS["json"], 2, 2000)
+        parts = []
+        got = measure(self.client, texts.Texts(), "json", texts.KINDS["json"], 2, 2000, parts.append)
+        self.assertEqual(parts, ["first", "next"])
+        self.assertGreater(got["reply"], 0)
         self.assertGreater(got["prefill"], 0)
         self.assertLessEqual(got["first_of_all"], got["first"])
         self.assertLessEqual(got["first"], got["last"])
@@ -344,7 +347,7 @@ class FromThePage(Kept):
 
     def setUp(self):
         super().setUp()
-        settings = SimpleNamespace(in_use=lambda: (config(), Path("/configs/my.json"), True), ram=lambda: {"total": 128, "free": 60, "held": 50})
+        settings = SimpleNamespace(in_use=lambda: (config(), Path("/configs/my.json"), True), ram=lambda: {"total": 128, "free": 60, "held": 50}, tune_command=lambda: "tune it")
         self.router = Router([SimpleNamespace(loaded=lambda: False, engine=None, model="m", stop=lambda: None)])
         self.router.settings = settings
         self.tests = self.router.speedtests = live.SpeedTests(self.router, "engine")
@@ -359,6 +362,27 @@ class FromThePage(Kept):
         self.assertEqual([m["alias"] for m in v["models"]], [FLASH, QWEN4, "other.basalt"])
         self.assertEqual((v["config"], v["running"], v["runs"]), ("my.json", None, []))
         json.dumps(v)
+
+    def test_the_live_view(self):
+        self.assertEqual(self.tests.answer("live", {}), {"running": None, "engine": None})
+        found = run.new(config(), Path("a.json"), plan.Ask.read(self.ask, config()))
+        self.tests.id = found["id"]
+        self.assertEqual(self.tests.answer("live", {})["engine"], None)                 # no server under test yet
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "word " * 40, max_context=1 << 16), tok, ChatTemplate.from_file(test_router.TEMPLATE), model_name="m")
+        httpd = serve(Router([svc]), port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        found["now"] = {"step": "measuring", "port": httpd.server_address[1]}
+        store.save(found)
+        seen = self.tests.answer("live", {})
+        self.assertEqual((seen["running"]["now"]["step"], seen["engine"]["state"], seen["engine"]["slots"]), ("measuring", "idle", []))
+        with svc.status_lock:
+            svc.status.update(busy=True, started=time.time(), first_token=None, prompt_tokens=100, generated=0)
+        svc.engine.progress = (40, 100)
+        slot = self.tests.answer("live", {})["engine"]["slots"][0]
+        self.assertEqual((slot["state"], slot["prefill_done"], slot["prompt_tokens"]), ("prefill", 40, 100))
+        json.dumps(seen)
 
     def test_the_loaded_models_ram_counts(self):
         p = self.tests.answer("plan", self.ask)

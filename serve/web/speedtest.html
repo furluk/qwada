@@ -11,6 +11,7 @@
 <script defer src="web/params.js"></script>
 <script defer src="web/fields.js"></script>
 <script defer src="web/charts.js"></script>
+<script defer src="web/live.js"></script>
 <script defer src="web/speedtest.js"></script>
 <script defer src="web/ram.js"></script>
 </head>
@@ -31,9 +32,10 @@
 </form>
 <p class="sp-say" id="say" role="alert" hidden></p>
 
-<section class="card sp-now" id="now" aria-live="polite" hidden>
+<section class="card sp-now" id="now" hidden>
   <div class="hd"><b id="now-title"></b><span id="now-left"></span></div>
-  <div class="sp-run"><span id="now-text"></span><button type="button" class="quiet" id="stop">Stop</button></div>
+  <div class="sp-run"><span id="now-text" aria-live="polite"></span><button type="button" class="quiet" id="stop">Stop</button></div>
+  <div class="sp-live" id="now-live"></div>
 </section>
 
 <main class="su" id="new">
@@ -74,6 +76,15 @@
         <p class="sp-p">The running model ends for the test and starts again after it, with its settings unchanged. Until then requests are refused. Other programs that use the GPU or much RAM make the results worse.</p>
         <p class="su-err" id="error" role="alert" hidden></p>
         <button type="button" class="go" id="start">Start</button>
+      </div>
+    </section>
+    <section class="card">
+      <div class="hd"><b>Tuned for this PC?</b><span>About 10 min a model</span></div>
+      <div class="su-body col">
+        <p class="sp-p">The best settings depend on the GPU, CPU, RAM and PCIe speed. The tuner tries them out on this PC and writes the fastest ones into a new file, whose name ends in .tuned.json.</p>
+        <p class="sp-p">Stop the server and run this in its folder:</p>
+        <div class="sp-cmd"><code id="tune"></code><button type="button" class="quiet" id="tune-copy">Copy</button></div>
+        <p class="sp-p">Then start the server with the new file. Test the speed with both files and compare the results here.</p>
       </div>
     </section>
   </aside>

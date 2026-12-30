@@ -86,5 +86,13 @@ function charts(el) {
     });
     return frame(title, unit, plot, [...new Map(groups.flatMap(x => x.bars.map(b => [b.name, [SLOT_COLOR[b.slots], b.name]]))).values()]);
   }
-  return { lines, bars };
+  // the last `span` values as a small curve that ends at the right; 0 is a pause
+  function spark(values, span, color) {
+    const top = Math.max(1, ...values), at = values.map((v, i) => [100 - (values.length - 1 - i) * 100 / (span - 1), 29 - 27 * v / top]);
+    const g = svg("svg", { viewBox: "0 0 100 30", preserveAspectRatio: "none", "aria-hidden": "true" });
+    if (values.some(Boolean)) g.append(svg("path", { d: `M${at[0][0]} 30${at.map(p => `L${p[0]} ${p[1]}`).join("")}L100 30z`, fill: color, opacity: .14 }),
+      svg("polyline", { points: at.map(p => p.join()).join(" "), fill: "none", stroke: color, "stroke-width": 1.5, "vector-effect": "non-scaling-stroke" }));
+    return g;
+  }
+  return { lines, bars, spark };
 }

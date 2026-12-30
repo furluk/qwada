@@ -2,7 +2,7 @@
 // The Speed test page: what to run, the test under way and the results kept on this PC.
 const $ = s => document.querySelector(s);
 const text = (e, v) => { if (e.textContent !== v) e.textContent = v; };
-const F = formFields(() => replan()), { el, gib, count } = F, C = charts(el);
+const F = formFields(() => replan()), { el, gib, count } = F, C = charts(el), live = liveView(el, C, $("#now-live"));
 let apiKey = sessionStorage.getItem("qwada.key") || "";
 let M = null, Q = null, P = null, planned = 0, planTimer = 0, busy = "";   // the server's view, the form, its plan
 let open = null, other = null, kind = "";                                  // the result shown, the one beside it, its kind of text
@@ -140,9 +140,21 @@ function drawNow() {
   text($("#now-left"), n?.left_s && !r.stopping ? `About ${lasting(n.left_s)} left` : "");
   const of = n?.alias ? `${title(n.alias)}, ${atOnce(n.slots)}` : "";
   text($("#now-text"), r.stopping ? "The engine ends and gives its memory back. What was measured is kept." : r.waiting ? r.requests ? `Waits for ${r.requests === 1 ? "the running request" : `${r.requests} running requests`} to end.` : "The running model ends."
-    : !n || n.step === "starting" ? "Starting." : n.step === "measuring" ? `${of}: ${kindName(n.text)}, prompts of ${count(n.n)} tokens, ${n.rep + 1} of ${n.of}.` : `${of}: ${n.step}.`);
+    : !n || n.step === "starting" ? "Starting." : n.step === "measuring" ? `${of}: ${kindName(n.text)}, prompts of ${count(n.n)} tokens, ${n.rep + 1} of ${n.of}${{ prompts: ": preparing the prompts", first: ": first message", next: ": next message in the same chats" }[n.part] || ""}.` : `${of}: ${n.step}.`);
   $("#stop").disabled = r.stopping;
+  live.draw(r.stopping || r.waiting ? null : n, r.results, engine);
 }
+let engine = null;                                           // what the server under test does, as last read
+async function follow() {
+  if (M?.running) {
+    try { const r = await ask("v1/speedtest/live"); if (r.running) { M.running = r.running; engine = r.engine; drawNow(); } } catch { /* look() tells */ }
+  } else engine = null;
+  setTimeout(follow, 1000);
+}
+$("#tune-copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(M.tune); text($("#tune-copy"), "Copied"); setTimeout(() => text($("#tune-copy"), "Copy"), 2000); }
+  catch { getSelection().selectAllChildren($("#tune")); }    // without https only this PC may use the clipboard
+};
 $("#stop").onclick = async () => { $("#stop").disabled = true; try { await ask("v1/speedtest/stop", {}); await look(); } catch (e) { say(e.message); } };
 
 /* ---- the results ---- */
@@ -199,11 +211,11 @@ function modelCard(r, alias) {
     const v = x[key], was = twin(x)?.[key], part = v && was ? Math.round((v / was - 1) * 100) : null;
     return el("td", {}, chartNum(v), part === null ? null : el("small", { textContent: `${chartNum(was)}, ${part > 0 ? "+" : ""}${part} %`, style: Math.abs(part) < 3 ? "" : `color:${part > 0 === better ? "var(--accent)" : "var(--warn)"}` }));
   };
-  const heads = ["Prompt", "Requests", "Read, tok/s", "Write, tok/s", "First token, s", "Reply done, s", "Next message, s", "Measured"];
+  const heads = ["Prompt", "Requests", "Read, tok/s", "Write, tok/s", "First token, s", "Reply, tokens", "Reply done, s", "Next message, s", "Measured"];
   return el("section", { className: "card" }, el("div", { className: "hd" }, el("b", { textContent: title(alias) }), el("span", { textContent: kindName(kind) })),
     figures.length ? el("div", { className: "sp-charts" }, ...figures) : null,
     el("div", { className: "sp-scroll" }, el("table", { className: "sp-table" }, el("thead", {}, el("tr", {}, ...heads.map(t => el("th", { textContent: t, scope: "col" })))),
-      el("tbody", {}, ...mine.sort((a, b) => a.n - b.n || a.slots - b.slots).map(x => el("tr", {}, el("td", { textContent: count(x.n) }), el("td", { textContent: x.slots }), cell(x, "prefill", true), cell(x, "decode", true), cell(x, "first", false), cell(x, "last", false), cell(x, "next", false), el("td", { textContent: `${x.reps}×` })))))));
+      el("tbody", {}, ...mine.sort((a, b) => a.n - b.n || a.slots - b.slots).map(x => el("tr", {}, el("td", { textContent: count(x.n) }), el("td", { textContent: x.slots }), cell(x, "prefill", true), cell(x, "decode", true), cell(x, "first", false), el("td", { textContent: x.reply ? chartNum(x.reply) : "-" }), cell(x, "last", false), cell(x, "next", false), el("td", { textContent: `${x.reps}×` })))))));
 }
 function drawResult() {
   if (!open) return $("#result").replaceChildren();
@@ -237,7 +249,7 @@ async function look() {
   try { M = await ask("v1/speedtest"); } catch (e) { say(e.message); return; }
   $("#auth").hidden = true;
   if (!$("#say").hidden && !open) say("");
-  text($("#config"), `${M.config}${M.saved ? "" : ", changed"}`);
+  text($("#config"), `${M.config}${M.saved ? "" : ", changed"}`); text($("#tune"), M.tune);
   if (!Q) { drawForm(); if (!M.running) makePlan(); }
   drawNow();
   const now = JSON.stringify(M.runs);
@@ -247,6 +259,7 @@ async function look() {
   if (!open && (following || !was && M.runs.length && !shown)) { shown = true; await show(following || M.runs[0].id); }
   else if (open && open.id === following && (!M.running || M.running.results !== open.results.length)) await show(open.id);
 }
+follow();
 async function poll() { await look(); setTimeout(poll, M?.running ? 2000 : 10000); }
 $("#auth").onsubmit = e => { e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("qwada.key", apiKey); look(); };
 poll();

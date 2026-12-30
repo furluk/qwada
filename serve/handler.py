@@ -450,7 +450,7 @@ def make_handler(target: Service | Router):
             elif path == "/v1/saved-chats":
                 if self._authorized():
                     self._json(200, saved_chats.view(router.services))
-            elif path in ("/v1/speedtest", "/v1/speedtest/run"):
+            elif path in ("/v1/speedtest", "/v1/speedtest/run", "/v1/speedtest/live"):
                 if self._authorized():
                     self._speedtest(path, {"id": parse_qs(urlsplit(self.path).query).get("id", [None])[0]})
             elif path == "/v1/settings":

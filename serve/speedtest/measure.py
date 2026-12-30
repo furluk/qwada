@@ -155,17 +155,19 @@ def _message(body: bytes) -> str:
         return body[:300].decode("utf-8", "replace") or "the server refused the request"
 
 
-def measure(client: Client, texts, kind: str, spec, slots: int, tokens: int) -> dict:
-    """A new chat for each request, then their next message: what the results keep of it."""
+def measure(client: Client, texts, kind: str, spec, slots: int, tokens: int, tell=lambda part: None) -> dict:
+    """A new chat for each request, then their next message: what the results keep of it. `tell` hears which part begins."""
     began = time.monotonic()
     chats = [[{"role": "user", "content": client.prompt(texts, kind, tokens, spec.first)}] for _ in range(slots)]
+    tell("first")
     one = client.together(chats, spec.reply)
     for chat, r in zip(chats, one):
         reply = "".join(text for _, text, answer in r["parts"] if answer) or "".join(text for _, text, _ in r["parts"])
         chat += [{"role": "assistant", "content": reply}, {"role": "user", "content": spec.second}]
+    tell("next")
     two = client.together(chats, spec.reply)
     first = [r["parts"][0][0] for r in one]
     return {"prompt": round(sum(r["prompt"] for r in one) / slots),
             "prefill": sum(r["prompt"] - r["cached"] for r in one) / max(first), "decode": client.speed(two, spec.answer_only),
-            "first": max(first), "first_of_all": min(first), "last": max(r["parts"][-1][0] for r in one),
+            "first": max(first), "first_of_all": min(first), "last": max(r["parts"][-1][0] for r in one), "reply": round(sum(r["n"] for r in one) / slots),
             "next": max(r["parts"][0][0] for r in two), "cached": min(r["cached"] for r in two), "took": time.monotonic() - began}

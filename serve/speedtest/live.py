@@ -15,6 +15,8 @@ from serve.speedtest import plan, run, store, texts
 
 REFUSAL = "a speed test is running: try again when it has ended"
 END_S = 90
+LIVE_S = 3                                  # seconds the page waits for the server under test
+SLOT = ("id", "state", "tok_s", "generated", "max_tokens", "prompt_tokens", "prefill_done")
 
 
 class SpeedTests:
@@ -28,7 +30,7 @@ class SpeedTests:
 
     def answer(self, what: str, req: dict) -> dict:
         """The page's requests, by the name in their address."""
-        do = {"": self.view, "run": self.show, "plan": self.plan, "start": self.start, "continue": self.go_on, "stop": self.stop,
+        do = {"": self.view, "live": self.live, "run": self.show, "plan": self.plan, "start": self.start, "continue": self.go_on, "stop": self.stop,
               "delete": self.delete, "wiki": self.wiki, "text": self.text}.get(what)
         if do is None:
             raise ValueError("no such request")
@@ -48,6 +50,20 @@ class SpeedTests:
         return {"id": run_id, "waiting": found["state"] == "waiting", "requests": self.router.running, "stopping": self.stopping,
                 "now": found["now"], "results": len(found["results"]), "started": found["started"]}
 
+    def live(self, _req=None) -> dict:
+        """The test under way and what the engine does at this moment, from the telemetry of the server under test."""
+        found = self.running()
+        port = ((found or {}).get("now") or {}).get("port")
+        seen = run.get(port, "/metrics", LIVE_S) if port else None
+        if not seen:
+            return {"running": found, "engine": None}
+        now, hardware = seen["live"], seen["hardware"]
+        slots = (run.get(port, "/slots", LIVE_S) or []) if now["state"] in ("reading", "generating") else []
+        return {"running": found, "engine": {
+            "state": now["state"], "load": now["load"], "write": now["tok_s"], "read": now["prefill_tok_s_mean"],
+            "slots": [{k: s[k] for k in SLOT} for s in slots], "gpus": hardware.get("gpus") or [], "cpu": hardware.get("cpu"),
+            "ram_used": hardware.get("ram_used"), "ram_total": hardware.get("ram_total")}}
+
     def view(self, _req=None) -> dict:
         raw, file, saved = self.router.settings.in_use()
         models = []
@@ -56,7 +72,7 @@ class SpeedTests:
             models.append({"alias": plan.alias_of(entry), "title": m.title if m else plan.alias_of(entry), "known": m is not None,
                            "longest": plan.longest(raw, entry), "slots": int(own.get("parallel", 1))})
         return {"config": file.name, "saved": saved, "models": models, "lengths": plan.LENGTHS, "slots_max": PARALLEL_MAX,
-                "keep_free_gib": plan.KEEP_FREE, "ram": self.router.settings.ram(), "own": texts.own_texts(),
+                "keep_free_gib": plan.KEEP_FREE, "tune": self.router.settings.tune_command(), "ram": self.router.settings.ram(), "own": texts.own_texts(),
                 "wiki": {"there": texts.wiki_file().is_file(), "bytes": texts.WIKI_BYTES},
                 "texts": [{"key": k, "title": t.title, "about": t.about} for k, t in texts.KINDS.items()],
                 "running": self.running(), "runs": self._lines()}

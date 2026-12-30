@@ -127,7 +127,7 @@ public:
     // window_cells.cpp: the VRAM behind the slots' cells, taken from the experts' copies as conversations grow, and the rows
     // that wait in pinned RAM instead (--kv-resident, --kv-ram-mib)
     /// Whether the slot's conversation can hold `positions` (`ok`), which are backed then. What the slots hold past their
-    /// conversations goes first, then rows go to RAM.
+    /// conversations goes first, then rows go to RAM, then the slot's new rows lie there from the start.
     bool room(int slot, int64_t positions, bool& ok, std::string& err);
     /// The slot's conversation is gone, and its cells with it.
     bool release(int slot, std::string& err);
@@ -191,7 +191,7 @@ private:
     bool lately(int slot) const { return seen_[(size_t) slot] > 0 && serial_ - seen_[(size_t) slot] < (uint64_t) slots_; }
     bool still() const { return still_ || (prompt_ && prompt_->open()); }
     bool reach(int slot, int64_t positions, std::string& err);
-    bool move_cells(int slot, int64_t positions, std::string& err);
+    bool move_cells(int slot, int64_t positions, std::string& err, size_t ram = 0);
     bool change(uint64_t takes, uint64_t gives, const std::function<bool(core::vmm::Transfer&)>& f, std::string& err);
     bool rows_out(int slot, const std::vector<size_t>& which, std::string& err);
     bool rows_in(int slot, const std::vector<size_t>& which, size_t kept, std::string& err);

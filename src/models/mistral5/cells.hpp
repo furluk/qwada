@@ -38,11 +38,13 @@ public:
     int64_t backed(int slot) const;
     /// The granules behind a slot's first `positions`, those it has, and those of them in VRAM.
     size_t granules(int64_t positions) const;
+    size_t rows(int64_t positions) const { return granule_ ? count(part_[0], positions) : 0; }
     size_t granules_of(int slot) const { return part_[0].pages[(size_t) slot].size() + part_[1].pages[(size_t) slot].size(); }
     size_t on_card(int slot) const { return granules_of(slot) - ram_of(slot); }
-    /// Backs the slot's first `positions` and no more, new granules in VRAM. The VRAM comes out of `pages` first, and what the
-    /// slot gives up goes there. No work may use the slot. After a failure it keeps what it has by then.
-    bool resize(int slot, int64_t positions, core::vmm::Transfer& pages, std::string& err);
+    /// Backs the slot's first `positions` and no more, new granules in VRAM, but the first `ram` new ones of key/value rows (at
+    /// most ram_free()) in RAM. The VRAM comes out of `pages` first, and what the slot gives up goes there. No work may use the
+    /// slot. After a failure it keeps what it has by then.
+    bool resize(int slot, int64_t positions, core::vmm::Transfer& pages, std::string& err, size_t ram = 0);
 
     // ---- the slot's granules of key/value rows, by number from its position 0
     size_t rows_of(int slot) const { return part_[0].pages[(size_t) slot].size(); }

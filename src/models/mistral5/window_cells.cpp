@@ -41,12 +41,13 @@ bool Windows::room(int slot, int64_t positions, bool& ok, std::string& err) {
     if (prompt_ && !prompt_->end(err)) return false;
     if (still()) return true;
     const int64_t to = stepped(positions);
-    const size_t need = cells_.granules(to) - cells_.granules_of(slot);
-    if (need > spare() && !make_room(need, err)) return false;
-    ok = need <= spare();
+    const auto lacks = [&] { return cells_.granules(to) - cells_.granules_of(slot); };
+    if (lacks() > spare() && !make_room(lacks(), err)) return false;
+    const size_t need = lacks(), have = spare(), ram = need > have ? need - have : 0;
+    ok = ram <= std::min(cells_.ram_free(), cells_.rows(to) - std::min(cells_.rows(to), cells_.rows_of(slot)));
     if (!ok) return true;
     want_[(size_t) slot] = std::max(want_[(size_t) slot], positions);
-    return move_cells(slot, to, err);
+    return move_cells(slot, to, err, ram);
 }
 
 bool Windows::reach(int slot, int64_t positions, std::string& err) {
@@ -114,11 +115,11 @@ bool Windows::set_low(bool low, std::string& err) {
     return m_.experts().set_low(low, prompt_ ? prompt_->least_slots() : 0, err);
 }
 
-// The slot's first `positions` backed and no more.
-bool Windows::move_cells(int slot, int64_t positions, std::string& err) {
-    const size_t had = cells_.granules_of(slot), need = cells_.granules(positions);
+// The slot's first `positions` backed and no more, the first `ram` new granules of rows in RAM.
+bool Windows::move_cells(int slot, int64_t positions, std::string& err, size_t ram) {
+    const size_t had = cells_.granules_of(slot) + ram, need = cells_.granules(positions);
     return change(need > had ? (need - had) * cells_.granule() : 0, cells_.on_card(slot) * cells_.granule(),
-                  [&](core::vmm::Transfer& pages) { return cells_.resize(slot, positions, pages, err); }, err);
+                  [&](core::vmm::Transfer& pages) { return cells_.resize(slot, positions, pages, err, ram); }, err);
 }
 
 bool Windows::rows_out(int slot, const std::vector<size_t>& which, std::string& err) {

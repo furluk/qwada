@@ -85,6 +85,7 @@ body.setup { min-height: 100dvh; padding-bottom: 28px; }
 .lv-track { position: relative; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
 .lv-track i { display: block; width: 0; height: 100%; border-radius: 3px; background: var(--accent); transition: width .9s linear; }
 .lv-track.wait i { width: 30%; animation: lv-wait 1.6s ease-in-out infinite alternate; transition: none; }
+.lv-track.jump i { transition: none; }
 .lv-track[data-s="read"] i { background: #338ced; }
 .lv-track[data-s="done"] i { background: var(--fg-3); }
 @keyframes lv-wait { from { margin-left: 0; } to { margin-left: 70%; } }

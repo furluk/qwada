@@ -25,8 +25,11 @@ function liveView(el, C, box) {
   }
   function slot(i) {
     const name = el("span", { textContent: `Slot ${i + 1}` }), what = el("span"), rate = el("b"), fill = el("i"), track = el("div", { className: "lv-track" }, fill);
+    let before = 0;
     return { box: el("div", { className: "lv-slot" }, name, track, what, rate),
       to(share, said, tokS, state) {
+        track.classList.toggle("jump", track.dataset.s !== state || share < before);      // it glides forward only, within one piece of work
+        before = share;
         track.dataset.s = state; track.classList.toggle("wait", share === null);
         fill.style.width = share === null ? "" : `${Math.max(0, Math.min(1, share)) * 100}%`;
         set(what, said); set(rate, tokS ? `${whole(tokS)} tok/s` : "");

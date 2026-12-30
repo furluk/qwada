@@ -36,8 +36,8 @@ bin/qwada setup
 
 ## 调优
 
-**Tune for this machine** 对每个 Qwen 模型运行[配置调优工具](probe.md#调优服务配置)，并把选出的值写入文件。每个模型约需 10 分钟，
-期间需要独占 GPU。Mistral 5 Nano 没有调优命令，会被跳过。
+**Tune for this machine** 对每个模型运行[配置调优工具](probe.md#调优服务配置)，并把选出的值写入文件。每个模型约需 10 分钟，
+期间需要独占 GPU。
 
 ## Windows 上的独占 CUDA
 

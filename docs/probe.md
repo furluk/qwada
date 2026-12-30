@@ -30,8 +30,7 @@ models and fixtures without loading weights or writing the output.
 python tools/tune.py --config example_tuned_qwada_config.json --ple-io ram --output local.tuned.json
 ```
 
-The tool loads models one at a time and skips Mistral, which has no tuning
-commands. It needs a single GPU, the CPU pool and at least 6,208 context
+The tool loads models one at a time. It needs a single GPU, the CPU pool and at least 6,208 context
 tokens. With `parallel`, the trials send one request at a time. It preserves exclusive CUDA, the
 expert mirror and KV format. Trials disable prompt and conversation caching,
 use temporary cache storage and suppress profile saves. `--ple-io ram` applies
@@ -41,7 +40,7 @@ only to the trials. Use the same override when serving the tuned file.
 |---|---|
 | `--model ALIAS` | Tune just this configured entry. |
 | `--engine BIN` | Select a build with the current probe commands. |
-| `--stages cpu hybrid draft adapt vram` | Run all stages (default). List a subset for a shorter run. |
+| `--stages cpu hybrid short draft adapt vram` | Run all stages (default). List a subset for a shorter run. |
 | `--drafter PATH` | Also compare a local DFlash2 or DMTP drafter. Requires one alias and the draft stage. Repeat for more candidates. |
 | `--reserve-mib N` | Compare a specific reserve instead of the automatic VRAM candidate. |
 | `--output FILE` | New file beside the original, default `NAME.tuned.json`. Keeping the directory preserves relative paths. |
@@ -64,6 +63,20 @@ through 8,192 rows in steps of 512. Each size has four pairs in alternating
 order and 32 greedy outputs. The same speed criteria apply. Stop at the first
 loss or unavailable layout. The selected maximum applies before borrowing
 for a single eligible chunk. Larger reads keep their existing scratch plan.
+
+### Short prompts
+
+A new prompt part of up to `short-read` tokens is read through decode windows,
+a longer one as a chunk. The `short` stage warms up, then times both ways up to
+the first token, eight reads each, for lengths of 16 to 96 tokens. It leaves the
+configured limit only where the other way is at least 3% faster.
+
+### Mistral 5 Nano
+
+The CPU computes experts only for decode there. The `cpu` stage therefore
+compares half and three quarters of the workers by decode speed, with the rules
+below. The `draft` and `vram` stages run as for the other models. The `hybrid`,
+`short` and `adapt` stages have nothing to set.
 
 ### Decode and memory
 
@@ -132,5 +145,6 @@ With `--serve`, `PROBE rates` on stdin between requests answers in one to two se
 `PROBE <section> key=value` (sections `wake`, `gpu`, `host`, `pack`, `link`, `gpu_mem`, `host_mem`, `cpu_expert`, `peer`, `copy`)
 and `PROBE end ms=`. It first keeps each card copying until NVML reports its link at the full generation and its memory clock
 near the maximum (at most 2 s): an idle card's slower link and memory would set the figures. It changes no engine state.
-`PROBE set workers=K share=F draft=F` sets the pool's worker count, the prompt CPU share and the draft threshold's scale;
+`PROBE set workers=K share=F draft=F short=N` sets the pool's worker count, the prompt CPU share, the draft threshold's scale and the
+short-prompt limit (Mistral 5 Nano: `workers` and `draft`); `PROBE tune` answers with the live values, the free VRAM and the expert slots;
 `PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` resets the tiers and sets the adaptive settings for the next request.

@@ -74,12 +74,10 @@ def missing(setup: plan.Setup) -> tuple[list[Step], int]:
 
 
 def tuning(setup: plan.Setup, engine: str) -> list[Step]:
-    """One run of the tuner for each model that has tuning commands; its picks go into the config."""
+    """One run of the tuner for each model; its picks go into the config."""
     raw, steps = plan.load(setup.config), []
     for key in setup.models:
         m = MODELS[key]
-        if not m.tunes:
-            continue
         entry = plan.entry_of(raw, m)
         out = setup.config.with_name(f"{setup.config.stem}.tuned-{os.getpid()}-{len(steps)}.json")
         steps.append(Step(f"Tune {m.title}", [sys.executable, "-u", str(ROOT / "tools/tune.py"), "--config", str(setup.config),

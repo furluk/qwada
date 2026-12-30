@@ -116,6 +116,9 @@ public:
     int announce();
     void report_card_free() const;
     void watch_vram() const;
+    /// The words `PROBE tune` ends with for every model: the card's free memory, the reserve, and what the driver holds
+    /// of this process on the card and in system RAM (-1: it does not say). Empty: the card did not answer.
+    std::string tune_words() const;
     // ---- start and end
     virtual int init_before_input() = 0;
     virtual int init_after_input() = 0;

@@ -145,19 +145,33 @@ public:
     }
     void probe_command(const std::string& line, std::string& e) override {
         qwada::program::ProbeEnv env;
-        if (const qwada::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
-        if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K: a live value for the next requests
+        const qwada::model::Result has = session().probe_env(env);   // refused: the CPU computes no experts
+        if (line == "PROBE tune") {
+            const std::string common = tune_words();
+            if (common.empty()) { e = "PROBE: VRAM query failed"; return; }
+            std::printf("PROBE end mode=%s scale=%.9g workers=%d misses=%d slots=%lld windows=%lld %s\n",
+                        session().max_window() > 1 ? "mtp" : "plain", (double) qwada::core::draft_cum_user_scale(),
+                        has.ok() ? env.pool->active_workers() : 0, (int) has.ok(), (long long) session().expert_slots(),
+                        (long long) solo_windows, common.c_str());
+        } else if (line.rfind("PROBE set ", 0) == 0) {   // live values for the next requests
             std::istringstream kvs(line.substr(10));
             for (std::string kv; kvs >> kv;) {
-                const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
-                if (v >= 1) env.pool->set_active_workers(v);
+                const size_t eq = std::min(kv.find('='), kv.size() - 1);
+                const std::string key = kv.substr(0, eq);
+                char* end = nullptr;
+                const double v = std::strtod(kv.c_str() + eq + 1, &end);
+                const bool number = end != kv.c_str() + eq + 1 && *end == '\0' && std::isfinite(v);
+                if (number && key == "workers" && v >= 1 && v <= INT32_MAX && has.ok()) env.pool->set_active_workers((int) v);
+                else if (number && key == "draft" && v >= 0) qwada::core::draft_cum_user_scale() = (float) v;
                 else e = "PROBE: bad setting " + kv;
             }
-            if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
+            if (e.empty()) std::printf("PROBE end workers=%d\n", has.ok() ? env.pool->active_workers() : 0);
+        } else if (!has.ok()) {
+            e = "PROBE: " + has.message;
         } else if (line == "PROBE rates") {
             qwada::program::probe_rates(env, stdout, e);
         } else {
-            e = "PROBE: expected PROBE rates or PROBE set";
+            e = "PROBE: expected PROBE rates, PROBE tune or PROBE set";
         }
     }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
@@ -429,6 +443,9 @@ private:
     std::vector<qwada::kernels::SamplerParams> slot_sampling_;
     qwada::spec::WindowRows window_rows_;   // what the batch windows cost
     int active_ = 0;
+
+public:
+    int64_t solo_windows = 0;   ///< the last solo request's
 };
 
 class SessionRequest final : public Request {
@@ -454,6 +471,7 @@ public:
         conf_.assign((size_t) max_window(), 0.0f);
     }
     void decode_stats_begin() {
+        rt_.solo_windows = 0;
         counts0_ = rt_.session().expert_counts();
         draft_log_ = qwada::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
         if (draft_log_ != nullptr) {
@@ -526,7 +544,7 @@ public:
         return true;
     }
     void on_token(int32_t) {}
-    void count_round() {}
+    void count_round() { ++rt_.solo_windows; }
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
     bool draft_next(int T, int a, int, int, bool, bool, bool will_draft, After& after_launch) {

@@ -12,15 +12,17 @@ class Decode:
     decay: float
     scale: float
     prob: float
+    workers: int = 0
 
     @classmethod
     def from_probe(cls, state):
-        return cls(state["mode"], int(state["every"]), int(state["swaps"]),
-                   float(state["decay"]), float(state["scale"]), float(state["prob"]))
+        """What the engine names of these; one without an entry has no such setting."""
+        return cls(state["mode"], int(state.get("every", 0)), int(state.get("swaps", 0)), float(state.get("decay", 0)),
+                   float(state["scale"]), float(state.get("prob", 0)), int(state.get("workers", 0)))
 
     def changes(self, old):
         names = {"every": "adapt-every", "swaps": "adapt-swaps", "decay": "adapt-decay",
-                 "scale": "draft-threshold-scale", "prob": "exp.dmtp_min_prob"}
+                 "scale": "draft-threshold-scale", "prob": "exp.dmtp_min_prob", "workers": "pool-workers"}
         return {key: getattr(self, attr) for attr, key in names.items()
                 if getattr(self, attr) != getattr(old, attr)}
 
@@ -73,7 +75,7 @@ class Result:
 
 def pressure(old, new):
     """Low headroom or repeated stalls are warning signs, not a page-fault counter."""
-    if new.free is not None and new.free < 64:
+    if new.free is not None and new.free < 64 and (old.free is None or new.free < old.free - 32):
         return "less than 64 MiB free"
     slow = sum(b.decode > 1.35 * a.decode and b.prefill > 1.20 * a.prefill
                for a, b in zip(old.samples, new.samples))

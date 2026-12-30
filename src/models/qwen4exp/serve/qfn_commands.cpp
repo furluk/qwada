@@ -32,26 +32,18 @@ void QfnRuntime::script_command(const std::string& line) {
 
 void QfnRuntime::probe_command(const std::string& line, std::string& perr) {
     if (line == "PROBE tune") {
-        size_t free = 0, total = 0;
-        if (cudaMemGetInfo(&free, &total) != cudaSuccess) { perr = "PROBE: VRAM query failed"; return; }
-        long long dedicated = -1, shared = -1;
-        std::vector<platform::GpuProcess> processes;
-        if (platform::gpu_processes(core::device_luid(0), processes, false)) {
-            for (const auto& p : processes) if (p.pid == platform::process_id()) {
-                dedicated = (long long) (p.dedicated >> 20);
-                shared = (long long) (p.shared >> 20);
-            }
-        }
+        const std::string common = tune_words();
+        if (common.empty()) { perr = "PROBE: VRAM query failed"; return; }
         const char* mode = dflash2 ? (dflash2->uses_mtp() ? "dmtp" : "dflash2") : mtp_on ? "mtp" : "plain";
         std::printf("PROBE end mode=%s scale=%.9g prob=%.9g hybrid_max=%lld hybrid_rows=%lld "
-                    "adaptive=%d slots=%lld free_mib=%zu reserve=%d workers=%d share=%.9g "
-                    "misses=%d windows=%lld every=%d swaps=%d decay=%.9g dedicated=%lld shared=%lld\n",
+                    "adaptive=%d slots=%lld workers=%d share=%.9g short=%lld "
+                    "misses=%d windows=%lld every=%d swaps=%d decay=%.9g %s\n",
                     mode, (double) core::draft_cum_user_scale(), (double) dmtp_min_prob,
                     (long long) qwada::prefill::hybrid_limit(), (long long) hybrid_rows,
                     (int) (!drive.d.usage.empty() && adapt_fast && !host_res.empty()),
-                    (long long) xcache.slots(), free >> 20, o.vram_reserve_mib, pool.active_workers(), o.prefill_cpu_share,
+                    (long long) xcache.slots(), pool.active_workers(), o.prefill_cpu_share, (long long) o.short_read,
                     (int) experts_out(), (long long) probe_windows, o.adapt_every, o.adapt_swaps, (double) fast_decay,
-                    dedicated, shared);
+                    common.c_str());
     } else if (line.rfind("PROBE set ", 0) == 0) {
         {
             if (ba_job) { ba_thr.join(); ba_job = false; }
@@ -65,6 +57,7 @@ void QfnRuntime::probe_command(const std::string& line, std::string& perr) {
                 if (end == value || *end || !std::isfinite(v)) { perr = "PROBE: bad setting " + kv; break; }
                 if (key == "workers" && v >= 1 && v <= INT32_MAX) pool.set_active_workers((int) v);
                 else if (key == "share" && v >= 0 && v <= 1) sp.set_cpu_share(v);
+                else if (key == "short" && v >= 0) o.short_read = (int64_t) v;
                 else if (key == "draft" && v >= 0) qwada::core::draft_cum_user_scale() = (float) v;
                 else if (key == "hybrid" && (v == 0 || (v >= 6144 && v <= qwada::prefill::hybrid_limit())))
                     probe_hybrid = (int64_t) v;

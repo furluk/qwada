@@ -79,7 +79,7 @@ function draw() {
   $("#warnings").replaceChildren(...P.warnings.map(w => el("li", { textContent: w })));
   $("#disk").textContent = P.disk_need ? `${gib(P.disk_need / 2 ** 30)} to download and build` : "";
   $("#download-row").hidden = !P.todo.length; $("#todo").textContent = P.todo.join(", ");
-  $("#tune-row").hidden = !S.models.some(x => x.tunes && P.models[x.key]);
+  $("#tune-row").hidden = !S.models.some(x => P.models[x.key]);
   $("#config-note").textContent = P.exists ? "Exists, will be changed" : "New file";
   $("#config-text").textContent = P.config_text;
   if (!busy) $("#run").textContent = $("#download").checked && P.todo.length ? "Write the config and download" : P.exists ? "Change the config" : "Write the config";

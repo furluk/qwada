@@ -43,7 +43,6 @@ class Model:
     image_tokens: int = 16384               # the most one image can take
     video: bool = True
     mirror: bool = True                     # takes `expert-mirror`; else the experts must all fit in RAM
-    tunes: bool = True                      # tools/tune.py has commands for it
     kv: str = "int8"
     build: tuple[tuple[str, ...], ...] = () # commands that make the pack from the download
     build_size: int = 0                     # bytes those fetch beside `download`
@@ -75,7 +74,7 @@ MODELS = {m.key: m for m in (
     Model(
         key="mistral-5-nano", title="Mistral 5 Nano", file="Mistral-5-Nano-Preview-MXFP4.basalt", size=59_214_119_810,
         max_context=1048576, experts=46.2, cpu_copy=22.3, image_ram=3.1, buffers=2.9, slot=0.5, vram=6.0,
-        cell={"fp8": 5248, "int8": 5248}, kv="fp8", image_tokens=3080, video=False, mirror=False, tunes=False,
+        cell={"fp8": 5248, "int8": 5248}, kv="fp8", image_tokens=3080, video=False, mirror=False,
         download=Download("jesdga/Mistral-5-Nano-Basalt", ("Mistral-5-Nano-Preview-MXFP4.basalt",), 59_214_119_810)),
 )}
 

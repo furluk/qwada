@@ -156,14 +156,14 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .sl-row input[role="switch"]:checked { background: var(--accent); }
 .sl-row input[role="switch"]:checked::before { transform: translateX(14px); background: var(--bg); }
 .sb-h > b { flex: none; font: inherit; }
-#ram-info { overflow: visible; }
-#ram .sb-h { align-items: center; padding: 12px 20px; }
-#ram .sb-h > button { flex: none; margin-left: auto; padding: 7px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; font-weight: 500; }
-#ram .sb-h > span { flex: 1 1 auto; text-align: right; }
-#ram .sb-body { padding-top: 0; }
-#ram .sb-body:has(p:empty) { display: none; }
-#ram-info .tip-box { width: 380px; max-height: 70vh; overflow: auto; white-space: normal; }
-#ram-info .tip-box p { margin: 0 0 8px; }
+:is(#ram-info, #saved-info) { overflow: visible; }
+:is(#ram, #saved) .sb-h { align-items: center; padding: 12px 20px; }
+:is(#ram, #saved) .sb-h > button { flex: none; margin-left: auto; padding: 7px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; font-weight: 500; }
+:is(#ram, #saved) .sb-h > span { flex: 1 1 auto; text-align: right; }
+:is(#ram, #saved) .sb-body { padding-top: 0; }
+:is(#ram, #saved) .sb-body:has(p:empty) { display: none; }
+:is(#ram-info, #saved-info) .tip-box { width: 380px; max-height: 70vh; overflow: auto; white-space: normal; }
+:is(#ram-info, #saved-info) .tip-box p { margin: 0 0 8px; }
 #ram-info .tip-box ol { margin: 0; padding-left: 20px; }
 .sb-sleep .sb-body > button { padding: 8px 12px; border-radius: 6px; background: var(--raised); font-weight: 500; }
 .sb-sleep button:disabled { cursor: default; opacity: .5; }

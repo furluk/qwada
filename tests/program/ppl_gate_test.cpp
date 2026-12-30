@@ -1,6 +1,5 @@
 // tests/program/ppl_gate_test.cpp - the quality gate over a small base file: its shape checks, and the row of a chunk it reads.
 // With the argument `reference`, over a small reference of conversations.
-#include "qwada/platform/system.hpp"
 #include "qwada/program/ppl_gate.hpp"
 
 #include <cstdio>
@@ -123,7 +122,8 @@ static int reference_test(const std::filesystem::path& dir) {
 }
 
 int main(int argc, char**) {
-    const auto dir = std::filesystem::temp_directory_path() / ("qwada-ppl-gate-" + std::to_string((long long) qwada::platform::process_id()));
+    // under ctest's own folder and always the same: the gate keeps its files open, so not every system can delete them here
+    const auto dir = std::filesystem::current_path() / (argc > 1 ? "ppl-gate-reference" : "ppl-gate");
     std::filesystem::create_directories(dir);
     if (argc > 1) {
         const int failed = reference_test(dir);

@@ -2,6 +2,7 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
+#include "qwada/core/draft_cum.hpp"
 #include "qwada/log.hpp"
 #include "qwada/model/adapter.hpp"
 #include "qwada/model/flags.hpp"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -77,6 +79,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vram-reserve-mib") {
             o.vram_reserve_mib = args.number<int>("--vram-reserve-mib");
             o.vram_reserve_given = true;
+        }
+        else if (a == "--draft-threshold-scale") {
+            const char* v = next("--draft-threshold-scale");
+            char* e = nullptr;
+            const float f = std::strtof(v, &e);
+            if (e == v || *e != '\0' || !std::isfinite(f) || f < 0.0f) {
+                qwada::log::error("qwada", "--draft-threshold-scale needs a number of 0 or more");
+                return 2;
+            }
+            qwada::core::draft_cum_user_scale() = f;
         }
         else if (a == "--batch") o.batch = args.number<int>("--batch");
         else if (a == "--slots") o.batch = args.number<int>("--slots");   // the same as --batch

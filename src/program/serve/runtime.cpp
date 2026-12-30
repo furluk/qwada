@@ -116,6 +116,21 @@ int Runtime::execute() {
     return run_requests();
 }
 
+std::string Runtime::tune_words() const {
+    size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess) return {};
+    long long dedicated = -1, shared = -1;
+    std::vector<qwada::platform::GpuProcess> processes;
+    if (qwada::platform::gpu_processes(qwada::core::device_luid(0), processes, false))
+        for (const auto& p : processes)
+            if (p.pid == qwada::platform::process_id()) {
+                dedicated = (long long) (p.dedicated >> 20);
+                shared = (long long) (p.shared >> 20);
+            }
+    return "free_mib=" + std::to_string(free >> 20) + " reserve=" + std::to_string(o.vram_reserve_mib) +
+           " dedicated=" + std::to_string(dedicated) + " shared=" + std::to_string(shared);
+}
+
 // The engine's own memory on the card, every few seconds from here on. A driver that pages device memory moves part of
 // it to system RAM when another program needs room on the card: the card's share drops and the system memory's grows
 // by as much, and every request after runs slower. A move that goes on over several looks is reported once it stops,

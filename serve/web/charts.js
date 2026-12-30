@@ -14,7 +14,7 @@ function charts(el) {
   }
   const short = v => v >= 10000 ? `${v / 1000}K` : v.toLocaleString("en");
   const frame = (title, unit, plot, legend) => el("figure", { className: "ct" }, el("figcaption", {}, title, el("small", { textContent: unit })), plot,
-    legend.length > 1 ? el("div", { className: "ct-leg" }, ...legend.map(([color, name]) => el("span", {}, el("i", { className: "ct-key", style: `--c:${color}` }), name))) : null);
+    legend.length > 1 ? el("div", { className: "ct-leg" }, ...legend.map(([color, name]) => el("span", {}, color ? el("i", { className: "ct-key", style: `--c:${color}` }) : null, name))) : null);
   function grid(g, top) {
     const tk = ticks(top), Y = v => H - B - (H - B - T) * v / tk.at(-1);
     for (const v of tk) g.append(svg("line", { x1: L, x2: W - 8, y1: Y(v), y2: Y(v), stroke: v ? "var(--line-soft)" : "var(--raised)" }), svg("text", { x: L - 8, y: Y(v) + 4, "text-anchor": "end" }, short(v)));
@@ -46,10 +46,9 @@ function charts(el) {
       const pts = lengths.map((n, i) => [X(i), s.values[n], i]).filter(p => p[1] !== undefined).map(([x, v, i]) => [x, Y(v), v, i]);
       if (!pts.length) continue;
       g.append(svg("polyline", { points: pts.map(p => `${p[0]},${p[1]}`).join(" "), fill: "none", stroke: SLOT_COLOR[s.slots], "stroke-width": 2, "stroke-linejoin": "round", ...(s.dashed ? { "stroke-dasharray": "5 5", opacity: .75 } : {}) }));
-      if (!s.dashed) {
-        g.append(...pts.map(p => svg("circle", { cx: p[0], cy: p[1], r: 4.5, fill: SLOT_COLOR[s.slots], stroke: "var(--panel)", "stroke-width": 2 })));
-        ends.push([...pts.at(-1)]);
-      }
+      const mark = s.dashed ? { r: 3.5, fill: "var(--panel)", stroke: SLOT_COLOR[s.slots] } : { r: 4.5, fill: SLOT_COLOR[s.slots], stroke: "var(--panel)" };
+      g.append(...pts.map(p => svg("circle", { cx: p[0], cy: p[1], "stroke-width": 2, ...mark })));
+      if (!s.dashed) ends.push([...pts.at(-1)]);
     }
     ends.sort((a, b) => a[1] - b[1]);
     for (let k = 0; k < 40; k++) for (let i = 1; i < ends.length; i++) if (ends[i][0] === ends[i - 1][0] && ends[i][1] - ends[i - 1][1] < 14) { ends[i][1] += .5; ends[i - 1][1] -= .5; }
@@ -62,7 +61,7 @@ function charts(el) {
       cross.setAttribute("x1", X(i)); cross.setAttribute("x2", X(i));
       return { x: X(i), title: `${size(lengths[i])} tokens`, rows: series.filter(s => s.values[lengths[i]] !== undefined).map(s => [SLOT_COLOR[s.slots], `${s.name}: ${chartNum(s.values[lengths[i]])}`]) };
     });
-    return frame(title, unit, plot, series.filter(s => !s.dashed).map(s => [SLOT_COLOR[s.slots], s.name]));
+    return frame(title, unit, plot, [...series.filter(s => !s.dashed).map(s => [SLOT_COLOR[s.slots], s.name]), ...(series.some(s => s.dashed) ? [["", "hollow, dashed: the compared test"]] : [])]);
   }
 
   // groups: [{ name, bars: [{ slots, name, value }] }]

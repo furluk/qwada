@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt.cpp - see prompt.hpp: the slots borrowed, the buffers, the products and the experts' staging.
 #include "models/mistral5/prompt.hpp"
+#include "qwada/core/landed_copy.hpp"
 
 #include "models/mistral5/bump.hpp"
 #include "qwada/kernels/dequant_bf16.hpp"
@@ -272,7 +273,7 @@ bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err)
     counted_.assign((size_t) g_.n_moe, 0);
     wide_at_.clear();
     wide_used_ = 0;
-    if (cudaMemcpy(blobs_, at.data(), at.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess ||
+    if (core::landed_copy(blobs_, at.data(), at.size() * 8) != cudaSuccess ||
         cublasSetStream((cublasHandle_t) blas_, st_) != CUBLAS_STATUS_SUCCESS ||
         cublasSetWorkspace((cublasHandle_t) blas_, blas_ws_, kBlasWorkspace) != CUBLAS_STATUS_SUCCESS) {
         err = "cannot write the prompt path's tables";

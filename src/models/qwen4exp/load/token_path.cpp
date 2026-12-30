@@ -1,4 +1,5 @@
 #include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/core/landed_copy.hpp"
 #include "context.hpp"
 
 namespace qwada::models::qwen4exp::generate {
@@ -222,12 +223,8 @@ int token_path(Context& context) {
     // graph keeps it.  (A cache filled on demand still needs the per-layer host path.)
     std::vector<int32_t> host_res;
     // The residency table is read by kernels on non-blocking streams, which do not order against the legacy stream a
-    // plain pageable copy runs on, and such a copy can return before its data lands: each upload waits for its own
-    // copy on the current device's legacy stream.
-    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
-        const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-        return e != cudaSuccess ? e : cudaStreamSynchronize(cudaStreamLegacy);
-    };
+    // plain copy runs on: each upload waits for its own.
+    auto res_put = [&host_res](int32_t* dst) { return qwada::core::landed_copy(dst, host_res.data(), host_res.size() * sizeof(int32_t)); };
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     qwada::core::TokenHits thits;

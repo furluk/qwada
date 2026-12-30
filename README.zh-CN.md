@@ -92,7 +92,7 @@ Flash-Next 可以把 27 GiB 的 n-gram 表留在 SSD 上，上面的图表就是
 Ryzen 9 3950X、128 GB DDR4-3200、PCIe 3.0 x4 上的 NVMe SSD、Windows 11。
 [方法、表格和数据](docs/zh/benchmarks/serving.md)
 
-> **早期开发阶段。**推理只在这一台电脑上测试过。Linux 版本可用 GCC 13 和 CUDA 13.0 编译，其 CPU 测试在容器中运行，但 Linux、
+> **早期开发阶段。**推理只在这一台电脑上测试过。Linux 版本可用 GCC 13 和 CUDA 13.0 编译，CPU 和 GPU 测试在容器中通过，但 Linux、
 > 其他 Windows 版本和其他 GPU 上的推理尚未测试。Ada 上的质量测量尚未完成。[Ada 平台的执行与验证](docs/zh/precision/ada.md)
 >
 > 维护者没有其他硬件，时间也有限，因此欢迎提交在其他系统上的构建报告、正确性验证结果、基准测试结果和补丁。

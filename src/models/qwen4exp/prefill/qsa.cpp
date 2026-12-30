@@ -28,6 +28,7 @@ namespace qwada::prefill {
 using namespace detail;
 
 namespace {
+constexpr int64_t kSelectRows = 4096;  // the most queries of a two-pass selection call
 constexpr int64_t kKvShipRows = 512;   // from here a chunk's cells reach the host copy by a transfer beside the layers
 }
 
@@ -41,7 +42,12 @@ bool Prefill::Run::Chunk::qsa_select(const Segment& r) {
     // rise with the position), so the scores buffer holds as many queries at a time as fit at that pitch.
     const int64_t pitch = (int64_t) m.steps_host[(size_t) ((r.at + r.n - 1) * qwada::kernels::kStepCount +
                                                            qwada::kernels::kStepNBid)] + 1;
-    const int64_t per = std::max<int64_t>(m.sel_batch, std::min<int64_t>(r.n, m.sel_batch * m.max_blocks / pitch));
+    // In the compact layout nothing behind the scores is live during the selection: they take the rest of the region.
+    int64_t floats = m.sel_batch * m.max_blocks;
+    if (m.Qf == m.q_idx)
+        floats = std::max(floats, (int64_t) ((m.region + m.region_bytes) - (uint8_t*) m.sel_scores) / (int64_t) sizeof(float));
+    const int64_t most = pitch >= qwada::kernels::two_pass::kMinBlocks ? kSelectRows : r.n;
+    const int64_t per = std::max<int64_t>(m.sel_batch, std::min<int64_t>({r.n, most, floats / pitch}));
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_two_pass_topk returns the cells qsa_block_topk returns from the 3xTF32 row.  Its scratch is m.attn, which
     // only the attention below writes; the key norms are this layer's and chunk's (the appends above are complete).
@@ -81,21 +87,20 @@ bool Prefill::Run::Chunk::qsa_select(const Segment& r) {
             qwada::kernels::qsa_block_topk(m.sel_scores, steps0, nb, pitch, m.cap, s, sel_ids + t0 * m.cap, m.cs,
                                             active);
         if (tp_call && tp_check) {
-            // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned:
-            // a two-pass call holds at most as many queries as fit the scores buffer at kMinBlocks a row
-            if (m.tp_ref_sc == nullptr) {
-                const int64_t q_max = std::max<int64_t>(m.sel_batch, m.sel_batch * m.max_blocks / tp::kMinBlocks);
+            // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
+            if (nb * pitch > m.tp_ref_floats) {
                 float* sc = nullptr;
                 int32_t* ids = nullptr;
                 const bool ok =
-                    cudaMalloc((void**) &sc, (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float)) == cudaSuccess &&
-                    cudaMalloc((void**) &ids, (size_t) q_max * (size_t) m.cap * sizeof(int32_t)) == cudaSuccess;
+                    cudaMalloc((void**) &sc, (size_t) floats * sizeof(float)) == cudaSuccess &&
+                    cudaMalloc((void**) &ids, (size_t) kSelectRows * (size_t) m.cap * sizeof(int32_t)) == cudaSuccess;
                 if (sc) m.owned.push_back(sc);
                 if (ids) m.owned.push_back(ids);
                 if (!ok) {
                     err = "qsa_two_pass_check: no room for its buffers";
                     return false;
                 }
+                m.tp_ref_floats = floats;
                 m.tp_ref_sc = sc;
                 m.tp_ref_ids = ids;
             }

@@ -39,7 +39,7 @@ from pathlib import Path
 
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
-from serve.engine import lifeline, suspend
+from serve.engine import lifeline, logfile, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.pages import TokenPages, plain_ids, token_ids
@@ -71,18 +71,6 @@ ENGINE_REQUEST = re.compile(
     r"\((?P<pp>[\d.]+) tok/s\), "
     r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)")
 _echoing: set[str] = set()      # logs already followed (restart() re-runs __init__)
-
-
-LOG_MAX = 16 << 20
-
-
-def shorten_log(path: str) -> None:
-    """A long engine log makes way for a new one and stays beside it as `.old`, in place of the one before."""
-    try:
-        if os.path.getsize(path) > LOG_MAX:
-            os.replace(path, path + ".old")
-    except OSError:                                     # none yet, or another server writes to it
-        pass
 
 
 def echo_requests(log_path: str, offset: int) -> None:
@@ -274,7 +262,7 @@ class ProcessEngine:
             return
         self.unloaded = False            # `ended` stays True until READY
         if log and os.path.abspath(log) not in _echoing:
-            shorten_log(log)
+            logfile.set_aside(log)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: stops the narrator
         log_start = os.path.getsize(log) if log else 0  # where this start's log lines begin

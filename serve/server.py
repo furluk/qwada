@@ -27,7 +27,7 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
                           sampling_items, shared_line, slot_share, start_items, with_spec)
-from serve.engine import process as engine_process  # noqa: E402
+from serve.engine import logfile, process as engine_process  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.gpu_claim import Watch  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
@@ -268,6 +268,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known, start: bool) -> Service:
                 print(tagged("tokenizer", f"in Python, slower ({why})"), flush=True)
     has_grammar = False
     if not a.mock_engine:
+        if cfg.get("log") and cfg["log"] not in logs.followed:
+            logfile.set_aside(cfg["log"])               # while nothing has it open
         sampling_defaults = model_sampling(a, cfg)
         if a.lazy and not multi:
             drop_sidecar_vision(cfg)
@@ -382,7 +384,7 @@ def main() -> int:
     except Exception as exc:
         fail(f"local review: {exc}")
     multi = len(settings) > 1
-    service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    service.DEBUG, engine_process.REQUEST_LINES, logfile.KEEP_MONTHS = a.debug, a.request_lines, a.log_keep_months
     logs = LogBuffer()                                  # this process's and the engine's output
     sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
                               TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))

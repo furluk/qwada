@@ -64,8 +64,8 @@ K/V 在运行中的请求之外没有空间的请求，会等到其中一个结�
 - `hit`：专家缓存命中率。`pcie`：路由专家中经 PCIe 读取的比例。
 
 引擎自己的 `qwada ...` 行写入 `~/.cache/qwada/<id>/engine.log`，每个模型文件一个目录（`<id>` 是从文件中取出的 16 位
-十六进制数）；引擎启动失败时 `[server] engine log: PATH` 会指出它。超过 16 MiB 时，下次启动会把它改名为 `engine.log.old`。该目录也存放会话缓存。不会从模型文件解包任何
-内容：服务器从文件 section 读取分词器，引擎与 `qwada-vision` 就地读取其中的 vision projector。
+十六进制数）；引擎启动失败时 `[server] engine log: PATH` 会指出它。超过 16 MiB 时，下次启动会把它归档为
+`engine-日期-时间.log`，`log-keep-months`（6）决定何时删除归档。该目录也存放会话缓存。不会从模型文件解包任何内容：服务器从文件 section 读取分词器，引擎与 `qwada-vision` 就地读取其中的 vision projector。
 
 ## 统计页面
 

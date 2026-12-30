@@ -148,6 +148,8 @@ class SpeedTests:
                             stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, env=run.environment())
                 if self.proc is not None:
                     code = self.proc.wait()
+                    with self.lock:
+                        self.proc.stdin.close()
         finally:
             self._finished(run_id, code)
 

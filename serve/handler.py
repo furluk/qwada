@@ -40,7 +40,7 @@ from serve.util.text import stop_strings
 CONTROL_BODY_MAX = 64 << 10                 # the unused body of /load and /unload
 STREAM_WRITE_TIMEOUT_S = 60.0               # a stream write stuck with no progress this long is OSError: the client
                                             # stopped reading; the request is cancelled (0: wait forever)
-PAGES = {"": "index.html", "/speedtest": "speedtest.html"}
+PAGES = {"": "index.html", "/speedtest": "speedtest.html", "/settings": "settings.html"}
 RESTART_S = 10                              # when a request refused by a restart is told to come back
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
@@ -450,7 +450,7 @@ def make_handler(target: Service | Router):
             elif path == "/v1/saved-chats":
                 if self._authorized():
                     self._json(200, saved_chats.view(router.services))
-            elif path in ("/v1/speedtest", "/v1/speedtest/run"):
+            elif path in ("/v1/speedtest", "/v1/speedtest/run", "/v1/speedtest/live"):
                 if self._authorized():
                     self._speedtest(path, {"id": parse_qs(urlsplit(self.path).query).get("id", [None])[0]})
             elif path == "/v1/settings":

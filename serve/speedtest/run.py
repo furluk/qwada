@@ -41,11 +41,13 @@ def smi(card: str, *fields: str) -> list[str]:
 
 def machine(card: str) -> dict:
     """What the numbers were measured on."""
+    from serve.util import dram
     from serve.util.telemetry import cpu_name
     got = smi(card, "name", "driver_version", "power.limit", "memory.total")
     gpu = dict(zip(("name", "driver", "power_limit", "memory"), got)) if len(got) == 4 else {}
     return {"gpu": gpu.get("name"), "driver": gpu.get("driver"), "power_limit": gpu.get("power_limit"), "vram_mib": gpu.get("memory"),
-            "cpu": cpu_name(), "ram": psutil.virtual_memory().total / GIB, "system": sys.platform}
+            "cpu": cpu_name(), "ram": psutil.virtual_memory().total / GIB, "dram": dram.describe(),
+            "system": sys.platform}
 
 
 def environment() -> dict:
@@ -104,6 +106,18 @@ class Gpu:
                 "power_w": top, "vram_mib": max(r[3] for r in rows), "temperature": max(r[4] for r in rows)}
 
 
+def get(port: int, path: str, timeout: float = 10):
+    """What the server under test answers; None when it does not."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        return json.loads(conn.getresponse().read())
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
 class Server:
     """The server under test: this program's own, with one model, on a free port of this PC."""
 
@@ -117,16 +131,6 @@ class Server:
             self.proc = lifeline.popen([sys.executable, "-m", "serve.server", "--config", str(file), "--engine-bin", engine, "--port", str(self.port)],
                                        cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=environment())
 
-    def get(self, path: str) -> dict | None:
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        try:
-            conn.request("GET", path)
-            return json.loads(conn.getresponse().read())
-        except (OSError, http.client.HTTPException, ValueError):
-            return None
-        finally:
-            conn.close()
-
     def ready(self, stopped: threading.Event) -> None:
         """Until the model is loaded; RuntimeError with the reason when it is not."""
         end = time.monotonic() + START_S
@@ -135,7 +139,7 @@ class Server:
                 raise Stopped
             if self.proc.poll() is not None:
                 raise RuntimeError(self.why())
-            seen = self.get("/health") or {}
+            seen = get(self.port, "/health") or {}
             if seen.get("loaded") and not seen.get("loading"):
                 return
             stopped.wait(.5)
@@ -182,8 +186,8 @@ class Runner:
         self.run, self.engine, self.say = run, engine, say
         self.folder, self.raw = store.folder(run["id"]), run["config"]["raw"]
         self.ask = plan.Ask.read(run["ask"], self.raw)
-        self.stopped, self.client = threading.Event(), None
-        self.left = 0.0
+        self.stopped, self.client, self.port = threading.Event(), None, None
+        self.left, self.total = 0.0, None               # seconds, measurements
 
     def stop(self) -> None:
         self.stopped.set()
@@ -191,7 +195,7 @@ class Runner:
             self.client.stop()
 
     def _now(self, step: str, **more) -> None:
-        self.run["now"] = {"step": step, "since": time.time(), "left_s": round(self.left), **more}
+        self.run["now"] = {"step": step, "since": time.time(), "left_s": round(self.left), "total": self.total, "port": self.port, **more}
         store.save(self.run)
 
     def _problem(self, alias: str, slots: int, text: str) -> None:
@@ -203,7 +207,7 @@ class Runner:
         run, state = self.run, "failed"
         run.update(problems=[], left_out=[], machine=machine(plan.card_of(self.raw, next(iter(self.ask.models)))))
         claim(run, "running")
-        self.before = plan.earlier(store.runs())
+        self.before = plan.earlier(store.runs(plan.EARLIER))
         stay_awake(True)
         try:
             self._now("starting")
@@ -242,7 +246,9 @@ class Runner:
 
     def _rest(self, begun: float = 0) -> None:
         """What is left of the whole test, in seconds; `begun`: what of it the present load has behind it."""
-        self.left = plan.duration(self.raw, self.ask, plan.combos(self.raw, self.ask, max(free_ram(), self.free)), self.before, self._done()) - begun
+        left = plan.missing(self.ask, plan.combos(self.raw, self.ask, max(free_ram(), self.free)), self._done())
+        self.left = plan.duration(self.raw, left, self.before) - begun
+        self.total = len(self.run["results"]) + sum(len(x) for _, x in left)
 
     def _measure_all(self, load: plan.Load, todo: list, free: float) -> None:
         run, alias, slots = self.run, load.alias, load.slots
@@ -250,14 +256,15 @@ class Runner:
         self._rest()
         about = {**asdict(load), "free": free, "at": time.time(), "load_s": None, "gpu": None}
         run["loads"].append(about)
-        self._now("loading", alias=alias, slots=slots)
         self.say(f"{alias}, {slots} at once: loading, {free:.0f} GiB of RAM free")
         server = Server(self.engine, plan.config_for(self.raw, Path(run["config"]["path"]).parent, load), self.folder, f"{len(run['loads']):02d}-{slots}-{load_name(alias)}")
+        self.port = server.port
         gpu, began = None, time.monotonic()
         try:
+            self._now("loading", alias=alias, slots=slots)
             server.ready(self.stopped)
             about["load_s"] = time.monotonic() - began
-            run["version"] = (server.get("/props") or {}).get("build_info") or run["version"]
+            run["version"] = (get(server.port, "/props") or {}).get("build_info") or run["version"]
             self.client = client = Client(server.port, alias)
             if self.stopped.is_set():
                 raise Stopped
@@ -265,14 +272,18 @@ class Runner:
             pieces.taken = 100 * len(run["loads"])      # a run that goes on takes other places
             begun = plan.load_seconds(plan.known(self.raw, plan.entry_of(self.raw, alias)), self.before)
             self._rest(begun)
-            self._now("warming up", alias=alias, slots=slots)
+            self._now("warming up", alias=alias, slots=slots, for_s=plan.WARM_S)
             kind = self.ask.texts[0]
             client.warm_up(pieces, kind, texts.KINDS[kind].first, slots, plan.WARM_S)
             for n, kind, rep in todo:
                 self._rest(begun + plan.WARM_S)
-                self._now("measuring", alias=alias, slots=slots, n=n, text=kind, rep=rep, of=self.ask.repeats(n))
+                step = {"alias": alias, "slots": slots, "n": n, "text": kind, "rep": rep, "of": self.ask.repeats(n)}
+
+                def tell(part, step=step):
+                    self._now("measuring", part=part, **step)
+                tell("prompts")
                 spec = texts.KINDS[kind]
-                got = measure(client, pieces, kind, spec, slots, min(n, load.context - 2 * spec.reply - plan.MARGIN))
+                got = measure(client, pieces, kind, spec, slots, min(n, load.context - 2 * spec.reply - plan.MARGIN), tell)
                 run["results"].append({"alias": alias, "slots": slots, "text": kind, "n": n, "rep": rep, "load": len(run["loads"]) - 1, **got})
                 store.save(run)
                 self.say(f"  {size(n):>5} {kind:7} read {got['prefill']:7,.0f} tok/s, write {got['decode'] or 0:6,.0f} tok/s, first token "
@@ -280,7 +291,7 @@ class Runner:
         except RuntimeError as e:
             self._problem(alias, slots, f"{alias}, {slots} at once: {e}")
         finally:
-            self.client = None
+            self.client = self.port = None
             if gpu is not None:
                 about["gpu"] = gpu.stop()
             if not self.stopped.is_set():
@@ -304,8 +315,8 @@ def summary(run: dict) -> list[dict]:
     out = []
     for (alias, slots, text, n), found in rows.items():
         row = {"alias": alias, "slots": slots, "text": text, "n": n, "reps": len(found)}
-        for name in ("prompt", "prefill", "decode", "first", "last", "next"):
-            values = [r[name] for r in found if r[name] is not None]
+        for name in ("prompt", "prefill", "decode", "first", "last", "next", "reply"):
+            values = [r[name] for r in found if r.get(name) is not None]
             row[name] = statistics.median(values) if values else None
         out.append(row)
     return out

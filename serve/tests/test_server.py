@@ -2244,6 +2244,18 @@ class LiveRate(unittest.TestCase):
                                  "first_token": None}, [])
         self.assertNotIn("s2", self.svc.live_line(now))
 
+    def test_the_progress_belongs_to_the_slot_that_reads(self):
+        now = time.time()
+        self.live([(0, 0, 9, 0, 0, 0), (1, 0, 9, 0, 0, 0), (2, 5, 9, 1, 0, 0)], now)
+        for i, (prompt, ago) in enumerate(((4000, 3), (4090, 2), (4090, 1))):
+            st = self.svc.live_reqs[i][0]
+            st.update(prompt_tokens=prompt, started=now - ago, first_token=st["first_token"] if i == 2 else None)
+        engine = self.svc.engine
+        engine.max_context, engine.alive, engine.progress = 8192, lambda: True, (1000, 4090)
+        self.assertEqual([r["prefill_done"] for r in self.svc.slot_table()[0][:3]], [None, 1000, 4090])
+        engine.progress = (4090, 4090)                               # read to its end: nobody's any more
+        self.assertEqual([r["prefill_done"] for r in self.svc.slot_table()[0][:3]], [None, None, 4090])
+
     def test_the_live_line_prints_at_most_every_two_seconds(self):
         now = time.time()
         self.live([(0, 10, 100, 1.0, 0, 0)], now)

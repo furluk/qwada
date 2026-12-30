@@ -79,12 +79,22 @@ def load(run_id: str) -> dict:
     return run
 
 
-def runs() -> list[dict]:
-    """Every run, the newest first; a folder that cannot be read is left out."""
+def ids() -> list[str]:
+    """The newest first."""
+    return sorted((path.parent.name for path in root().glob("*/run.json")), reverse=True)
+
+
+def changed(run_id: str) -> int:
+    """A mark that differs once the run is written again."""
+    return (folder(run_id) / "run.json").stat().st_mtime_ns
+
+
+def runs(newest: int | None = None) -> list[dict]:
+    """The newest runs, or all; a folder that cannot be read is left out."""
     out = []
-    for path in sorted(root().glob("*/run.json"), reverse=True):
+    for run_id in ids()[:newest]:
         try:
-            out.append(load(path.parent.name))
+            out.append(load(run_id))
         except (ValueError, OSError, KeyError):
             pass
     return out

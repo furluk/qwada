@@ -647,6 +647,10 @@ class Service:
             last = {k: dict(v) for k, v in self.slot_last.items()}
         reading = [i for i, (st, _) in by_slot.items() if st.get("first_token") is None]
         progress = getattr(self.engine, "progress", None)
+        # several read in turns: the progress is of the oldest with a prompt of that length
+        reader = reading[0] if len(reading) == 1 else next(
+            (i for i in sorted(reading, key=lambda i: by_slot[i][0].get("started") or 0)
+             if progress and progress[0] < progress[1] == by_slot[i][0].get("prompt_tokens")), None)
         rows = []
         for i in range(total):
             held = dict(last.get(i, {}))
@@ -662,7 +666,7 @@ class Service:
                 st, rate = by_slot[i]
                 prompt, gen = int(st.get("prompt_tokens") or 0), int(st.get("generated") or 0)
                 decoding = st.get("first_token") is not None
-                done = prompt if decoding else (min(progress[0], prompt) if progress and reading == [i] else None)
+                done = prompt if decoding else (min(progress[0], prompt) if progress and reader == i else None)
                 windows = st.get("windows") or 0
                 row.update(state="decoding" if decoding else "prefill", api=st.get("api"), model=st.get("model"),
                            tok_s=round(self._rate_of(st, rate), 1), generated=gen, max_tokens=st.get("max_tokens"),

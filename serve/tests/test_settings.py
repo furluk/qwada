@@ -19,7 +19,8 @@ from serve.handler import serve
 from serve.router import Router
 from serve.service import Service
 from serve.settings import SERVER, SHOWN, Settings
-from serve.setup.catalog import MODELS
+from serve.setup.catalog import GIB, MODELS
+from serve.setup.machine import Card, Machine
 from serve.setup.plan import ModelSettings, SharedSettings
 from serve.tests.test_sleep import SleepyEngine
 from serve.util.text import ByteTokenizer
@@ -119,6 +120,20 @@ class SettingsTest(unittest.TestCase):
         out = self.settings.status()
         out.pop("saved"), out.pop("file")
         return out
+
+    def test_what_the_loaded_model_would_give_back(self):
+        machine = Machine(128, 20, [Card(0, "card", 24)])
+        machine.refresh = lambda: None
+        self.settings.machine = machine
+        self.assertEqual(self.settings.ram(), {"total": 128, "free": 20, "held": 0})
+        self.load(self.flash)
+        planned = self.settings.ram()["held"]
+        self.assertTrue(50 < planned < 108, planned)
+        for peak, held in ((40, 40), (200, planned), (None, planned)):      # measured; more only while it loaded; not known
+            self.flash.engine.peak_ram = lambda: peak and peak * GIB
+            self.assertAlmostEqual(self.settings.ram()["held"], held)
+        machine.free_ram = 100                                              # never more than is in use
+        self.assertAlmostEqual(self.settings.ram()["held"], 28)
 
     def raw(self, name="c.json"):
         return json.loads(self.config.with_name(name).read_text())

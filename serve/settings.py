@@ -7,11 +7,13 @@ import copy
 import os
 import re
 import shutil
+import sys
 import threading
 from argparse import Namespace
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from serve import ROOT
 from serve.api.safeguards import permivox_problem
 from serve.config import SAMPLING_KEYS, build_parser, config_name, load_config_file, read_config, sampling_defaults_from_config
 from serve.engine.errors import ModelBusy
@@ -19,7 +21,7 @@ from serve.engine.flags import flag_value
 from serve.engine.vision import check_gpu, child_env
 from serve.security import allowed_hosts_of, exposed_without_key
 from serve.setup import plan
-from serve.setup.catalog import MODELS
+from serve.setup.catalog import GIB, MODELS
 from serve.setup.machine import read_machine
 
 LIVE = ("temperature", "top-p", "top-k", "min-p", "repetition-penalty", "presence-penalty", "frequency-penalty", "max-tokens",
@@ -66,6 +68,16 @@ def same(a: dict, b: dict) -> bool:
 
 def names(raw: dict) -> list[str]:
     return [str(e.get("alias") or Path(str(e.get("model", ""))).name) for e in map(named, raw["models"])]
+
+
+def short(path) -> str:
+    """As it is typed in the folder that the server was started in."""
+    path = Path(path)
+    return os.path.relpath(path) if path.is_absolute() and path.is_relative_to(Path.cwd()) else str(path)
+
+
+def line_of(words: list[str]) -> str:
+    return " ".join(f'"{w}"' if " " in w else w for w in words)
 
 
 class Settings:
@@ -320,9 +332,6 @@ class Settings:
         """What starts the server with the draft's file, when that is another than it was started with."""
         if self.file == self.started:
             return None
-        def short(path) -> str:
-            path = Path(path)
-            return os.path.relpath(path) if path.is_absolute() and path.is_relative_to(Path.cwd()) else str(path)
         words, skip = [short(self.engine_bin or "qwada"), "serve"], False
         for word in self.argv:
             flag, eq, _ = word.partition("=")
@@ -333,7 +342,13 @@ class Settings:
                 words += {"--config": [flag, short(self.file)], "--api-key": [flag, "YOUR_KEY"]}.get(flag, [])
             else:
                 words.append(word)
-        return " ".join(f'"{w}"' if " " in w else w for w in words)
+        return line_of(words)
+
+    def tune_command(self) -> str:
+        """What tunes every model of the running config. The tuner writes a new file beside it."""
+        own = Path(self.engine_bin or "qwada")
+        engine = [] if own.resolve() == (ROOT / "bin" / own.name).resolve() else ["--engine", short(own)]
+        return line_of([short(sys.executable), short(ROOT / "tools" / "tune.py"), "--config", short(self.in_use()[1]), *engine])
 
     def status(self) -> dict:
         """The reload asked for last: waiting for `running` requests, reloading, or how it failed; whether a file has the
@@ -364,7 +379,8 @@ class Settings:
         if held is None:
             return self.machine, 0.0
         used = plan.memory(held[0], plan.decided(held[1], self.machine), self.machine).ram_total - plan.ram_reserve(held[1].shared)
-        return self.machine, max(min(used, self.machine.ram - self.machine.free_ram), 0.0)
+        peak = getattr(current.engine, "peak_ram", lambda: None)()      # the plan counts what the model may grow to
+        return self.machine, max(min(used, self.machine.ram - self.machine.free_ram, peak / GIB if peak else used), 0.0)
 
     def ram(self) -> dict:
         """GiB of RAM: all, free now, and what the loaded model would give back."""

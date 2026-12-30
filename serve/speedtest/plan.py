@@ -18,6 +18,7 @@ LENGTHS = (1024, 4096, 16384, 65536, 262144, 1048576)
 KEEP_FREE = 4.0                             # GiB of RAM left to the system, unless asked otherwise
 TIGHT = 4.0                                 # GiB: with less to spare, another program can make it fail
 MARGIN = 160                                # tokens: the messages around the text
+EARLIER = 20                                # runs that tell how long things take
 WARM_S, LOAD_S = 40, 60
 # not for a test: chats kept on disk, sleep, and what the server block sets
 DROPPED = ("conversation-cache-disk-mib", "conversation-cache-dir", "idle-sleep", "idle-unload")
@@ -246,7 +247,7 @@ def earlier(runs: list[dict]) -> dict:
     """The median seconds in earlier tests on this PC: of a measurement by (model as setup knows it, requests, tokens), of a
     load by the model."""
     found: dict = {}
-    for run in runs[:20]:
+    for run in runs:
         raw = run["config"]["raw"]
         models = {alias: known(raw, entry_of(raw, alias)) for alias in run["ask"]["models"]}
         for r in run["results"]:
@@ -258,20 +259,24 @@ def earlier(runs: list[dict]) -> dict:
     return {k: statistics.median(v) for k, v in found.items()}
 
 
-def duration(raw: dict, ask: Ask, all_combos: list[Combo], before: dict, done=frozenset()) -> float:
-    """Seconds for all of it, without the measurements in `done`: (alias, slots, text, n, repetition)."""
+def missing(ask: Ask, all_combos: list[Combo], done=frozenset()) -> list[tuple[Combo, list]]:
+    """What each start has to measure, (tokens, text) each time, without what is in `done`: (alias, slots, text, n, repetition)."""
+    found = [(c, [(n, k) for n in load.lengths for k in ask.texts for i in range(ask.repeats(n)) if (c.alias, c.slots, k, n, i) not in done])
+             for c in all_combos for load in c.loads]
+    return [(c, left) for c, left in found if left]
+
+
+def duration(raw: dict, all_missing: list[tuple[Combo, list]], before: dict) -> float:
+    """Seconds for all of it."""
     total = 0.0
-    for c in all_combos:
+    for c, left in all_missing:
         m = known(raw, entry_of(raw, c.alias))
-        for load in c.loads:
-            left = [(n, k) for n in load.lengths for k in ask.texts for i in range(ask.repeats(n)) if (c.alias, c.slots, k, n, i) not in done]
-            if left:
-                total += load_seconds(m, before) + WARM_S + sum(seconds(m, c.slots, n, texts.KINDS[k].reply, before) for n, k in left)
+        total += load_seconds(m, before) + WARM_S + sum(seconds(m, c.slots, n, texts.KINDS[k].reply, before) for n, k in left)
     return total
 
 
 def view(raw: dict, ask: Ask, free: float, before: dict) -> dict:
     """The plan for the page and the terminal."""
     found = combos(raw, ask, free)
-    return {"combos": [asdict(c) for c in found], "limit": ask.limit(free), "free": free, "seconds": duration(raw, ask, found, before),
+    return {"combos": [asdict(c) for c in found], "limit": ask.limit(free), "free": free, "seconds": duration(raw, missing(ask, found), before),
             "wiki": "prose" in ask.texts and not texts.wiki_file().is_file()}

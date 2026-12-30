@@ -1,16 +1,11 @@
 "use strict";
-// The settings dialog, which shows the server's draft of a config, and the GPU's reservation in the sidebar.
-const dlg = $("#settings");
+// The Settings page, which shows the server's draft of a config.
+const form = $("#set-form");
+let M = null, PV = {};                                       // the last /metrics reading; the PermiVox dashboard: {online, port}, or {} without one
 let V = null, now = {}, bad = false, busy = "", phase = null;    // the draft as last answered, as edited here, an edit refused, what is being done, the reload's state
 let editTimer = 0, editAsked = 0, answerAsk = null;
 const F = formFields(() => { clearTimeout(editTimer); editTimer = setTimeout(sendEdits, 150); drawSettings(); });
 
-async function ask(path, body) {
-  const r = await (body ? post(path, body) : fetch(path, { cache: "no-store", headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} }));
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
-  return data;
-}
 const differs = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
 const edits = () => Object.fromEntries(Object.entries(now).filter(([k, v]) => differs(v, V.values[k])));
 const key = name => name.replaceAll("-", "_");               // a setting's name in PARAMS
@@ -64,7 +59,7 @@ function reviewFields() {
 }
 function lockFixed() {
   for (const name of V.fixed) {
-    const box = dlg.querySelector(`[data-name="${key(name)}"]`);
+    const box = form.querySelector(`[data-name="${key(name)}"]`);
     if (!box) continue;
     box.querySelector("input, select").disabled = true;
     box.querySelector("small")?.remove();
@@ -84,7 +79,7 @@ function drawFields() {
   $("#set-server").replaceChildren(...serverFields());
   $("#set-review").replaceChildren(...reviewFields());
   $("#set-files").replaceChildren(...[...new Set([V.file, ...V.files])].map(f => F.el("option", { value: f, textContent: f })), F.el("option", { value: "", textContent: "The running settings" }));
-  text($("#set-folder"), V.folder);
+  text($("#set-folder"), V.folder); $("#set-folder").title = V.folder;
   lockFixed();
 }
 
@@ -127,29 +122,28 @@ function sendEdits() {
 }
 async function preview() {
   const n = editAsked, model = V.model;
-  if (!V.facts) return $("#set-takes").replaceChildren();
+  $("#set-takes-card").hidden = !V.facts;
+  if (!V.facts) return;
   try {
     const p = await ask("v1/settings/preview", { model });
     if (n !== editAsked || model !== V.model || !p.ram) return;
-    if (differs(cards, p.cards)) { cards = p.cards; dlg.querySelector('[data-name="gpu"]').replaceWith(gpuField()); lockFixed(); drawSettings(); }
+    if (differs(cards, p.cards)) { cards = p.cards; form.querySelector('[data-name="gpu"]').replaceWith(gpuField()); lockFixed(); drawSettings(); }
     $("#set-takes").replaceChildren(F.el("div", { className: "su-mem", data: { s: p.status } }, F.el("h3", {}, "What it takes", F.el("span", { textContent: F.STATUS[p.status] })),
       F.bar("RAM", p.ram, p.machine_ram, p.free_ram), p.vram.length ? F.bar("VRAM", p.vram, p.card_vram) : null,
-      p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null,
-      p.status === "close" && R?.here ? F.el("button", { type: "button", textContent: "Free up RAM…", onclick: openRam }) : null));
+      p.notes.length ? F.el("ul", {}, ...p.notes.map(x => F.el("li", { textContent: x }))) : null));
   } catch (e) { setError(e.message); }
 }
-document.addEventListener("ram-freed", () => { if (dlg.open && V) preview(); });
+document.addEventListener("ram-freed", () => { if (V) preview(); });
 function show(answer) { V = answer; drawFields(); drawNotes(); preview(); drawSettings(); }
 const refresh = async model => show(await ask(`v1/settings${model ? `?model=${encodeURIComponent(model)}` : ""}`));
 function setError(why) { $("#set-error").hidden = !why; text($("#set-error"), why); }
 
 // the footer's state and buttons, on every poll too
 function drawSettings() {
-  $("#open-settings").hidden = !M?.settings;
   const st = M?.settings || {}, waiting = st.phase === "waiting" || st.phase === "reloading", running = st.running || 0;
   if (phase !== st.phase) {                                  // a reload began or ended
     phase = st.phase;
-    if (dlg.open && V && !waiting && !editTimer) ask(`v1/settings?model=${encodeURIComponent(V.model)}`).then(a => { took(a); drawSettings(); }, () => {});
+    if (V && !waiting && !editTimer) ask(`v1/settings?model=${encodeURIComponent(V.model)}`).then(a => { took(a); drawSettings(); }, () => {});
   }
   if (!V) return;
   const pending = editTimer !== 0, wrong = bad || !!$("#set-form").querySelector("input:invalid"), ready = !waiting && !busy && !wrong;
@@ -164,7 +158,7 @@ function drawSettings() {
   $("#set-save").disabled = !!busy || wrong || saved && !pending;
   $("#set-save-as").disabled = !!busy || wrong;
   $("#set-load-file").disabled = !!busy || waiting;
-  for (const box of dlg.querySelectorAll("[data-name]")) {
+  for (const box of form.querySelectorAll("[data-name]")) {
     const name = Object.keys(now).find(k => key(k) === box.dataset.name);
     if (V.runs && differs(now[name], V.runs[name])) box.dataset.diff = ""; else delete box.dataset.diff;
   }
@@ -213,36 +207,25 @@ $("#set-save-as").onclick = () => question("New file:", "Save", name => saveFile
 $("#set-models").onchange = () => work("Reading the model's settings.", () => refresh($("#set-models").value), true);
 $("#set-form").onsubmit = e => e.preventDefault();
 $("#set-form").addEventListener("input", () => drawSettings());
-$("#set-form").onscroll = () => dlg.querySelector(":popover-open")?.hidePopover();
-$("#open-settings").onclick = async () => {
-  setError(""); question("");
-  try { await refresh(V?.model); } catch (e) {
-    try { await refresh(); } catch (again) { setError(again.message); }
-  }
-  $("#set-form").hidden = $("#set-do").hidden = !V;
-  if (!dlg.open) dlg.showModal();
-};
-$("#set-close").onclick = () => dlg.close();
-dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });    // beside the dialog
+function setState() { /* the bar at the bottom and the question tell it here */ }
+function openPermiVox() { window.open(`http://127.0.0.1:${PV.port}/#suggestions`, "_blank", "popup,noopener,width=1200,height=860"); }
 
-/* ---- exclusive CUDA: who sees the card ---- */
-let claimError = "";
-function drawClaim(c, state) {
-  $("#claim").hidden = !c;
-  if (!c) return;
-  const loaded = state !== "unloaded" && state !== "loading";
-  text($("#claim-note"), c.reserved ? "Reserved" : c.left ? "Still hidden" : c.wanted && state === "asleep" ? "Open during sleep" : "Open");
-  text($("#claim-text"), claimError || (c.left ? "An engine ended without giving the GPU back. The server is releasing it. If it stays hidden, run: qwada release-gpu"
-    : c.note && !loaded ? "The engine ended unexpectedly. The GPU has been given back."
-    : c.others.length ? `Another engine has a GPU reserved (process ${c.others.join(", ")}).`
-    : c.reserved ? "Programs that start now cannot use CUDA on it."
-    : c.wanted ? "Reserved again when the model runs."
-    : "Another CUDA program can fill the card, and Windows then slows the engine down."));
-  const b = $("#claim-set");
-  text(b, c.wanted ? "Give back" : "Reserve");
-  b.disabled = state === "loading";
+/* ---- polling ---- */
+async function firstLook() {                                 // the first look: the running model's settings
+  $("#none").hidden = !!M.settings;
+  if (!M.settings) return;
+  if (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) PV = await ask("api/permivox").catch(() => ({}));
+  try { await refresh(); } catch (e) { setError(e.message); }
+  $("#main").hidden = $("#set-do").hidden = !V;
+  $("#set-foot").hidden = false;
 }
-$("#claim-set").onclick = async () => {
-  $("#claim-set").disabled = true;
-  try { await ask("v1/gpu", { reserve: !M.gpu_claim.wanted }); claimError = ""; } catch (e) { claimError = e.message; }
-};
+async function poll() {
+  try {
+    M = await ask("metrics"); $("#auth").hidden = true;
+    if (!V) await firstLook();
+  } catch (e) { M = null; }
+  drawSettings(); drawStop();
+  setTimeout(poll, 1500);
+}
+$("#auth").onsubmit = e => { e.preventDefault(); keep($("#key").value.trim()); };
+addEventListener("load", poll);                              // with the other files there

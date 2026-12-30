@@ -235,7 +235,7 @@ I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chi
 I forked Adamant to get more speed out of my older workstation. Adamant is a fork of Basalt, which is a fork of Strata.
 [Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
 
-Thank you to the developers of Qwen, Strata, Adamant, Basalt, and Unsloth for your incredible work and for sharing it under
+Thank you to the developers of Qwen, Mistral AI, Strata, Adamant, Basalt, and Unsloth for your incredible work and for sharing it under
 licenses that let projects like QwAda build on it.
 
 - The Qwen team released both Qwen models. [Qwen3.8-Flash-Next (Qwen Community License 1.0)](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B (Apache 2.0)](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)

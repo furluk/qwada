@@ -492,19 +492,9 @@ public:
     // shares the system prompt's root with it), is kept.  Returns how many were dropped.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
-            const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest)) {
+            if (superseded_by(entries_[i], ids, images, checkpoints, cvec)) {
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 forget(gone);
@@ -516,6 +506,12 @@ public:
         superseded_ += dropped;
         return dropped;
     }
+    /// True when drop_superseded would drop one.  Nothing is changed.
+    bool supersedes(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                    const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        return std::any_of(entries_.begin(), entries_.end(),
+                           [&](const SavedConversation& e) { return superseded_by(e, ids, images, checkpoints, cvec); });
+    }
     // A batch slot's chain holds the one checkpoint its admission copied in, while the main session's parked copy of
     // the same conversation keeps the whole chain - the root checkpoint among it, the one the sibling conversations
     // borrow. Parking the slot would drop that copy as superseded (the slot's chain holds its deepest checkpoint) and
@@ -523,20 +519,10 @@ public:
     // checkpoints, cvec) would drop an entry holding a checkpoint this chain does not. Nothing is changed.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         for (const auto& e : entries_) {
-            const ConversationCheckpoint* deepest = nullptr;
+            if (!superseded_by(e, ids, images, checkpoints, cvec)) continue;
             for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest))
-                continue;
-            for (const auto& c : e.checkpoints)
-                if (!held(c)) return true;
+                if (!chain_holds(c, ids, images, checkpoints)) return true;
         }
         return false;
     }
@@ -580,6 +566,24 @@ public:
     }
 
 private:
+    // Whether the chain (its tokens and its checkpoints) holds the point `c`.
+    static bool chain_holds(const ConversationCheckpoint& c, const std::vector<int32_t>& ids,
+                            const std::vector<ConversationImageKey>& images,
+                            const std::vector<ConversationCheckpoint>& checkpoints) {
+        if (c.ids == ids && c.imgs == images) return true;
+        return std::any_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& k) {
+            return k.ids == c.ids && k.imgs == c.imgs;
+        });
+    }
+    // Whether the chain holds `e`'s deepest checkpoint.
+    static bool superseded_by(const SavedConversation& e, const std::vector<int32_t>& ids,
+                              const std::vector<ConversationImageKey>& images,
+                              const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : e.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+        return e.cvec == cvec && deepest && !deepest->ids.empty() && chain_holds(*deepest, ids, images, checkpoints);
+    }
     size_t budgeted_bytes() const { return bytes_ - slot_bytes_ + reuse_.bytes(); }
     // the bookkeeping of an entry that has left `entries_`
     void forget(const SavedConversation& e) {

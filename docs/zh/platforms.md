@@ -20,6 +20,24 @@ CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GP
 两个系统的步骤见[安装](installation.md)。本机 Windows 构建使用 CUDA 13.3 和 Visual Studio 2026 生成工具中的 MSVC 14.51 工具集。NVIDIA 将 Windows 10 22H2 列为 CUDA 13.3
 支持的系统。维护者是在 Windows 11 上测试 QwAda 的。[NVIDIA CUDA 13.3 Windows 安装指南](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-microsoft-windows/index.html#system-requirements)
 
+## 编译器的选择
+
+更新的 CUDA Toolkit 不会让引擎更快。以下是在 Windows 上与 CUDA 13.3 进行的开发阶段 A/B 对比，RTX 4090，450 W：
+
+| | CUDA 13.5 Update 1 | CUDA 13.5 Update 1，新 LLVM 后端 |
+| --- | --- | --- |
+| Qwen4，每个草稿步骤的耗时 | 相同（±0.5%） | 慢约 5% |
+| Flash-Next 和 Mistral 5 Nano | 测不出差异 | 没有明显差异 |
+| CPU 和 GPU 测试 | 通过 | `dec_gdn_parity`、`qsa_cutlass_parity` 和 `gdn_head_split_parity` 失败 |
+| Qwen4 贪心回复 | 一致 | 不同 |
+
+- **新 LLVM 后端：**不要使用。对于 Ada，`nvcc` 13.5 仍默认使用 LLVM 7 后端。新后端需要通过未写入文档的
+  `-nvvm-version=nvvm-latest` 启用；libNVVM 和 nvlink 接受的 `-nvvm-latest` 会被 `nvcc` 拒绝。它在同一内核的各个变体中舍入方式不同，
+  因此结果取决于一个步骤验证多少个 token，使用草稿时的贪心回复在多次运行之间也会变化。
+- **MSVC 14.52：**CUDA 13.3 遇到它会崩溃。CUDA 13.5 Update 1 可以用它构建引擎，但编译器自身在处理 `dflash2_parity.cpp` 时出错
+  （`C1001`），因此包含测试的构建需要 14.51。
+- **CUTLASS 4.9.1：**C++ 头文件除版本号外与 4.9.0 相同。其速度修复位于 Python 的 CuTe DSL 中，QwAda 不使用该部分。
+
 ## 发布归档
 
 [发布页面](https://github.com/furluk/qwada/releases)提供 `qwada-vX.Y.Z-linux-x64.tar.gz` 和 `qwada-vX.Y.Z-windows-x64.zip`。

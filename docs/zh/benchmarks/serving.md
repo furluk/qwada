@@ -10,8 +10,8 @@
 | | |
 |---|---|
 | GPU | GeForce RTX 4090 24 GB，功耗限制 **450 W**，关闭 ECC，显存超频至 23 Gbps（默认 21），PCIe 4.0 x16。显示器由另一块显卡驱动 |
-| CPU | Ryzen 9 3950X（16 核，AVX2） |
-| 内存 | 4 x 32 GB DDR4-3200 |
+| CPU | Ryzen 9 3950X（16 核，AVX2，无 AVX-512） |
+| 内存 | 4 x 32 GB DDR4-3200，双通道 |
 | SSD | PCIe 3.0 x4 上的 NVMe |
 | 操作系统 | Windows 11 x64 |
 

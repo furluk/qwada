@@ -8,7 +8,7 @@ QwAda 是 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next** 和 **Mistral 5 Nano** 的�
 放不进显存的专家驻留在系统内存中，因此 24 GB 的显卡也能运行 91 GiB 的模型。程序通过兼容 OpenAI 和 Anthropic 的 API 与它通信。
 QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 
-| 一块 450 W 的 RTX 4090，每个对话 64K token 的维基百科文本 | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
+| 450 W 的 RTX 4090、Ryzen 9 3950X（AVX2，无 AVX-512）、128 GB DDR4-3200<br>每个对话 64K token 的维基百科文本 | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Mistral 5 Nano |
 |---|---:|---:|---:|
 | 模型文件 | 32 GiB | 91 GiB | 55 GiB |
 | 量化格式 | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
@@ -18,10 +18,15 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 | 同时生成四个回复，合计 | **732 token/秒** | **162 token/秒** | **307 token/秒** |
 | 对话中下一条消息的首个 token | 0.06 秒 | 0.36 秒 | 0.44 秒 |
 
+Flash-Next 和 Mistral 的一部分专家由 CPU 从系统内存中计算。这台电脑的 CPU 和 DDR4 内存较旧，对此而言速度偏慢，
+因此换用较新的 CPU 和 DDR5 后，这两个模型的回复生成应当更快（[测试电脑](#rtx-4090-上的实测)）。
+
 ## 功能
 
 - **同时处理最多八个请求。**只要内存足够，每个请求都可以使用完整的上下文：Flash-Next 为 256K token，Qwen4 和 Mistral 为 1M。
   各个回复共用模型的前向计算，并各自提前起草。[并发请求](docs/zh/running.md#并发请求--parallel-n)
+  在 Flash-Next 上，四个对话合计生成的文本比八个更多：八个对话会占满每次计算的所有行，没有空行留给草稿，不同的文本也需要同时从内存读取更多专家。
+  需要保持更多对话时再用八个。
 - **边读边写。**长提示词不会中断正在生成的回复，短消息加入时几乎察觉不到。需要从内存取专家时，同时等待的提示词会一起读取。
 - **记住对话。**只读取新的 token，即使对话包含思考内容、换了槽位也是如此；启用磁盘缓存后，重启后同样有效。
 - **自动分配显存。**上下文内存随每个对话增长，用完后归还给专家。模型运行时，最常用的专家会移到 GPU 上。
@@ -33,7 +38,17 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 ## RTX 4090 上的实测
 
 一个请求，以及同时发送、各有完整上下文的四个请求，通过 API 从客户端一侧测得。上下文为英文维基百科文本（WikiText-2），
-回复是关于这些文本的文章。图表文字为英文。
+回复是关于这些文本的文章。图表文字为英文。[方法、表格和数据](docs/zh/benchmarks/serving.md)
+
+| 测试电脑 | |
+|---|---|
+| GPU | GeForce RTX 4090 24 GB，PCIe 4.0 x16，功耗限制 **450 W**，关闭 ECC，显存超频至 23 Gbps（默认 21）。显示器由另一块显卡驱动 |
+| CPU | 2019 年的 Ryzen 9 3950X，16 核。它**不支持 AVX-512**，因此 CPU 上的专家使用 AVX2 内核计算 |
+| 内存 | 128 GB DDR4-3200，双通道 |
+| SSD、系统 | PCIe 3.0 x4 上的 NVMe，Windows 11 |
+
+**在较新的电脑上，**Flash-Next 和 Mistral 的生成速度应当更快：由 CPU 计算的专家受内存带宽限制，而 DDR5 的带宽更高。引擎还有
+AVX-512 内核，这块 CPU 无法运行。Qwen4 可以完全放进显存，主要取决于 GPU。以上均尚未实测。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
@@ -87,10 +102,6 @@ Flash-Next 可以把 27 GiB 的 n-gram 表留在 SSD 上，上面的图表就是
   <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">
   <img src="assets/ngram-light.svg" alt="n-gram 表在 SSD 上和在内存中时，Flash-Next 的预填充与解码速度">
 </picture>
-
-**测试电脑。**GeForce RTX 4090 24 GB，功耗限制 **450 W**，关闭 ECC，显存超频至 23 Gbps（默认 21），不运行其他任务，显示器由另一块显卡驱动。
-Ryzen 9 3950X、128 GB DDR4-3200、PCIe 3.0 x4 上的 NVMe SSD、Windows 11。
-[方法、表格和数据](docs/zh/benchmarks/serving.md)
 
 > **早期开发阶段。**推理只在这一台电脑上测试过。Linux 版本可用 GCC 13 和 CUDA 13.0 编译，CPU 和 GPU 测试在容器中通过，但 Linux、
 > 其他 Windows 版本和其他 GPU 上的推理尚未测试。Ada 上的质量测量尚未完成。[Ada 平台的执行与验证](docs/zh/precision/ada.md)

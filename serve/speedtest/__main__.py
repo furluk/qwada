@@ -86,10 +86,14 @@ def show_results(found: dict) -> None:
         f"{where.get('cpu') or 'CPU'}" + (f", {dram['name']}" if dram else ""))
     if gpu:
         say(f"under load: GPU {max(g['core_mhz'] for g in gpu):,.0f} MHz, VRAM {max(g['memory_mhz'] for g in gpu):,.0f} MHz")
-    say(f"{'model':24}{'at once':>8}  {'text':8}{'prompt':>8}{'read tok/s':>12}{'write tok/s':>12}{'first s':>9}{'last s':>9}{'next s':>8}")
+    say("Tokens for each request, tokens per second of all together, times from sending until all have their first token or whole reply")
+    say(f"{'':24}{'parallel':>9}  {'':8}{'prompt':>8}{'reply':>7}{'read':>9}{'write':>8}{'first':>14}{'reply':>14}{'follow-up:':>14}")
+    say(f"{'model':24}{'requests':>9}  {'text':8}{'tokens':>8}{'tokens':>7}{'tok/s':>9}{'tok/s':>8}{'token':>14}{'done':>14}{'first token':>14}")
     for r in run.summary(found):
         write = "-" if r["decode"] is None else f"{r['decode']:,.0f}"
-        say(f"{r['alias'][:23]:24}{r['slots']:>8}  {r['text']:8}{run.size(r['n']):>8}{r['prefill']:>12,.0f}{write:>12}{r['first']:>9.2f}{r['last']:>9.2f}{r['next']:>8.2f}")
+        reply = "-" if r["reply"] is None else f"{r['reply']:,.0f}"
+        say(f"{r['alias'][:23]:24}{r['slots']:>9}  {r['text']:8}{run.size(r['n']):>8}{reply:>7}{r['prefill']:>9,.0f}{write:>8}"
+            f"{run.clock(r['first']):>14}{run.clock(r['last']):>14}{run.clock(r['next']):>14}")
     for p in found["problems"]:
         say(f"! {p['text']}")
 

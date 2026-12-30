@@ -225,6 +225,11 @@ class Storing(Kept):
         rows = run.summary({"results": [{**one, "decode": d} for d in (10, None, 30)]})
         self.assertEqual((rows[0]["decode"], rows[0]["reps"]), (20, 3))
 
+    def test_times_as_people_say_them(self):
+        for s, said in ((.1, "0.10 s"), (6.553, "6.55 s"), (15.12, "15.1 s"), (59.94, "59.9 s"), (59.96, "1 min 00 s"), (903, "15 min 03 s"),
+                        (3599.4, "59 min 59 s"), (3599.7, "1 h 00 min"), (3725, "1 h 02 min"), (None, "-")):
+            self.assertEqual(run.clock(s), said)
+
 
 class Measuring(unittest.TestCase):
     """Against this server's own API, with the mock engine behind it."""
@@ -240,18 +245,33 @@ class Measuring(unittest.TestCase):
 
     def test_prompts_have_the_length(self):
         for tokens in (600, 3000):
-            n = self.client.count(self.client.prompt(texts.Texts(), "json", tokens, "Go on."))
+            text, n = self.client.prompt(texts.Texts(), "json", tokens, "Go on.")
+            self.assertEqual(n, self.client.count(text))
             self.assertTrue(tokens - max(8, tokens // 500) <= n <= tokens, (n, tokens))
 
     def test_a_measurement(self):
         parts = []
-        got = measure(self.client, texts.Texts(), "json", texts.KINDS["json"], 2, 2000, parts.append)
-        self.assertEqual(parts, ["first", "next"])
+        got = measure(self.client, texts.Texts(), "json", texts.KINDS["json"], 2, 2000, lambda part, **known: parts.append((part, known.get("read"))))
+        self.assertEqual([p for p, _ in parts], ["first", "first", "next"])
+        self.assertIsNone(parts[0][1])                                                 # nothing is read yet
+        self.assertAlmostEqual(parts[1][1] / got["prefill"], 1, delta=.15)                         # the count takes a prompt with thinking
+        self.assertEqual(parts[2][1], got["prefill"])
         self.assertGreater(got["reply"], 0)
         self.assertGreater(got["prefill"], 0)
         self.assertLessEqual(got["first_of_all"], got["first"])
         self.assertLessEqual(got["first"], got["last"])
         self.assertLessEqual(got["prompt"], 2000)
+
+    def test_when_all_prompts_are_read(self):
+        heard, begins = [], {"a": 0, "b": .2}                            # the first reply is over before the second begins
+
+        def ask(chat, tokens, t0, begun):
+            time.sleep(begins[chat])
+            begun(begins[chat])
+            return chat
+        with mock.patch.object(self.client, "ask", ask):
+            self.assertEqual(self.client.together(["a", "b"], 1, heard.append), ["a", "b"])
+        self.assertEqual(heard, [.2])
 
     def test_an_error_is_told(self):
         with self.assertRaisesRegex(RuntimeError, "."):

@@ -85,7 +85,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
              min-width: 19px; padding: 2px 5px; border-radius: 10px; text-align: center; }
 .pv-link[data-pending] b { color: var(--bg); background: var(--accent); }
 
-.set-open { flex: none; padding: 6px 12px; border-radius: 6px; background: var(--surface); color: var(--fg-2); font: 500 13px/1.2 var(--font-sans); }
+.set-open { flex: none; text-decoration: none; text-align: center; padding: 6px 12px; border-radius: 6px; background: var(--surface); color: var(--fg-2); font: 500 13px/1.2 var(--font-sans); }
 .tools { display: flex; flex: none; gap: 6px; }
 .set-open:hover { background: var(--raised); color: var(--fg); }
 

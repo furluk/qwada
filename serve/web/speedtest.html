@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>QwAda speed test</title>
+<link rel="icon" type="image/svg+xml" href="web/mark.svg">
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/setup.css">
+<link rel="stylesheet" href="web/speedtest.css">
+<script defer src="web/params.js"></script>
+<script defer src="web/fields.js"></script>
+<script defer src="web/charts.js"></script>
+<script defer src="web/speedtest.js"></script>
+<script defer src="web/ram.js"></script>
+</head>
+<body class="setup">
+
+<header class="bar">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">QwAda</span></div>
+  <span class="model">Speed test</span>
+  <span class="grow"></span>
+  <span class="where" id="config"></span>
+  <a class="set-open" href="./">Back to the server</a>
+</header>
+
+<form class="auth" id="auth" hidden>
+  <label for="key">API key</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Required by this server">
+  <button>Connect</button>
+</form>
+<p class="sp-say" id="say" role="alert" hidden></p>
+
+<section class="card sp-now" id="now" aria-live="polite" hidden>
+  <div class="hd"><b id="now-title"></b><span id="now-left"></span></div>
+  <div class="sp-run"><span id="now-text"></span><button type="button" class="quiet" id="stop">Stop</button></div>
+</section>
+
+<main class="su" id="new">
+  <form class="su-form" id="form">
+    <section class="card">
+      <div class="hd"><b>Models</b><span>Of the running configuration</span></div>
+      <div class="sp-rows" id="models"></div>
+    </section>
+    <section class="card">
+      <div class="hd"><b>Requests at once</b><span>Each number is a test of its own</span></div>
+      <div class="sp-chips" id="slots" role="group" aria-label="Requests at once"></div>
+    </section>
+    <section class="card">
+      <div class="hd"><b>Text of the prompts</b><span>Replies on code and JSON are often faster</span></div>
+      <div class="sp-rows" id="texts"></div>
+    </section>
+    <details class="card">
+      <summary class="hd"><b>More</b><span>Shortest prompt, repetitions, RAM</span></summary>
+      <div class="su-body" id="more"></div>
+    </details>
+  </form>
+
+  <aside class="su-side">
+    <section class="card">
+      <div class="hd"><b>RAM for the test</b><span id="limit"></span></div>
+      <div class="su-body col">
+        <p class="sp-p" id="ram-now"></p>
+        <div class="sp-ram" id="ram" hidden>
+          <span id="ram-note" hidden></span><span>More room</span><span id="ram-info"></span><button type="button" class="quiet" id="ram-open">Free up…</button>
+          <p class="sb-say" id="ram-text" aria-live="polite"></p>
+        </div>
+      </div>
+    </section>
+    <section class="card">
+      <div class="hd"><b>What will run</b><span id="time"></span></div>
+      <div class="sp-plan" id="plan"></div>
+      <div class="su-body col">
+        <p class="sp-p">The running model ends for the test and starts again after it, with its settings unchanged. Until then requests are refused. Other programs that use the GPU or much RAM make the results worse.</p>
+        <p class="su-err" id="error" role="alert" hidden></p>
+        <button type="button" class="go" id="start">Start</button>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<section class="sp-old" aria-label="Results">
+  <div class="card">
+    <div class="hd"><b>Results</b><span>Kept on this PC</span></div>
+    <div class="sp-list" id="runs"></div>
+  </div>
+  <div id="result"></div>
+</section>
+
+<dialog class="su-dlg ask" id="ram-ask" aria-labelledby="ram-title">
+  <h2 id="ram-title"></h2>
+  <p id="ram-what" aria-live="polite"></p>
+  <p id="ram-terms">By using RAMMap you accept <a href="https://learn.microsoft.com/en-us/sysinternals/license-terms" target="_blank" rel="noopener noreferrer">its licence terms</a>.</p>
+  <div class="ask-foot">
+    <button type="button" id="ram-close" autofocus></button>
+    <button type="button" class="go" id="ram-go"></button>
+  </div>
+</dialog>
+
+<dialog class="su-dlg ask" id="ask" aria-labelledby="ask-title">
+  <h2 id="ask-title"></h2>
+  <p id="ask-text"></p>
+  <div class="ask-foot"><button type="button" id="ask-no">Cancel</button><button type="button" class="go" id="ask-yes"></button></div>
+</dialog>
+</body>
+</html>

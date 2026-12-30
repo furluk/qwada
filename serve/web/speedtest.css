@@ -1,0 +1,80 @@
+/* The Speed test page; the form is the setup page's */
+body.setup { min-height: 100dvh; padding-bottom: 28px; }
+.sp-say { max-width: 1400px; margin: 0 auto 16px; padding: 0 28px; color: #F07A92; }
+.sp-p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--fg-2); }
+.sp-p b { color: var(--fg); font-weight: 500; font-family: var(--font-mono); }
+.sp-now { max-width: 1344px; margin: 0 auto 16px; border-color: var(--accent); }
+.sp-run { display: flex; align-items: center; gap: 16px; padding: 14px 20px; font-size: 14px; }
+.sp-run > span { flex: 1; }
+.sp-run button, .sp-act button, .sp-act select, .sp-ram > button { padding: 7px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; }
+.sp-run button:disabled, .sp-act button:disabled { opacity: .45; cursor: default; }
+.sp-rows { padding: 6px 20px 12px; }
+.sp-row { display: flex; align-items: center; gap: 12px; padding: 9px 0; font-size: 13.5px; }
+.sp-row + .sp-row { border-top: 1px solid var(--line-soft); }
+.sp-row > label { flex: 1; min-width: 0; cursor: pointer; }
+.sp-row > label small { margin-top: 1px; }
+.su .sp-row > select { width: 170px; flex: none; }
+.sp-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px 20px 20px; }
+.sp-chips label { position: relative; display: grid; place-items: center; width: 46px; height: 38px; border: 1px solid var(--line); border-radius: 6px; font: 500 14px/1 var(--font-mono); cursor: pointer; }
+.sp-chips input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100% !important; height: 100% !important; margin: 0 !important; }
+.sp-chips label:hover { border-color: var(--raised); }
+.sp-chips label:has(:checked) { border-color: var(--accent); background: var(--surface); color: var(--accent); }
+.sp-chips label:has(:focus-visible) { outline: 1px solid var(--accent); outline-offset: 1px; }
+.sp-ram { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font: 400 13px/1.4 var(--font-mono); color: var(--fg-2); }
+.sp-ram > button { margin-left: auto; font-family: var(--font-sans); }
+.sp-ram > .sb-say { flex-basis: 100%; margin: 0; }
+.sp-plan { padding: 6px 20px 2px; }
+.sp-plan > div { padding: 10px 0; font-size: 13px; }
+.sp-plan > div + div { border-top: 1px solid var(--line-soft); }
+.sp-plan h4 { display: flex; justify-content: space-between; gap: 12px; margin: 0; font: 500 13.5px/1.4 var(--font-sans); }
+.sp-plan h4 span { font: 500 12.5px/1.6 var(--font-mono); color: var(--accent); white-space: nowrap; }
+.sp-plan [data-s="tight"] h4 span { color: var(--warn); }
+.sp-plan [data-s="over"] h4 span { color: #F07A92; }
+.sp-plan [data-s="unknown"] h4 span { color: var(--fg-3); }
+.sp-plan p { margin: 3px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--fg-3); overflow-wrap: anywhere; }
+.sp-old { width: 100%; display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; align-items: start; max-width: 1400px; margin: 0 auto; padding: 0 28px; }
+.sp-list { max-height: 640px; overflow: auto; padding: 6px; }
+.sp-list > p { margin: 0; padding: 12px 14px; font-size: 13px; color: var(--fg-3); }
+.sp-list button { display: block; width: 100%; padding: 10px 14px; border-radius: 6px; text-align: left; font-size: 13.5px; }
+.sp-list button:hover, .sp-list button[aria-current="true"] { background: var(--raised); }
+.sp-list small { display: block; color: var(--fg-3); font-size: 12px; overflow-wrap: anywhere; }
+.sp-list i { float: right; font: 500 12px/1.6 var(--font-mono); color: var(--fg-3); }
+.sp-list [data-s="running"] i, .sp-list [data-s="waiting"] i { color: var(--accent); }
+.sp-list [data-s="failed"] i { color: #F07A92; }
+#result { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.sp-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px 20px; margin: 0; padding: 16px 20px; }
+.sp-facts dt { font-size: 12px; color: var(--fg-3); }
+.sp-facts dd { margin: 2px 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.sp-act { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line-soft); }
+.sp-act select { max-width: 330px; border: 0; color: var(--fg); font: 500 13px/1.3 var(--font-sans); }
+.sp-act .grow { flex: 1; }
+.sp-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.sp-tabs button { padding: 5px 10px; border-radius: 6px; font-size: 13px; color: var(--fg-3); }
+.sp-tabs button[aria-pressed="true"] { background: var(--raised); color: var(--fg); }
+.sp-bad { margin: 0; padding: 12px 20px 14px 37px; border-top: 1px solid var(--line-soft); font-size: 13px; color: #F07A92; overflow-wrap: anywhere; }
+.sp-bad li[data-k="out"] { color: var(--warn); }
+.sp-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; padding: 18px 20px 8px; }
+.sp-scroll { overflow-x: auto; padding: 0 20px 16px; }
+.sp-table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
+.sp-table th { padding: 8px 0 8px 16px; font: 400 12px/1.3 var(--font-sans); color: var(--fg-3); text-align: right; border-bottom: 1px solid var(--line); }
+.sp-table td { padding: 7px 0 7px 16px; text-align: right; border-bottom: 1px solid var(--line-soft); }
+.sp-table :is(td, th):first-child { padding-left: 0; text-align: left; }
+.sp-table small { display: block; font-size: 11.5px; color: var(--fg-3); }
+.sp-used { padding: 14px 20px 18px; font-size: 13px; color: var(--fg-2); }
+.sp-used pre { max-height: 420px; overflow: auto; margin: 10px 0 0; padding: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 400 12px/1.5 var(--font-mono); }
+.sp-used li { overflow-wrap: anywhere; }
+#result summary { cursor: pointer; }
+
+/* A chart */
+.ct { margin: 0; min-width: 0; }
+.ct figcaption { font-size: 13.5px; font-weight: 500; }
+.ct figcaption small { display: block; font-weight: 400; font-size: 12px; color: var(--fg-3); }
+.ct-plot { position: relative; margin-top: 8px; }
+.ct-plot svg { display: block; width: 100%; height: auto; overflow: visible; }
+.ct-plot text { font: 400 11.5px var(--font-mono); fill: var(--fg-3); }
+.ct-plot text.val { fill: var(--fg); font-weight: 500; }
+.ct-tip { position: absolute; z-index: 2; pointer-events: none; padding: 8px 10px; border: 1px solid var(--raised); border-radius: 6px; background: var(--surface); font: 400 12px/1.6 var(--font-mono); white-space: nowrap; box-shadow: 0 8px 24px rgba(0, 0, 0, .4); }
+.ct-tip b { display: block; font-weight: 500; }
+.ct-key { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 2px; background: var(--c); }
+.ct-leg { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 12px; color: var(--fg-2); }
+@media (max-width: 1000px) { .sp-old { grid-template-columns: minmax(0, 1fr); padding: 0 16px; } .sp-now { margin: 0 16px 16px; } }

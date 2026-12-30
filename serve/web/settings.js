@@ -138,6 +138,7 @@ async function preview() {
       p.status === "close" && R?.here ? F.el("button", { type: "button", textContent: "Free up RAM…", onclick: openRam }) : null));
   } catch (e) { setError(e.message); }
 }
+document.addEventListener("ram-freed", () => { if (dlg.open && V) preview(); });
 function show(answer) { V = answer; drawFields(); drawNotes(); preview(); drawSettings(); }
 const refresh = async model => show(await ask(`v1/settings${model ? `?model=${encodeURIComponent(model)}` : ""}`));
 function setError(why) { $("#set-error").hidden = !why; text($("#set-error"), why); }

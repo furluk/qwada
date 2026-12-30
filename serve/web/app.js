@@ -507,6 +507,8 @@ function draw() {
   const pct = weights && num(ld.percent) ? ld.percent : null;
   text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
   $("#pbar").hidden = !weights; $("#pbar").classList.toggle("wait", !pct); $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
+  $("#open-speed").hidden = !M.settings;
+  if (M.speedtest) setState("loading", "Speed test");
   text($("#model"), eng.model || "");
   drawModels(models, eng.model);
   drawSide(M.hardware || {}, M.hardware_static || {}, hist, eng, reqs[0]);

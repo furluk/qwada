@@ -2256,6 +2256,25 @@ class LiveRate(unittest.TestCase):
         engine.progress = (4090, 4090)                               # read to its end: nobody's any more
         self.assertEqual([r["prefill_done"] for r in self.svc.slot_table()[0][:3]], [None, None, 4090])
 
+    def test_each_slot_has_its_reading_speed(self):
+        now = time.time()
+        self.live([(0, 0, 9, 0, 0, 0), (1, 0, 9, 0, 0, 0), (2, 5, 9, 1, 0, 0)], now)
+        for i, prompt in enumerate((4000, 4090, 5000)):
+            self.svc.live_reqs[i][0].update(prompt_tokens=prompt, first_token=None, started=now - 3 + i)
+        engine = self.svc.engine
+        engine.max_context, engine.alive, engine.progress, engine.prefill_tok_s_mean = 8192, lambda: True, (1000, 4090), 9000.0
+        engine.prompt_read = (12000.0, None)
+        self.svc._note(1, [], st=self.svc.live_reqs[2][0], rate=[])         # its prompt is read
+        self.assertEqual([r["prefill_tok_s"] for r in self.svc.slot_table()[0]], [None, 9000.0, 12000.0, None])
+        extra = self.svc.telemetry_extra()                                  # one after the other: they share the second
+        self.assertEqual((extra["slot_prefill_tok_s"], extra["prefill_tok_s_mean"]), ([0.0, 4500.0, 6000.0, 0.0], 10500.0))
+        extra = self.svc.telemetry_extra()                                  # the read that ended counts in one sample
+        self.assertEqual((extra["slot_prefill_tok_s"], extra["prefill_tok_s_mean"]), ([0.0, 9000.0, 0.0, 0.0], 9000.0))
+        engine.progress = None
+        self.svc.live_reqs[1][0]["first_token"] = now
+        self.svc.slot_reads = {0: (3000.0, 512.5), 3: (5000.0, 512.5)}       # read together: they add up
+        self.assertEqual(self.svc.telemetry_extra()["prefill_tok_s_mean"], 8000.0)
+
     def test_the_live_line_prints_at_most_every_two_seconds(self):
         now = time.time()
         self.live([(0, 10, 100, 1.0, 0, 0)], now)

@@ -230,6 +230,21 @@ class ProcessEngine:
         if self.batch:
             self.__dict__.setdefault("_tl", threading.local()).read_ms = value
 
+    # How this thread's request read its prompt: (tok/s, the joint read it was part of or None); None: not known.
+    @property
+    def prompt_read(self) -> tuple[float, object] | None:
+        return getattr(self.__dict__.setdefault("_tl", threading.local()), "prompt_read", None)
+
+    @prompt_read.setter
+    def prompt_read(self, value):
+        self.__dict__.setdefault("_tl", threading.local()).prompt_read = value
+
+    def _note_read(self, rate: float | None):
+        """A PP line's speed. After a joint read there is one token left to read, whose speed says nothing."""
+        self.prefill_tok_s_mean = rate
+        if rate and not (self.prompt_read and self.prompt_read[1]):
+            self.prompt_read = (rate, None)
+
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
@@ -791,7 +806,7 @@ class ProcessEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    self._note_read(float(f[4]) if len(f) >= 5 else None)
                 if not stopped and cancel.is_set():
                     # stop during the prompt read, not after the first token
                     self._send("STOP")
@@ -1113,12 +1128,15 @@ class ProcessEngine:
         carry = [0, 0]            # draft counts (accepted, offered) of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
+        self.prompt_read = None
 
         def note_joint(read):          # (reused tokens, ms) of a joint read: this request's first run finds it all held
             if read is not None:
                 if not first:
                     first.append(read[0])
                 self.read_ms += read[1]
+                if read[1] > 0:                # (the requests of one joint read share its time)
+                    self.prompt_read = ((len(prompt) - read[0]) * 1000 / read[1], read[1])
         try:
             note_joint(turn.read)
             while True:   # loops when a request alone in a slot returns to solo
@@ -1468,7 +1486,7 @@ class ProcessEngine:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress = None
-        self.prefill_tok_s_mean = None
+        self.prefill_tok_s_mean = self.prompt_read = None
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
@@ -1532,7 +1550,7 @@ class ProcessEngine:
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))
-                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        self._note_read(float(f[4]) if len(f) >= 5 else None)
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
                         if silence > 0 and rate > 0 and chunk > 0:   # the next chunk, as long as this one

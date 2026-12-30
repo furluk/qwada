@@ -93,7 +93,7 @@ class Http(unittest.TestCase):
         self.assertEqual(set(m["hardware"]), {"gpus", "cpu", "ram_used", "ram_total", "swap_used", "swap_total", "cpu_temp", "ram_temp", "disk_read_mb"})
         self.assertIsInstance(m["hardware"]["gpus"], list)
         self.assertEqual(set(m["hardware_static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
-        self.assertEqual(set(m["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
+        self.assertEqual(set(m["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "slot_prefill_tok_s", "gpus"})
 
     def test_the_expert_total_is_reported_with_or_without_spill(self):
         self.engine.info = {"expert_slots": 24576, "spill_experts": 0, "spill_total": 24576, "spill_bytes": 0}
@@ -333,7 +333,7 @@ class PerGpu(unittest.TestCase):
         self.assertEqual(snap["static"]["gpus"], [{"index": 0, "name": "Card 0"}, {"index": 1, "name": "Card 1"}])
         self.assertEqual((snap["static"]["driver"], snap["static"]["cuda"]), ("610.57.04", "13.3"))
         self.assertEqual(set(snap["static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
-        self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
+        self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "slot_prefill_tok_s", "gpus"})
         self.assertEqual(set(snap["now"]), {"gpus", "cpu", "ram_used", "ram_total", "swap_used", "swap_total", "cpu_temp", "ram_temp", "disk_read_mb"})
 
     def test_history_keeps_the_speeds_slots_and_cards(self):
@@ -343,7 +343,7 @@ class PerGpu(unittest.TestCase):
         for _ in range(70):
             tel.record(tel.sample())
         snap = tel.snapshot()
-        self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
+        self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "slot_prefill_tok_s", "gpus"})
         self.assertEqual(len(snap["history"]["tok_s"]), 60)
         self.assertEqual(snap["history"]["tok_s"][-1], 12.35)
         self.assertEqual(snap["history"]["slot_tok_s"], [[1.23] * 60, [0.0] * 60])     # one series per slot
@@ -358,6 +358,8 @@ class PerGpu(unittest.TestCase):
         for rates in ([5.0], [5.0], [6.0, 2.0]):
             tel.record({"gpus": [], "slot_tok_s": rates})
         self.assertEqual(tel.snapshot()["history"]["slot_tok_s"], [[5.0, 5.0, 6.0], [None, None, 2.0]])
+        tel.record({"gpus": [], "slot_prefill_tok_s": [9000.0, 0.0]})
+        self.assertEqual(tel.snapshot()["history"]["slot_prefill_tok_s"], [[9000.0], [0.0]])
 
     def test_disk_counters_unavailable(self):
         tel = Telemetry.__new__(Telemetry)

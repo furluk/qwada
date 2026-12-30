@@ -131,6 +131,7 @@ class Service:
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
         self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request
         self.slot_last: dict[int, dict] = {}            # per slot: context held and draft counts of its last request
+        self.slot_reads: dict[int, tuple] = {}          # per slot: the engine's `prompt_read` since the last speed sample
         self.waiting: dict[int, dict] = {}              # single stream: requests waiting for the turn
         self.best: dict[str, dict] = {}                 # fastest whole request since start: "decode", "prefill"
         self.history = collections.deque(maxlen=500)    # finished requests, newest last
@@ -571,8 +572,17 @@ class Service:
 
     def telemetry_extra(self) -> dict:
         """This model's speeds, for the hardware sampler behind GET /metrics."""
-        return {"tok_s": self._tok_s(), "prefill_tok_s_mean": self._prefill_tok_s_mean(),
-                "slot_tok_s": [r["tok_s"] for r in self.slot_table()[0]]}
+        rows = self.slot_table()[0]
+        with self.status_lock:
+            ended, self.slot_reads = self.slot_reads, {}
+        for r in rows:
+            if r["state"] == "prefill" and r["prefill_tok_s"]:
+                ended[r["id"]] = (r["prefill_tok_s"], None)
+        # each slot's part of the reading speed: joint reads add up, reads one after the other share the second
+        turns = len({joint or -1 - slot for slot, (_, joint) in ended.items()})
+        reads = [ended[r["id"]][0] / turns if r["id"] in ended else 0.0 for r in rows]
+        return {"tok_s": self._tok_s(), "prefill_tok_s_mean": sum(reads) or self._prefill_tok_s_mean(),
+                "slot_tok_s": [r["tok_s"] for r in rows], "slot_prefill_tok_s": reads}
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S (summed over parallel requests); 0.0 when idle."""
@@ -660,7 +670,7 @@ class Service:
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
                    "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
                    "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
-                   "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
+                   "prefill_tok_s": held.get("read"), "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
                    "last_reply": {**held["reply"], "at": held["at"]} if held.get("reply") else None}
             if i in by_slot:
@@ -671,7 +681,9 @@ class Service:
                 windows = st.get("windows") or 0
                 row.update(state="decoding" if decoding else "prefill", api=st.get("api"), model=st.get("model"),
                            tok_s=round(self._rate_of(st, rate), 1), generated=gen, max_tokens=st.get("max_tokens"),
-                           prompt_tokens=prompt, prefill_done=done, ctx_used=prompt + gen, reused=st.get("reused"),
+                           prompt_tokens=prompt, prefill_done=done,
+                           prefill_tok_s=st.get("read_tok_s") if decoding else
+                           getattr(self.engine, "prefill_tok_s_mean", None) if done else None, ctx_used=prompt + gen, reused=st.get("reused"),
                            ttft_s=round(st["first_token"] - st["started"], 2) if decoding and st.get("started")
                            else None,
                            draft_len=round(st.get("window_tokens", 0) / windows, 2) if windows else None)
@@ -998,6 +1010,10 @@ class Service:
                 s["windows"], s["window_tokens"] = windows()
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
+                read = getattr(self.engine, "prompt_read", None)
+                s["read_tok_s"] = read[0] if read else None
+                if read:                                # for the next sample: a short read ends between two
+                    self.slot_reads[self._slot_of(s)] = read
             (self.rate if rate is None else rate).append((time.time(), n))   # live rate window
             for ev in evs:
                 if ev.kind == "reasoning":
@@ -1165,7 +1181,7 @@ class Service:
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                  max_tokens=max_new, slot=None, reused=None,
+                                  max_tokens=max_new, slot=None, reused=None, read_tok_s=None,
                                   api="anthropic" if path == "/v1/messages" else "openai",
                                   model=getattr(self.request_ctx, "model", None) or self.model)
                         if par:
@@ -1366,7 +1382,11 @@ class Service:
                             self.tokens_done["prompt_tokens"] += seen
                             self.tokens_done["output_tokens"] += n
                             if st.get("slot") is not None:
-                                self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
+                                read, read_ms = seen - (last.get("reused") or 0), last.get("prompt_ms") or 0
+                                self.slot_last[st["slot"]] = {"ctx": seen + n,
+                                                              "read": round(read * 1000 / read_ms, 1)
+                                                              if read > 0 and read_ms > 0 else st.get("read_tok_s"),
+                                                              "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"), "at": time.time(),
                                                               "reply": {"generated": n, "max_tokens": st.get("max_tokens")}}
                             ft = st.get("first_token")

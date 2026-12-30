@@ -157,8 +157,21 @@ function drawSide(hw, st, hist, eng, r) {
 }
 
 /* ---- Speed ---- */
-const SC = ["var(--accent)", "#81B8FF", "#D0ACFF", "#F3C6AA", "#65C6EF", "#ABB0FA", "#F2A8D2", "#B6D88B"], SD = ["", "7 3", "1.5 3", "8 3 1.5 3"];
-const off = new Set();       // decode lines switched off: "t" (total) and slot numbers
+const SC = ["#338ced", "#d28e05", "#00a888", "#e76624", "#9887ef", "#e24d8b", "#0aac23", "#c050c0"];
+const off = new Set();       // slots switched off in both charts
+// the slots' series on top of each other: [the tops of all, sample by sample; the bands from the bottom up]
+function stacked(series, shown) {
+  const n = series[0]?.length || 0, tops = Array.from({ length: n }, (_, i) => series.some(a => a[i] != null) ? 0 : null), bands = [];
+  series.forEach((a, k) => {
+    if (!shown[k] || !a.some(v => v > 0)) return;
+    const from = tops.slice(); a.forEach((v, i) => { if (tops[i] !== null) tops[i] += v || 0; });
+    bands.push({ k, from, to: tops.slice() });
+  });
+  return [tops, bands];
+}
+const band = (b, y) => { const at = b.to.flatMap((v, i) => v === null ? [] : [i]), x = i => (i / (b.to.length - 1) * 100).toFixed(2);
+  return `<polygon points="${at.map(i => `${x(i)},${y(b.to[i]).toFixed(2)}`).concat(at.toReversed().map(i => `${x(i)},${y(b.from[i]).toFixed(2)}`)).join(" ")}" fill="${SC[b.k % 8]}" fill-opacity=".8"/>`
+    + lines(b.to, y).map(p => poly(p, `stroke="var(--panel)" stroke-width="1"`)).join(""); };
 let offFor = 0;              // the slot count `off` was set up for
 const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
 // A running server may still expose only the short request list. Keep contiguous
@@ -185,43 +198,31 @@ function drawHero(live, hist, reqs, best, averages, slots, total) {
   html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
   $("#dec-v").classList.toggle("idle", !liveDec);
 
-  if (offFor !== total) { offFor = total; off.clear(); if (total >= 4) off.add("t"); }
+  if (offFor !== total) { offFor = total; off.clear(); }
   const ss = multi ? Array.from({ length: total }, (_, k) => tail((hist.slot_tok_s || [])[k])) : [tail(hist.tok_s)];
-  const agg = tail(hist.tok_s);
   $("#chips").hidden = !multi;
   if (multi) {
-    const items = [["t", "Total", "var(--fg)", ""]].concat(ss.map((_, k) => [String(k), `s${k + 1}`, SC[k % 8], SD[k % 4]]));
-    html($("#chips"), `<div class="cks" role="group" aria-label="Decode lines">${items.map(x => `<button type="button" class="ck" data-k="${x[0]}" aria-pressed="${!off.has(x[0])}" style="color:${x[2]}"><i class="bx"></i>`
-      + `<svg viewBox="0 0 12 6"><line x1="0" x2="12" y1="3" y2="3" stroke="${x[2]}" stroke-width="1.8" ${x[3] ? `stroke-dasharray="${x[3]}"` : ""}/></svg>${x[1]}</button>`).join("")}</div>`);
+    const items = ss.map((_, k) => [String(k), `s${k + 1}`, SC[k % 8]]);
+    html($("#chips"), `<div class="cks" role="group" aria-label="Slots in both charts">${items.map(x => `<button type="button" class="ck" data-k="${x[0]}" aria-pressed="${!off.has(x[0])}" ><i class="bx" style="color:${x[2]}"></i>${x[1]}</button>`).join("")}</div>`);
   }
-  const showT = multi && !off.has("t"), vis = ss.map((_, k) => !multi || !off.has(String(k)));
+  const vis = ss.map((_, k) => !multi || !off.has(String(k))), [tops, bands] = multi ? stacked(ss, vis) : [ss[0], []];
   const peak = a => Math.max(0, ...a.filter(num));
-  const max = nice(Math.max(showT ? peak(agg) : 0, ...ss.map((a, k) => vis[k] ? peak(a) : 0), 40));
-  const y = v => 100 - 4 - Math.min(v, max) / max * 92;
-  let svg = grid([0, .25, .5, .75]);
-  const labels = [];
-  ss.forEach((a, k) => {
-    if (!vis[k]) return;
-    lines(a, y).forEach(p => { svg += poly(p, `stroke="${SC[k % 8]}" stroke-width="${multi ? 1.3 : 1.7}" ${multi && SD[k % 4] ? `stroke-dasharray="${SD[k % 4]}"` : ""}`); });
-  });
-  const anyS = vis.some(Boolean) && multi;
-  if (showT) lines(agg, y).forEach(p => { svg += poly(p, `stroke="${anyS ? "var(--fg)" : "var(--accent)"}" stroke-width="1.8"`); });
-  let lab = "";
-  const end = a => { const s = stats(a); return s ? y(s.last) : null; };
-  if (showT && end(agg) != null) { labels.push(end(agg)); lab += `<span class="cl" style="top:${end(agg).toFixed(1)}%;color:${anyS ? "var(--fg)" : "var(--accent)"}">All</span>`; }
-  if (!multi && end(ss[0]) != null) { labels.push(end(ss[0])); lab += `<span class="cl" style="top:${end(ss[0]).toFixed(1)}%;color:${SC[0]}">s1</span>`; }
-  html($("#dec-chart"), `<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Decode tokens per second, last 60 seconds">${svg}</svg>${lab}${ticks(max, labels)}`);
+  const max = nice(Math.max(peak(tops), 40)), y = v => 100 - 4 - Math.min(v, max) / max * 92;
+  const newest = stats(tops), end = newest ? y(newest.last) : null;
+  html($("#dec-chart"), `<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Decode tokens per second, last 60 seconds${multi ? ", the slots on top of each other" : ""}">${grid([0, .25, .5, .75])}${bands.map(b => band(b, y)).join("")}`
+    + lines(tops, y).map(p => poly(p, `stroke="${multi ? "var(--fg)" : "var(--accent)"}" stroke-width="1.7"`)).join("") + `</svg>`
+    + (end === null ? "" : `<span class="cl" style="top:${end.toFixed(1)}%;color:${multi ? "var(--fg)" : "var(--accent)"}">${!multi ? "s1" : vis.every(Boolean) ? "All" : "Sum"}</span>`) + ticks(max, end === null ? [] : [end]));
 
   // the live read rate while reading, else the newest finished request's that read part of its prompt
   const rp = reqs.find(x => x.prompt_ms > 0 && readOf(x) > 0), lastPre = rp ? readOf(rp) / (rp.prompt_ms / 1000) : null;
-  const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
+  const livePre = (reading || slots.some(s => s.state === "prefill" && s.prefill_tok_s > 0)) && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
   const pre = livePre ? live.prefill_tok_s_mean : lastPre;
   text($("#pre-k"), livePre ? "Prefill" : lastPre != null ? "Prefill · Last request" : "Prefill");
   html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
-  const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
-  const pmax = nice(Math.max(1000, ...pa.filter(num)));
-  html($("#pre-chart"), `<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Prefill tokens per second, last 60 seconds">${grid([0, .5])}`
-    + lines(pa, v => 100 - 4 - Math.min(v, pmax) / pmax * 92).map(p => poly(p, `stroke="var(--fg)" stroke-width="1.6"`)).join("") + `</svg>${ticks(pmax, [])}`);
+  const [ptops, pbands] = multi ? stacked(ss.map((_, k) => tail((hist.slot_prefill_tok_s || [])[k])), vis) : [tail(hist.prefill_tok_s_mean), []];
+  const pmax = nice(Math.max(1000, peak(ptops))), py = v => 100 - 4 - Math.min(v, pmax) / pmax * 92;
+  html($("#pre-chart"), `<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Prefill tokens per second, last 60 seconds${multi ? ", divided among the slots that read" : ""}">${grid([0, .5])}${pbands.map(b => band(b, py)).join("")}`
+    + lines(ptops, py).map(p => poly(p, `stroke="var(--fg)" stroke-width="1.6"`)).join("") + `</svg>${ticks(pmax, [])}`);
   html($("#pre-last"), r && num(r.prompt_tokens) ? `<b>${fmt(r.prompt_tokens)}</b> tok${num(r.prompt_ms) ? ` in <b>${(r.prompt_ms / 1000).toFixed(2)}</b> s` : ""}` : "-");
   text($("#pre-hit"), r && r.prompt_tokens > 0 && num(r.reused) ? `${Math.round(r.reused / r.prompt_tokens * 100)}%` : "-");
 
@@ -256,21 +257,23 @@ const ACC_NOTE = "Accept: drafts accepted over offered, from the slot's last fin
 // every slot keeps its row: an idle one shows its last figures dimmed, so the grid never changes shape
 function slotRows(rows, series) {
   const dense = rows.length > 4, max = nice(Math.max(20, ...rows.flatMap(s => series[s.id].filter(num))));
-  let h = `<div class="sl${dense ? " dense" : ""}"><div class="rw h"><span style="grid-column:1">Slot</span><span class="e" style="grid-column:2">tok/s</span><span class="sk" style="grid-column:3">Last 60 s</span><span class="e" style="grid-column:4">Output tok</span><span class="e cx" style="grid-column:5">Context</span><span class="e" style="grid-column:6" title="${ACC_NOTE}">Accept</span></div>`;
+  let h = `<div class="sl${dense ? " dense" : ""}"><div class="rw h"><span style="grid-column:1">Slot</span><span class="e" style="grid-column:2" title="Prompt tokens read per second: now, or in the slot's last request">Prefill</span><span class="e" style="grid-column:3" title="Tokens written per second">Decode</span><span class="sk" style="grid-column:4">Decode, 60 s</span><span class="e" style="grid-column:5">Output tok</span><span class="e cx" style="grid-column:6">Context</span><span class="e" style="grid-column:7" title="${ACC_NOTE}">Accept</span></div>`;
   rows.forEach(s => {
     const a = series[s.id], st = busyStats(a), api = API[s.api] || s.api || "", acc = accept(s), hit = prefixHit(s);
     const pre = s.state === "prefill", run = s.is_processing;
-    const rate = !run ? "-" : pre ? (num(s.prefill_done) && s.prompt_tokens ? `${Math.min(100, Math.round(s.prefill_done / s.prompt_tokens * 100))}%` : "…") : fmt(s.tok_s);
+    const rate = !run || pre ? "-" : fmt(s.tok_s), share = pre && num(s.prefill_done) && s.prompt_tokens ? Math.min(1, s.prefill_done / s.prompt_tokens) : null;
     h += `<div class="rw${run ? "" : " idle"}"${pre ? ` title="Reading the prompt"` : ""}><span class="p nm" style="grid-column:1">Slot ${s.id + 1}${dense ? `<span class="u"> · ${run ? esc(api) : "Idle"}</span>` : ""}</span>`
-      + `<span class="p rate e" style="grid-column:2">${rate}</span>${spark(a, max)}`
-      + `<span class="p e" style="grid-column:4">${run ? `${fmt(s.generated)}${num(s.max_tokens) ? `<span class="u">/${lim(s.max_tokens)}</span>${bar(s.generated / s.max_tokens)}` : ""}` : "-"}</span>`
-      + `<span class="p e cx" style="grid-column:5">${kt(s.ctx_used || 0)}<span class="u">/${kt(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
-      + `<span class="p e" style="grid-column:6">${acc != null ? `${acc}<span class="u">%</span>` : "-"}</span>`
+      + `<span class="p e${pre ? " rate" : ""}" style="grid-column:2">${num(s.prefill_tok_s) && s.prefill_tok_s > 0 ? fmt(s.prefill_tok_s) : pre ? "…" : "-"}${pre ? bar(share || 0) : ""}</span>`
+      + `<span class="p e${pre ? "" : " rate"}" style="grid-column:3">${rate}</span>${spark(a, max)}`
+      + `<span class="p e" style="grid-column:5">${run ? `${fmt(s.generated)}${num(s.max_tokens) ? `<span class="u">/${lim(s.max_tokens)}</span>${bar(s.generated / s.max_tokens)}` : ""}` : "-"}</span>`
+      + `<span class="p e cx" style="grid-column:6">${kt(s.ctx_used || 0)}<span class="u">/${kt(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
+      + `<span class="p e" style="grid-column:7">${acc != null ? `${acc}<span class="u">%</span>` : "-"}</span>`
       + (dense ? "" : `<span class="s" style="grid-column:1">${run ? esc(api) : "Idle"}</span>`
-        + `<span class="s e" style="grid-column:2">${pre ? "Read" : st ? `Avg ${Math.round(st.avg)}` : ""}</span>`
-        + `<span class="s e" style="grid-column:4">${num(s.ttft_s) ? `TTFT ${s.ttft_s.toFixed(1)} s` : ""}</span>`
-        + `<span class="s e cx" style="grid-column:5">${hit != null ? `Hit ${hit}%` : ""}</span>`
-        + `<span class="s e" style="grid-column:6">${num(s.draft_len) ? `Draft ${s.draft_len.toFixed(1)}` : ""}</span>`) + `</div>`;
+        + `<span class="s e" style="grid-column:2">${pre ? share !== null ? `Read ${Math.round(share * 100)}%` : "Waits" : ""}</span>`
+        + `<span class="s e" style="grid-column:3">${st && !pre ? `Avg ${Math.round(st.avg)}` : ""}</span>`
+        + `<span class="s e" style="grid-column:5">${num(s.ttft_s) ? `TTFT ${s.ttft_s.toFixed(1)} s` : ""}</span>`
+        + `<span class="s e cx" style="grid-column:6">${hit != null ? `Hit ${hit}%` : ""}</span>`
+        + `<span class="s e" style="grid-column:7">${num(s.draft_len) ? `Draft ${s.draft_len.toFixed(1)}` : ""}</span>`) + `</div>`;
   });
   return h + `</div>`;
 }

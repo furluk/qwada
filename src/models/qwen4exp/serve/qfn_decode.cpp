@@ -253,6 +253,12 @@ inline int QfnRequest::before_window(int T, int64_t) {
             if (!runtime_.pending.empty()) qwada::core::decode_events().tag(1u << 1);
             runtime_.apply_pending(true);
         }
+        // what the conversation before this one left in the session goes back once it is copied to the cache
+        if (runtime_.kv_late && runtime_.kvd.copied()) {
+            if (adapt_thr.joinable()) adapt_thr.join();
+            if (copy_live) { runtime_.src.commit_exchanges(); copy_live = false; }
+            if (!release_others() || !runtime_.kv_release(*runtime_.rsp, p + runtime_.kKvGrowCells, runtime_.err)) return 2;
+        }
         // the elastic KV: the next window's cells backed before it runs (between windows, rare)
         if (runtime_.kv_floor > 0 && (p + T + 64 > qwada::core::session_kv_cells(*runtime_.rsp) ||
                                       (runtime_.dflash2 && runtime_.dflash2->wants_grant(p + T + 64)))) {

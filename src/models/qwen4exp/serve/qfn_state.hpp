@@ -252,6 +252,8 @@ private:
     qwada::core::ConversationCheckpointDeferral ckd{};
     qwada::core::ConversationKvDeferral kvd{};   // a parked conversation's cells, copied beside the next request
     bool kv_spare{};   ///< a session backs more cells than it needs; no expert waits for them
+    bool kv_late{};    ///< one does and experts wait for its VRAM: it goes back beside the windows
+    bool kv_tails{};   ///< a session may hold shared RAM past its cells
     std::vector<qwada::core::SessionState> rviews{};
     qwada::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
@@ -336,6 +338,7 @@ private:
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* qwada::kernels::kVerifyMaxT + 64;   // a decoding session's next window
+    static constexpr int64_t kShortRead = 4096;      // tokens a prompt reads as fast with fewer experts to lend
     static constexpr int64_t kFastReadChunk = 8192;   // a long prompt read in smaller chunks takes far longer
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     ElasticBudget kv_budget;
@@ -485,6 +488,8 @@ private:
     /// Whether `s` may go on backing more than `cells`: nothing in VRAM waits for them.
     bool keep_spare_cells(const qwada::core::SessionState& s, int64_t cells);
     bool release_spare_cells(std::string& e) override;
+    bool release_late_cells(std::string& e);
+    bool kv_ram_trim(std::string& e);
     uint64_t row_hash(int t);
     bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e, int64_t pad = 0);
     std::vector<std::pair<double, int>> idle_list(const qwada::core::SessionState* s, bool any);

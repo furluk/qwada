@@ -98,6 +98,15 @@ void QfnRequest::validate_incoming() {
     }
 }
 
+// The cells the other sessions back past what they need go back.
+bool QfnRequest::release_others() {
+    runtime_.kv_spare = runtime_.kv_late = false;
+    const int64_t solo_cells = in_slot ? (int64_t) solo_book.live.size() : (int64_t) runtime_.live.size();
+    int64_t given = 0;
+    return runtime_.kv_give_back(solo_cells, runtime_.rsp, in_slot ? slot_b : -1, nullptr, given, runtime_.err,
+                                 runtime_.kKvGrowCells);
+}
+
 Flow QfnRequest::make_room() {
     // the elastic KV: every cell this request writes is backed before anything (a restore, a slot's copy, the
     // read) writes it
@@ -111,15 +120,12 @@ Flow QfnRequest::make_room() {
     defer_peer.emplace(runtime_.peer_defer);
     runtime_.peer_defer = !in_slot;
     const int64_t solo_cells = in_slot ? (int64_t) solo_book.live.size() : (int64_t) runtime_.live.size();
-    if (runtime_.kv_spare && (int64_t) qwada::core::session_kv_grow_bytes(*runtime_.rsp, kv_need + runtime_.kKvGrowCells) >
-                                 runtime_.kv_room()) {   // spare cells go before any expert
-        runtime_.kv_spare = false;
-        int64_t given = 0;
-        if (!runtime_.kv_give_back(solo_cells, runtime_.rsp, in_slot ? slot_b : -1, nullptr, given, runtime_.err,
-                                    runtime_.kKvGrowCells)) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
-            return Flow::error;
-        }
+    const bool grows = (int64_t) qwada::core::session_kv_grow_bytes(*runtime_.rsp, kv_need + runtime_.kKvGrowCells) >
+                       runtime_.kv_room();
+    // spare cells go before any expert, and before a long read, which lends experts
+    if (((runtime_.kv_spare && grows) || (runtime_.kv_late && (grows || n > runtime_.kShortRead))) && !release_others()) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
     }
     kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true, kv_need + runtime_.kKvWindowCells);
     if (!kv_ok && runtime_.kv_short) {   // the other sessions' spare cells first

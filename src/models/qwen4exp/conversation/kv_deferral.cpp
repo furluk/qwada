@@ -97,6 +97,8 @@ void ConversationKvDeferral::wait(int64_t cells) {
     for (int64_t v; (v = safe_.load(std::memory_order_acquire)) < cells;) safe_.wait(v, std::memory_order_acquire);
 }
 
+bool ConversationKvDeferral::copied() const { return image_ == nullptr || safe_.load(std::memory_order_acquire) == kAll; }
+
 bool ConversationKvDeferral::finish(std::string& error) {
     if (worker_.joinable()) worker_.join();
     image_ = owner_ = nullptr;

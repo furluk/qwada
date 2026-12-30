@@ -243,6 +243,7 @@ private:
     void slot_draft_out() override;
     Flow slot_bind() override;
     void validate_incoming() override;
+    bool release_others();
     Flow make_room() override;
     bool can_stream_disk() const override { return true; }
     Flow restore_image() override;

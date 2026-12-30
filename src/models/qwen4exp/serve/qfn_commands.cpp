@@ -10,7 +10,14 @@
 namespace qwada::models::qwen4exp::serve {
 
 bool QfnRuntime::windows_in_flight() { return piped && pipe_inflight(); }
-bool QfnRuntime::next_batch_window() { return piped ? pump(true) : batch_step(); }
+bool QfnRuntime::next_batch_window() {
+    if (piped) return pump(true);
+    if (kv_late && kvd.copied()) {
+        if (ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
+        if (!release_late_cells(err)) { std::printf("ERR %s\n", err.c_str()); return false; }
+    }
+    return batch_step();
+}
 // a request reads its prompt through every stage: the groups in flight finish first
 bool QfnRuntime::drain_windows() { return !piped || pipe_drain(); }
 

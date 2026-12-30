@@ -139,7 +139,7 @@ After the given seconds without requests, the engine frees VRAM for other progra
 conversations stay, and the next request wakes it in seconds.
 
 - **Linux:** all of its VRAM. The driver moves the GPU state to host memory; the server stays awake when that would not fit in free RAM
-  with 8 GiB to spare.
+  with 8 GiB to spare. WSL2's driver cannot do this, so the server stays awake there.
 - **Windows:** the expert cache, most of its VRAM. Dense weights, KV and buffers stay on the card, because the driver cannot suspend a
   process there.
 

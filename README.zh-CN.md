@@ -229,7 +229,7 @@ bin\qwada.exe serve --config qwada_config.json
 我从 Adamant 创建了这个分支，希望提升自己那台较老工作站上的推理性能。Adamant 源自 Basalt，Basalt 则源自 Strata。
 [Adamant](https://github.com/nixcat-dev/adamant) · [Basalt](https://github.com/jesdga95/basalt) · [Strata](https://github.com/Niko1221/Strata)
 
-衷心感谢 Qwen、Strata、Adamant、Basalt 和 Unsloth 的开发者。感谢你们出色的工作，也感谢你们以允许他人继续开发和使用的许可分享成果，让 QwAda 这样的项目成为可能。
+衷心感谢 Qwen、Mistral AI、Strata、Adamant、Basalt 和 Unsloth 的开发者。感谢你们出色的工作，也感谢你们以允许他人继续开发和使用的许可分享成果，让 QwAda 这样的项目成为可能。
 
 - 两个 Qwen 模型均由 Qwen 团队发布。[Qwen3.8-Flash-Next（Qwen Community License 1.0）](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) · [Qwen4-35B-A3B（Apache 2.0）](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE)
 - Mistral AI 发布了 NemoChonk Nano 95B-A7B Preview，采用附带商业条款的修改版 MIT 许可证；Basalt 发布了该模型包，以及本移植所改编的引擎代码。[检查点](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [模型包](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)

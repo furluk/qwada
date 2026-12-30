@@ -135,8 +135,8 @@ bool QfnRuntime::stream_to_disk(const qwada::core::ConversationView& view, const
 // `kept`: the tokens of the outgoing conversation the session goes on holding (the request continues from its
 // own chain), 0 when another conversation takes the session
 bool QfnRuntime::park_current(size_t held, int64_t kept) {
-    ckd_finish();
     if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
+    ckd_finish();
     // below the token minimum: store nothing, evict nothing
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) {
         qwada::log::info("qwada serve", "conversation cache: %zu tokens below the minimum %d, not parked",
@@ -559,11 +559,18 @@ int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, 
 }
 
 // An idle engine (no request, no slot decoding): one idle conversation whose time is up leaves VRAM and the expert
-// cache maps what it held, while the cache is below its full size.  False when none went (`e` set on a failure).
+// cache maps what it held, while the cache is below its full size.  Its cells are copied beside what comes next and go
+// back after that (kv_late).  False when none went (`e` set on a failure).
 bool QfnRuntime::park_idle_engine(std::string& e) {
+    if (kv_late && !kvd.copied()) return true;
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes() || idle_list(nullptr, false).empty())
         return false;
     if (!kv_drain(e)) return false;
+    if (kvd.ready() && stages.empty() && !(dflash2 && dflash2->uses_mtp())) {
+        for (const auto& idle : idle_list(nullptr, false))
+            if (park_one(idle.second, e, false, true) || !e.empty()) return e.empty();
+        return false;
+    }
     const int64_t before = xcache.slots();
     const int64_t got = park_idle(nullptr, 1, false, e);
     if (got <= 0 || !cache_regrow(got, e)) return false;
@@ -575,8 +582,9 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
 // Idle conversation `b` (a batch slot; -1: the solo session's) out of VRAM, its K/V cells beyond the base back to the
 // driver: into the RAM tier when the RAM a capture must leave admits it, else nothing is copied when the disk tier
 // holds it.  False when it stays in VRAM (`e` empty) or its cells could not be given back (`e` set).  `drop`: it leaves
-// VRAM even when neither tier can hold it, to be read again if it goes on.
-bool QfnRuntime::park_one(int b, std::string& e, bool drop) {
+// VRAM even when neither tier can hold it, to be read again if it goes on.  `beside`: its cells leave for RAM beside
+// what comes next, and back it until then.
+bool QfnRuntime::park_one(int b, std::string& e, bool drop, bool beside) {
     ckd_finish();
     const auto t0 = Clock::now();
     qwada::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
@@ -626,13 +634,15 @@ bool QfnRuntime::park_one(int b, std::string& e, bool drop) {
         return false;
     }
     size_t bytes = 0;
+    std::vector<qwada::core::ConversationKvPiece> cells;
     if (to_ram) {
         try {
             qwada::core::SavedConversation image;
             const std::vector<ConvCheckpoint> none;
             const qwada::core::ConversationView bare{ids, imgs, none, cvec, dflash2, store};
             if (!qwada::core::conversation_snapshot_save(image, bare, *cap, g,
-                    static_cast<const qwada::core::QsaState*>(nullptr), se) ||
+                    static_cast<const qwada::core::QsaState*>(nullptr), se, {}, nullptr, nullptr, {},
+                    beside ? qwada::core::ConversationDeferredCapture{&ckd, &cells} : qwada::core::ConversationDeferredCapture{}) ||
                 (mtp_kv != nullptr && !mtp.save_store(store, (int64_t) ids.size(), image.kv.emplace_back(), se))) {
                 qwada::log::warn("qwada serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return false;
@@ -645,7 +655,9 @@ bool QfnRuntime::park_one(int b, std::string& e, bool drop) {
             image.checkpoints = std::move(cks);
             image.disk_prefix = b >= 0 ? bs[(size_t) b].disk_prefix : solo_out ? solo_out->disk_prefix : disk_prefix;
             bytes = image.bytes();
+            const void* state = image.live.state_a.data();
             conversations->put_slot(std::move(image), bs.size());
+            if (!cells.empty()) kvd.start(std::move(cells), u, state);
             for (auto& sc : conversations->take_spilled()) spill_parked(std::move(sc));
         } catch (const std::bad_alloc&) {
             qwada::log::warn("qwada serve", "%s's idle conversation stays in VRAM: allocation failed", who.c_str());
@@ -659,8 +671,12 @@ bool QfnRuntime::park_one(int b, std::string& e, bool drop) {
     ids.clear();
     imgs.clear();
     cks.clear();
-    if (!qwada::core::session_kv_unmap(u, kv_base(u), e)) { e = "elastic KV: " + e; return false; }
-    qwada::core::session_kv_forget(u);   // its shared RAM stays behind it until another conversation needs it
+    if (kvd.holds(u)) {
+        kv_late = true;
+    } else {
+        if (!qwada::core::session_kv_unmap(u, kv_base(u), e)) { e = "elastic KV: " + e; return false; }
+        qwada::core::session_kv_forget(u);   // its shared RAM stays behind it until another conversation needs it
+    }
     if (batch_spec && (b >= 0 || solo_out == nullptr || solo_draft_in0)) drop_draft(store);
     ++kv_moves;
     char where[64];

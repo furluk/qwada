@@ -13,7 +13,7 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 }
 
 Flow Request::restore() {
-    runtime_.ckd_finish();   // the last request's checkpoint may still be on its way to the host
+    runtime_.ckd_state_finish();   // the last request's checkpoint may still be on its way to the host
     runtime_.cur = ids;
     // The conversation cache's keys are int32: one narrow view per request, so a parked entry or a checkpoint
     // is matched by one bulk compare over the slice instead of a per-token scan.
@@ -148,7 +148,10 @@ Flow Request::restore() {
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : qwada::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+        runtime_.kvd_finish();   // it may be the one still being copied
+        incoming.emplace(runtime_.conversations->take(parked.index));
+    }
     runtime_.trim_conversations();
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
@@ -237,6 +240,7 @@ Flow Request::restore() {
         if (!incoming && !stream_disk) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
+                runtime_.kvd_finish();
                 incoming.emplace(runtime_.conversations->take(again.index));
                 in_tokens = again.tokens;
                 in_live = again.live;

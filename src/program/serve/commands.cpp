@@ -91,10 +91,10 @@ Flow Runtime::dispatch() {
             got = try_next_line(line);
             if (!got) capture_idle();
         }
-        // The conversations whose time in VRAM is up leave now, one of them even before a waiting request: it runs with
-        // the experts they displaced.
+        // The conversations whose time in VRAM is up leave, one of them even before a waiting request: it runs with the
+        // experts they displaced.  The others go one a second.
         std::string pe;
-        while (park_idle_engine(pe) && !got && !(got = try_next_line(line))) {}
+        (void) park_idle_engine(pe);
         if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
         // After a second, service other idle slots and the VRAM timeout.
         if (!got) report_cache();
@@ -104,8 +104,7 @@ Flow Runtime::dispatch() {
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
             if (got) break;
-            parking = parking && park_idle_engine(pe);
-            if (pe.empty()) (void) release_spare_cells(pe);
+            if (release_spare_cells(pe)) parking = parking && park_idle_engine(pe);
             report_cache();
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;

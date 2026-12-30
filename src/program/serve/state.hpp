@@ -150,6 +150,8 @@ public:
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     virtual void ckd_finish() {}
+    virtual void ckd_state_finish() {}   ///< the running state only; a parked conversation's cells go on
+    virtual void kvd_finish() {}         ///< before a parked conversation is taken out of the cache
     /// An idle engine: the K/V cells its sessions back beyond their conversations go back to the driver.
     virtual bool release_spare_cells(std::string&) { return true; }
     /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM (to the disk tier

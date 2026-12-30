@@ -66,6 +66,7 @@ void Runtime::trim_conversations() {
     const auto avail = qwada::core::conversation_available_memory();
     if (!avail) return;
     const uint64_t floor = conversation_floor();
+    if (*avail >= floor) return;
     ckd_finish();
     const size_t freed = conversations->trim_to_floor(*avail, floor);
     if (!freed) return;

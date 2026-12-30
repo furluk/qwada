@@ -26,6 +26,8 @@ as it does without `--parallel`, but with a smaller expert cache when the expert
 
 On one GPU, a slot takes VRAM for its state, KV and draft KV with its first request, out of the expert cache. A finished conversation
 stays in its slot until other requests have run for 15 seconds. It then moves to RAM, and the experts get the slot's VRAM back.
+When a new prompt of up to 4,096 tokens takes over a long conversation's slot, it is read at once: the VRAM goes back to the experts beside its
+reply, when the long conversation has been copied to RAM. Shared RAM (`kv-ram-mib`) goes back when another conversation needs it.
 The start-up plan sets aside about 54 MiB per slot for window graphs, and 108 MiB for 16-row windows.
 
 Each slot keeps three checkpoints: the end of the system prompt, so requests that share a long one read it once, and the ends of the last two

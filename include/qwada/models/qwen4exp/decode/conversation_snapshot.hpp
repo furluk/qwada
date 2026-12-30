@@ -121,6 +121,8 @@ public:
     /// A copy out of this session's cells is under way.
     bool holds(const SessionState& session) const { return image_ != nullptr && owner_ == session.qsa_states; }
     void wait(int64_t cells);
+    /// Every cell has left the session.
+    bool copied() const;
     /// False if the copy failed (the image is then unusable).
     bool finish(std::string& error);
 

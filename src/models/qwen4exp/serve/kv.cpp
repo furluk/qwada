@@ -330,7 +330,7 @@ std::vector<QfnRuntime::KvShare> QfnRuntime::kv_share(qwada::core::SessionState&
             const int64_t held = (int64_t) qwada::core::session_kv_ram_held(u);
             order[i] = i;
             rank[i] = i == 0 ? 1 : held > 0 && !qwada::core::session_kv_at_home(u, all[i].cells) ? 0 : works[i] ? 3 : 2;
-            if (rank[i] != 0) left += held;
+            left += rank[i] != 0 ? held : std::max<int64_t>(0, held - (int64_t) qwada::core::session_kv_ram_bytes(u, all[i].cells));
         }
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return rank[a] != rank[b] ? rank[a] < rank[b] : all[a].cells > all[b].cells;
@@ -387,6 +387,7 @@ bool QfnRuntime::kv_ram_make_room(const std::vector<KvShare>& shares, std::strin
         return need <= (int64_t) ram->free_bytes() || takes || qwada::core::session_kv_ram_cells(u) == 0 ||
                !qwada::core::session_kv_at_home(u, qwada::core::session_kv_cells(u)) || kv_ram_drop(u, e);
     };
+    if (need > (int64_t) ram->free_bytes() && !kv_ram_trim(e)) return false;
     if (!give(ss)) return false;
     if (!bslot_ss.empty())
         for (const auto& u : bslot_ss[0])
@@ -455,6 +456,8 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
         });
     };
     if (share) {
+        if (kv_tails && qwada::core::session_kv_ram_bytes(s, cells) >
+                qwada::core::session_kv_ram_held(s) + qwada::core::qsa_kv_ram()->free_bytes() && !kv_ram_trim(e)) return false;
         plan();
         if (idle_prompt && shares[0].pool < cells) {   // the kept prompt buffers go before any cell
             idle_prompt.reset();
@@ -694,12 +697,9 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     qwada::core::vmm::Transfer pages(xcache.segment_bytes(), gap ? gap + xcache.segment_bytes() - 1 : 0);
     if (kvd.holds(s)) kvd_finish();
     if (!qwada::core::session_kv_unmap(s, cells, e, &pages)) { e = "elastic KV: " + e; return false; }
-    if (empty) {   // its shared RAM stays behind it until another conversation needs it (kv_ram_make_room)
-        qwada::core::session_kv_forget(s);
-    } else if (qwada::core::session_kv_ram_cells(s) > cells && !qwada::core::session_kv_ram_resize(s, g, cells, e)) {
-        e = "elastic KV: " + e;
-        return false;
-    }
+    // its shared RAM stays behind it until another conversation needs it (kv_ram_make_room, kv_ram_trim)
+    if (empty) qwada::core::session_kv_forget(s);
+    else if (qwada::core::session_kv_ram_cells(s) > cells) kv_tails = true;
     // the arenas give back whole extents, so a cut inside one frees nothing
     grant_prefix(prefix, store);
     if (!cache_regrow(returned + (int64_t) (mapped - qwada::core::session_kv_mapped_bytes(s)), e, &pages)) return false;
@@ -715,17 +715,44 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     return true;
 }
 
+// Whether `s` keeps what it backs past `cells` for now: always while every expert fits, else before a short read, which
+// would wait longer for it to go than more experts gain.
 bool QfnRuntime::keep_spare_cells(const qwada::core::SessionState& s, int64_t cells) {
-    if (kv_floor <= 0 || !xcache.segmented() || xcache.mapped_bytes() < xcache.full_bytes() ||
-        (dflash2 && dflash2->uses_mtp())) return false;
+    if (kv_floor <= 0 || !xcache.segmented() || (dflash2 && dflash2->uses_mtp())) return false;
+    const bool full = xcache.mapped_bytes() >= xcache.full_bytes();
+    if (!full && (cells > kShortRead + kKvGrowCells || cells > qwada::core::session_kv_pool(s))) return false;
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
-    kv_spare = kv_spare || qwada::core::session_kv_mapped_bytes(s) > qwada::core::session_kv_bytes_for(s, cells);
+    if (qwada::core::session_kv_mapped_bytes(s) > qwada::core::session_kv_bytes_for(s, cells)) (full ? kv_spare : kv_late) = true;
+    return true;
+}
+
+// Between requests, beside the slots' windows: what a short read left behind goes back once it is copied to the
+// conversation cache.
+bool QfnRuntime::release_late_cells(std::string& e) {
+    kv_late = false;
+    int64_t given = 0;
+    return kv_give_back((int64_t) live.size(), nullptr, -1, nullptr, given, e, kKvGrowCells);
+}
+
+// The shared RAM that sessions hold past their cells goes back.
+bool QfnRuntime::kv_ram_trim(std::string& e) {
+    if (!kv_tails) return true;
+    kv_tails = false;
+    std::vector<qwada::core::SessionState*> all{&ss};
+    if (!bslot_ss.empty())
+        for (const auto& u : bslot_ss[0]) all.push_back(u.get());
+    for (qwada::core::SessionState* s : all) {
+        const int64_t cells = qwada::core::session_kv_cells(*s);
+        if (qwada::core::session_kv_ram_cells(*s) <= cells) continue;
+        if (kvd.holds(*s)) kvd_finish();
+        if (!qwada::core::session_kv_ram_resize(*s, g, cells, e)) { e = "elastic KV: " + e; return false; }
+    }
     return true;
 }
 
 bool QfnRuntime::release_spare_cells(std::string& e) {
-    if (!kv_spare) return true;
-    kv_spare = false;
+    if (!kv_spare && !kv_late) return true;
+    kv_spare = kv_late = false;
     int64_t given = 0;
     return kv_give_back((int64_t) live.size(), nullptr, -1, nullptr, given, e, kKvGrowCells);
 }

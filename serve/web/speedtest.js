@@ -115,7 +115,7 @@ function drawPlan() {
   if (!P) { $("#plan").replaceChildren(); text($("#time"), ""); return; }
   text($("#time"), P.seconds ? `About ${lasting(P.seconds)}` : "");
   text($("#limit"), `Up to ${gib(P.limit)}`);
-  $("#ram-now").replaceChildren(el("b", { textContent: gib(P.ram.free) }), " free now", ...(P.ram.held ? [" + ", el("b", { textContent: gib(P.ram.held) }), " that the running model gives back"] : []), `, of ${gib(P.ram.total)}. The real figure is read again before each model starts.`);
+  $("#ram-now").replaceChildren(el("b", { textContent: gib(P.ram.free) }), " free now", ...(P.ram.held ? [" + about ", el("b", { textContent: gib(P.ram.held) }), " that the running model gives back"] : []), `, of ${gib(P.ram.total)}. The real figure is read again before each model starts.`);
   $("#plan").replaceChildren(...P.combos.flatMap(c => [
     ...c.loads.map(l => el("div", { data: { s: l.status } }, el("h4", {}, `${title(c.alias)}, ${atOnce(c.slots)}`, el("span", { textContent: WORDS[l.status] })),
       el("p", { textContent: `Prompts of ${l.lengths.map(count).join(", ")} tokens${l.need ? `, ${gib(l.need)}` : ""}.${l.status === "tight" ? " Close other programs, or free up RAM." : ""}` }),

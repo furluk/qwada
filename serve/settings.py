@@ -19,7 +19,7 @@ from serve.engine.flags import flag_value
 from serve.engine.vision import check_gpu, child_env
 from serve.security import allowed_hosts_of, exposed_without_key
 from serve.setup import plan
-from serve.setup.catalog import MODELS
+from serve.setup.catalog import GIB, MODELS
 from serve.setup.machine import read_machine
 
 LIVE = ("temperature", "top-p", "top-k", "min-p", "repetition-penalty", "presence-penalty", "frequency-penalty", "max-tokens",
@@ -364,7 +364,8 @@ class Settings:
         if held is None:
             return self.machine, 0.0
         used = plan.memory(held[0], plan.decided(held[1], self.machine), self.machine).ram_total - plan.ram_reserve(held[1].shared)
-        return self.machine, max(min(used, self.machine.ram - self.machine.free_ram), 0.0)
+        peak = getattr(current.engine, "peak_ram", lambda: None)()      # the plan counts what the model may grow to
+        return self.machine, max(min(used, self.machine.ram - self.machine.free_ram, peak / GIB if peak else used), 0.0)
 
     def ram(self) -> dict:
         """GiB of RAM: all, free now, and what the loaded model would give back."""

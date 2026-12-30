@@ -37,6 +37,8 @@ import time
 from array import array
 from pathlib import Path
 
+import psutil
+
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.engine import lifeline, logfile, suspend
@@ -486,6 +488,14 @@ class ProcessEngine:
             return f"{status}, last error in its log: {err}"
         last = next((x for x in reversed(lines) if x.startswith("qwada")), "")
         return f"{status}, last log line: {last}" if last else f"{status}, nothing in its log"
+
+    def peak_ram(self) -> int | None:
+        """The most bytes of RAM the engine has held, pinned ones included; None where the system does not tell. What it holds
+        now would not do: pinned memory stays in RAM, but Windows stops counting it once the working set is emptied."""
+        try:
+            return getattr(psutil.Process(self.proc.pid).memory_info(), "peak_wset", None)
+        except (psutil.Error, AttributeError):
+            return None
 
     def alive(self) -> bool:
         proc = self.proc                                 # read once: restart()/close() may clear it

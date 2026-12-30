@@ -136,7 +136,7 @@ bool QfnRuntime::stream_to_disk(const qwada::core::ConversationView& view, const
 // own chain), 0 when another conversation takes the session
 bool QfnRuntime::park_current(size_t held, int64_t kept) {
     if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
-    ckd_finish();
+    ckd_state_finish();
     // below the token minimum: store nothing, evict nothing
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) {
         qwada::log::info("qwada serve", "conversation cache: %zu tokens below the minimum %d, not parked",
@@ -162,6 +162,15 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         }
     }
     if (to_disk && !disk_wants) return true;
+    // One that cannot fit there changes nothing in the RAM tier, so it does not wait for the copy into it.
+    size_t least = 0;
+    std::string le;
+    const uint64_t tier = (uint64_t) o.conversation_cache_mib << 20;
+    const uint64_t taken = held + (o.conversation_cache_dynamic ? conversations->slot_bytes() : 0);
+    const bool may_fit = !stages.empty() ||
+        !qwada::core::conversation_snapshot_bytes({live, live_imgs, checks, cvec_cached, dflash2}, *rsp, g, mtp_kv, least, le) ||
+        (taken <= tier && least <= tier - taken) || conversations->supersedes(live, live_imgs, checks, cvec_cached);
+    if (may_fit) kvd_finish();
     // before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold nothing
     // the outgoing chain does not, apart from the tail this conversation rewrote)
     if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
@@ -186,6 +195,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         conversations->can_fit(reuse.bytes(), held + conversations->slot_bytes())) {
         reuse.ready.kv = std::move(reuse.kv);
         reuse.ready.disk_prefix = disk_prefix;
+        kvd_finish();
         if (conversations->put(std::move(reuse.ready), held + conversations->slot_bytes())) {
             qwada::log::info("qwada serve", "conversation cache: parked %zu tokens from idle capture, %zu bytes",
                              live.size(), conversations->bytes());
@@ -250,7 +260,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     const uint64_t ceiling = (uint64_t) o.conversation_cache_mib << 20;
     // Fixed budgets exclude idle batch slots. A dynamic ceiling includes them.
     if (dynamic) held += conversations->slot_bytes();
-    const bool ram_room = !to_disk && (!dynamic || capture_admit(additional, floor)) &&
+    const bool ram_room = !to_disk && may_fit && (!dynamic || capture_admit(additional, floor)) &&
                           conversations->make_room(estimate, held);
     // Do not strand evictions if admission or the following capture fails.
     for (auto& s : conversations->take_spilled()) spill_parked(std::move(s));
@@ -390,7 +400,7 @@ void QfnRuntime::capture_idle() {
         return;
     }
     if ((int64_t) live.size() < o.conversation_cache_min_tokens || capture_interrupted()) return;
-    ckd_finish();
+    ckd_state_finish();   // a parked conversation's cells go on: nothing here touches the conversations in the cache
     std::string why;
     if (mtp_on && !mtp.use_main(why)) return;
     const bool save = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);

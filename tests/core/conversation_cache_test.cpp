@@ -268,6 +268,10 @@ int main() {
         check(!cache.supersedes_richer(std::vector<int32_t>{1, 2, 3, 4, 30, 31}, {},
                                        std::vector<ConversationCheckpoint>{cp({1, 2, 3, 4, 30})}, true),
               "another conversation on the same root supersedes nothing");
+        check(cache.supersedes(slot_ids, {}, slot_chain, true) && !cache.supersedes(slot_ids, {}, slot_chain, false) &&
+                  !cache.supersedes(std::vector<int32_t>{1, 2, 3, 4, 30, 31}, {},
+                                    std::vector<ConversationCheckpoint>{cp({1, 2, 3, 4, 30})}, true),
+              "supersedes says what the drop would do");
         check(cache.size() == 1 && cache.superseded() == 0, "the predicate changes nothing");
         const auto sib = cache.best(std::vector<int64_t>{1, 2, 3, 4, 40}, {}, true);
         check(sib.tokens == 4, "a sibling still borrows the root");

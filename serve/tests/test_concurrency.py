@@ -245,6 +245,10 @@ class SlotRows(Slots):
         kept = self.get("/slots")[slot]
         self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 40, 30))
         self.assertGreater(kept["ctx_used"], 20)
+        row = self.svc.history[-1]
+        self.assertEqual(kept["last_reply"]["generated"], row["output_tokens"])
+        self.assertGreaterEqual(kept["last_reply"]["max_tokens"], row["output_tokens"])
+        self.assertIsNone(self.get("/slots")[(slot + 1) % 3]["last_reply"])
         self.assertEqual(self.get("/slots")[(slot + 1) % 3]["drafts_offered"], None)
 
     def test_waiting_requests_are_listed_oldest_first(self):

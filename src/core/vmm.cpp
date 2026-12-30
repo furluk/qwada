@@ -7,6 +7,10 @@
 
 namespace qwada::core::vmm {
 namespace {
+// Where the driver starts looking for a range: past the addresses it gives allocations. A driver may report no more free
+// VRAM than it has addresses left there, so large ranges among them would make the figure too small.
+constexpr CUdeviceptr kRanges = 1ull << 38;
+
 struct Fns {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
     CUresult (CUDAAPI* attribute)(int*, CUdevice_attribute, CUdevice) = nullptr;
@@ -87,7 +91,8 @@ uint64_t granularity() {
 uint8_t* reserve(uint64_t bytes) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
-    if (!v.ok || v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
+    if (!v.ok || (v.reserve(&va, (size_t) bytes, 0, kRanges, 0) != CUDA_SUCCESS &&
+                  v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS)) return nullptr;
     return reinterpret_cast<uint8_t*>(va);
 }
 

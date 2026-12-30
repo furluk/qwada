@@ -96,7 +96,7 @@
 
 ## 方法
 
-- **设置：**[调优配置](../../../example_tuned_qwada_config.json)，不启用 `exclusive-cuda` 和磁盘缓存。单个请求使用 `parallel` 1，四个请求使用
+- **设置：**[调优配置](../../../example_tuned_qwada_config.json)，不启用 `exclusive-cuda`、磁盘缓存和 `short-read`。单个请求使用 `parallel` 1，四个请求使用
   `parallel` 4 和 `slot-full-context`。Flash-Next 的 `kv-ram-mib` 为 12,672，Mistral 为 21,504，足够四个完整的上下文。
   n-gram 表在内存中时，Flash-Next 的四个槽位使用 6,336，`conversation-cache-min-free-mib` 为 3,072，每个对话可达 128K。
 - **提示词：**英文维基百科文本（WikiText-2），比标明的上下文最多短 4 %，为回复留出空间。每个请求从不同位置开始，最长的提示词之间内容有重叠。温度为 0，推理强度为最低。

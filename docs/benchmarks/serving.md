@@ -98,7 +98,7 @@ Decode in tokens per second, with 16K tokens of context per request. Each run: [
 
 ## Method
 
-- **Settings:** [the tuned configuration](../../example_tuned_qwada_config.json) without `exclusive-cuda` and the disk cache. One request ran with
+- **Settings:** [the tuned configuration](../../example_tuned_qwada_config.json) without `exclusive-cuda`, the disk cache and `short-read`. One request ran with
   `parallel` 1, four with `parallel` 4 and `slot-full-context`. `kv-ram-mib` was 12,672 on Flash-Next and 21,504 on Mistral, enough for four full
   contexts. With the n-gram table in RAM, four slots on Flash-Next had 6,336 and `conversation-cache-min-free-mib` 3,072, which is room for 128K each.
 - **Prompts:** English Wikipedia text (WikiText-2), up to 4 % shorter than the context named, so that the reply fits. Each request starts at

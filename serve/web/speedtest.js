@@ -171,10 +171,10 @@ function csv(run) {
 }
 const fact = (name, value) => value ? [el("div", {}, el("dt", { textContent: name }), el("dd", { textContent: value }))] : [];
 function facts(r) {
-  const m = r.machine || {}, gpu = r.loads.map(l => l.gpu).filter(Boolean);
+  const m = r.machine || {}, gpu = r.loads.map(l => l.gpu).filter(Boolean), most = k => Math.max(...gpu.map(g => g[k]));
   return el("dl", { className: "sp-facts" }, ...fact("Config file", `${r.config.name}${r.config.changed ? ", with changes that were not saved" : ""}`), ...fact("QwAda", (r.version || "").replace(/^qwada /, "")),
-    ...fact("GPU", m.gpu && `${m.gpu.replace(/^NVIDIA (GeForce )?/, "")}${m.power_limit ? ` at ${Math.round(m.power_limit)} W` : ""}, driver ${m.driver}`), ...fact("CPU and RAM", m.cpu && `${m.cpu.trim()}, ${Math.round(m.ram)} GiB`),
-    ...fact("Under load", gpu.length && `${Math.max(...gpu.map(g => g.core_mhz))} MHz, up to ${Math.round(Math.max(...gpu.map(g => g.power_w)))} W and ${Math.max(...gpu.map(g => g.temperature))} °C`),
+    ...fact("GPU", m.gpu && `${m.gpu.replace(/^NVIDIA (GeForce )?/, "")}${m.power_limit ? ` at ${Math.round(m.power_limit)} W` : ""}, driver ${m.driver}`), ...fact("CPU and RAM", m.cpu && `${m.cpu.trim()}, ${Math.round(m.ram)} GiB${m.dram ? ` ${m.dram.name}, ${m.dram.modules} ${m.dram.modules === 1 ? "module" : "modules"}` : ""}`),
+    ...fact("Under load", gpu.length && `GPU ${chartNum(most("core_mhz"))} MHz, VRAM ${chartNum(most("memory_mhz"))} MHz, up to ${Math.round(most("power_w"))} W and ${Math.round(most("temperature"))} °C`),
     ...fact("Time", r.ended ? lasting(r.ended - r.started) : ""), ...fact("Text file", r.ask.own));
 }
 function modelCard(r, alias) {

@@ -41,11 +41,13 @@ def smi(card: str, *fields: str) -> list[str]:
 
 def machine(card: str) -> dict:
     """What the numbers were measured on."""
+    from serve.util import dram
     from serve.util.telemetry import cpu_name
     got = smi(card, "name", "driver_version", "power.limit", "memory.total")
     gpu = dict(zip(("name", "driver", "power_limit", "memory"), got)) if len(got) == 4 else {}
     return {"gpu": gpu.get("name"), "driver": gpu.get("driver"), "power_limit": gpu.get("power_limit"), "vram_mib": gpu.get("memory"),
-            "cpu": cpu_name(), "ram": psutil.virtual_memory().total / GIB, "system": sys.platform}
+            "cpu": cpu_name(), "ram": psutil.virtual_memory().total / GIB, "dram": dram.describe(),
+            "system": sys.platform}
 
 
 def environment() -> dict:

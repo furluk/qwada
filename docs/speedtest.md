@@ -20,8 +20,8 @@ The loaded model ends for the test and starts again after it, with its settings 
 test is over, new ones are refused with a 503. **Stop** keeps what was measured, and **Continue** goes on from there later.
 
 The results stay on this PC, in `~/.cache/qwada/speedtests`. Each test keeps the whole config with its file name, the QwAda version, the
-GPU with its power limit, the driver and the measurements. The page shows them as charts and tables, compares two tests, and exports CSV
-and JSON.
+GPU with its power limit, driver and clocks under load, the CPU, the RAM and the measurements. On Linux, the speed of the RAM can only be
+read as root. The page shows the results as charts and tables, compares two tests, and exports CSV and JSON.
 
 ## In the terminal
 

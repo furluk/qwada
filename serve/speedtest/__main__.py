@@ -81,8 +81,11 @@ def show_plan(view: dict) -> None:
 
 def show_results(found: dict) -> None:
     where = found["machine"] or {}
+    dram, gpu = where.get("dram"), [x["gpu"] for x in found["loads"] if x["gpu"]]
     say(f"\n{found['id']}  {found['state']}  {found['config']['name']}  {where.get('gpu') or 'GPU'} at {where.get('power_limit') or '?'} W, "
-        f"{where.get('cpu') or 'CPU'}")
+        f"{where.get('cpu') or 'CPU'}" + (f", {dram['name']}" if dram else ""))
+    if gpu:
+        say(f"under load: GPU {max(g['core_mhz'] for g in gpu):,.0f} MHz, VRAM {max(g['memory_mhz'] for g in gpu):,.0f} MHz")
     say(f"{'model':24}{'at once':>8}  {'text':8}{'prompt':>8}{'read tok/s':>12}{'write tok/s':>12}{'first s':>9}{'last s':>9}{'next s':>8}")
     for r in run.summary(found):
         write = "-" if r["decode"] is None else f"{r['decode']:,.0f}"

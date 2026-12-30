@@ -132,8 +132,9 @@ public:
     /// The slot's conversation is gone, and its cells with it.
     bool release(int slot, std::string& err);
     /// Before a read of `rows` rows in passes, of `all` the prompts still have, that ends at position `last`: the other slots'
-    /// rows go to RAM until the readers' own fit in VRAM and the copies can lend what the longest passes take. First those
-    /// whose place is there, then any of a slot that does not decode (`alone`: none does).
+    /// rows go to RAM until the readers' own fit in VRAM and the copies can lend what the longest passes take. First what
+    /// any slot holds past its conversation goes back, then go the rows whose place is there, then any of a slot that does not
+    /// decode (`alone`: none does).
     bool make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, bool alone, std::string& err);
     /// Then, for a slot that reads `rows` rows from position `pos` on: its rows the read uses most come back to VRAM.
     bool bring(int slot, int64_t pos, int64_t rows, std::string& err);
@@ -195,7 +196,10 @@ private:
     bool rows_out(int slot, const std::vector<size_t>& which, std::string& err);
     bool rows_in(int slot, const std::vector<size_t>& which, size_t kept, std::string& err);
     size_t to_ram_before(int slot) const;
+    size_t rows_within(int slot) const;
+    size_t ram_within(int slot) const;
     size_t spare() const;
+    bool trim(int slot, std::string& err);
     bool make_room(size_t need, std::string& err);
     bool tidy(std::string& err);
 

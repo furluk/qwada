@@ -751,7 +751,7 @@ bool QfnRuntime::kv_ram_trim(std::string& e) {
 }
 
 bool QfnRuntime::release_spare_cells(std::string& e) {
-    if (!kv_spare && !kv_late) return true;
+    if ((!kv_spare && !kv_late) || (kv_late && !kvd.copied())) return true;
     kv_spare = kv_late = false;
     int64_t given = 0;
     return kv_give_back((int64_t) live.size(), nullptr, -1, nullptr, given, e, kKvGrowCells);

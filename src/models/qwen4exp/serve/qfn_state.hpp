@@ -427,8 +427,8 @@ private:
     int pcie_num_of(double f);
     qwada::core::Verifier& stage_verb(int st);
     void ckd_finish() override;
-    void ckd_state_finish();   ///< the running state only; the parked cells' copy goes on
-    void kvd_finish();
+    void ckd_state_finish() override;
+    void kvd_finish() override;
     /// Before cells below `cells` of `s` are written: what is still being copied out of them has left.
     void kv_hold(const qwada::core::SessionState& s, int64_t cells) {
         constexpr int64_t kPast = 64;   // the page and the pooled spare row past the last cell
@@ -494,7 +494,7 @@ private:
     bool kv_give_back(int64_t ss_keep, const qwada::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e, int64_t pad = 0);
     std::vector<std::pair<double, int>> idle_list(const qwada::core::SessionState* s, bool any);
     int64_t park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e, bool in_shared_ram = false, bool drop = false);
-    bool park_one(int b, std::string& e, bool drop = false);
+    bool park_one(int b, std::string& e, bool drop = false, bool beside = false);
     bool park_idle_engine(std::string& e) override;
     Flow enc_command(const std::string& cmd) override;
     bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) override;

@@ -122,8 +122,11 @@ Flow QfnRequest::make_room() {
     const int64_t solo_cells = in_slot ? (int64_t) solo_book.live.size() : (int64_t) runtime_.live.size();
     const bool grows = (int64_t) qwada::core::session_kv_grow_bytes(*runtime_.rsp, kv_need + runtime_.kKvGrowCells) >
                        runtime_.kv_room();
-    // spare cells go before any expert, and before a long read, which lends experts
-    if (((runtime_.kv_spare && grows) || (runtime_.kv_late && (grows || n > runtime_.kShortRead))) && !release_others()) {
+    // spare cells go before any expert, and before a long read, which lends experts; a short one does not wait for
+    // those still being copied
+    const bool lends = runtime_.kv_late && n > runtime_.kShortRead;
+    if ((lends && runtime_.live.empty() && !runtime_.kv_release(*runtime_.rsp, 0, runtime_.err)) ||
+        ((lends || (grows && (runtime_.kv_spare || (runtime_.kv_late && runtime_.kvd.copied())))) && !release_others())) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }

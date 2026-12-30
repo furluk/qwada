@@ -10,8 +10,8 @@ Each request behind the tables: [serving-data.csv](serving-data.csv).
 | | |
 |---|---|
 | GPU | GeForce RTX 4090 24 GB, **450 W** power limit, ECC off, VRAM overclocked to 23 Gbps (stock: 21), PCIe 4.0 x16. A second card drives the monitors |
-| CPU | Ryzen 9 3950X (16 cores, AVX2) |
-| RAM | 4 x 32 GB DDR4-3200 |
+| CPU | Ryzen 9 3950X (16 cores, AVX2, no AVX-512) |
+| RAM | 4 x 32 GB DDR4-3200, two channels |
 | SSD | NVMe on PCIe 3.0 x4 |
 | OS | Windows 11 x64 |
 

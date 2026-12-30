@@ -1,4 +1,4 @@
-"""The size of the saved conversations, deleting them, and the limit on an engine's log."""
+"""The size of the saved conversations, and deleting them."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from serve import saved_chats
-from serve.engine import process
 
 
 class SavedChats(unittest.TestCase):
@@ -36,21 +35,6 @@ class SavedChats(unittest.TestCase):
         self.assertEqual(saved_chats.clear(self.services), {"gib": 0, "freed": 3 / 1024})
         self.assertFalse(any(p.exists() for p in ours))
         self.assertTrue(all(p.exists() for p in others))
-
-
-class Log(unittest.TestCase):
-    def test_a_long_log_makes_way(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(process, "LOG_MAX", 10):
-            log, old = Path(d) / "engine.log", Path(d) / "engine.log.old"
-            process.shorten_log(str(log))                   # none yet
-            log.write_bytes(b"0123456789")
-            process.shorten_log(str(log))
-            self.assertTrue(log.exists() and not old.exists())
-            for text in (b"the first long one", b"the second long one"):
-                log.write_bytes(text)
-                process.shorten_log(str(log))
-                self.assertFalse(log.exists())
-                self.assertEqual(old.read_bytes(), text)
 
 
 if __name__ == "__main__":

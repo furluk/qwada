@@ -489,7 +489,7 @@ def parallel_count(text: str) -> int:
 
 
 def budget_count(text: str) -> int:
-    """argparse type: a token count, a whole number >= 0 (0: none)."""
+    """argparse type: a whole number >= 0, such as a token count (0: none)."""
     try:
         n = int(text)
     except ValueError:
@@ -600,6 +600,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="log one line per request and the raw model text after each reply")
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
+    ap.add_argument("--log-keep-months", type=budget_count, default=6, metavar="MONTHS",
+                    help="delete engine logs that were set aside longer ago (0 = never); the log in use always stays")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")

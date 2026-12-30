@@ -82,6 +82,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | `permivox-dashboard` | server | 开关 | 关闭 | 嵌入式审核时启动或复用[桌面控制面板](tool-review.md#桌面控制面板)。 |
 | `debug` | server | 开关 | 关闭 | 每个请求一行日志，并输出模型的原始文本。 |
 | `request-lines` | server | 开关 | 关闭 | 在 stdout 回显逐请求摘要。 |
+| `log-keep-months` | server | 月数或 `0` | 6 | 删除归档时间早于此的引擎日志。0 保留全部。正在使用的日志始终保留。[运行](../running.md#控制台日志) |
 | `temperature`、`top-p`、`top-k`、`min-p`、`presence-penalty`、`frequency-penalty`、`repetition-penalty`、`penalty-last-n`、`seed` | 条目 | 数字（`top-k`、`penalty-last-n`、`seed` 为整数） | 模型文件的 `sampling`，否则引擎的 | 请求未给出该字段时的默认值。见[采样](sampling.md)。 |
 | `reasoning-budget-tokens` | 条目 | 整数 | `0` | 请求未指定时用于思考的预算。请求自己的值优先。 |
 | `thinking-loop-tokens` | 条目 | 整数 | `256` | 同一个 token 连续重复这么多次时结束思考；`0` 关闭。 |

@@ -13,10 +13,10 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 | 模型文件 | 32 GiB | 91 GiB | 55 GiB |
 | 量化格式 | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
 | KV 缓存 | int8 | int8 | int8 |
-| 读取提示词 | **16,211 token/秒** | **7,906 token/秒** | **8,415 token/秒** |
-| 生成一个回复 | 397 token/秒 | 143 token/秒 | 172 token/秒 |
-| 同时生成四个回复，合计 | **726 token/秒** | **164 token/秒** | **299 token/秒** |
-| 对话中下一条消息的首个 token | 0.05 秒 | 0.36 秒 | 0.44 秒 |
+| 读取提示词 | **16,434 token/秒** | **8,050 token/秒** | **8,435 token/秒** |
+| 生成一个回复 | 392 token/秒 | 151 token/秒 | 184 token/秒 |
+| 同时生成四个回复，合计 | **732 token/秒** | **162 token/秒** | **307 token/秒** |
+| 对话中下一条消息的首个 token | 0.06 秒 | 0.36 秒 | 0.44 秒 |
 
 ## 功能
 
@@ -53,7 +53,7 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 ### 文章、代码和 JSON
 
 文本越容易预测，命中的草稿就越多，生成也越快。上面图表中的文章是困难的情形，固定模式的 JSON 则是容易的情形。
-在 Flash-Next 上，代码和普通 JSON 的提升很小。
+在 Flash-Next 上，代码和普通 JSON 的提升很小或没有提升。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/kinds-dark.svg">
@@ -80,8 +80,8 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 
 ### n-gram 表：SSD 还是内存
 
-Flash-Next 可以把 27 GiB 的 n-gram 表留在 SSD 上，上面的图表就是这样测得的。使用 PCIe 3.0 时，与表在内存中相比，回复慢 1 至 4 %，
-提示词读取慢 4 至 17 %。
+Flash-Next 可以把 27 GiB 的 n-gram 表留在 SSD 上，上面的图表就是这样测得的。使用 PCIe 3.0 时，与表在内存中相比，提示词读取最多慢 13 %，
+回复速度相同，差别在各次运行的波动范围内。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">

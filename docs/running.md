@@ -153,7 +153,7 @@ every model until the server restarts, or for good once [saved](#settings-in-the
 
 ## Settings in the web UI
 
-With `--config`, the page's **Settings** button opens a draft of the config. You can try settings without touching the file, and save
+With `--config`, the **Settings** button opens a page with a draft of the config. You can try settings without touching the file, and save
 them when they work. The **i** beside a setting explains it, and a dot marks one that differs from what is running.
 
 | Button | What it does |

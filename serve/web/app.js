@@ -411,6 +411,13 @@ function setPicker(open) {
 }
 const post = (path, body) => fetch(path, { method: "POST", body: JSON.stringify(body),
   headers: { "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) } });
+async function ask(path, body) {
+  const r = await (body ? post(path, body) : fetch(path, { cache: "no-store", headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} }));
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
+  return data;
+}
+const F = formFields(() => {});                              // the panels' small elements
 function loadModel(id) { post("v1/load", { model: id }).catch(() => {}); }
 function buildPicker(root) {
   const btn = document.createElement("button"); btn.type = "button"; btn.setAttribute("aria-haspopup", "true"); btn.setAttribute("aria-expanded", "false");
@@ -507,13 +514,13 @@ function draw() {
   const pct = weights && num(ld.percent) ? ld.percent : null;
   text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
   $("#pbar").hidden = !weights; $("#pbar").classList.toggle("wait", !pct); $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
-  $("#open-speed").hidden = !M.settings;
+  $("#open-speed").hidden = $("#open-settings").hidden = !M.settings;
   if (M.speedtest) setState("loading", "Speed test");
   text($("#model"), eng.model || "");
   drawModels(models, eng.model);
   drawSide(M.hardware || {}, M.hardware_static || {}, hist, eng, reqs[0]);
   drawSleep(live, eng);
-  drawClaim(M.gpu_claim, live.state); drawSettings(); drawStop();
+  drawClaim(M.gpu_claim, live.state); drawStop();
   drawHero(live, hist, reqs, M.best || {}, M.averages, slots, total);
   drawMain(live, hist, reqs, slots, total);
 }

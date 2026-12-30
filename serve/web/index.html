@@ -13,7 +13,7 @@
 <script defer src="web/params.js"></script>
 <script defer src="web/fields.js"></script>
 <script defer src="web/app.js"></script>
-<script defer src="web/settings.js"></script>
+<script defer src="web/claim.js"></script>
 <script defer src="web/stop.js"></script>
 <script defer src="web/chat.js"></script>
 <script defer src="web/ram.js"></script>
@@ -41,7 +41,7 @@
   <span class="tools">
     <button type="button" class="set-open" id="open-chat">Test chat</button>
     <a class="set-open" id="open-speed" href="speedtest" hidden>Speed test</a>
-    <button type="button" class="set-open" id="open-settings" hidden>Settings</button>
+    <a class="set-open" id="open-settings" href="settings" hidden>Settings</a>
     <button type="button" class="set-open" id="open-restart" hidden>Restart</button>
     <button type="button" class="set-open" id="open-stop" hidden>Stop</button>
   </span>
@@ -122,51 +122,6 @@
     <div class="logs" id="log" role="log" aria-live="off" tabindex="0"></div>
   </section>
 </main>
-
-<dialog class="su-dlg" id="settings" aria-labelledby="set-title">
-  <div class="hd"><b id="set-title">Settings</b><span id="set-file"></span><button type="button" id="set-close" aria-label="Close">Close</button></div>
-  <form class="su one" id="set-form">
-    <section class="card">
-      <div class="hd"><b>Config file</b><span id="set-folder"></span></div>
-      <div class="su-body col">
-        <div class="su-pick"><select id="set-files" aria-label="Config file to load"></select><button type="button" class="quiet" id="set-load-file">Load</button></div>
-        <div id="set-notes"></div>
-      </div>
-    </section>
-    <section class="card" id="set-model-card">
-      <div class="hd"><b>Model</b><select id="set-models" aria-label="Model"></select></div>
-      <h3>Answers<span>For requests that do not set them. Applies at once.</span></h3>
-      <div class="su-body" id="set-answers"></div>
-      <div id="set-memory"><h3>Slots and memory<span>Applies after a reload.</span></h3>
-        <div class="su-body" id="set-load"></div>
-        <div class="su-body col" id="set-takes"></div></div>
-    </section>
-    <section class="card">
-      <div class="hd"><b>All models</b></div>
-      <h3>When idle<span>Applies at once.</span></h3>
-      <div class="su-body" id="set-idle"></div>
-      <div id="set-shared"><h3>Memory and GPU<span>Applies after a reload.</span></h3>
-        <div class="su-body" id="set-cache"></div></div>
-    </section>
-    <section class="card">
-      <div class="hd"><b>Server</b><span>In use after a server restart</span></div>
-      <div class="su-body" id="set-server"></div>
-    </section>
-    <section class="card" id="set-review-card">
-      <div class="hd"><b>PermiVox</b><em>Highly experimental</em><span>In use after a server restart</span></div>
-      <div class="su-body" id="set-review"></div>
-    </section>
-  </form>
-  <div class="set-foot">
-    <p class="su-err" id="set-error" role="alert" hidden></p>
-    <form id="set-ask" hidden><span id="set-question"></span><input id="set-name" aria-label="File name" spellcheck="false" autocomplete="off">
-      <button type="button" class="quiet" id="set-no">Cancel</button><button class="go" id="set-yes"></button></form>
-    <div id="set-do"><span id="set-status" aria-live="polite"></span>
-      <button type="button" class="quiet" id="set-save-as">Save as…</button>
-      <button type="button" class="quiet" id="set-save">Save</button>
-      <button type="button" class="go" id="set-apply">Apply</button></div>
-  </div>
-</dialog>
 
 <dialog class="su-dlg ask" id="stop" aria-labelledby="stop-title">
   <h2 id="stop-title"></h2>

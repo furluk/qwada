@@ -431,6 +431,7 @@ class FromThePage(Kept):
             finally:
                 c.close()
         self.assertIn("speedtest.js", call("GET", "/speedtest")[1])
+        self.assertIn("settings.js", call("GET", "/settings")[1])
         self.assertEqual(json.loads(call("GET", "/v1/speedtest")[1])["config"], "my.json")
         self.assertEqual(call("GET", "/v1/speedtest/run?id=..")[0], 400)
         self.assertEqual(call("POST", "/v1/speedtest/start", self.ask, "http://elsewhere")[0], 403)

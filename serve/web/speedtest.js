@@ -1,20 +1,9 @@
 "use strict";
 // The Speed test page: what to run, the test under way and the results kept on this PC.
-const $ = s => document.querySelector(s);
-const text = (e, v) => { if (e.textContent !== v) e.textContent = v; };
 const F = formFields(() => replan()), { el, gib, count } = F, C = charts(el), live = liveView(el, C, $("#now-live"));
-let apiKey = sessionStorage.getItem("qwada.key") || "";
 let M = null, Q = null, P = null, planned = 0, planTimer = 0, busy = "";   // the server's view, the form, its plan
 let open = null, other = null, kind = "";                                  // the result shown, the one beside it, its kind of text
 
-async function ask(path, body) {
-  const headers = { ...(body ? { "Content-Type": "application/json" } : {}), ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) };
-  const r = await fetch(path, { cache: "no-store", headers, ...(body ? { method: "POST", body: JSON.stringify(body) } : {}) });
-  const data = await r.json().catch(() => ({}));
-  if (r.status === 401) $("#auth").hidden = false;
-  if (!r.ok) throw new Error(data.error?.message || `HTTP ${r.status}`);
-  return data;
-}
 const when = s => new Date(s * 1000).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
 const lasting = s => { const m = Math.max(1, Math.round(s / 60)); return m < 90 ? `${m} min` : `${(m / 60).toFixed(1)} h`; };
 const title = alias => M.models.find(m => m.alias === alias)?.title || alias;
@@ -177,8 +166,8 @@ function save(name, type, data) {
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 function csv(run) {
-  const names = ["alias", "slots", "text", "n", "rep", "prompt", "prefill", "decode", "first_of_all", "first", "last", "next"];
-  const head = ["model", "requests", "text", "length", "repetition", "prompt_tokens", "read_tokens_per_s", "write_tokens_per_s", "earliest_first_token_s", "last_first_token_s", "last_reply_done_s", "next_message_first_token_s"];
+  const names = ["alias", "slots", "text", "n", "rep", "prompt", "prefill", "decode", "first_of_all", "first", "last", "next", "reply"];
+  const head = ["model", "requests", "text", "length", "repetition", "prompt_tokens", "read_tokens_per_s", "write_tokens_per_s", "earliest_first_token_s", "last_first_token_s", "last_reply_done_s", "next_message_first_token_s", "reply_tokens"];
   return [head, ...run.results.map(r => names.map(k => typeof r[k] === "number" && !Number.isInteger(r[k]) ? +r[k].toFixed(3) : k === "rep" ? r[k] + 1 : r[k] ?? ""))].map(r => r.map(v => /[",\n]/.test(v) ? `"${String(v).replaceAll('"', '""')}"` : v).join(",")).join("\n") + "\n";
 }
 const fact = (name, value) => value ? [el("div", {}, el("dt", { textContent: name }), el("dd", { textContent: value }))] : [];
@@ -261,5 +250,5 @@ async function look() {
 }
 follow();
 async function poll() { await look(); setTimeout(poll, M?.running ? 2000 : 10000); }
-$("#auth").onsubmit = e => { e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("qwada.key", apiKey); look(); };
+$("#auth").onsubmit = e => { e.preventDefault(); keep($("#key").value.trim()); look(); };
 poll();

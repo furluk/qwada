@@ -77,7 +77,8 @@ class Http(unittest.TestCase):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
         self.assertEqual(set(m), {"engine", "live", "requests", "totals", "best", "hardware", "hardware_static", "history",
-                                  "averages", "models", "swap", "gpu_claim", "running", "settings", "stopping"})
+                                  "averages", "models", "swap", "gpu_claim", "running", "settings", "speedtest",
+                                  "stopping"})
         self.assertEqual(m["averages"], {"requests": 0, "decode": {"count": 0, "tok_s": None},
                                           "prefill": {"count": 0, "tok_s": None}})
         self.assertEqual(m["totals"], {"since": int(self.svc.started_at), "requests": 0, "prompt_tokens": 0, "output_tokens": 0})

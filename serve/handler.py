@@ -40,6 +40,7 @@ from serve.util.text import stop_strings
 CONTROL_BODY_MAX = 64 << 10                 # the unused body of /load and /unload
 STREAM_WRITE_TIMEOUT_S = 60.0               # a stream write stuck with no progress this long is OSError: the client
                                             # stopped reading; the request is cancelled (0: wait forever)
+PAGES = {"": "index.html", "/speedtest": "speedtest.html"}
 RESTART_S = 10                              # when a request refused by a restart is told to come back
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
@@ -408,8 +409,8 @@ def make_handler(target: Service | Router):
             elif path == "/api/logs":
                 if self._authorized():
                     self._logs()
-            elif path == "":
-                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
+            elif path in PAGES:
+                body = (ROOT / "serve" / "web" / PAGES[path]).read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -449,6 +450,9 @@ def make_handler(target: Service | Router):
             elif path == "/v1/saved-chats":
                 if self._authorized():
                     self._json(200, saved_chats.view(router.services))
+            elif path in ("/v1/speedtest", "/v1/speedtest/run"):
+                if self._authorized():
+                    self._speedtest(path, {"id": parse_qs(urlsplit(self.path).query).get("id", [None])[0]})
             elif path == "/v1/settings":
                 if self._authorized():
                     self._settings(parse_qs(urlsplit(self.path).query).get("model", [None])[0])
@@ -504,6 +508,10 @@ def make_handler(target: Service | Router):
                     raise ValueError("send a JSON object")
                 if path in ("/v1/stop", "/v1/restart"):
                     self._stop(req, path == "/v1/restart")
+                    return
+                if path.startswith("/v1/speedtest/"):        # its stop too, while other requests are refused
+                    if self._own_page("a speed test can be started"):
+                        self._speedtest(path, req)
                     return
                 if router.refusing:
                     raise EngineDied(router.refusal)
@@ -747,6 +755,18 @@ def make_handler(target: Service | Router):
                 if router.settings is None:
                     raise ValueError("start the server with --config FILE to change settings")
                 self._json(200, router.settings.view(name))
+            except (ValueError, OSError) as e:
+                self._json(400, {"error": {"message": str(e)}})
+
+        def _speedtest(self, path, req):
+            """The Speed test page's requests."""
+            if router.speedtests is None:
+                self._json(400, {"error": {"message": "start the server with --config FILE to test its models"}})
+                return
+            try:
+                self._json(200, router.speedtests.answer(path.removeprefix("/v1/speedtest").strip("/"), req))
+            except ModelBusy as e:
+                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except (ValueError, OSError) as e:
                 self._json(400, {"error": {"message": str(e)}})
 

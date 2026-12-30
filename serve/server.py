@@ -44,6 +44,7 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_of, expose
 from serve.router import Router  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.settings import Settings  # noqa: E402
+from serve.speedtest.live import SpeedTests  # noqa: E402
 from serve.stopping import Stopper  # noqa: E402
 from serve.util import native_tokenizer  # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
@@ -456,6 +457,8 @@ def main() -> int:
                             model_sampling=model_sampling, make_vision=make_vision,
                             make_services=lambda models: make_services(models, logs, known, backend)),
             router, sys.argv[1:], known, [(m[0], c) for m, c in zip(settings, cfgs)])
+        if not a.mock_engine:
+            router.speedtests = SpeedTests(router, a.engine_bin)
     if sys.platform == "win32" and not a.mock_engine:   # --exclusive-cuda exists there only
         router.gpu_watch = Watch(router, a.engine_bin)
         router.gpu_watch.start()

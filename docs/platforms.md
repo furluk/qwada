@@ -21,6 +21,26 @@ validation coverage. [Ada execution and validation](precision/ada.md)
 [Installation](installation.md) has the steps for both systems. The local Windows build uses CUDA 13.3 and the MSVC 14.51 toolset from Build Tools for Visual Studio 2026. NVIDIA lists Windows
 10 22H2 for CUDA 13.3. The maintainer has tested QwAda on Windows 11. [NVIDIA CUDA 13.3 Windows guide](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-microsoft-windows/index.html#system-requirements)
 
+## Compiler choice
+
+A newer CUDA Toolkit does not make the engine faster. Windows development A/B against CUDA 13.3, RTX 4090 at 450 W:
+
+| | CUDA 13.5 Update 1 | CUDA 13.5 Update 1, new LLVM backend |
+| --- | --- | --- |
+| Qwen4, time per drafting step | same (±0.5%) | about 5% slower |
+| Flash-Next and Mistral 5 Nano | no measurable difference | no clear difference |
+| CPU and GPU tests | pass | `dec_gdn_parity`, `qsa_cutlass_parity` and `gdn_head_split_parity` fail |
+| Qwen4 greedy replies | identical | different |
+
+- **New LLVM backend:** do not use it. `nvcc` 13.5 keeps the LLVM 7 backend as the default for Ada. The newer one is behind the
+  undocumented `-nvvm-version=nvvm-latest`; `nvcc` rejects the `-nvvm-latest` that libNVVM and nvlink accept. It rounds
+  differently in each variant of a kernel, so a result depends on how many tokens a step verifies, and drafted greedy replies change
+  between runs.
+- **MSVC 14.52:** CUDA 13.3 crashes with it. CUDA 13.5 Update 1 builds the engine with it, but the compiler itself fails on
+  `dflash2_parity.cpp` (`C1001`), so a build with tests needs 14.51.
+- **CUTLASS 4.9.1:** the C++ headers match 4.9.0 except for the version number. Its speed fixes are in the Python CuTe DSL, which
+  QwAda does not use.
+
 ## Release archives
 
 The [release page](https://github.com/furluk/qwada/releases) offers `qwada-vX.Y.Z-linux-x64.tar.gz` and `qwada-vX.Y.Z-windows-x64.zip`.

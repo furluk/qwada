@@ -215,7 +215,8 @@ function modelCard(r, alias) {
     el("div", { className: "sp-scroll" }, el("table", { className: "sp-table" }, el("thead", {},
         el("tr", {}, ...heads.map(([group, ...of]) => el("th", { textContent: group, scope: of.length ? "colgroup" : "col", colSpan: of.length || 1, rowSpan: of.length ? 1 : 2 }))),
         el("tr", {}, ...heads.flatMap(([, ...of]) => of.map(t => el("th", { textContent: t, scope: "col" }))))),
-      el("tbody", {}, ...mine.sort((a, b) => a.n - b.n || a.slots - b.slots).map(x => el("tr", {}, el("td", { textContent: count(x.n) }), el("td", { textContent: x.reply ? chartNum(x.reply) : "-" }), el("td", { textContent: x.slots }), cell(x, "prefill", true, chartNum), cell(x, "decode", true, chartNum), cell(x, "first", false, clock), cell(x, "last", false, clock), cell(x, "next", false, clock), el("td", { textContent: `${x.reps}×` })))))));
+      el("tbody", {}, ...mine.sort((a, b) => a.n - b.n || a.slots - b.slots).map(x => el("tr", {}, el("td", { textContent: count(x.n) }), el("td", { textContent: x.reply ? chartNum(x.reply) : "-" }), el("td", { textContent: x.slots }), cell(x, "prefill", true, chartNum), cell(x, "decode", true, chartNum), cell(x, "first", false, clock), cell(x, "last", false, clock), cell(x, "next", false, clock), el("td", { textContent: `${x.reps}×` })))))),
+    el("p", { className: "sp-note", textContent: "A follow-up is a second message of about 40 tokens in the same chat. The prompt and the reply before it are not read again." }));
 }
 function drawResult() {
   if (!open) return $("#result").replaceChildren();

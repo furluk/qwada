@@ -71,7 +71,8 @@ download it from Hugging Face, 4.7 MB. Text decides how many of the drafted toke
 - **Write:** the tokens per second of all follow-up replies together, while every one of them is being written. For code and JSON only the
   answer counts, not the thinking before it.
 - **Time from sending until:** all requests are sent at the same moment. **All first tokens** and **All replies done** wait for the last one.
-- **Follow-up:** a second message in the same chats, whose earlier part is not read again. Its time also counts from sending it.
+- **Follow-up:** a second message of about 40 tokens in the same chats. The prompt and the reply before it are not read again. Its time
+  also counts from sending it.
 
 The CSV has all times in seconds.
 

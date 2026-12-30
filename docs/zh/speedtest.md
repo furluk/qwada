@@ -66,7 +66,7 @@ bin/qwada speedtest --config example_tuned_qwada_config.json --model qwen4-35b-a
 - **Read：** 所有请求的提示词 token 总数，除以到最后一个请求的首个 token 的时间。
 - **Write：** 所有后续消息的回复同时写出期间，每秒的 token 总数。对代码和 JSON 只计算答案，不计之前的思考。
 - **Time from sending until：** 所有请求在同一时刻发出。**All first tokens** 和 **All replies done** 以最后一个请求为准。
-- **Follow-up：** 同一会话中的第二条消息；会话中较早的部分不会重新读取。它的时间同样从发送时算起。
+- **Follow-up：** 同一会话中约 40 个 token 的第二条消息；它之前的提示词和回复不会重新读取。它的时间同样从发送时算起。
 
 CSV 中的所有时间都以秒为单位。
 

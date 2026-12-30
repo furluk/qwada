@@ -2,7 +2,7 @@
 // The speed test under way: how far it is, the model's load, the warm-up, and what each slot reads or writes. Every number has its place.
 function liveView(el, C, box) {
   const SPAN = 60;                                            // seconds of speed that the curves show
-  let shape = "", part = "", parts = {}, samples = [], worked = new Set(), last = {}, told = {};
+  let shape = "", parts = {}, samples = [], last = {}, told = {};
   const set = (e, v) => { if (e.textContent !== v) e.textContent = v; };
   const whole = v => Math.round(v).toLocaleString("en");
   function bar(name) {
@@ -26,9 +26,9 @@ function liveView(el, C, box) {
   function slot(i) {
     const name = el("span", { textContent: `Slot ${i + 1}` }), doing = el("span"), amount = el("span"), rate = el("b"), fill = el("i"), track = el("div", { className: "lv-track" }, fill);
     let before = 0;
-    return { box: el("div", { className: "lv-slot" }, name, track, el("p", {}, doing, amount), rate),
-      to(share, said, tokS, state, tokens = "") {
-        track.classList.toggle("jump", track.dataset.s !== state || share < before);      // it glides forward only, within one piece of work
+    return { at: undefined, ended: null, box: el("div", { className: "lv-slot" }, name, track, el("p", {}, doing, amount), rate),
+      to(share, said, tokS, state, tokens = "", ended = false) {
+        track.classList.toggle("jump", ended || track.dataset.s !== state || share < before);      // it glides forward only, within one piece of work
         before = share;
         track.dataset.s = state; track.classList.toggle("wait", share === null);
         fill.style.width = share === null ? "" : `${Math.max(0, Math.min(1, share)) * 100}%`;
@@ -50,9 +50,13 @@ function liveView(el, C, box) {
   function drawSlots(n, now) {
     const reading = now.slots.filter(s => s.state === "prefill"), known = reading.some(s => s.prefill_done !== null);
     parts.slots.forEach((row, i) => {
-      const s = now.slots.find(x => x.id === i);
-      if (!s || s.state === "idle") return row.to(worked.has(i) ? 1 : 0, worked.has(i) ? "Done" : "", 0, "done");
-      worked.add(i);
+      const s = now.slots.find(x => x.id === i), reply = s?.last_reply, fresh = s && row.at !== undefined && reply && reply.at !== row.at;
+      if (s) row.at = reply?.at ?? null;
+      if (fresh) row.ended = reply;                           // a reply that ended since the last look is shown whole, also when the next one is under way
+      if (fresh || !s || s.state === "idle") {
+        const r = row.ended;
+        return row.to(r ? 1 : 0, r ? "Done" : "", 0, fresh ? "write" : "done", r ? `${whole(r.generated)}${r.generated === r.max_tokens ? ` of ${whole(r.max_tokens)}` : ""} tokens` : "", fresh);
+      }
       if (s.state === "decoding") return row.to(s.max_tokens ? s.generated / s.max_tokens : null, "Writes", s.tok_s, "write", `${whole(s.generated)}${s.max_tokens ? ` of ${whole(s.max_tokens)}` : ""} tokens`);
       if (s.prefill_done === null) return row.to(known ? 0 : null, known ? "Waits for its turn" : "Reads", 0, "read", known ? "" : `${whole(s.prompt_tokens)} tokens`);
       row.to(s.prefill_done / s.prompt_tokens, "Reads", now.read, "read", `${whole(s.prefill_done)} of ${whole(s.prompt_tokens)} tokens`);
@@ -62,6 +66,12 @@ function liveView(el, C, box) {
   function draw(n, done, now) {
     box.hidden = !n || !n.alias;
     if (box.hidden) { shape = ""; return; }
+    if (n.step === "unloading" && parts.slots) {               // the last replies are shown whole too, for one look
+      parts.all.to(n.total ? done / n.total : 0, n.total ? `${done} of ${n.total} measurements` : "");
+      parts.slots.forEach(row => row.to(1, "Done", 0, "write", "", true));
+      parts.slots = null; shape = "";
+      return;
+    }
     build(`${n.step} ${n.slots} ${n.alias}`, n);
     parts.all.to(n.total ? done / n.total : 0, n.total ? `${done} of ${n.total} measurements` : "");
     if (n.step === "loading") { const at = now?.load?.percent; parts.step.to(at ? at / 100 : null, at ? `${at}%` : ""); }
@@ -70,8 +80,6 @@ function liveView(el, C, box) {
       parts.step.to(1 - left / n.for_s, left > 0 ? `${Math.ceil(left)} s left` : "Until the last replies end");
     }
     if (parts.slots) {
-      const key = `${n.step} ${n.part} ${n.n} ${n.text} ${n.rep} ${n.slots} ${n.alias}`;
-      if (key !== part) { part = key; worked = new Set(); }
       const live = { read: now?.slots.some(s => s.state === "prefill") ? now.read : 0, write: now?.state === "generating" ? now.write : 0 };
       for (const k of ["read", "write"]) {                    // a short prompt is read between two looks: the test tells its speed afterwards
         if (n[k] && n[k] !== told[k]) last[k] = told[k] = n[k];

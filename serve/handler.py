@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from serve.api import responses as responses_api
 from serve.api import video_read
 from serve.api.responses import error_body as responses_error_body
-from serve import ROOT
+from serve import ROOT, saved_chats
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
@@ -446,6 +446,9 @@ def make_handler(target: Service | Router):
             elif path == "/v1/ram":
                 if self._authorized():
                     self._json(200, router.free_ram.view(self._nearby()))
+            elif path == "/v1/saved-chats":
+                if self._authorized():
+                    self._json(200, saved_chats.view(router.services))
             elif path == "/v1/settings":
                 if self._authorized():
                     self._settings(parse_qs(urlsplit(self.path).query).get("model", [None])[0])
@@ -582,6 +585,10 @@ def make_handler(target: Service | Router):
                         except OSError as e:
                             raise ValueError(f"RAMMap: {e.strerror or e}") from None
                         self._json(200, done)
+                    return
+                if path == "/v1/saved-chats/clear":
+                    if self._own_page("the saved chats can be deleted"):
+                        self._json(200, saved_chats.clear(router.services))
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     if not self._own_page("the VRAM reserve can be changed"):

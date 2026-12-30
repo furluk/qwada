@@ -64,7 +64,7 @@ K/V 在运行中的请求之外没有空间的请求，会等到其中一个结�
 - `hit`：专家缓存命中率。`pcie`：路由专家中经 PCIe 读取的比例。
 
 引擎自己的 `qwada ...` 行写入 `~/.cache/qwada/<id>/engine.log`，每个模型文件一个目录（`<id>` 是从文件中取出的 16 位
-十六进制数）；引擎启动失败时 `[server] engine log: PATH` 会指出它。该目录也存放会话缓存。不会从模型文件解包任何
+十六进制数）；引擎启动失败时 `[server] engine log: PATH` 会指出它。超过 16 MiB 时，下次启动会把它改名为 `engine.log.old`。该目录也存放会话缓存。不会从模型文件解包任何
 内容：服务器从文件 section 读取分词器，引擎与 `qwada-vision` 就地读取其中的 vision projector。
 
 ## 统计页面
@@ -86,6 +86,7 @@ RAM 用量包含保留的缓冲区，空闲的批处理槽位不计入 RAM 预�
 `0` 表示关闭。给定预算后，至少 8,192 个 token 的会话在离开 RAM、离开会话或退出时写入模型缓存目录下的 `conversations`。
 只存系统提示词和最后三轮的状态。文件与创建时的模型和设置绑定，并按哈希校验；坏文件会被删除。目录受预算限制
 （最久未用的先删），并且每次写入总是给卷留下 4 GiB 空闲。重启后，以已存会话开头的提示词会把它读回来。
+网页界面的 **Saved chats** 一行显示所有模型的目录共占用多少空间，**Clear…** 删除这些文件。
 
 启用 `--conversation-cache-dynamic` 后，`--conversation-cache-mib` 是上限（0 仍关闭 RAM 层）。启动时完整专家镜像
 不再为整个会话预算预留内存。`--conversation-cache-min-free-mib` 设置可用 RAM 目标。引擎还遵守系统内存预留量，

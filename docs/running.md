@@ -70,7 +70,8 @@ Each request ends with one `done` line:
 - `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe.
 
 The engine's own `qwada ...` lines go to `~/.cache/qwada/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
-taken from the file); `[server] engine log: PATH` names it when the engine fails to start. The folder also holds the conversation
+taken from the file); `[server] engine log: PATH` names it when the engine fails to start. Above 16 MiB it becomes
+`engine.log.old` at the next start. The folder also holds the conversation
 cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `qwada-vision`
 read the vision projector inside it.
 
@@ -95,6 +96,7 @@ Off at 0. With a budget, conversations of at least 8,192 tokens are written to `
 RAM, a session, or at exit. Only the system prompt's and the last three turns' states are stored. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+The web UI's **Saved chats** row shows what the folders of all models take, and **Clear…** deletes the files.
 
 With `--conversation-cache-dynamic`, `--conversation-cache-mib` caps parked RAM (0 still disables the RAM tier).
 The full expert mirror can start without budgeting for the entire cap. Set `--conversation-cache-min-free-mib` to the

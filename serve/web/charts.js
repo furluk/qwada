@@ -1,7 +1,7 @@
 "use strict";
 // The speed test's charts: lines over the length of the prompt, bars by the kind of text. A color belongs to a number of requests.
 const SLOT_COLOR = { 1: "#338ced", 2: "#d28e05", 3: "#00a888", 4: "#e76624", 5: "#9887ef", 6: "#e24d8b", 7: "#0aac23", 8: "#c050c0" };
-const atOnce = n => n === 1 ? "1 request" : `${n} requests`;
+const atOnce = n => n === 1 ? "1 request" : `${n} parallel requests`;
 const chartNum = v => v === null || v === undefined ? "-" : v >= 100 ? Math.round(v).toLocaleString("en") : v >= 10 ? v.toFixed(1) : v.toFixed(2);
 
 function charts(el) {

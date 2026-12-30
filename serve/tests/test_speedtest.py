@@ -225,6 +225,11 @@ class Storing(Kept):
         rows = run.summary({"results": [{**one, "decode": d} for d in (10, None, 30)]})
         self.assertEqual((rows[0]["decode"], rows[0]["reps"]), (20, 3))
 
+    def test_times_as_people_say_them(self):
+        for s, said in ((.1, "0.10 s"), (6.553, "6.55 s"), (15.12, "15.1 s"), (59.94, "59.9 s"), (59.96, "1 min 00 s"), (903, "15 min 03 s"),
+                        (3599.4, "59 min 59 s"), (3599.7, "1 h 00 min"), (3725, "1 h 02 min"), (None, "-")):
+            self.assertEqual(run.clock(s), said)
+
 
 class Measuring(unittest.TestCase):
     """Against this server's own API, with the mock engine behind it."""

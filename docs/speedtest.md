@@ -11,7 +11,7 @@ Open the **Speed test** button of the [stats page](running.md#the-stats-page). T
 
 1. **Models:** one or more of the running configuration, each with its longest prompt. The test starts at 1K tokens and makes each
    step four times as long.
-2. **Requests at once:** any of 1 to 8. Each number is measured by itself, with that many slots.
+2. **Parallel requests:** any of 1 to 8. Each number is measured by itself, with that many slots.
 3. **Text:** what the prompts hold, see below.
 4. **What will run:** says for each model and number of requests whether the RAM is enough, and about how long all of it takes.
    Earlier tests make that time more exact.
@@ -66,12 +66,14 @@ download it from Hugging Face, 4.7 MB. Text decides how many of the drafted toke
 
 ## The numbers
 
-- **Read:** the prompt tokens of all requests, divided by the time to the last request's first token.
-- **Write:** the tokens per second of all replies to the next message, while every one of them is being written. For code and JSON only the
+- **Tokens per request:** the prompt and the reply of each single request. A reply has up to 512 tokens for prose and 1,200 for the others.
+- **Read:** the prompt tokens of all requests together, divided by the time until the last one's first token.
+- **Write:** the tokens per second of all follow-up replies together, while every one of them is being written. For code and JSON only the
   answer counts, not the thinking before it.
-- **First token, reply done:** of several requests, the latest counts. A reply has 512 tokens for prose and 1,200 for the others;
-  **Reply, tokens** is the length it really had.
-- **Next message:** the first token of the reply to a second message in the same chats, whose earlier part is not read again.
+- **Time from sending until:** all requests are sent at the same moment. **All first tokens** and **All replies done** wait for the last one.
+- **Follow-up:** a second message in the same chats, whose earlier part is not read again. Its time also counts from sending it.
+
+The CSV has all times in seconds.
 
 Each prompt starts at another place of the text, so none is known to the engine. The numbers are medians of three measurements, two at 256K
 and one at 1M. Before them, the GPU warms up for 40 seconds. A prompt of the model's full context is a little shorter, so that the replies fit.

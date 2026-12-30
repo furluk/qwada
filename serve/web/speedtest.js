@@ -6,6 +6,13 @@ let open = null, other = null, kind = "";                                  // th
 
 const when = s => new Date(s * 1000).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
 const lasting = s => { const m = Math.max(1, Math.round(s / 60)); return m < 90 ? `${m} min` : `${(m / 60).toFixed(1)} h`; };
+// A time as people say it: 6.55 s, 15 min 03 s, 1 h 02 min
+function clock(s) {
+  if (s === null || s === undefined) return "-";
+  if (s < 59.95) return `${chartNum(s)} s`;
+  const whole = Math.round(s), minutes = Math.round(s / 60), two = v => String(v).padStart(2, "0");
+  return whole < 3600 ? `${Math.floor(whole / 60)} min ${two(whole % 60)} s` : `${Math.floor(minutes / 60)} h ${two(minutes % 60)} min`;
+}
 const title = alias => M.models.find(m => m.alias === alias)?.title || alias;
 const kindName = k => M.texts.find(t => t.key === k)?.title || k;
 const upper = s => s ? s[0].toUpperCase() + s.slice(1) : "";
@@ -167,7 +174,7 @@ function save(name, type, data) {
 }
 function csv(run) {
   const names = ["alias", "slots", "text", "n", "rep", "prompt", "prefill", "decode", "first_of_all", "first", "last", "next", "reply"];
-  const head = ["model", "requests", "text", "length", "repetition", "prompt_tokens", "read_tokens_per_s", "write_tokens_per_s", "earliest_first_token_s", "last_first_token_s", "last_reply_done_s", "next_message_first_token_s", "reply_tokens"];
+  const head = ["model", "parallel_requests", "text", "length", "repetition", "prompt_tokens_per_request", "read_tokens_per_s_all_requests", "write_tokens_per_s_all_requests", "earliest_first_token_s", "last_first_token_s", "last_reply_done_s", "follow_up_last_first_token_s", "reply_tokens_per_request"];
   return [head, ...run.results.map(r => names.map(k => typeof r[k] === "number" && !Number.isInteger(r[k]) ? +r[k].toFixed(3) : k === "rep" ? r[k] + 1 : r[k] ?? ""))].map(r => r.map(v => /[",\n]/.test(v) ? `"${String(v).replaceAll('"', '""')}"` : v).join(",")).join("\n") + "\n";
 }
 const fact = (name, value) => value ? [el("div", {}, el("dt", { textContent: name }), el("dd", { textContent: value }))] : [];
@@ -196,15 +203,19 @@ function modelCard(r, alias) {
       if (found.length) figures.push(C.bars(name, what, found));
     }
   }
-  const cell = (x, key, better) => {
+  const cell = (x, key, better, say) => {
     const v = x[key], was = twin(x)?.[key], part = v && was ? Math.round((v / was - 1) * 100) : null;
-    return el("td", {}, chartNum(v), part === null ? null : el("small", { textContent: `${chartNum(was)}, ${part > 0 ? "+" : ""}${part} %`, style: Math.abs(part) < 3 ? "" : `color:${part > 0 === better ? "var(--accent)" : "var(--warn)"}` }));
+    return el("td", {}, say(v), part === null ? null : el("small", { textContent: `${say(was)}, ${part > 0 ? "+" : ""}${part} %`, style: Math.abs(part) < 3 ? "" : `color:${part > 0 === better ? "var(--accent)" : "var(--warn)"}` }));
   };
-  const heads = ["Prompt", "Requests", "Read, tok/s", "Write, tok/s", "First token, s", "Reply, tokens", "Reply done, s", "Next message, s", "Measured"];
+  const many = mine.some(x => x.slots > 1), first = many ? "All first tokens" : "First token";
+  const heads = [["Tokens per request", "Prompt", "Reply"], ["Parallel requests"], ["Tokens per second, all together", "Read", "Write"],
+    ["Time from sending until", first, many ? "All replies done" : "Reply done"], [`Follow-up${many ? "s" : ""}: time from sending until`, first], ["Measured"]];
   return el("section", { className: "card" }, el("div", { className: "hd" }, el("b", { textContent: title(alias) }), el("span", { textContent: kindName(kind) })),
     figures.length ? el("div", { className: "sp-charts" }, ...figures) : null,
-    el("div", { className: "sp-scroll" }, el("table", { className: "sp-table" }, el("thead", {}, el("tr", {}, ...heads.map(t => el("th", { textContent: t, scope: "col" })))),
-      el("tbody", {}, ...mine.sort((a, b) => a.n - b.n || a.slots - b.slots).map(x => el("tr", {}, el("td", { textContent: count(x.n) }), el("td", { textContent: x.slots }), cell(x, "prefill", true), cell(x, "decode", true), cell(x, "first", false), el("td", { textContent: x.reply ? chartNum(x.reply) : "-" }), cell(x, "last", false), cell(x, "next", false), el("td", { textContent: `${x.reps}×` })))))));
+    el("div", { className: "sp-scroll" }, el("table", { className: "sp-table" }, el("thead", {},
+        el("tr", {}, ...heads.map(([group, ...of]) => el("th", { textContent: group, scope: of.length ? "colgroup" : "col", colSpan: of.length || 1, rowSpan: of.length ? 1 : 2 }))),
+        el("tr", {}, ...heads.flatMap(([, ...of]) => of.map(t => el("th", { textContent: t, scope: "col" }))))),
+      el("tbody", {}, ...mine.sort((a, b) => a.n - b.n || a.slots - b.slots).map(x => el("tr", {}, el("td", { textContent: count(x.n) }), el("td", { textContent: x.reply ? chartNum(x.reply) : "-" }), el("td", { textContent: x.slots }), cell(x, "prefill", true, chartNum), cell(x, "decode", true, chartNum), cell(x, "first", false, clock), cell(x, "last", false, clock), cell(x, "next", false, clock), el("td", { textContent: `${x.reps}×` })))))));
 }
 function drawResult() {
   if (!open) return $("#result").replaceChildren();

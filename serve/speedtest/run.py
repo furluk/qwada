@@ -290,7 +290,7 @@ class Runner:
                 run["results"].append({"alias": alias, "slots": slots, "text": kind, "n": n, "rep": rep, "load": len(run["loads"]) - 1, **got})
                 store.save(run)
                 self.say(f"  {size(n):>5} {kind:7} read {got['prefill']:7,.0f} tok/s, write {got['decode'] or 0:6,.0f} tok/s, first token "
-                         f"{got['first']:.2f} s, next message {got['next']:.2f} s")
+                         f"after {clock(got['first'])}, of the follow-up after {clock(got['next'])}")
         except RuntimeError as e:
             self._problem(alias, slots, f"{alias}, {slots} at once: {e}")
         finally:
@@ -308,6 +308,16 @@ def load_name(alias: str) -> str:
 
 def size(n: int) -> str:
     return f"{n >> 20}M" if n >= 1 << 20 and n % (1 << 20) == 0 else f"{n >> 10}K" if n % 1024 == 0 else f"{n:,}"
+
+
+def clock(seconds: float | None) -> str:
+    """A time as people say it: 6.55 s, 15 min 03 s, 1 h 02 min."""
+    if seconds is None:
+        return "-"
+    if seconds < 59.95:
+        return f"{seconds:.{1 if seconds >= 10 else 2}f} s"
+    whole, minutes = round(seconds), round(seconds / 60)
+    return f"{whole // 60} min {whole % 60:02} s" if whole < 3600 else f"{minutes // 60} h {minutes % 60:02} min"
 
 
 def summary(run: dict) -> list[dict]:

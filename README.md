@@ -13,10 +13,10 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 | Model file | 32 GiB | 91 GiB | 55 GiB |
 | Quantization | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
 | KV cache | int8 | int8 | int8 |
-| Reads a prompt | **16,211 tok/s** | **7,906 tok/s** | **8,415 tok/s** |
-| Writes one reply | 397 tok/s | 143 tok/s | 172 tok/s |
-| Writes four replies at once, together | **726 tok/s** | **164 tok/s** | **299 tok/s** |
-| First token of the next message in a chat | 0.05 s | 0.36 s | 0.44 s |
+| Reads a prompt | **16,434 tok/s** | **8,050 tok/s** | **8,435 tok/s** |
+| Writes one reply | 392 tok/s | 151 tok/s | 184 tok/s |
+| Writes four replies at once, together | **732 tok/s** | **162 tok/s** | **307 tok/s** |
+| First token of the next message in a chat | 0.06 s | 0.36 s | 0.44 s |
 
 ## What it does
 
@@ -55,7 +55,7 @@ One request, and four at once with a full-length context each, through the API a
 ### Prose, code and JSON
 
 The more predictable a text is, the more drafts are right and the faster it is written. The essays of the charts above are the hard case, JSON with
-a fixed pattern is the easy one. On Flash-Next, code and ordinary JSON gain little.
+a fixed pattern is the easy one. On Flash-Next, code and ordinary JSON gain little or nothing.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/kinds-dark.svg">
@@ -82,8 +82,8 @@ Generated pictures of random shapes, and generated one-minute videos.
 
 ### The n-gram table: SSD or RAM
 
-Flash-Next can leave its 27 GiB n-gram table on the SSD, and the charts above were measured this way. Over PCIe 3.0, replies are 1 to 4 %
-slower than with the table in RAM, and prompts are read 4 to 17 % slower.
+Flash-Next can leave its 27 GiB n-gram table on the SSD, and the charts above were measured this way. Over PCIe 3.0, prompts are read
+up to 13 % slower than with the table in RAM. Replies are written equally fast, within the variation between runs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">

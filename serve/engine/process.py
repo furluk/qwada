@@ -73,6 +73,18 @@ ENGINE_REQUEST = re.compile(
 _echoing: set[str] = set()      # logs already followed (restart() re-runs __init__)
 
 
+LOG_MAX = 16 << 20
+
+
+def shorten_log(path: str) -> None:
+    """A long engine log makes way for a new one and stays beside it as `.old`, in place of the one before."""
+    try:
+        if os.path.getsize(path) > LOG_MAX:
+            os.replace(path, path + ".old")
+    except OSError:                                     # none yet, or another server writes to it
+        pass
+
+
 def echo_requests(log_path: str, offset: int) -> None:
     """--request-lines: print one stdout line per finished request, parsed from the engine's log summary."""
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -261,6 +273,8 @@ class ProcessEngine:
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY
+        if log and os.path.abspath(log) not in _echoing:
+            shorten_log(log)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: stops the narrator
         log_start = os.path.getsize(log) if log else 0  # where this start's log lines begin

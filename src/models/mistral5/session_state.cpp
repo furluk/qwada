@@ -1,6 +1,7 @@
 // src/models/mistral5/session_state.cpp - a conversation's running state and cells for checkpoints and parking (adapted from
 // Basalt).
 #include "models/mistral5/session.hpp"
+#include "qwada/core/landed_copy.hpp"
 
 #include "qwada/core/conversation_cache.hpp"
 
@@ -40,7 +41,7 @@ model::Result Session::restore_running(const uint8_t* host, int64_t pos) {
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess) return fail("the session stream failed");
     const std::pair<float*, size_t> parts[] = {{win_.gs(st_.id), win_.gs_floats()}, {win_.gconv(st_.id), win_.gconv_floats()}, {win_.tap(st_.id), m_.mtp() ? (size_t) g_.n_embd : 0}};
     for (const auto& [p, n] : parts) {
-        if (n > 0 && cudaMemcpy(p, host, n * 4, cudaMemcpyHostToDevice) != cudaSuccess) return fail("restoring the state failed");
+        if (n > 0 && core::landed_copy(p, host, n * 4) != cudaSuccess) return fail("restoring the state failed");
         host += n * 4;
     }
     take_state(pos);

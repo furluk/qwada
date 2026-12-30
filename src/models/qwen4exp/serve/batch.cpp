@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/batch.cpp - batch operations for the persistent engine.
 #include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/core/landed_copy.hpp"
 #include "qwada/protocol.hpp"
 #include "qfn_state.hpp"
 
@@ -231,8 +232,7 @@ bool QfnRuntime::batch_step() {
                                           hist_stage.data() + (size_t) r0s[sg] * (size_t) pen_h);
         }
         const qwada::core::OnDevice on_h(hist_dev);
-        if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t),
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (qwada::core::landed_copy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t)) != cudaSuccess) {
             std::printf("ERR batch: the penalty histories could not be staged\n");
             return false;
         }

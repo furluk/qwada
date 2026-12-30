@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_image.cpp - a request's image positions and the quality gate's chunk.
 #include "qwada/models/qwen4exp/shared_names.hpp"
+#include "qwada/core/landed_copy.hpp"
 #include "qfn_request.hpp"
 
 namespace qwada::models::qwen4exp::serve {
@@ -77,13 +78,13 @@ Flow QfnRequest::prepare_image() {
         cudaDeviceSynchronize();
         // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
         auto upload_mrope = [&]() -> bool {
-            bool ok = cudaMemcpy(runtime_.d_mrope, runtime_.mrope_host.data(), runtime_.mrope_host.size() * sizeof(int32_t),
-                                 cudaMemcpyHostToDevice) == cudaSuccess;
+            bool ok = qwada::core::landed_copy(runtime_.d_mrope, runtime_.mrope_host.data(),
+                                                runtime_.mrope_host.size() * sizeof(int32_t)) == cudaSuccess;
             for (auto& st : runtime_.stages) {
                 const qwada::core::OnDevice on(st->dev);
                 cudaDeviceSynchronize();
-                ok = ok && cudaMemcpy(st->mrope, runtime_.mrope_host.data(), runtime_.mrope_host.size() * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice) == cudaSuccess;
+                ok = ok && qwada::core::landed_copy(st->mrope, runtime_.mrope_host.data(),
+                                                     runtime_.mrope_host.size() * sizeof(int32_t)) == cudaSuccess;
             }
             return ok;
         };

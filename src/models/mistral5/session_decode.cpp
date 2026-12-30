@@ -1,6 +1,7 @@
 // src/models/mistral5/session_decode.cpp - decode windows of one session or several, their draws, the calls on a window's
 // logits, and the drafts (adapted from Basalt).
 #include "models/mistral5/session.hpp"
+#include "qwada/core/landed_copy.hpp"
 
 #include <algorithm>
 
@@ -139,7 +140,7 @@ bool Session::draw(Windows& win, const Head* heads, int n, std::string& err) {
 
 model::Result Session::set_logit_bias(const float* bias) {
     bias_on_ = bias != nullptr;
-    if (bias && cudaMemcpy(bias_, bias, (size_t) g_.n_vocab * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+    if (bias && core::landed_copy(bias_, bias, (size_t) g_.n_vocab * 4) != cudaSuccess)
         return fail("writing the token bias failed");
     return {};
 }
@@ -155,7 +156,7 @@ model::Result Session::resample_row(int row, const float* bias, int32_t& token) 
     bk::SamplerParams sp = sampling_;
     sp.counter += (uint64_t) row;
     sp.logit_bias = win_.bias_row();
-    if (cudaMemcpy(win_.bias_row(), host.data(), host.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return fail("the redraw failed");
+    if (core::landed_copy(win_.bias_row(), host.data(), host.size() * 4) != cudaSuccess) return fail("the redraw failed");
     bk::sample_tokens(win_.logits() + (size_t) (head_row_ + row) * g_.n_vocab, 1, g_.n_vocab,
                       hist_len_ > 0 ? hist_ + (size_t) row * hist_len_ : nullptr, hist_len_, sp, win_.picks(), win_.stream());
     if (cudaMemcpyAsync(win_.picks_host(), win_.picks(), 4, cudaMemcpyDeviceToHost, win_.stream()) != cudaSuccess ||

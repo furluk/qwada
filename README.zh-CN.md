@@ -225,7 +225,7 @@ bin\qwada.exe serve --config qwada_config.json
 部分简体中文文档沿用自 Adamant，后续更新借助了 AI。我不会中文，无法核对中文版中的事实是否准确，也无法判断措辞和语气是否得体。
 如有错漏或措辞不当，敬请谅解。
 
-- **运行：**[设置向导](docs/zh/setup.md)、[运行](docs/zh/running.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
+- **运行：**[设置向导](docs/zh/setup.md)、[运行](docs/zh/running.md)、[速度测试](docs/zh/speedtest.md)、[配置](docs/zh/configuration/index.md)、[模型与路由](docs/zh/configuration/models.md)、
   [采样](docs/zh/configuration/sampling.md)、[图像来源](docs/zh/configuration/image-sources.md)、
   [诊断](docs/zh/configuration/diagnostics.md)、[qwada-probe](docs/zh/probe.md)、[平台](docs/zh/platforms.md)。
 - **模型：**[模型](docs/zh/models/index.md)、[Flash-Next](docs/zh/models/qwen38-flash-next.md)、[Mistral 5 Nano](docs/zh/models/mistral5-nano.md)、

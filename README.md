@@ -232,7 +232,7 @@ Q5_K formats use the same kernels. A pack can be built locally from a GGUF, draf
 Parts of the Simplified Chinese documentation were inherited from Adamant and have been updated with AI assistance.
 I don't speak Chinese, so I can't verify the factual accuracy or tone of the Chinese text. I'm sorry for any errors or awkward wording.
 
-- **Run:** [setup](docs/setup.md), [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+- **Run:** [setup](docs/setup.md), [running](docs/running.md), [speed test](docs/speedtest.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [diagnostics](docs/configuration/diagnostics.md), [qwada-probe](docs/probe.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [Mistral 5 Nano](docs/models/mistral5-nano.md),

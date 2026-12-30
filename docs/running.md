@@ -88,7 +88,8 @@ directory, while saved counts and tokens refer to the loaded model. Evictions co
 up to 50 cache events in the log, including restore times and reused blocks. Without engine inventory the tab shows the last
 logged RAM reading when available.
 
-**Test chat** opens a plain text chat with the running model, to see that it answers. Closing the window discards it.
+**Test chat** opens a plain text chat with the running model, to see that it answers. Closing the window discards it. **Speed test**
+opens a page that [measures the models of the config](speedtest.md) and keeps the results.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 

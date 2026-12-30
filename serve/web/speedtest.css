@@ -3,7 +3,7 @@ body.setup { min-height: 100dvh; padding-bottom: 28px; }
 .sp-say { max-width: 1400px; margin: 0 auto 16px; padding: 0 28px; color: #F07A92; }
 .sp-p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--fg-2); }
 .sp-p b { color: var(--fg); font-weight: 500; font-family: var(--font-mono); }
-.sp-now { max-width: 1344px; margin: 0 auto 16px; border-color: var(--accent); }
+.sp-now { width: calc(100% - 56px); max-width: 1344px; margin: 0 auto 16px; border-color: var(--accent); }
 .sp-run { display: flex; align-items: center; gap: 16px; padding: 14px 20px; font-size: 14px; }
 .sp-run > span { flex: 1; }
 .sp-run button, .sp-act button, .sp-act select, .sp-ram > button { padding: 7px 12px; border-radius: 6px; background: var(--raised); font-size: 13px; }
@@ -33,7 +33,7 @@ body.setup { min-height: 100dvh; padding-bottom: 28px; }
 .sp-plan [data-s="unknown"] h4 span { color: var(--fg-3); }
 .sp-plan p { margin: 3px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--fg-3); overflow-wrap: anywhere; }
 .sp-old { width: 100%; display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; align-items: start; max-width: 1400px; margin: 0 auto; padding: 0 28px; }
-.sp-list { max-height: 640px; overflow: auto; padding: 6px; }
+.sp-list { max-height: min(640px, 65vh); overflow: auto; padding: 6px; }
 .sp-list > p { margin: 0; padding: 12px 14px; font-size: 13px; color: var(--fg-3); }
 .sp-list button { display: block; width: 100%; padding: 10px 14px; border-radius: 6px; text-align: left; font-size: 13.5px; }
 .sp-list button:hover, .sp-list button[aria-current="true"] { background: var(--raised); }
@@ -77,4 +77,4 @@ body.setup { min-height: 100dvh; padding-bottom: 28px; }
 .ct-tip b { display: block; font-weight: 500; }
 .ct-key { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 2px; background: var(--c); }
 .ct-leg { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 12px; color: var(--fg-2); }
-@media (max-width: 1000px) { .sp-old { grid-template-columns: minmax(0, 1fr); padding: 0 16px; } .sp-now { margin: 0 16px 16px; } }
+@media (max-width: 1000px) { .sp-old { grid-template-columns: minmax(0, 1fr); padding: 0 16px; } .sp-now { width: auto; margin: 0 16px 16px; } }

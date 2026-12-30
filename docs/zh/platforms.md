@@ -3,7 +3,7 @@
 [English](../platforms.md)
 
 QwAda 面向 x86-64 的 Linux 和 Windows，支持构建 NVIDIA Ada Lovelace（`sm_89`）和 Ampere（`sm_86`）目标。
-维护者在 Windows 11 x64 和 RTX 4090 上进行了端到端推理测试和基准测试，Linux 版本在同一台机器的 Ubuntu 24.04 容器中以 GCC 13.3、CUDA 13.0 和 CI 的设置完成编译，CPU 测试均在其中通过。
+维护者在 Windows 11 x64 和 RTX 4090 上进行了端到端推理测试和基准测试，Linux 版本在同一台机器的 Ubuntu 24.04 容器中以 GCC 13.3、CUDA 13.0 和 CI 的设置完成编译，CPU 和 GPU 测试均在其中通过。
 CI 工作流配置为在 Ubuntu 24.04 和 Windows Server 2022 上构建两种 GPU 架构的版本并运行 CPU 测试。原生 Linux 推理、其他 Windows 版本
 和其他 GPU 尚不在维护者目前的验证范围内。[Ada 平台的执行与验证](precision/ada.md)
 

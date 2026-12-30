@@ -94,8 +94,8 @@ slower than with the table in RAM, and prompts are read 4 to 17 % slower.
 on it: a second card drives the monitors. Ryzen 9 3950X, 128 GB DDR4-3200, NVMe SSD on PCIe 3.0 x4, Windows 11.
 [Method, tables and data](docs/benchmarks/serving.md)
 
-> **Early development.** Inference is tested on this one PC. The Linux build compiles with GCC 13 and CUDA 13.0 and its CPU tests run in a
-> container, but inference on Linux, other Windows versions and other GPUs is untested. The quality measurements on Ada are not
+> **Early development.** Inference is tested on this one PC. The Linux build compiles with GCC 13 and CUDA 13.0 and passes its CPU and
+> GPU tests in a container, but inference on Linux, other Windows versions and other GPUs is untested. The quality measurements on Ada are not
 > complete. [Ada execution and validation](docs/precision/ada.md)
 >
 > Build reports, correctness checks, benchmarks and patches from other systems are welcome: the maintainer has no other

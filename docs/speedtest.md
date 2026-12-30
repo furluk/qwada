@@ -17,11 +17,15 @@ Open the **Speed test** button of the [stats page](running.md#the-stats-page). T
    Earlier tests make that time more exact.
 
 The loaded model ends for the test and starts again after it, with its settings unchanged. Running requests end first. Until the
-test is over, new ones are refused with a 503. **Stop** keeps what was measured, and **Continue** goes on from there later.
+test is over, new ones are refused with a 503. Meanwhile the page shows the model's load, the warm-up, what each slot reads or writes, and
+the speed of all slots together. **Stop** keeps what was measured, and **Continue** goes on from there later.
 
 The results stay on this PC, in `~/.cache/qwada/speedtests`. Each test keeps the whole config with its file name, the QwAda version, the
 GPU with its power limit, driver and clocks under load, the CPU, the RAM and the measurements. On Linux, the speed of the RAM can only be
 read as root. The page shows the results as charts and tables, compares two tests, and exports CSV and JSON.
+
+The best settings depend on the PC. **Tuned for this PC?** shows the command of the [config tuner](probe.md#tune-a-serving-config), which
+writes the fastest ones into a new file. Test the speed with both files to see the gain.
 
 ## In the terminal
 
@@ -65,7 +69,8 @@ download it from Hugging Face, 4.7 MB. Text decides how many of the drafted toke
 - **Read:** the prompt tokens of all requests, divided by the time to the last request's first token.
 - **Write:** the tokens per second of all replies to the next message, while every one of them is being written. For code and JSON only the
   answer counts, not the thinking before it.
-- **First token, reply done:** of several requests, the latest counts. A reply has 512 tokens for prose and 1,200 for the others.
+- **First token, reply done:** of several requests, the latest counts. A reply has 512 tokens for prose and 1,200 for the others;
+  **Reply, tokens** is the length it really had.
 - **Next message:** the first token of the reply to a second message in the same chats, whose earlier part is not read again.
 
 Each prompt starts at another place of the text, so none is known to the engine. The numbers are medians of three measurements, two at 256K

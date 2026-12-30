@@ -1,8 +1,8 @@
 "use strict";
-// The speed test under way: how far it is, the model's load, the warm-up, and what each slot reads or writes.
+// The speed test under way: how far it is, the model's load, the warm-up, and what each slot reads or writes. Every number has its place.
 function liveView(el, C, box) {
   const SPAN = 60;                                            // seconds of speed that the curves show
-  let shape = "", part = "", parts = {}, samples = [], worked = new Set();
+  let shape = "", part = "", parts = {}, samples = [], worked = new Set(), last = {}, told = {};
   const set = (e, v) => { if (e.textContent !== v) e.textContent = v; };
   const whole = v => Math.round(v).toLocaleString("en");
   function bar(name) {
@@ -16,23 +16,23 @@ function liveView(el, C, box) {
       } };
   }
   function speed(name, key, color) {
-    const value = el("b"), curve = el("div", { className: "lv-curve" });
-    return { box: el("div", { className: "lv-speed" }, el("span", { textContent: name }), el("p", {}, value, el("small", { textContent: "tok/s" })), curve),
-      to(now) {
-        set(value, now ? whole(now) : "-"); value.classList.toggle("idle", !now);
+    const value = el("b"), when = el("small"), curve = el("div", { className: "lv-curve" });
+    return { box: el("div", { className: "lv-speed" }, el("div", {}, el("p", {}, el("span", { textContent: name }), when), el("p", {}, value, el("small", { textContent: "tok/s" }))), curve),
+      to(v, now) {                                            // `now`: it goes on at this moment, else `v` is the last one
+        set(value, v ? whole(v) : "-"); set(when, v ? now ? "Now" : "Last" : "");
         curve.replaceChildren(C.spark(samples.map(s => s[key]), SPAN, color));
       } };
   }
   function slot(i) {
-    const name = el("span", { textContent: `Slot ${i + 1}` }), what = el("span"), rate = el("b"), fill = el("i"), track = el("div", { className: "lv-track" }, fill);
+    const name = el("span", { textContent: `Slot ${i + 1}` }), doing = el("span"), amount = el("span"), rate = el("b"), fill = el("i"), track = el("div", { className: "lv-track" }, fill);
     let before = 0;
-    return { box: el("div", { className: "lv-slot" }, name, track, what, rate),
-      to(share, said, tokS, state) {
+    return { box: el("div", { className: "lv-slot" }, name, track, el("p", {}, doing, amount), rate),
+      to(share, said, tokS, state, tokens = "") {
         track.classList.toggle("jump", track.dataset.s !== state || share < before);      // it glides forward only, within one piece of work
         before = share;
         track.dataset.s = state; track.classList.toggle("wait", share === null);
         fill.style.width = share === null ? "" : `${Math.max(0, Math.min(1, share)) * 100}%`;
-        set(what, said); set(rate, tokS ? `${whole(tokS)} tok/s` : "");
+        set(doing, said); set(amount, tokens); set(rate, tokS ? `${whole(tokS)} tok/s` : "");
       } };
   }
   function build(wanted, n) {
@@ -40,9 +40,10 @@ function liveView(el, C, box) {
     shape = wanted; parts = { all: bar("Whole test") };
     if (n.step === "loading") parts.step = bar("Loading the model");
     if (n.step === "warming up") parts.step = bar("Warming up");
-    const busy = n.step === "warming up" || n.step === "measuring";
+    const busy = n.step === "measuring";
     if (busy) { parts.read = speed("Reading, all slots", "read", "#338ced"); parts.write = speed("Writing, all slots", "write", "var(--accent)"); parts.slots = Array.from({ length: n.slots }, (_, i) => slot(i)); }
-    parts.gpu = el("p", { className: "lv-gpu" });
+    parts.facts = ["GPU", "Power", "Temperature", "VRAM", "CPU", "RAM"].map(k => { const v = el("dd"); return { box: el("div", {}, el("dt", { textContent: k }), v), v }; });
+    parts.gpu = el("dl", { className: "lv-gpu" }, ...parts.facts.map(f => f.box));
     box.replaceChildren(parts.all.box, ...(parts.step ? [parts.step.box] : []),
       ...(busy ? [el("div", { className: "lv-speeds" }, parts.read.box, parts.write.box), el("div", { className: "lv-slots" }, ...parts.slots.map(s => s.box))] : []), parts.gpu);
   }
@@ -52,9 +53,9 @@ function liveView(el, C, box) {
       const s = now.slots.find(x => x.id === i);
       if (!s || s.state === "idle") return row.to(worked.has(i) ? 1 : 0, worked.has(i) ? "Done" : "", 0, "done");
       worked.add(i);
-      if (s.state === "decoding") return row.to(s.max_tokens ? s.generated / s.max_tokens : null, `Writes, ${whole(s.generated)}${s.max_tokens ? ` of ${whole(s.max_tokens)}` : ""} tokens`, s.tok_s, "write");
-      if (s.prefill_done === null) return row.to(known ? 0 : null, known ? "Waits for its turn" : `Reads ${whole(s.prompt_tokens)} tokens`, 0, "read");
-      row.to(s.prefill_done / s.prompt_tokens, `Reads, ${whole(s.prefill_done)} of ${whole(s.prompt_tokens)} tokens`, now.read, "read");
+      if (s.state === "decoding") return row.to(s.max_tokens ? s.generated / s.max_tokens : null, "Writes", s.tok_s, "write", `${whole(s.generated)}${s.max_tokens ? ` of ${whole(s.max_tokens)}` : ""} tokens`);
+      if (s.prefill_done === null) return row.to(known ? 0 : null, known ? "Waits for its turn" : "Reads", 0, "read", known ? "" : `${whole(s.prompt_tokens)} tokens`);
+      row.to(s.prefill_done / s.prompt_tokens, "Reads", now.read, "read", `${whole(s.prefill_done)} of ${whole(s.prompt_tokens)} tokens`);
     });
   }
   // `n`: the test's step, null when nothing is measured; `done`: finished measurements; `now`: the engine's telemetry
@@ -71,14 +72,20 @@ function liveView(el, C, box) {
     if (parts.slots) {
       const key = `${n.step} ${n.part} ${n.n} ${n.text} ${n.rep} ${n.slots} ${n.alias}`;
       if (key !== part) { part = key; worked = new Set(); }
-      const read = now?.slots.some(s => s.state === "prefill") ? now.read || 0 : 0, write = now?.state === "generating" ? now.write || 0 : 0;
-      samples = [...samples, { read, write }].slice(-SPAN);
-      parts.read.to(read); parts.write.to(write);
+      const live = { read: now?.slots.some(s => s.state === "prefill") ? now.read : 0, write: now?.state === "generating" ? now.write : 0 };
+      for (const k of ["read", "write"]) {                    // a short prompt is read between two looks: the test tells its speed afterwards
+        if (n[k] && n[k] !== told[k]) last[k] = told[k] = n[k];
+        if (live[k]) last[k] = live[k];
+      }
+      samples = [...samples, { read: last.read || 0, write: last.write || 0 }].slice(-SPAN);
+      parts.read.to(last.read, live.read); parts.write.to(last.write, live.write);
       drawSlots(n, now || { slots: [] });
-    } else samples = [];
-    const g = now?.gpus[0], gib = b => (b / 1073741824).toFixed(1);
-    set(parts.gpu, g ? [`GPU ${g.util ?? "-"}%`, g.power && `${Math.round(g.power)} W`, g.temp && `${Math.round(g.temp)} °C`, g.mem_used && `VRAM ${gib(g.mem_used)} of ${gib(g.mem_total)} GiB`,
-      now.cpu !== null && `CPU ${Math.round(now.cpu)}%`, now.ram_used && `RAM ${gib(now.ram_used)} of ${gib(now.ram_total)} GiB`].filter(Boolean).join(" · ") : "");
+    } else { samples = []; last = {}; told = {}; }
+    const g = now?.gpus[0], pad = (v, n) => String(v).padStart(n, "\u00a0"), whole3 = v => pad(Math.round(v), 3), gib = (b, all) => `${pad((b / 1073741824).toFixed(1), (all / 1073741824).toFixed(1).length)} of ${(all / 1073741824).toFixed(1)} GiB`;
+    const facts = !g ? [] : [`${pad(g.util ?? "-", 3)}%`, g.power ? `${whole3(g.power)} W` : "-", g.temp ? `${whole3(g.temp)} °C` : "-", g.mem_used ? gib(g.mem_used, g.mem_total) : "-",
+      now.cpu !== null ? `${whole3(now.cpu)}%` : "-", now.ram_used ? gib(now.ram_used, now.ram_total) : "-"];
+    parts.gpu.hidden = !g;
+    facts.forEach((v, k) => set(parts.facts[k].v, v));
   }
   return { draw };
 }

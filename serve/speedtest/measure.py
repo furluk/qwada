@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import queue
 import socket
 import threading
 import time
@@ -59,8 +60,8 @@ class Client:
         return self._post("/v1/messages/count_tokens", {"messages": [{"role": "user", "content": text}]},
                           lambda a: json.loads(a.read()))["input_tokens"]
 
-    def ask(self, messages: list[dict], tokens: int, t0: float) -> dict:
-        """One streamed reply; times are seconds after `t0`."""
+    def ask(self, messages: list[dict], tokens: int, t0: float, begun=lambda at: None) -> dict:
+        """One streamed reply; times are seconds after `t0`. `begun` hears the time of its first token."""
         body = {"messages": messages, "max_tokens": tokens, "temperature": 0, "stream": True,
                 "stream_options": {"include_usage": True}, "reasoning_effort": "none"}
         start, parts, usage = time.perf_counter(), [], {}   # parts: (time, text, whether it is the answer)
@@ -78,6 +79,8 @@ class Client:
                     delta = choice.get("delta") or {}
                     for key in ("reasoning_content", "content"):
                         if delta.get(key):
+                            if not parts:
+                                begun(now)
                             parts.append((now, delta[key], key == "content"))
         self._post("/v1/chat/completions", body, read)
         if self.stopped:
@@ -87,19 +90,32 @@ class Client:
         return {"start": start - t0, "parts": parts, "n": usage["completion_tokens"], "prompt": usage["prompt_tokens"],
                 "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)}
 
-    def together(self, chats: list[list[dict]], tokens: int) -> list[dict]:
-        """All chats' next replies, asked for at the same moment."""
+    def together(self, chats: list[list[dict]], tokens: int, all_read=None) -> list[dict]:
+        """All chats' next replies, asked for at the same moment. `all_read` hears when the last of them began."""
         out: list = [None] * len(chats)
+        firsts: queue.SimpleQueue = queue.SimpleQueue()
         t0 = time.perf_counter()
 
         def one(i):
+            heard = []
+
+            def begun(at):
+                heard.append(at)
+                firsts.put(at)
             try:
-                out[i] = self.ask(chats[i], tokens, t0)
+                out[i] = self.ask(chats[i], tokens, t0, begun)
             except Exception as e:  # noqa: BLE001 - raised below, in the caller's thread
                 out[i] = e
+            finally:
+                if not heard:
+                    firsts.put(None)                    # a reply without a token ends the wait too
         threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(len(chats))]
         for t in threads:
             t.start()
+        if all_read:
+            began = [firsts.get() for _ in chats]
+            if None not in began:
+                all_read(max(began))
         for t in threads:
             t.join()
         failed = [r for r in out if isinstance(r, Exception)]
@@ -107,23 +123,23 @@ class Client:
             raise next((e for e in failed if isinstance(e, Stopped)), failed[0])
         return out
 
-    def prompt(self, texts, kind: str, tokens: int, ending: str) -> str:
-        """A prompt of `tokens` tokens or a few less, a new piece of the text each time."""
+    def prompt(self, texts, kind: str, tokens: int, ending: str) -> tuple[str, int]:
+        """A prompt of `tokens` tokens or a few less, a new piece of the text each time, and its length."""
         ending = "\n\n" + ending
         rate = self.rates.get(kind, 4.0)
         text = texts.piece(kind, int(tokens * 9))
-        size, best = min(len(text), int(tokens * rate)), None
+        size, best, length = min(len(text), int(tokens * rate)), None, 0
         for _ in range(8):
             n = self.count(text[:size] + ending)
             if n <= tokens and (best is None or size > best):
-                best = size
+                best, length = size, n
             if 0 <= tokens - n <= max(8, tokens // 500):
                 break
             size = max(1, min(len(text), int(size * (tokens - tokens // 2000 - 2) / n)))
         if best is None:
             raise RuntimeError(f"no {kind} prompt of {tokens:,} tokens")
         self.rates[kind] = best / tokens
-        return text[:best] + ending
+        return text[:best] + ending, length
 
     def warm_up(self, texts, kind: str, ending: str, slots: int, seconds: float) -> None:
         """Load for a while: the clocks rise and the experts in use move to the card."""
@@ -155,19 +171,22 @@ def _message(body: bytes) -> str:
         return body[:300].decode("utf-8", "replace") or "the server refused the request"
 
 
-def measure(client: Client, texts, kind: str, spec, slots: int, tokens: int, tell=lambda part: None) -> dict:
-    """A new chat for each request, then their next message: what the results keep of it. `tell` hears which part begins."""
+def measure(client: Client, texts, kind: str, spec, slots: int, tokens: int, tell=lambda part, **known: None) -> dict:
+    """A new chat for each request, then their next message: what the results keep of it. `tell` hears which part begins,
+    and the reading speed once it is known."""
     began = time.monotonic()
-    chats = [[{"role": "user", "content": client.prompt(texts, kind, tokens, spec.first)}] for _ in range(slots)]
+    prompts = [client.prompt(texts, kind, tokens, spec.first) for _ in range(slots)]
+    chats = [[{"role": "user", "content": text}] for text, _ in prompts]
     tell("first")
-    one = client.together(chats, spec.reply)
+    one = client.together(chats, spec.reply, lambda last: tell("first", read=sum(n for _, n in prompts) / last))
     for chat, r in zip(chats, one):
         reply = "".join(text for _, text, answer in r["parts"] if answer) or "".join(text for _, text, _ in r["parts"])
         chat += [{"role": "assistant", "content": reply}, {"role": "user", "content": spec.second}]
-    tell("next")
+    read = sum(r["prompt"] - r["cached"] for r in one) / max(r["parts"][0][0] for r in one)
+    tell("next", read=read)
     two = client.together(chats, spec.reply)
     first = [r["parts"][0][0] for r in one]
     return {"prompt": round(sum(r["prompt"] for r in one) / slots),
-            "prefill": sum(r["prompt"] - r["cached"] for r in one) / max(first), "decode": client.speed(two, spec.answer_only),
+            "prefill": read, "decode": client.speed(two, spec.answer_only),
             "first": max(first), "first_of_all": min(first), "last": max(r["parts"][-1][0] for r in one), "reply": round(sum(r["n"] for r in one) / slots),
             "next": max(r["parts"][0][0] for r in two), "cached": min(r["cached"] for r in two), "took": time.monotonic() - began}

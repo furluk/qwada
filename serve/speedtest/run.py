@@ -273,17 +273,20 @@ class Runner:
             begun = plan.load_seconds(plan.known(self.raw, plan.entry_of(self.raw, alias)), self.before)
             self._rest(begun)
             self._now("warming up", alias=alias, slots=slots, for_s=plan.WARM_S)
+            known: dict = {}                            # the speeds last measured, for who watches
             kind = self.ask.texts[0]
             client.warm_up(pieces, kind, texts.KINDS[kind].first, slots, plan.WARM_S)
             for n, kind, rep in todo:
                 self._rest(begun + plan.WARM_S)
                 step = {"alias": alias, "slots": slots, "n": n, "text": kind, "rep": rep, "of": self.ask.repeats(n)}
 
-                def tell(part, step=step):
-                    self._now("measuring", part=part, **step)
+                def tell(part, step=step, **speeds):
+                    known.update(speeds)
+                    self._now("measuring", part=part, **known, **step)
                 tell("prompts")
                 spec = texts.KINDS[kind]
                 got = measure(client, pieces, kind, spec, slots, min(n, load.context - 2 * spec.reply - plan.MARGIN), tell)
+                known.update(read=got["prefill"], write=got["decode"])
                 run["results"].append({"alias": alias, "slots": slots, "text": kind, "n": n, "rep": rep, "load": len(run["loads"]) - 1, **got})
                 store.save(run)
                 self.say(f"  {size(n):>5} {kind:7} read {got['prefill']:7,.0f} tok/s, write {got['decode'] or 0:6,.0f} tok/s, first token "

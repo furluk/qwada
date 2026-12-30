@@ -11,6 +11,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -251,9 +252,10 @@ def fixtures(model):
     for n, off, name in [(2048, 0, "conv"), (1024, 2048, "struct"), (2048, 3072, "prose"),
                          (4096, 5120, "conv"), (6144, 9216, "struct")]:
         tail = fixture(model, name)
-        ids = text[off:off + n - len(tail)] + tail
-        if len(ids) != n or any(not token.isdigit() for token in ids):
-            raise ValueError(f"invalid fixtures in {folder}")
+        off = min(off, len(text) - n + len(tail))
+        ids = text[max(0, off):off + n - len(tail)] + tail
+        if len(ids) != n:
+            raise ValueError(f"{model}'s fixtures are too short")
         prompts.append(ids)
     return prompts
 
@@ -296,6 +298,40 @@ def hybrid_trials(proc, plan):
     return cutoff
 
 
+def short_trials(proc, plan, base):
+    """The longest prompt part decode windows should read instead of one chunk: `base` moves only for a clear gain."""
+    text = fixture(plan["model"], "prefill")
+    at = len(text) // 2
+
+    def gain_of_windows(rows, reads=16):
+        nonlocal at
+        times = {0: [], rows: []}
+        for i in range(reads):
+            way = rows if (i + i // 2) % 2 else 0       # chunk, windows, windows, chunk
+            probe(proc, f"set short={way}")
+            sample = generate(proc, text[at:at + rows], 1)      # its last rows are in the first decode window
+            times[way].append(sample.prefill + sample.decode)
+            at = at + rows if at + 2 * rows <= len(text) else 0
+        chunk, windows = median(times[0]), median(times[rows])
+        print(f"  {rows} tokens: chunk {chunk:.1f} ms, windows {windows:.1f} ms", flush=True)
+        return chunk / windows - 1
+
+    print("  warming up", flush=True)
+    gain_of_windows(32, 48)
+    steps, limit = (0, 16, 24, 32, 48, 64, 96), base
+    for rows in (s for s in steps if s > base):
+        if gain_of_windows(rows) < .03:
+            break
+        limit = rows
+    if limit == base:
+        for rows in sorted({base, *(s for s in steps if s < base)} - {0}, reverse=True):
+            if gain_of_windows(rows) > -.03:
+                break
+            limit = max(s for s in steps if s < rows)
+    probe(proc, f"set short={base}")
+    return limit
+
+
 def prepare(engine, a, words, ple_io, work, pinned=True):
     if a.mock_engine or "--no-pool" in words:
         raise ValueError("tuning needs an enabled CPU pool")
@@ -307,13 +343,16 @@ def prepare(engine, a, words, ple_io, work, pinned=True):
     if ple_io:
         omit.add("--ple-io")
     args = [v for group in engine_groups(words) if group[0] not in omit for v in group]
-    args += ["--prompt-cache", "0", "--conversation-cache-mib", "0", "--conversation-cache-disk-mib", "0",
-             "--conversation-cache-dir", work, "--decode-timing"]
+    own = [["--prompt-cache", "0"], ["--conversation-cache-mib", "0"], ["--conversation-cache-disk-mib", "0"],
+           ["--conversation-cache-dir", work], ["--decode-timing"]]
     if pinned:
-        args += ["--adapt-swaps", "0", "--peer-adapt-swaps", "0", "--exp", "pcie_balance=0"]
+        own += [["--adapt-swaps", "0"], ["--peer-adapt-swaps", "0"], ["--exp", "pcie_balance=0"]]
+    share = ["--prefill-cpu-share", "0.5"]
+    lacks = refused_flags(engine, a.model, [*own, share])
+    args += [v for group in own if group[0] not in lacks for v in group]
     if ple_io:
         args += ["--ple-io", ple_io]
-    plan = model_plan(engine, a.model, a.gpu, args)
+    plan = {**model_plan(engine, a.model, a.gpu, args), "share": share[0] not in lacks}
     if len(plan["cards"]) != 1 or int(plan["max_context"]) < 6208:
         raise ValueError("tuning needs one GPU and at least 6,208 context tokens")
     spec = ModelSpec(a.model, a.alias, a.gpu, False if a.vision == "off" else a.vision,
@@ -384,7 +423,9 @@ def changed_words(words, changes):
 
 
 def policy_suite(proc, plan, state, policy, prompts, *, count=96):
-    if state["adaptive"] == "1":
+    if "share" not in state and policy.workers:
+        probe(proc, f"set workers={policy.workers}")
+    if state.get("adaptive") == "1":
         probe(proc, f"adapt swaps={policy.swaps} every={policy.every} decay={policy.decay}")
     if policy.mode == "mtp":
         probe(proc, f"set draft={policy.scale}")
@@ -399,13 +440,18 @@ def policy_search(proc, plan, state, stages):
     base = Decode.from_probe(state)
     current = base
     prompts = [fixture(plan["model"], name) for name in ("conv", "prose", "struct")]
-    if "adapt" in stages and (state["adaptive"] != "1" or state["misses"] != "1"):
+    adapts = state.get("adaptive") == "1" and state["misses"] == "1"
+    if "adapt" in stages and not adapts:
         print("  adaptive search skipped (disabled or all experts resident)", flush=True)
-    for stage in ("draft", "adapt"):
+    for stage in ("cpu", "draft", "adapt"):
         if stage not in stages:
             continue
-        if stage == "adapt":
-            if state["adaptive"] != "1" or state["misses"] != "1":
+        if stage == "cpu":      # with a CPU share of the prompt, prefill_search picks the workers
+            if "share" in state or state["misses"] != "1":
+                continue
+            options = [replace(current, workers=max(1, round(current.workers * f))) for f in (.5, .75)]
+        elif stage == "adapt":
+            if not adapts:
                 continue
             options = [replace(current, every=e, swaps=min(current.swaps, s), decay=d)
                        for e, s, d in [(1, 12, .85), (4, 96, .85), (64, 256, .7)]]
@@ -435,7 +481,7 @@ def policy_search(proc, plan, state, stages):
 def prefill_search(cfg, plan, prompts, words, stages):
     changes = {}
     hybrid = "hybrid" in stages and plan["model"] == "Qwen3.8-Flash-Next"
-    if not hybrid and "cpu" not in stages:
+    if not plan["share"] or not hybrid and "cpu" not in stages:
         return changes
     if hybrid:
         cfg["args"] += ["--exp", "prefill_hybrid_max=8192"]
@@ -520,6 +566,10 @@ def search_sessions(opt, a, words, shared, work, initial):
         state = probe(proc)
         timed(proc, fixtures(plan["model"])[0], 32)
         base = bench(proc, plan, state)
+        if "short" in stages and "short" in state:
+            limit = short_trials(proc, plan, int(state["short"]))
+            if limit != int(state["short"]):
+                initial = {**initial, "short-read": limit}
         policy = policy_search(proc, plan, state, stages)
     current = dict(initial)
     result = base
@@ -584,7 +634,7 @@ def main():
     ap.add_argument("--model", help="limit tuning to this configured alias")
     ap.add_argument("--engine", default=str(ROOT / "bin" / ("qwada.exe" if sys.platform == "win32" else "qwada")))
     ap.add_argument("--ple-io", choices=["ram"], help="use RAM n-grams for the trials")
-    stages = ("cpu", "hybrid", "draft", "adapt", "vram")
+    stages = ("cpu", "hybrid", "short", "draft", "adapt", "vram")
     ap.add_argument("--stages", choices=stages, nargs="+", default=stages, help="default: all stages")
     ap.add_argument("--drafter", type=Path, action="append", default=[], help="additional local DFlash2 or DMTP path")
     ap.add_argument("--reserve-mib", type=int, help="compare this VRAM reserve instead of the automatic candidate")
@@ -608,9 +658,6 @@ def main():
         if not selected or (opt.model and len(selected) != 1):
             raise ValueError("choose a unique configured alias with --model")
         for entry, a, words in selected:
-            if refused_flags(opt.engine, a.model, [["--decode-timing"]]):
-                print(f"{a.alias or a.model}: skipped, this model has no tuning commands", flush=True)
-                continue
             with tempfile.TemporaryDirectory() as work:
                 cfg, plan = prepare(opt.engine, a, words, opt.ple_io, work)
                 prompts = fixtures(plan["model"])
@@ -620,7 +667,7 @@ def main():
                 if opt.dry_run:
                     continue
                 changes = prefill_search(cfg, plan, prompts, words, opt.stages)
-                if set(opt.stages) & {"draft", "adapt", "vram"}:
+                if set(opt.stages) & {"short", "draft", "adapt", "vram"} or "cpu" in opt.stages and not plan["share"]:
                     changes = search_sessions(opt, a, words, raw.get("engine", {}), work, changes)
                 if not holds_with_slots(opt, a, words, work, changes):
                     print("  slower with every slot decoding, keeping the original settings")

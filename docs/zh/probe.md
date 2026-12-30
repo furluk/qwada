@@ -28,7 +28,7 @@ qwada-probe --model PACK.basalt -- ENGINE FLAGS...
 python tools/tune.py --config example_tuned_qwada_config.json --ple-io ram --output local.tuned.json
 ```
 
-工具依次加载各模型，并跳过没有调优命令的 Mistral。需要单 GPU、启用 CPU 线程池，
+工具依次加载各模型。需要单 GPU、启用 CPU 线程池，
 且上下文至少为 6,208 个词元。配置了 `parallel` 时，测试每次只发送一个请求。保留独占 CUDA 设置、专家镜像和 KV 格式。测试关闭提示和
 会话缓存，使用临时缓存目录，并关闭专家配置文件保存。`--ple-io ram`
 仅影响测试，启动调优后的服务时请使用相同的覆盖参数。
@@ -37,7 +37,7 @@ python tools/tune.py --config example_tuned_qwada_config.json --ple-io ram --out
 |---|---|
 | `--model ALIAS` | 只调优指定配置条目。 |
 | `--engine BIN` | 选择支持当前探测命令的构建。 |
-| `--stages cpu hybrid draft adapt vram` | 默认运行所有阶段。列出部分阶段可缩短测试时间。 |
+| `--stages cpu hybrid short draft adapt vram` | 默认运行所有阶段。列出部分阶段可缩短测试时间。 |
 | `--drafter PATH` | 额外比较本地 DFlash2 或 DMTP 草稿模型。需要指定一个别名并启用草稿阶段，可重复传入多个候选。 |
 | `--reserve-mib N` | 指定用于比较的显存预留值，替代自动候选值。 |
 | `--output FILE` | 与原文件同目录的新文件，默认为 `NAME.tuned.json`。同目录可保持相对路径有效。 |
@@ -57,6 +57,17 @@ CPU 测试预热后，以配置中的 CPU 份额和线程数测量 2,048 词元�
 步长 512 行。每种长度交替顺序测试四对，每次贪心生成 32 个词元。速度标准相同。
 首次未达标或布局不可用时停止。选出的最大值仅在符合条件的单分块借用空间前生效。
 更长的读取沿用原有的临时空间布局。
+
+### 短提示
+
+不超过 `short-read` 个词元的新提示片段通过解码窗口读取，更长的作为一个分块读取。
+`short` 阶段先预热，再对 16 到 96 个词元的长度分别用两种方式各读取八次，
+计时到首个词元。只有另一种方式至少快 3% 时，才会改动配置中的上限。
+
+### Mistral 5 Nano
+
+该模型的 CPU 只在解码时计算专家。因此 `cpu` 阶段按解码速度比较工作线程数的一半和四分之三，
+规则见下文。`draft` 和 `vram` 阶段与其他模型相同。`hybrid`、`short` 和 `adapt` 阶段没有可设置的内容。
 
 ### 解码与内存
 
@@ -107,4 +118,4 @@ token 预算也是"冷"的一部分：tier 会持续适应，更长的请求会�
 
 ## 引擎命令：`PROBE rates`
 
-在 `--serve` 模式下，在请求之间向 stdin 发送 `PROBE rates`，一到两秒后返回 `PROBE begin rates v1`、若干 `PROBE <section> key=value` 行（section 有 `wake`、`gpu`、`host`、`pack`、`link`、`gpu_mem`、`host_mem`、`cpu_expert`、`peer`、`copy`）以及 `PROBE end ms=`。它先让每张卡持续拷贝，直到 NVML 报告其链路处于最高代数、显存频率接近最大值（最多 2 秒）：空闲卡较慢的链路与显存会左右这些数值。它不改变引擎状态。`PROBE set workers=K share=F draft=F` 设定池的工作线程数、prompt CPU 份额与 draft 阈值的缩放；`PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` 重置 tier 并为下一个请求设定自适应设置。
+在 `--serve` 模式下，在请求之间向 stdin 发送 `PROBE rates`，一到两秒后返回 `PROBE begin rates v1`、若干 `PROBE <section> key=value` 行（section 有 `wake`、`gpu`、`host`、`pack`、`link`、`gpu_mem`、`host_mem`、`cpu_expert`、`peer`、`copy`）以及 `PROBE end ms=`。它先让每张卡持续拷贝，直到 NVML 报告其链路处于最高代数、显存频率接近最大值（最多 2 秒）：空闲卡较慢的链路与显存会左右这些数值。它不改变引擎状态。`PROBE set workers=K share=F draft=F short=N` 设定池的工作线程数、prompt CPU 份额、draft 阈值的缩放与短提示上限（Mistral 5 Nano：`workers` 与 `draft`）；`PROBE tune` 返回当前生效的值、空闲显存与专家槽位数；`PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` 重置 tier 并为下一个请求设定自适应设置。

@@ -39,8 +39,8 @@ A stopped download continues where it was. Files go to `models/` unless you choo
 
 ## Tuning
 
-**Tune for this machine** runs the [config tuner](probe.md#tune-a-serving-config) on each Qwen model and writes its picks into the file. It
-takes about 10 minutes a model and needs the GPU to itself. Mistral 5 Nano has no tuning commands and is skipped.
+**Tune for this machine** runs the [config tuner](probe.md#tune-a-serving-config) on each model and writes its picks into the file. It
+takes about 10 minutes a model and needs the GPU to itself.
 
 ## Exclusive CUDA on Windows
 

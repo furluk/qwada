@@ -23,7 +23,7 @@ class Tuning(unittest.TestCase):
         self.addCleanup(output.stop)
 
     def test_real_fixtures(self):
-        for model in ("Qwen3.8-Flash-Next", "Qwen4-35B-A3B"):
+        for model in ("Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "Mistral-5-Nano"):
             self.assertEqual(list(map(len, tune.fixtures(model))), [2048, 1024, 2048, 4096, 6144])
 
     def test_combined_pick_and_paired_validation(self):
@@ -97,7 +97,7 @@ class Tuning(unittest.TestCase):
                               {"model": "second", "alias": "two"}]}
             original.write_text(json.dumps(raw))
             argv = ["tune", "--config", str(original), "--output", str(output), "--model", "one", "--stages", "cpu"]
-            plan = {"model": "test", "cards": [{"name": "example"}]}
+            plan = {"model": "test", "cards": [{"name": "example"}], "share": True}
             with (patch.object(sys, "argv", argv), patch.object(tune, "refused_flags", return_value=set()),
                   patch.object(tune, "prepare", return_value=({}, plan)),
                   patch.object(tune, "session", return_value=nullcontext(None)),
@@ -180,6 +180,7 @@ class Tuning(unittest.TestCase):
         self.assertTrue(accepts(old, sample(495, 450)))
         self.assertFalse(accepts(old, sample(460, 506)))
         self.assertFalse(accepts(old, sample(500, 390, 40)))
+        self.assertTrue(accepts(sample(500, 500, 40), sample(500, 390, 36)))
         self.assertTrue(pressure(old, sample(900, 1200)))
         self.assertFalse(pressure(old, sample(500, 510)))
 
@@ -207,6 +208,44 @@ class Tuning(unittest.TestCase):
         self.assertEqual(seen[0], Decode.from_probe(state))
         self.assertEqual(seen[-1], seen[0])
         self.assertTrue(all(s.swaps == 96 for s in seen))
+
+    def test_workers_by_decode_without_a_prompt_share(self):
+        state = dict(mode="mtp", scale="1.75", workers="16", misses="1", slots="500")
+        base = Decode.from_probe(state)
+        self.assertEqual((base.workers, base.every, base.prob), (16, 0, 0))
+        def trial(proc, plan, state, policy, prompts):
+            return Result([Sample(20, 90 if policy.workers == 12 else 100, (1,))] * 3, 500, 500)
+        plan = {"model": "Mistral-5-Nano", "cards": [{}]}
+        with patch.object(tune, "policy_suite", side_effect=trial):
+            self.assertEqual(tune.policy_search(None, plan, state, {"cpu", "adapt"}), {"pool-workers": 12})
+            for other in (dict(state, misses="0"), dict(state, share="0.6")):
+                self.assertEqual(tune.policy_search(None, plan, other, {"cpu"}), {})
+        sent = []
+        with (patch.object(tune, "probe", side_effect=lambda p, cmd: sent.append(cmd)),
+              patch.object(tune, "timed", return_value=Sample(1, 1, (1,)))):
+            tune.policy_suite(None, plan, state, base, [["1"]])
+        self.assertEqual(sent, ["set workers=16", "set draft=1.75"])
+
+    def test_only_the_flags_the_model_has(self):
+        a = SimpleNamespace(mock_engine=False, gpu="0", model="demo", alias="alias", vision="off", vision_max_tokens=None)
+        lacks = {"--decode-timing", "--adapt-swaps", "--peer-adapt-swaps", "--exp", "--prefill-cpu-share"}
+        with (patch.object(tune, "model_plan", return_value={"model": "demo", "devices": "0", "cards": [{}],
+                                                                "max_context": 8192}),
+              patch.object(tune, "refused_flags", return_value=lacks),
+              patch.object(tune, "model_config", side_effect=lambda s, e: {"args": list(s.engine_words)})):
+            cfg, plan = tune.prepare("engine", a, ["--spec", "4"], None, "scratch")
+        self.assertFalse(plan["share"] or lacks & set(cfg["args"]))
+        self.assertEqual(tune.prefill_search(cfg, plan, [], [], ("cpu", "hybrid")), {})
+
+    def test_short_limit_moves_for_a_clear_gain(self):
+        for base, chunk, limit in ((32, 25, 24), (32, 32.5, 32), (32, 50, 48), (0, 25, 24), (40, 10, 0), (16, 200, 96)):
+            sent = []
+            def run(proc, ids, count):
+                return Sample(chunk if sent[-1] == "set short=0" else len(ids), 0, (1,))
+            with (patch.object(tune, "probe", side_effect=lambda p, cmd: sent.append(cmd)),
+                  patch.object(tune, "generate", side_effect=run)):
+                self.assertEqual(tune.short_trials(None, {"model": "Qwen4-35B-A3B"}, base), limit)
+            self.assertEqual(sent[-1], f"set short={base}")
 
     def test_native_and_plain_keep_shared_drafter(self):
         state = {"mode": "dflash2"}

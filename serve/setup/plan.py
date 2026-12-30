@@ -79,7 +79,7 @@ def facts(m: Model) -> dict:
     """What a page needs to offer the model's settings."""
     return {"key": m.key, "title": m.title, "size": m.size, "download": m.download.size + m.build_size, "builds": bool(m.build),
             "max_context": m.max_context, "image_tokens": m.image_tokens, "video": m.video, "table": m.table, "kv": list(m.cell),
-            "tunes": m.tunes, "drafters": [{"key": d.key, "title": d.title} for d in m.drafters],
+            "drafters": [{"key": d.key, "title": d.title} for d in m.drafters],
             "defaults": asdict(model_defaults(m))}
 
 

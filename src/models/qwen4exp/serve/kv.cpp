@@ -695,7 +695,10 @@ bool QfnRuntime::kv_release(qwada::core::SessionState& s, int64_t cells, std::st
     const int64_t gap = std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes());
     // The last segment also backs any padding after the final expert.
     qwada::core::vmm::Transfer pages(xcache.segment_bytes(), gap ? gap + xcache.segment_bytes() - 1 : 0);
-    if (kvd.holds(s)) kvd_finish();
+    if (kvd.holds(s)) {   // a copy out of the cells that stay goes on
+        if (empty) kvd_finish();
+        else kvd.wait(cells, s.max_cells);
+    }
     if (!qwada::core::session_kv_unmap(s, cells, e, &pages)) { e = "elastic KV: " + e; return false; }
     // its shared RAM stays behind it until another conversation needs it (kv_ram_make_room, kv_ram_trim)
     if (empty) qwada::core::session_kv_forget(s);

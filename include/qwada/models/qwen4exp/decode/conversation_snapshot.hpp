@@ -22,6 +22,7 @@ struct ConversationKvPiece {
     const uint8_t* src = nullptr;
     size_t bytes = 0;
     bool in_ram = false;   ///< `src` is host memory (a streamed layer's own copy)
+    bool in_slots = false; ///< `src` is a K/V slot, which other cells take once the session outgrows its pool
 };
 // With `pieces`, the image's buffers are sized and the copies into them listed instead of made.
 // A nonzero unchanged_tokens is valid only for storage retained from an image
@@ -102,9 +103,9 @@ private:
     CheckpointBytes held_;
     int status_ = 0;
 };
-/// Copies a parked conversation's K/V to its image beside the request that takes over its session. The lowest cells go
-/// first, as the request writes them: before it writes cells below N it calls wait(N), and before the cells are
-/// unmapped or anything reads, moves out or frees the image, finish().
+/// Copies a parked conversation's K/V to its image beside the request that takes over its session. The cells the request
+/// writes first go first: before it writes any it calls wait() with their range, and before the cells are unmapped or
+/// anything reads, moves out or frees the image, finish().
 class ConversationKvDeferral {
 public:
     static constexpr int64_t kBlockCells = 1024;                  ///< cells a piece spans at most
@@ -115,12 +116,14 @@ public:
     ConversationKvDeferral& operator=(const ConversationKvDeferral&) = delete;
     bool reserve(std::string& error);
     bool ready() const { return ready_; }
-    /// `image` names the image the pieces belong to until finish().
-    void start(std::vector<ConversationKvPiece> pieces, const SessionState& session, const void* image);
+    /// `image` names the image the pieces belong to until finish(). The cells from `first` on go before those below it.
+    void start(std::vector<ConversationKvPiece> pieces, const SessionState& session, const void* image,
+               int64_t first = 0);
     const void* pending() const { return image_; }
     /// A copy out of this session's cells is under way.
     bool holds(const SessionState& session) const { return image_ != nullptr && owner_ == session.qsa_states; }
-    void wait(int64_t cells);
+    /// Until the cells [from, to) have left, and with `slots` every one that is in a slot.
+    void wait(int64_t from, int64_t to, bool slots = false);
     /// Every cell has left the session.
     bool copied() const;
     /// False if the copy failed (the image is then unusable).
@@ -129,7 +132,7 @@ public:
 private:
     void copy(int dev);
     std::vector<ConversationKvPiece> pieces_;
-    std::atomic<int64_t> safe_{0};   // the cells below it are copied
+    std::atomic<size_t> left_{0};   // the pieces before it have left the session
     std::thread worker_;
     const void* owner_ = nullptr;
     const void* image_ = nullptr;

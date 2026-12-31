@@ -20,7 +20,7 @@ bool QfnRequest::release_room() {
     return runtime_.keep_spare_cells(*runtime_.rsp, cells) || runtime_.kv_release(*runtime_.rsp, cells, runtime_.err);
 }
 bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    runtime_.kv_hold(*runtime_.rsp, (int64_t) c.ids.size());
+    runtime_.kv_hold(*runtime_.rsp, (int64_t) c.ids.size(), (int64_t) c.ids.size());   // the pooled row it ends in
     if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size()) return false;
     for (size_t i = 0; i < runtime_.stages.size(); ++i) {
         const qwada::core::OnDevice on(runtime_.stages[i]->dev);
@@ -216,7 +216,7 @@ Flow QfnRequest::restore_image() {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
-        runtime_.kv_hold(*runtime_.rsp, std::max<int64_t>(in_tokens, incoming ? (int64_t) incoming->live.ids.size() : 0));
+        runtime_.kv_hold(*runtime_.rsp, 0, std::max<int64_t>(in_tokens, incoming ? (int64_t) incoming->live.ids.size() : 0));
         // a snapshot that cannot be restored is dropped and the prompt read from the start
         qwada::core::ConversationKvStream target;
         bool restored = true;
@@ -299,7 +299,7 @@ void QfnRequest::retain_image() {
 }
 
 bool QfnRequest::session_reset() {
-        runtime_.kv_hold(*runtime_.rsp, 0);
+        runtime_.kv_hold(*runtime_.rsp, 0, 0);
         qwada::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs, runtime_.kvd.holds(*runtime_.rsp));
         cudaStreamSynchronize(runtime_.main_stream);
         for (auto& st : runtime_.stages) {

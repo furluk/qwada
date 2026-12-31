@@ -430,10 +430,10 @@ private:
     void ckd_finish() override;
     void ckd_state_finish() override;
     void kvd_finish() override;
-    /// Before cells below `cells` of `s` are written: what is still being copied out of them has left.
-    void kv_hold(const qwada::core::SessionState& s, int64_t cells) {
-        constexpr int64_t kPast = 64;   // the page and the pooled spare row past the last cell
-        if (kvd.holds(s)) kvd.wait(cells + kPast);
+    /// Before the cells [from, to) of `s` are written: what is still being copied out of them has left.
+    void kv_hold(const qwada::core::SessionState& s, int64_t from, int64_t to) {
+        constexpr int64_t kPast = 64;   // the page and the pooled spare row around them
+        if (kvd.holds(s)) kvd.wait(from - kPast, to + kPast, !qwada::core::session_kv_pool_covers(s, to + kPast));
     }
     bool capture_admit(uint64_t need, uint64_t floor) override;
     bool park_current(size_t held, int64_t kept) override;

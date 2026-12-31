@@ -232,6 +232,18 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([9, 1, 5, 5, 6, 9, 2, 3]), 0)  # another chat with the same beginning
         self.assertFalse(e._goes_on(1, [9, 1, 5, 5]))
 
+    def test_a_stopped_read_leaves_the_conversation_in_its_slot(self):
+        e = self.engine(2)
+        e.info = {"turn_token": 9}
+        ids = array("i", [9, 1, 5, 5, 5, 9, 2, 4, 4, 9, 1, 6, 6, 9, 2, 3])
+        seen = e.last
+        e.last = {"finish": "cancel", "generated": 0, "reused": 9}
+        e._solo_kept(1, ids, array("i"), ids, seen)
+        self.assertEqual(e.slot_held[1].tolist(), ids[:9].tolist())
+        self.assertEqual(e.pick_slot(ids[:9] + array("i", [9, 1, 7, 9, 2, 3])), 1)
+        e._solo_kept(1, ids, array("i"), ids, e.last)               # no DONE of its own: nothing is known
+        self.assertEqual(len(e.slot_held[1]), 0)
+
     def test_the_turn_ends_before_a_short_turn_of_the_tail_role(self):
         e = self.engine(1)
         ids = [9, 1, 5, 9, 8, 6, 9, 2, 3]

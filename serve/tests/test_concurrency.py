@@ -418,6 +418,15 @@ class ControlLines(unittest.TestCase):
     def test_a_cancelled_waiter_leaves_the_queue(self):
         self.assertEqual(self.wait_all(self.engine(), 5, cancelled=(0, 2)), [1, 3, 4])
 
+    def test_a_request_whose_client_left_never_gets_the_lines(self):
+        e, cancel = self.engine(), threading.Event()
+        cancel.set()
+        with self.assertRaises(StopIteration) as end:
+            next(e._take_control(cancel, 100, e.turns.arrive()))
+        self.assertIsNone(end.exception.value)
+        self.assertEqual(e.waiting, 0)
+        self.assertFalse(e.ctl.locked())
+
 
 class JointReads(unittest.TestCase):
     """Waiting prompts read together with the one whose turn it is."""

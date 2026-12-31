@@ -201,7 +201,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 for (size_t m; n; p += m, at += m, n -= m) {
                     m = std::min(n, block - at % block);
                     pieces->push_back({int64_t(at / unit) * unit_cells, p, static_cast<const uint8_t*>(src[i]) + at, m,
-                                       qsa_kv_in_ram(st) && i != 4});
+                                       qsa_kv_in_ram(st) && i != 4, !qsa_kv_in_ram(st) && i != 4});
                 }
                 return true;
             });

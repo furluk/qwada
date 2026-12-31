@@ -106,6 +106,45 @@ bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
 
+// Whoever overwrites cells beside the copy waits for these cells alone, and the image still gets what was there before.
+void ordered_copy() {
+    constexpr int64_t kCells = 96 * 1024, kFirst = 90 * 1024 + 37;
+    constexpr size_t kCell = 512, kPiece = ConversationKvDeferral::kBlockCells * kCell, kBytes = kCells * kCell;
+    std::vector<uint8_t> want(2 * kBytes), got(2 * kBytes);
+    for (size_t i = 0; i < want.size(); ++i) want[i] = (uint8_t) (i * 7 + i / 509);
+    uint8_t* cells = nullptr;
+    cuda_check(cudaMalloc((void**) &cells, want.size()));
+    QsaState st;
+    SessionState ss;
+    ss.qsa_states = &st;
+    ConversationKvDeferral copy;
+    std::string err;
+    check(copy.reserve(err), "reserve the ordered copy's buffer");
+    struct Case { int64_t first, from, to; bool slots; const char* label; };
+    for (const Case& c : {Case{kFirst, kFirst, kCells, false, "the end is overwritten beside the copy"},
+                          Case{0, 0, 5000, false, "the start is overwritten beside the copy"},
+                          Case{kFirst, 40000, 43000, false, "a middle range is overwritten beside the copy"},
+                          Case{kFirst, kFirst, kCells, true, "every slot is overwritten beside the copy"}}) {
+        cuda_check(cudaMemcpy(cells, want.data(), want.size(), cudaMemcpyHostToDevice));
+        std::fill(got.begin(), got.end(), (uint8_t) 0);
+        std::vector<ConversationKvPiece> pieces;
+        for (size_t layer = 0; layer < 2; ++layer)   // the first in slots, the second not
+            for (size_t at = 0; at < kBytes; at += kPiece)
+                pieces.push_back({(int64_t) (at / kCell), got.data() + layer * kBytes + at, cells + layer * kBytes + at,
+                                  kPiece, false, layer == 0});
+        copy.start(std::move(pieces), ss, got.data(), c.first);
+        copy.wait(c.from, c.to, c.slots);
+        for (size_t layer = 0; layer < 2; ++layer) {
+            const bool all = c.slots && layer == 0;
+            const size_t from = all ? 0 : (size_t) c.from * kCell, to = all ? kBytes : (size_t) c.to * kCell;
+            cuda_check(cudaMemset(cells + layer * kBytes + from, 0xEE, to - from));
+        }
+        cuda_check(cudaDeviceSynchronize());
+        check(copy.finish(err) && copy.copied() && got == want, c.label);
+    }
+    cudaFree(cells);
+}
+
 void full_session(int fmt, int mode, int experts) {
     Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
     auto& g=main.g;
@@ -236,7 +275,7 @@ void full_session(int fmt, int mode, int experts) {
         cells.start(std::move(pieces),ss,later.live.state_a.data());
         SavedConversation moved=std::move(later);   // the buffers stay where they are
         check(cells.holds(ss) && cells.pending()==moved.live.state_a.data(),"the copy names its session and image");
-        cells.wait((int64_t) ids.size());
+        cells.wait(0, (int64_t) ids.size() + 64);
         fill(58);
         check(cells.finish(err) && !cells.holds(ss) && deferral.finish(err),"finish the K/V copy");
         check(moved.live.state_a==b.live.state_a && equal(moved.kv[0],b.kv[0]) && equal(moved.kv[1],b.kv[1]) &&
@@ -362,6 +401,7 @@ int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();
+    ordered_copy();
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);

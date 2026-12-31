@@ -252,7 +252,7 @@ class Measuring(unittest.TestCase):
     def test_a_measurement(self):
         parts = []
         got = measure(self.client, texts.Texts(), "json", texts.KINDS["json"], 2, 2000, lambda part, **known: parts.append((part, known.get("read"))))
-        self.assertEqual([p for p, _ in parts], ["first", "first", "next"])
+        self.assertEqual([p for p, _ in parts], ["first", "first", "next", "next"])
         self.assertIsNone(parts[0][1])                                                 # nothing is read yet
         self.assertAlmostEqual(parts[1][1] / got["prefill"], 1, delta=.15)                         # the count takes a prompt with thinking
         self.assertEqual(parts[2][1], got["prefill"])

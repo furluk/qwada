@@ -132,6 +132,7 @@ class Service:
         self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request
         self.slot_last: dict[int, dict] = {}            # per slot: context held and draft counts of its last request
         self.slot_reads: dict[int, tuple] = {}          # per slot: the engine's `prompt_read` since the last speed sample
+        self.slot_writes: list[tuple] = []              # replies ended since the last speed sample: (slot, first token, end, tok/s)
         self.waiting: dict[int, dict] = {}              # single stream: requests waiting for the turn
         self.best: dict[str, dict] = {}                 # fastest whole request since start: "decode", "prefill"
         self.history = collections.deque(maxlen=500)    # finished requests, newest last
@@ -575,14 +576,24 @@ class Service:
         rows = self.slot_table()[0]
         with self.status_lock:
             ended, self.slot_reads = self.slot_reads, {}
+            wrote, self.slot_writes = self.slot_writes, []
+            since = {st.get("slot"): st.get("first_token") for st, _ in self.live_reqs.values()} or {0: self.status.get("first_token")}
         for r in rows:
             if r["state"] == "prefill" and r["prefill_tok_s"]:
                 ended[r["id"]] = (r["prefill_tok_s"], None)
         # each slot's part of the reading speed: joint reads add up, reads one after the other share the second
         turns = len({joint or -1 - slot for slot, (_, joint) in ended.items()})
         reads = [ended[r["id"]][0] / turns if r["id"] in ended else 0.0 for r in rows]
-        return {"tok_s": self._tok_s(), "prefill_tok_s_mean": sum(reads) or self._prefill_tok_s_mean(),
-                "slot_tok_s": [r["tok_s"] for r in rows], "slot_prefill_tok_s": reads}
+        # the busiest moment since the last sample: now, or when one of the replies ended that a look each second misses
+        writes = [r["tok_s"] for r in rows]
+        for _, _, at, _ in wrote:
+            then = [r["tok_s"] if since.get(r["id"]) and since[r["id"]] <= at else 0.0 for r in rows]
+            for slot, begun, end, rate in wrote:
+                if begun <= at <= end and slot is not None and slot < len(then):
+                    then[slot] = rate
+            writes = max(writes, then, key=sum)
+        return {"tok_s": max(self._tok_s(), sum(writes)), "prefill_tok_s_mean": sum(reads) or self._prefill_tok_s_mean(),
+                "slot_tok_s": writes, "slot_prefill_tok_s": reads}
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S (summed over parallel requests); 0.0 when idle."""
@@ -1388,7 +1399,7 @@ class Service:
                                                               if read > 0 and read_ms > 0 else st.get("read_tok_s"),
                                                               "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"), "at": time.time(),
-                                                              "reply": {"generated": n, "max_tokens": st.get("max_tokens")}}
+                                                              "reply": {"generated": n, "max_tokens": st.get("max_tokens"), "prompt_tokens": seen}}
                             ft = st.get("first_token")
                             ttft = ft - st["started"] if ft and st.get("started") else None
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
@@ -1407,6 +1418,8 @@ class Service:
                                 "draft_len": round(dl, 2) if dl is not None else None,
                                 "reasoning_tokens": thinking_n})
                             self._note_best(self.history[-1])
+                            if ft and self.history[-1]["decode_tok_s"]:
+                                self.slot_writes.append((self.history[-1]["slot"], ft, time.time(), self.history[-1]["decode_tok_s"]))
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:      # a DONE line arrived for this request
                                 timings = request_timings(seen, n, last)

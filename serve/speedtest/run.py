@@ -260,6 +260,7 @@ class Runner:
         server = Server(self.engine, plan.config_for(self.raw, Path(run["config"]["path"]).parent, load), self.folder, f"{len(run['loads']):02d}-{slots}-{load_name(alias)}")
         self.port = server.port
         gpu, began = None, time.monotonic()
+        known: dict = {}                                # what was last measured, for who watches
         try:
             self._now("loading", alias=alias, slots=slots)
             server.ready(self.stopped)
@@ -273,7 +274,6 @@ class Runner:
             begun = plan.load_seconds(plan.known(self.raw, plan.entry_of(self.raw, alias)), self.before)
             self._rest(begun)
             self._now("warming up", alias=alias, slots=slots, for_s=plan.WARM_S)
-            known: dict = {}                            # the speeds last measured, for who watches
             kind = self.ask.texts[0]
             client.warm_up(pieces, kind, texts.KINDS[kind].first, slots, plan.WARM_S)
             for n, kind, rep in todo:
@@ -298,7 +298,7 @@ class Runner:
             if gpu is not None:
                 about["gpu"] = gpu.stop()
             if not self.stopped.is_set():
-                self._now("unloading", alias=alias, slots=slots)
+                self._now("unloading", alias=alias, slots=slots, wrote=known.get("wrote"))
             server.stop()
 
 

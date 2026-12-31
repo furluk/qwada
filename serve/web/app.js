@@ -202,7 +202,7 @@ function drawHero(live, hist, reqs, best, averages, slots, total) {
   const ss = multi ? Array.from({ length: total }, (_, k) => tail((hist.slot_tok_s || [])[k])) : [tail(hist.tok_s)];
   $("#chips").hidden = !multi;
   if (multi) {
-    const items = ss.map((_, k) => [String(k), `s${k + 1}`, SC[k % 8]]);
+    const items = ss.map((_, k) => [String(k), `Slot ${k + 1}`, SC[k % 8]]);
     html($("#chips"), `<div class="cks" role="group" aria-label="Slots in both charts">${items.map(x => `<button type="button" class="ck" data-k="${x[0]}" aria-pressed="${!off.has(x[0])}" ><i class="bx" style="color:${x[2]}"></i>${x[1]}</button>`).join("")}</div>`);
   }
   const vis = ss.map((_, k) => !multi || !off.has(String(k))), [tops, bands] = multi ? stacked(ss, vis) : [ss[0], []];
@@ -261,19 +261,20 @@ function slotRows(rows, series) {
   rows.forEach(s => {
     const a = series[s.id], st = busyStats(a), api = API[s.api] || s.api || "", acc = accept(s), hit = prefixHit(s);
     const pre = s.state === "prefill", run = s.is_processing;
-    const rate = !run || pre ? "-" : fmt(s.tok_s), share = pre && num(s.prefill_done) && s.prompt_tokens ? Math.min(1, s.prefill_done / s.prompt_tokens) : null;
+    const rate = !run || pre ? "-" : fmt(s.tok_s), share = pre ? num(s.prefill_done) && s.prompt_tokens ? Math.min(1, s.prefill_done / s.prompt_tokens) : null : 1;
+    const out = run ? s : s.last_reply;                       // an idle slot keeps its last reply
     h += `<div class="rw${run ? "" : " idle"}"${pre ? ` title="Reading the prompt"` : ""}><span class="p nm" style="grid-column:1">Slot ${s.id + 1}${dense ? `<span class="u"> · ${run ? esc(api) : "Idle"}</span>` : ""}</span>`
-      + `<span class="p e${pre ? " rate" : ""}" style="grid-column:2">${num(s.prefill_tok_s) && s.prefill_tok_s > 0 ? fmt(s.prefill_tok_s) : pre ? "…" : "-"}${pre ? bar(share || 0) : ""}</span>`
+      + `<span class="p e${pre ? " rate" : ""}" style="grid-column:2">${num(s.prefill_tok_s) && s.prefill_tok_s > 0 ? fmt(s.prefill_tok_s) : pre ? "…" : "-"}${pre || out ? bar(share || 0) : ""}</span>`
       + `<span class="p e${pre ? "" : " rate"}" style="grid-column:3">${rate}</span>${spark(a, max)}`
-      + `<span class="p e" style="grid-column:5">${run ? `${fmt(s.generated)}${num(s.max_tokens) ? `<span class="u">/${lim(s.max_tokens)}</span>${bar(s.generated / s.max_tokens)}` : ""}` : "-"}</span>`
+      + `<span class="p e" style="grid-column:5">${out ? `${fmt(out.generated)}${num(out.max_tokens) ? `<span class="u">/${lim(out.max_tokens)}</span>${bar(out.generated / out.max_tokens)}` : ""}` : "-"}</span>`
       + `<span class="p e cx" style="grid-column:6">${kt(s.ctx_used || 0)}<span class="u">/${kt(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
       + `<span class="p e" style="grid-column:7">${acc != null ? `${acc}<span class="u">%</span>` : "-"}</span>`
       + (dense ? "" : `<span class="s" style="grid-column:1">${run ? esc(api) : "Idle"}</span>`
-        + `<span class="s e" style="grid-column:2">${pre ? share !== null ? `Read ${Math.round(share * 100)}%` : "Waits" : ""}</span>`
-        + `<span class="s e" style="grid-column:3">${st && !pre ? `Avg ${Math.round(st.avg)}` : ""}</span>`
+        + `<span class="s e" style="grid-column:2">${share === null ? "Waits" : pre || out ? `Read ${Math.round(share * 100)}%` : ""}</span>`
+        + `<span class="s e opt" style="grid-column:3">${st && !pre ? `Avg ${Math.round(st.avg)}` : ""}</span>`
         + `<span class="s e" style="grid-column:5">${num(s.ttft_s) ? `TTFT ${s.ttft_s.toFixed(1)} s` : ""}</span>`
         + `<span class="s e cx" style="grid-column:6">${hit != null ? `Hit ${hit}%` : ""}</span>`
-        + `<span class="s e" style="grid-column:7">${num(s.draft_len) ? `Draft ${s.draft_len.toFixed(1)}` : ""}</span>`) + `</div>`;
+        + `<span class="s e opt" style="grid-column:7">${num(s.draft_len) ? `Draft ${s.draft_len.toFixed(1)}` : ""}</span>`) + `</div>`;
   });
   return h + `</div>`;
 }

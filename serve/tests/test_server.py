@@ -2275,6 +2275,17 @@ class LiveRate(unittest.TestCase):
         self.svc.slot_reads = {0: (3000.0, 512.5), 3: (5000.0, 512.5)}       # read together: they add up
         self.assertEqual(self.svc.telemetry_extra()["prefill_tok_s_mean"], 8000.0)
 
+    def test_a_reply_between_two_samples_counts(self):
+        now = time.time()
+        self.live([(0, 400, 2048, 4.0, 0, 0)], now)
+        self.svc.engine.max_context = 8192
+        # two replies at the same time, a third one later, and one that slot 1 wrote before all of them
+        self.svc.slot_writes = [(1, now - .8, now - .6, 300.0), (2, now - .7, now - .5, 200.0), (3, now - .3, now - .2, 250.0)]
+        extra = self.svc.telemetry_extra()
+        self.assertEqual([round(v) for v in extra["slot_tok_s"]], [100, 300, 200, 0])         # never all four at once
+        self.assertAlmostEqual(extra["tok_s"], 600, delta=2)
+        self.assertEqual([round(v) for v in self.svc.telemetry_extra()["slot_tok_s"]], [100, 0, 0, 0])
+
     def test_the_live_line_prints_at_most_every_two_seconds(self):
         now = time.time()
         self.live([(0, 10, 100, 1.0, 0, 0)], now)

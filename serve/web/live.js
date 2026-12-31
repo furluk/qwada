@@ -1,6 +1,7 @@
 "use strict";
 // The speed test under way: how far it is, the model's load, the warm-up, and what each slot reads or writes. Every number has its place.
 function liveView(el, C, box) {
+  const LOOK_MS = 1000;                                       // the page looks again after this time
   const SPAN = 60;                                            // seconds of speed that the curves show
   let shape = "", parts = {}, samples = [], last = {}, told = {};
   const set = (e, v) => { if (e.textContent !== v) e.textContent = v; };
@@ -26,7 +27,7 @@ function liveView(el, C, box) {
   function slot(i) {
     const name = el("span", { textContent: `Slot ${i + 1}` }), doing = el("span"), amount = el("span"), rate = el("b"), fill = el("i"), track = el("div", { className: "lv-track" }, fill);
     let before = 0;
-    return { at: undefined, ended: null, box: el("div", { className: "lv-slot" }, name, track, el("p", {}, doing, amount), rate),
+    return { at: undefined, ended: null, most: null, read: false, timers: [], box: el("div", { className: "lv-slot" }, name, track, el("p", {}, doing, amount), rate),
       to(share, said, tokS, state, tokens = "", ended = false) {
         track.classList.toggle("jump", ended || track.dataset.s !== state || share < before);      // it glides forward only, within one piece of work
         before = share;
@@ -47,19 +48,32 @@ function liveView(el, C, box) {
     box.replaceChildren(parts.all.box, ...(parts.step ? [parts.step.box] : []),
       ...(busy ? [el("div", { className: "lv-speeds" }, parts.read.box, parts.write.box), el("div", { className: "lv-slots" }, ...parts.slots.map(s => s.box))] : []), parts.gpu);
   }
-  function drawSlots(n, now) {
+  // What a slot did since the last look, then what it does now: a prompt or a reply that ended in between is shown whole for a moment.
+  function drawSlots(now) {
     const reading = now.slots.filter(s => s.state === "prefill"), known = reading.some(s => s.prefill_done !== null);
+    const read = (tokens, tokS) => ["Reads", tokens, tokens, tokS, "read"], of = (a, b) => `${whole(a)} of ${whole(b)} tokens`;
     parts.slots.forEach((row, i) => {
-      const s = now.slots.find(x => x.id === i), reply = s?.last_reply, fresh = s && row.at !== undefined && reply && reply.at !== row.at;
-      if (s) row.at = reply?.at ?? null;
-      if (fresh) row.ended = reply;                           // a reply that ended since the last look is shown whole, also when the next one is under way
-      if (fresh || !s || s.state === "idle") {
-        const r = row.ended;
-        return row.to(r ? 1 : 0, r ? "Done" : "", 0, fresh ? "write" : "done", r ? `${whole(r.generated)}${r.generated === r.max_tokens ? ` of ${whole(r.max_tokens)}` : ""} tokens` : "", fresh);
+      const s = now.slots.find(x => x.id === i), steps = [];
+      const show = (said, a, b, tokS, state) => () => row.to(1, said, tokS, state, a === b ? of(a, b) : `${whole(a)} tokens`, true);
+      if (s) {
+        const r = s.last_reply, first = row.at === undefined;
+        if (!first && r && r.at !== row.at) {
+          if (!row.read) steps.push(show(...read(r.prompt_tokens, 0)));
+          steps.push(show("Done", r.generated, r.max_tokens, 0, "write"));
+          row.ended = r; row.read = false;
+        }
+        row.at = r?.at ?? null;
+        if (s.state === "decoding") { row.most = s.max_tokens; if (!row.read) steps.push(show(...read(s.prompt_tokens, s.prefill_tok_s))); row.read = true; }
       }
-      if (s.state === "decoding") return row.to(s.max_tokens ? s.generated / s.max_tokens : null, "Writes", s.tok_s, "write", `${whole(s.generated)}${s.max_tokens ? ` of ${whole(s.max_tokens)}` : ""} tokens`);
-      if (s.prefill_done === null) return row.to(known ? 0 : null, known ? "Waits for its turn" : "Reads", 0, "read", known ? "" : `${whole(s.prompt_tokens)} tokens`);
-      row.to(s.prefill_done / s.prompt_tokens, "Reads", now.read, "read", `${whole(s.prefill_done)} of ${whole(s.prompt_tokens)} tokens`);
+      steps.push(() => {
+        if (!s || s.state === "idle") { const r = row.ended; return row.to(r ? 1 : 0, r ? "Done" : "", 0, "done", r ? r.generated === r.max_tokens ? of(r.generated, r.max_tokens) : `${whole(r.generated)} tokens` : ""); }
+        if (s.state === "decoding") return row.to(s.max_tokens ? s.generated / s.max_tokens : null, "Writes", s.tok_s, "write", s.max_tokens ? of(s.generated, s.max_tokens) : `${whole(s.generated)} tokens`);
+        if (s.prefill_done === null) return row.to(known ? 0 : null, known ? "Waits for its turn" : "Reads", 0, "read", known ? "" : `${whole(s.prompt_tokens)} tokens`);
+        row.to(s.prefill_done / s.prompt_tokens, "Reads", now.read, "read", of(s.prefill_done, s.prompt_tokens));
+      });
+      row.timers.forEach(clearTimeout);
+      row.timers = steps.slice(1).map((step, k) => setTimeout(step, (k + 1) * LOOK_MS / steps.length));
+      steps[0]();
     });
   }
   // `n`: the test's step, null when nothing is measured; `done`: finished measurements; `now`: the engine's telemetry
@@ -68,7 +82,8 @@ function liveView(el, C, box) {
     if (box.hidden) { shape = ""; return; }
     if (n.step === "unloading" && parts.slots) {               // the last replies are shown whole too, for one look
       parts.all.to(n.total ? done / n.total : 0, n.total ? `${done} of ${n.total} measurements` : "");
-      parts.slots.forEach(row => row.to(1, "Done", 0, "write", "", true));
+      const wrote = n.wrote?.every(x => x === n.wrote[0]) ? n.wrote[0] : 0;      // which slot wrote which reply is not known here
+      parts.slots.forEach(row => { row.timers.forEach(clearTimeout); row.to(1, "Done", 0, "write", wrote ? `${whole(wrote)}${wrote === row.most ? ` of ${whole(wrote)}` : ""} tokens` : "", true); });
       parts.slots = null; shape = "";
       return;
     }
@@ -87,7 +102,7 @@ function liveView(el, C, box) {
       }
       samples = [...samples, { read: last.read || 0, write: last.write || 0 }].slice(-SPAN);
       parts.read.to(last.read, live.read); parts.write.to(last.write, live.write);
-      drawSlots(n, now || { slots: [] });
+      drawSlots(now || { slots: [] });
     } else { samples = []; last = {}; told = {}; }
     const g = now?.gpus[0], pad = (v, n) => String(v).padStart(n, "\u00a0"), whole3 = v => pad(Math.round(v), 3), gib = (b, all) => `${pad((b / 1073741824).toFixed(1), (all / 1073741824).toFixed(1).length)} of ${(all / 1073741824).toFixed(1)} GiB`;
     const facts = !g ? [] : [`${pad(g.util ?? "-", 3)}%`, g.power ? `${whole3(g.power)} W` : "-", g.temp ? `${whole3(g.temp)} °C` : "-", g.mem_used ? gib(g.mem_used, g.mem_total) : "-",

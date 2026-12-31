@@ -16,7 +16,7 @@ from serve.speedtest import plan, run, store, texts
 REFUSAL = "a speed test is running: try again when it has ended"
 END_S = 90
 LIVE_S = 3                                  # seconds the page waits for the server under test
-SLOT = ("id", "state", "tok_s", "generated", "max_tokens", "prompt_tokens", "prefill_done", "last_reply")
+SLOT = ("id", "state", "tok_s", "generated", "max_tokens", "prompt_tokens", "prefill_done", "prefill_tok_s", "last_reply")
 
 
 class SpeedTests:

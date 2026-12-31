@@ -185,6 +185,7 @@ def measure(client: Client, texts, kind: str, spec, slots: int, tokens: int, tel
     read = sum(r["prompt"] - r["cached"] for r in one) / max(r["parts"][0][0] for r in one)
     tell("next", read=read)
     two = client.together(chats, spec.reply)
+    tell("next", wrote=[r["n"] for r in two])
     first = [r["parts"][0][0] for r in one]
     return {"prompt": round(sum(r["prompt"] for r in one) / slots),
             "prefill": read, "decode": client.speed(two, spec.answer_only),

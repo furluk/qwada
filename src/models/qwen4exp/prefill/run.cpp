@@ -12,13 +12,16 @@
 namespace qwada::prefill {
 using namespace detail;
 
+constexpr int64_t kStopRows = 2048;   // from here a chunk can be stopped between its layers
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const RingRelease& release,
                        const std::vector<Part>* joint) {
     err.clear();
     Run run(*this, tokens, n, pos0, err, release, joint);
     const bool ok = run.execute();
-    if (!ok && release) cudaStreamSynchronize(run.m.copy);
-    if (!ok && dflash2_) cudaStreamSynchronize(run.cs);
+    if (!ok)   // what it had under way ends before the caller goes back to a checkpoint
+        for (cudaStream_t st : {run.m.cs, run.m.copy, run.m.kv_out})
+            if (st) cudaStreamSynchronize(st);
     return ok;
 }
 
@@ -108,13 +111,17 @@ bool Prefill::Run::Chunk::layers() {
             return st == cudaSuccess ? cudaEventRecord(e, s) : st;
         }
     } behind;
+    // A long chunk can be stopped between its layers; a short one is over before that pays. Reading the routing back keeps
+    // the host in step with the GPU, and without it the host waits so that the GPU is at most two layers behind.
+    const bool stops = owner.should_stop && !run.joint && T >= kStopRows && LB == 0 && LE == g.n_layers && remote_device < 0 && !m.pp;
     for (int64_t l = LB; l < LE;) {
-        if (owner.between_layers && l > LB) {
+        if (stops && l > LB && owner.should_stop()) { err = "cancelled"; return false; }
+        if ((owner.between_layers || (stops && m.resident_only)) && l > LB) {
             if (const cudaError_t st = behind.step(cs); st != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(st);
                 return false;
             }
-            if (!owner.between_layers((double) (l - LB) / (double) (LE - LB), false, err)) return false;
+            if (owner.between_layers && !owner.between_layers((double) (l - LB) / (double) (LE - LB), false, err)) return false;
         }
         // Leave the PLE upload outside capture. Record the next pair while the GPU runs the last.
         if (!graph || l < 2) {

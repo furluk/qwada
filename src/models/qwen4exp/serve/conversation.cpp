@@ -130,6 +130,9 @@ bool QfnRuntime::stream_to_disk(const qwada::core::ConversationView& view, const
     return false;
 }
 
+constexpr int64_t kParkTailShare = 256;   // copying a conversation costs about what reading this part of it does
+constexpr int64_t kEvictTailShare = 64;   // and losing another one for it costs more
+
 // Save only on a switch/rewind, not on each continuing request. No graph
 // addresses change: all parked images live in ordinary host vectors.
 // `kept`: the tokens of the outgoing conversation the session goes on holding (the request continues from its
@@ -141,6 +144,19 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) {
         qwada::log::info("qwada serve", "conversation cache: %zu tokens below the minimum %d, not parked",
                           live.size(), o.conversation_cache_min_tokens);
+        return true;
+    }
+    size_t least = 0;
+    std::string le;
+    const bool sized = qwada::core::conversation_snapshot_bytes({live, live_imgs, checks, cvec_cached, dflash2}, *rsp, g,
+                                                                mtp_kv, least, le);
+    // another version of a parked conversation: reading its few own tokens again costs less than a second copy
+    const bool evicts = sized && !conversations->can_fit(least, held) &&
+                        !conversations->supersedes(live, live_imgs, checks, cvec_cached);
+    if (conversations->covers(live, live_imgs, checks, cvec_cached,
+                              (int64_t) live.size() / (evicts ? kEvictTailShare : kParkTailShare))) {
+        qwada::log::info("qwada serve", "conversation cache: %zu tokens not parked, a parked conversation holds their start; "
+                         "parked=%zu", live.size(), conversations->size());
         return true;
     }
     // the disk tier takes the image when there is no RAM tier or it cannot make room, unless the conversation is
@@ -163,12 +179,9 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     }
     if (to_disk && !disk_wants) return true;
     // One that cannot fit there changes nothing in the RAM tier, so it does not wait for the copy into it.
-    size_t least = 0;
-    std::string le;
     const uint64_t tier = (uint64_t) o.conversation_cache_mib << 20;
     const uint64_t taken = held + (o.conversation_cache_dynamic ? conversations->slot_bytes() : 0);
-    const bool may_fit = !stages.empty() ||
-        !qwada::core::conversation_snapshot_bytes({live, live_imgs, checks, cvec_cached, dflash2}, *rsp, g, mtp_kv, least, le) ||
+    const bool may_fit = !stages.empty() || !sized ||
         (taken <= tier && least <= tier - taken) || conversations->supersedes(live, live_imgs, checks, cvec_cached);
     if (may_fit) kvd_finish();
     // before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold nothing

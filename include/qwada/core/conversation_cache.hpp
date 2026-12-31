@@ -528,6 +528,20 @@ public:
     }
     size_t superseded() const { return superseded_; }
 
+    /// Whether an entry brings this conversation back with at most `tail` tokens read again: the entry holds a point
+    /// that close to its end, and every checkpoint before that point. It then counts as just used.
+    bool covers(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, int64_t tail) {
+        const Match m = best(ids, images, cvec);
+        if (m.tokens == 0 || (int64_t) ids.size() - m.tokens > tail) return false;
+        const auto at = entries_.begin() + (std::ptrdiff_t) m.index;
+        for (const auto& c : checkpoints)
+            if ((int64_t) c.ids.size() <= m.tokens && !chain_holds(c, at->live.ids, at->live.imgs, at->checkpoints))
+                return false;
+        std::rotate(at, at + 1, entries_.end());
+        return true;
+    }
+
     // Give back reusable buffers first, then whole conversations, oldest first.
     size_t trim_to_floor(uint64_t available, uint64_t floor) {
         if (available >= floor) return 0;

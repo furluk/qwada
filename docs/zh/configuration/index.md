@@ -103,7 +103,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | token | 8192 | 最长上下文。由 `parallel` 个槽位共享。KV 缓存随它增长。 |
 | `kv` | engine | `fp16`、`int8`、`q4_0`、`k8v4` | `fp16` | KV 存储。`int8` 让 VRAM 减半。`q4_0` 是旋转后的 4-bit；`k8v4` 让 K 用 int8、V 用 4-bit（每个 cell 816 字节，`int8` 是 1,056）。不与 `kv-resident` 同用。其他取值会被拒绝。 |
-| `kv-resident` | engine | `auto`、cell（至少 20,480）或 `0` | 0 | 在 VRAM 中最多保留 N 个 cell 的 KV，全部 KV 都在 pinned RAM 中。配合 `parallel` 且 `kv` 为 `int8` 时，每个槽位都这样流送自己的 K/V。启用弹性 KV 时，会话只占用其 cell 所需的 VRAM，上限为 N。`auto`（仅限弹性 KV）自行决定 N：每个工作中的会话超过 20,480 个 cell 的 K/V 只使用专家留下的空闲 VRAM，并由各会话分享。 Mistral 5 Nano：会话中留在 VRAM 的最新位置数，可取任意值（[内存](../models/mistral5-nano.md#内存)）。 |
+| `kv-resident` | engine | `auto`、cell（至少 20,480）或 `0` | 0 | 在 VRAM 中最多保留 N 个 cell 的 KV，全部 KV 都在 pinned RAM 中。配合 `parallel` 且 `kv` 为 `int8` 时，每个槽位都这样流送自己的 K/V。启用弹性 KV 时，会话只占用其 cell 所需的 VRAM，上限为 N。`auto`（仅限弹性 KV）自行决定 N：每个工作中的会话超过 20,480 个 cell 的 K/V 只使用专家留下的空闲 VRAM，并由各会话分享。会话超出这部分 VRAM 时，短消息只复制其词元要读取的 K/V。Mistral 5 Nano：会话中留在 VRAM 的最新位置数，可取任意值（[内存](../models/mistral5-nano.md#内存)）。 |
 | `kv-ram-mib` | engine | MiB 或 `0` | 0 | 配合 `kv-resident` `auto`：所有会话共享的 pinned RAM，加载时一次取得。K/V 放得进 VRAM 的会话不使用它；RAM 放不下的会话整个留在 VRAM 中。两处都放不下时，请求等待另一个请求结束。0 表示为每个槽位的完整上下文固定 RAM。在 Flash-Next 上，256K token 的 `int8` K/V 占 3,168 MiB，在 Mistral 5 Nano 上占 1,312 MiB。 |
 | `rope-scaling` | engine | `none`、`linear`、`yarn` | 模型的，否则 `none` | 超出训练长度扩展上下文。运行期间固定。 |
 | `rope-scale` | engine | 数字 | 模型的，否则 1 | `linear` 与 `yarn` 的倍数。 |

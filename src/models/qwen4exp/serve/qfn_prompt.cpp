@@ -99,7 +99,8 @@ Flow QfnRequest::read_to(int64_t to) {
     }
     const SplitPlan split = split_plan(at, to, win ? "a windowed read" : resumed_chunk > 0 ? "a resumed chunked read" : nullptr);
     const int64_t split_c = split.chunk;
-    runtime_.stage_kv(to);
+    const bool by_block = !win && !split_c && runtime_.kv_by_block(at, to);
+    runtime_.stage_kv(to, by_block);
     qwada::prefill::HybridChunk hybrid;
     runtime_.hybrid_rows = 0;
     const int64_t rows = to - at;
@@ -149,6 +150,7 @@ Flow QfnRequest::read_to(int64_t to) {
     runtime_.pp_defer = !in_slot && !runtime_.batch_on();
     runtime_.kv_hold(*runtime_.rsp, to);
     bool split_ran = true;
+    runtime_.sp.set_kv_by_block(by_block);
     bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
                              : read_part(at, to, runtime_.err);
@@ -157,6 +159,7 @@ Flow QfnRequest::read_to(int64_t to) {
         runtime_.err.clear();
         sp_ok = read_part(at, to, runtime_.err);
     }
+    runtime_.sp.set_kv_by_block(false);
     runtime_.pp_part_ckpt = -1;
     runtime_.pp_defer = false;
     if (sp_ok && serial && !shared && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }

@@ -138,6 +138,7 @@ struct Prefill::Impl {
     cudaEvent_t kv_ev = nullptr;
     int64_t stage_pages = 0;                 // ... and the pages it was laid out for
     int32_t* ident_table = nullptr;
+    bool kv_by_block = false;                // set_kv_by_block
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};

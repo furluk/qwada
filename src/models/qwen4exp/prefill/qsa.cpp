@@ -169,25 +169,28 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     for (const Segment& r : segments)
         rope(m.Kc + r.at * 512, r.n, 2, 256, 512, r.p0, qwada::kernels::rope_scaling(), m.cs);
     // KV streaming: a chunk that ends within the layer's VRAM pool reads its cells there.  Past it, the cells [0, p0)
-    // come in from the host copy to the staging pool.  The chunk's cells go to the host copy, the staging pool, and the
-    // VRAM slots of resident blocks
+    // come in from the host copy: all of them to the staging pool, or by block (set_kv_by_block) the ones the queries
+    // select, to the VRAM slots.  The chunk's cells go to the host copy, the staging pool, and the slots of resident blocks
     if (!core::qsa_kv_at_home(st, p0 + T) && core::qsa_kv_pool_covers(st, p0 + T) && segments.size() == 1)
         core::qsa_kv_reload(st, g, p0, m.cs);
-    const bool staged = !core::qsa_kv_at_home(st, p0 + T);
+    const bool away = !core::qsa_kv_at_home(st, p0 + T);
+    const bool by_block = away && m.kv_by_block && st.kv_mode == 1 && segments.size() == 1;
+    const bool staged = away && !by_block;
+    if (by_block) (void) core::qsa_kv_window(st, p0 + T);
     if (staged && p0 + T > m.stage_pages * s.page_size) {
         err = "prefill: the staging buffers do not hold the chunk's K/V";
         return false;
     }
     // a long chunk at home writes its slots, and the link's own engine takes the cells to the host copy from there while
     // the next layers run; a later stage reads its layers' host copies itself, so there the append writes them
-    bool ship = core::qsa_kv_in_ram(st) && !staged && T >= kKvShipRows && LB == 0 && LE == g.n_layers && remote_device < 0 && !m.pp;
+    bool ship = core::qsa_kv_in_ram(st) && !away && T >= kKvShipRows && LB == 0 && LE == g.n_layers && remote_device < 0 && !m.pp;
     if (ship) {
         cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
         ship = cudaStreamIsCapturing(m.cs, &capturing) == cudaSuccess && capturing == cudaStreamCaptureStatusNone &&
                (m.kv_out != nullptr || cudaStreamCreateWithFlags(&m.kv_out, cudaStreamNonBlocking) == cudaSuccess) &&
                (m.kv_ev != nullptr || cudaEventCreateWithFlags(&m.kv_ev, cudaEventDisableTiming) == cudaSuccess);
     }
-    if (staged && m.kv_out != nullptr) {   // the cells before the chunk have reached the host copy
+    if (away && m.kv_out != nullptr) {   // the cells before the chunk have reached the host copy
         cudaEventRecord(m.kv_ev, m.kv_out);
         cudaStreamWaitEvent(m.cs, m.kv_ev, 0);
     }
@@ -268,13 +271,32 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
     // V dequantized from its q4_0 blocks to fp16 at gather).  Unrotated int8 KV: the kernel applies the output gate
     // itself (gate_attn's bits), so the FP32 output is neither written nor read back.
+    std::vector<Segment> groups = segments;
+    if (by_block) {   // as many queries at a time as the slots and the miss list hold the blocks of
+        const int64_t blocks = m.cap / s.page_size + 2;
+        const int64_t most = std::max<int64_t>(1, std::min(st.map.n_miss, st.home != nullptr ? st.home->live : st.n_slots) / blocks);
+        groups.clear();
+        for (int64_t t0 = 0; t0 < T; t0 += most) {
+            Segment r = segments.front();
+            r.at += t0; r.p0 += t0; r.n = std::min<int64_t>(most, T - t0);
+            groups.push_back(r);
+        }
+    }
+    const auto fetch = [&](const Segment& r) {
+        if (by_block)
+            core::qsa_kv_resolve(st, g, m.sel_ids + r.at * m.cap, m.steps_dev + r.at * qwada::kernels::kStepCount, r.n, m.cap, m.cs);
+    };
     bool gated = !st.kv_rot && !st.kv_hybrid;
-    for (const Segment& r : segments)
-        gated = gated && qwada::kernels::qsa_prompt_attn_batch_gated(
+    for (const Segment& r : groups) {
+        if (!gated) break;
+        fetch(r);
+        gated = qwada::kernels::qsa_prompt_attn_batch_gated(
             m.q + r.at * ZV, pools_for(r), m.sel_ids + r.at * m.cap, m.steps_dev + r.at * qwada::kernels::kStepCount, m.cap, s,
             m.Qf + r.at * 2 * ZV, m.attn_h + r.at * ZV, r.n, m.cs);
+    }
     if (!gated) {
-        for (const Segment& r : segments) {
+        for (const Segment& r : groups) {
+            fetch(r);
             const auto pools = pools_for(r);
             const auto* steps = m.steps_dev + r.at * qwada::kernels::kStepCount;
             if (qwada::kernels::qsa_prompt_attn_batch(m.q + r.at * ZV, pools, m.sel_ids + r.at * m.cap, steps, m.cap, s,

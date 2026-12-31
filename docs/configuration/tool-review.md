@@ -7,6 +7,9 @@ The reviewer uses the loaded model and the same inference queue and cache.
 Internal reviews do not count toward the original response's reported token usage.
 This experimental integration is off by default.
 
+PermiVox is not published yet, so this feature cannot be used outside its own
+development. This page will say where to get it once it is available.
+
 ## Setup
 
 Use a trusted project with the client and server on the same machine. Install

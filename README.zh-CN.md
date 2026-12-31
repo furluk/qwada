@@ -13,10 +13,11 @@ QwAda 建立在 Adamant、Basalt 和 Strata 之上（[致谢](#致谢)）。
 | 模型文件 | 32 GiB | 91 GiB | 55 GiB |
 | 量化格式 | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
 | KV 缓存 | int8 | int8 | int8 |
-| 读取提示词 | **16,434 token/秒** | **8,050 token/秒** | **8,435 token/秒** |
-| 生成一个回复 | 392 token/秒 | 151 token/秒 | 184 token/秒 |
-| 同时生成四个回复，合计 | **732 token/秒** | **162 token/秒** | **307 token/秒** |
-| 对话中下一条消息的首个 token | 0.06 秒 | 0.36 秒 | 0.44 秒 |
+| 读取提示词 | **16,519 token/秒** | **7,997 token/秒** | **8,451 token/秒** |
+| 生成一个回复 | 392 token/秒 | 152 token/秒 | 180 token/秒 |
+| 同时生成四个回复，合计 | **741 token/秒** | **159 token/秒** | **305 token/秒** |
+| 同时生成八个回复，合计 | 721 token/秒 | 128 token/秒 | 347 token/秒 |
+| 对话中下一条消息的首个 token | 0.06 秒 | 0.33 秒 | 0.41 秒 |
 
 Flash-Next 和 Mistral 的一部分专家由 CPU 从系统内存中计算。这台电脑的 CPU 和 DDR4 内存较旧，对此而言速度偏慢，
 因此换用较新的 CPU 和 DDR5 后，这两个模型的回复生成应当更快（[测试电脑](#rtx-4090-上的实测)）。
@@ -25,8 +26,8 @@ Flash-Next 和 Mistral 的一部分专家由 CPU 从系统内存中计算。这�
 
 - **同时处理最多八个请求。**只要内存足够，每个请求都可以使用完整的上下文：Flash-Next 为 256K token，Qwen4 和 Mistral 为 1M。
   各个回复共用模型的前向计算，并各自提前起草。[并发请求](docs/zh/running.md#并发请求--parallel-n)
-  在 Flash-Next 上，四个对话合计生成的文本比八个更多：八个对话会占满每次计算的所有行，没有空行留给草稿，不同的文本也需要同时从内存读取更多专家。
-  需要保持更多对话时再用八个。
+  在两个 Qwen 模型上，四个对话合计生成的文本与八个大致相当或更多（Qwen4 的短上下文除外）：八个对话在每次计算中几乎不给草稿留出空行，在 Flash-Next 上还需要同时从内存读取更多专家。
+  在这两个模型上，需要保持更多对话时再用八个。Mistral 在每个对话不超过 64K 时，八个对话合计生成最快。
 - **边读边写。**长提示词不会中断正在生成的回复，短消息加入时几乎察觉不到。需要从内存取专家时，同时等待的提示词会一起读取。
 - **记住对话。**只读取新的 token，即使对话包含思考内容、换了槽位也是如此；启用磁盘缓存后，重启后同样有效。
 - **自动分配显存。**上下文内存随每个对话增长，用完后归还给专家。模型运行时，最常用的专家会移到 GPU 上。
@@ -37,7 +38,7 @@ Flash-Next 和 Mistral 的一部分专家由 CPU 从系统内存中计算。这�
 
 ## RTX 4090 上的实测
 
-一个请求，以及同时发送、各有完整上下文的四个请求，通过 API 从客户端一侧测得。上下文为英文维基百科文本（WikiText-2），
+一个请求，以及同时发送的四个和八个请求，每个都有完整长度的上下文，通过 API 从客户端一侧测得。上下文为英文维基百科文本（WikiText-2），
 回复是关于这些文本的文章。图表文字为英文。[方法、表格和数据](docs/zh/benchmarks/serving.md)
 
 | 测试电脑 | |
@@ -52,27 +53,27 @@ AVX-512 内核，这块 CPU 无法运行。Qwen4 可以完全放进显存，主�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
-  <img src="assets/speed-q4-light.svg" alt="Qwen4-35B-A3B：1K 至 1M token 上下文下，一个和四个请求的预填充与解码速度，以及到首个和末个 token 的时间">
+  <img src="assets/speed-q4-light.svg" alt="Qwen4-35B-A3B：1K 至 1M token 上下文下，一个、四个和八个请求的预填充与解码速度，以及到首个和末个 token 的时间">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-fn-dark.svg">
-  <img src="assets/speed-fn-light.svg" alt="Qwen3.8-Flash-Next：1K 至 256K token 上下文下，一个和四个请求的预填充与解码速度，以及到首个和末个 token 的时间">
+  <img src="assets/speed-fn-light.svg" alt="Qwen3.8-Flash-Next：1K 至 256K token 上下文下，一个、四个和八个请求的预填充与解码速度，以及到首个和末个 token 的时间">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-mi-dark.svg">
-  <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano：1K 至 1M token 上下文下，一个和四个请求的预填充与解码速度，以及到首个和末个 token 的时间">
+  <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano：1K 至 1M token 上下文下，一个、四个和八个请求的预填充与解码速度，以及到首个和末个 token 的时间">
 </picture>
 
 ### 文章、代码和 JSON
 
 文本越容易预测，命中的草稿就越多，生成也越快。上面图表中的文章是困难的情形，固定模式的 JSON 则是容易的情形。
-在 Flash-Next 上，代码和普通 JSON 的提升很小或没有提升。
+在 Qwen4 上，八个请求不会因此变快；在 Flash-Next 上，只有单个请求明显变快。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/kinds-dark.svg">
-  <img src="assets/kinds-light.svg" alt="三个模型在一个和四个请求下生成文章、Python 模块、虚构的 JSON 记录和固定模式 JSON 时每秒的 token 数">
+  <img src="assets/kinds-light.svg" alt="三个模型在一个、四个和八个请求下生成文章、Python 模块、虚构的 JSON 记录和固定模式 JSON 时每秒的 token 数">
 </picture>
 
 ### 同时读取和生成
@@ -95,7 +96,7 @@ AVX-512 内核，这块 CPU 无法运行。Qwen4 可以完全放进显存，主�
 
 ### n-gram 表：SSD 还是内存
 
-Flash-Next 可以把 27 GiB 的 n-gram 表留在 SSD 上，上面的图表就是这样测得的。使用 PCIe 3.0 时，与表在内存中相比，提示词读取最多慢 13 %，
+Flash-Next 可以把 27 GiB 的 n-gram 表留在 SSD 上，上面的图表就是这样测得的。使用 PCIe 3.0 时，与表在内存中相比，提示词读取最多慢 16 %，
 回复速度相同，差别在各次运行的波动范围内。
 
 <picture>

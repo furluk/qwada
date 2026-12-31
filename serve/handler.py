@@ -207,11 +207,11 @@ def make_handler(target: Service | Router):
             why = "remote-only" if svc.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(svc.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _client_cancel(self) -> threading.Event:
+        def _client_cancel(self, stream: bool = False) -> threading.Event:
             """The event set when this request's client hangs up, watched from the first call."""
             if self.cancel is None:
                 self.cancel = threading.Event()
-                self._watch_client(self.cancel)
+                self._watch_client(self.cancel, stream)
             return self.cancel
 
         def _take_turn(self, stream: bool = False) -> None:
@@ -227,7 +227,7 @@ def make_handler(target: Service | Router):
                 self.svc.request_ctx.path, self.svc.request_ctx.model = request_path(self.path), self.svc.model
 
         def _wait_turn(self, stream: bool) -> None:
-            cancel, beat = self._client_cancel(), time.monotonic()
+            cancel, beat = self._client_cancel(stream), time.monotonic()
             while not router.wait(self.turn, TURN_POLL_S):
                 if cancel.is_set():
                     raise ClientGone
@@ -240,16 +240,21 @@ def make_handler(target: Service | Router):
                     except OSError:
                         raise ClientGone from None
 
-        def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
-            read is EOF (the request is fully read, so data is not a hang-up)."""
+        def _watch_client(self, cancel: threading.Event, stream: bool) -> None:
+            """Cancel the request as soon as its client hangs up: a readable socket with nothing to read is EOF (the
+            request is fully read, so data is not a hang-up). A client may end only its own side and still read the
+            answer, so without a stream the first look comes after 0.5 s."""
             done = self.watch_done = threading.Event()
             sock = self.connection
 
             def watch():
-                while not done.wait(0.5) and not cancel.is_set():
+                if not stream:
+                    done.wait(0.5)
+                while not done.is_set() and not cancel.is_set():
                     try:
-                        readable, _, _ = select.select([sock], [], [], 0)
+                        readable, _, _ = select.select([sock], [], [], 0.5)
+                        if done.is_set():                    # what is there belongs to the connection's next request
+                            return
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
@@ -258,6 +263,8 @@ def make_handler(target: Service | Router):
                     if gone:
                         cancel.set()
                         return
+                    if readable:                             # data stays readable: look again later
+                        done.wait(0.5)
 
             threading.Thread(target=watch, daemon=True, name="client-watch").start()
 
@@ -885,7 +892,7 @@ def make_handler(target: Service | Router):
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            cancel = self._client_cancel()
+            cancel = self._client_cancel(bool(req.get("stream")))
             chunks = primed(openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                                           include_usage=include_usage), ids)
             if not req.get("stream"):
@@ -919,7 +926,7 @@ def make_handler(target: Service | Router):
                 return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
             except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
                 return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
-            cancel = self._client_cancel()
+            cancel = self._client_cancel(bool(req.get("stream")))
 
             def events():
                 yield from asm.start()
@@ -1083,7 +1090,7 @@ def make_handler(target: Service | Router):
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            cancel = self._client_cancel()
+            cancel = self._client_cancel(bool(req.get("stream")))
             events = primed(anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force), ids)
             if review is not None:
                 events = review_events(events, self.svc, req, review, cancel)

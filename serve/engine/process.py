@@ -773,21 +773,23 @@ class ProcessEngine:
         except (OSError, AttributeError, ValueError):      # the pipe is gone or closed (a closed file object raises
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
+    CANCEL_POLL_S = 0.05    # how often a request that waits for the engine looks whether its client left
+
     def _control(self, cancel, on_token, stop_when=None, idle=None):
         """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
-        Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once. `idle()` runs whenever no line came for
-        0.5 s: a prompt read beside the slots' windows sends no progress line."""
+        Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once. `idle()` runs every 0.5 s without a line: a
+        prompt read beside the slots' windows sends no progress line."""
         stopped = False
-        beat = time.monotonic()
+        beat = asked = time.monotonic()
         while True:
             try:
-                # polls the cancel event every 0.5 s; the HTTP heartbeat stays at 10 s
-                line = self.lines.get(timeout=0.5)
+                line = self.lines.get(timeout=self.CANCEL_POLL_S)     # the HTTP heartbeat stays at 10 s
             except queue.Empty:
                 if cancel.is_set() and not stopped:
                     self._send("STOP")
                     stopped = True
-                if idle is not None:
+                if idle is not None and time.monotonic() - max(beat, asked) >= 0.5:
+                    asked = time.monotonic()
                     idle()
                 if time.monotonic() - beat >= 10.0:
                     beat = time.monotonic()
@@ -1000,10 +1002,10 @@ class ProcessEngine:
                     mine = self.turns.next() is turn
                 if mine and self.ctl.acquire(timeout=0.5):
                     with self.slot_cv:                  # the order may have changed while acquiring
-                        took = self.turns.next() is turn and self.alive()
+                        took = self.turns.next() is turn and self.alive() and not cancel.is_set()
                     if took:
                         break
-                    self.ctl.release()                  # another's turn, or not this request's engine
+                    self.ctl.release()                  # another's turn, not this request's engine, or its client left
                     mine = False
                 if not mine:
                     with self.slot_cv:
@@ -1121,7 +1123,7 @@ class ProcessEngine:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         slot, gen0, reserved = turn.slot, None, None    # (a slot: another request's turn read this prompt too)
-        solo_slot, run0 = None, 0
+        solo_slot, run0, seen = None, 0, self.last      # seen: `last` before the current run's DONE
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         yields, solo_again = 0, 0
@@ -1169,6 +1171,7 @@ class ProcessEngine:
                             f"SGEN {solo_slot} {left}{gen_keys()}"
                     else:
                         head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
+                    seen = self.last
                     self._send(f"{head} ", prompt)
                     run0, yield_sent = len(out), False
                     if solo_slot is not None:
@@ -1205,7 +1208,7 @@ class ProcessEngine:
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, reserved = reserved, None     # gave way: the read continues in that slot
                     elif reserved is not None:              # did not give way: release the slot
-                        self._solo_kept(solo_slot, prompt, out[run0:], ids)
+                        self._solo_kept(solo_slot, prompt, out[run0:], ids, seen)
                         with self.slot_cv:
                             self.slot_busy[reserved] = False
                             self.slot_cv.notify_all()
@@ -1262,6 +1265,7 @@ class ProcessEngine:
                     head = f"BGENI {slot} {left}{gen_keys()} {embeddings}" if embeddings else f"BGEN {slot} {left}{gen_keys()}"
                     others = [b for b, x in enumerate(self.slot_busy) if x and b != slot]
                     reading = self._unread(prompt)
+                    seen = self.last
                     self._send(f"{head} ", prompt)
                     self.slot_held[slot] = array("i")       # admission overwrites the slot
                     phase = "admit"
@@ -1387,7 +1391,7 @@ class ProcessEngine:
                 self.ctl.release()
             if reserved is not None:
                 if reserved == solo_slot:
-                    self._solo_kept(solo_slot, prompt, out[run0:], ids)
+                    self._solo_kept(solo_slot, prompt, out[run0:], ids, seen)
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
@@ -1406,6 +1410,8 @@ class ProcessEngine:
                             self.last.pop(k, None)
                         carry[:] = [0, 0]
                 else:
+                    if not len(self.slot_held[slot]):
+                        self._hold(slot, self._kept_by_stop(prompt, seen), ids)
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_cv.notify_all()
@@ -1426,12 +1432,20 @@ class ProcessEngine:
                 beat = time.monotonic()
                 yield None
 
-    def _solo_kept(self, slot, prompt: array, gen: array, ids: array) -> None:
+    def _solo_kept(self, slot, prompt: array, gen: array, ids: array, seen) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt and every token it fed (all but the last) there."""
         if slot is None:
             return
-        self._hold(slot, prompt + gen[:-1] if gen else array("i"), ids)
+        self._hold(slot, prompt + gen[:-1] if gen else self._kept_by_stop(prompt, seen), ids)
         self.slot_used[slot] = time.time()
+
+    def _kept_by_stop(self, prompt: array, seen) -> array:
+        """What a slot holds after a read of `prompt` that was stopped: the start it had before, which the engine goes
+        back to. `seen`: `last` before the run."""
+        last = self.last
+        if last is seen or not isinstance(last, dict) or last.get("finish") != "cancel" or last.get("generated"):
+            return array("i")
+        return prompt[:int(last.get("reused") or 0)]
 
     def _hold(self, slot: int, held: array, ids: array) -> None:
         """`slot` holds the tokens `held`, of a request with the prompt `ids`."""
@@ -1520,7 +1534,7 @@ class ProcessEngine:
                         raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
                                            "the request")
                 try:
-                    line = self.lines.get(timeout=min(wait, 0.5))     # polls the cancel event
+                    line = self.lines.get(timeout=min(wait, self.CANCEL_POLL_S))
                 except queue.Empty:
                     if cancel.is_set():
                         return

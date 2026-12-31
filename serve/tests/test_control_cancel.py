@@ -3,6 +3,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -37,6 +38,19 @@ class ControlCancelTest(unittest.TestCase):
         self.assertEqual(eng.sent, ["STOP"])
         self.assertIsNone(next(gen))
         self.assertEqual(eng.sent, ["STOP"])       # once
+
+    def test_stop_while_the_engine_says_nothing(self):
+        cancel = threading.Event()
+        eng = self._engine([])
+        sent = threading.Event()
+        eng._send = lambda line: (eng.sent.append(line), eng.lines.put("DONE 0"), sent.set())
+        reader = threading.Thread(target=lambda: list(eng._control(cancel, lambda t: None)))
+        reader.start()
+        time.sleep(0.1)
+        cancel.set()
+        self.assertTrue(sent.wait(0.4), "the STOP waits for no line of the engine")
+        reader.join(5)
+        self.assertEqual(eng.sent, ["STOP"])
 
     def test_no_stop_without_cancel(self):
         eng = self._engine(["PP 256 4096 1 100.0", "DONE 0"])

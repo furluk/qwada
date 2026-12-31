@@ -3,6 +3,7 @@ the write that makes no progress ends the request as a disconnect and the next r
 import json
 import socket
 import sys
+import threading
 import time
 import unittest
 import urllib.request
@@ -20,7 +21,38 @@ from serve.util.text import ByteTokenizer  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class Waiting(MockEngine):
+    """Says nothing until its request is cancelled."""
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.started.set()
+        if cancel.wait(10):
+            self.cancelled.set()
+        yield from ()
+
+
 class StalledClient(unittest.TestCase):
+    def test_a_client_that_leaves_cancels_its_request_at_once(self):
+        tok = ByteTokenizer()
+        engine = Waiting(tok, "")
+        engine.started, engine.cancelled = threading.Event(), threading.Event()
+        httpd = serve(Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")), port=0)
+        try:
+            for stream in (True, False):
+                engine.started.clear()
+                engine.cancelled.clear()
+                body = json.dumps({"model": "qwada", "stream": stream,
+                                   "messages": [{"role": "user", "content": "go"}]}).encode()
+                with socket.create_connection(("127.0.0.1", httpd.server_address[1])) as client:
+                    client.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                   b"Content-Type: application/json\r\nContent-Length: " + str(len(body)).encode()
+                                   + b"\r\n\r\n" + body)
+                    self.assertTrue(engine.started.wait(10))
+                    self.assertFalse(engine.cancelled.wait(0.7), "a client that waits keeps its request")
+                self.assertTrue(engine.cancelled.wait(0.4), "the hang-up is seen as it happens")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_a_client_that_stops_reading_gives_the_turn_back(self):
         tok = ByteTokenizer()
         engine = MockEngine(tok, " ".join(str(i) for i in range(80000)), max_context=2_000_000)

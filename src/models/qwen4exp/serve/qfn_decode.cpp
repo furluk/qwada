@@ -232,7 +232,7 @@ inline void QfnRequest::fill_drafts(int T, bool from_sfx) {
 }
 
 inline int QfnRequest::before_window(int T, int64_t) {
-        runtime_.kv_hold(*runtime_.rsp, p + T + qwada::kernels::kVerifyMaxT);   // and the guess after it
+        runtime_.kv_hold(*runtime_.rsp, p, p + T + qwada::kernels::kVerifyMaxT);   // and the guess after it
         runtime_.drive.d.layers = 0;
         runtime_.drive.d.experts = 0;
         runtime_.drive.d.failed = false;

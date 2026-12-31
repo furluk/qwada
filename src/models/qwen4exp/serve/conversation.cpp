@@ -312,7 +312,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         const void* state = image.live.state_a.data();
         const bool stored = to_disk ? disk.put(std::move(image), kDiskQueueCap, nullptr, &disk_prefix)
                                     : conversations->put(std::move(image), held);
-        if (stored && !cells.empty()) kvd.start(std::move(cells), *rsp, state);
+        if (stored && !cells.empty()) kvd.start(std::move(cells), *rsp, state, kept);
         qwada::log::info("qwada serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s",
                      stored ? "parked" : "skipped", live.size(),
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),

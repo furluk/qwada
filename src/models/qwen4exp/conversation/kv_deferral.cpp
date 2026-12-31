@@ -11,7 +11,7 @@
 namespace qwada::core {
 
 namespace {
-constexpr int64_t kAll = std::numeric_limits<int64_t>::max();
+constexpr size_t kAll = std::numeric_limits<size_t>::max();
 }
 
 ConversationKvDeferral::~ConversationKvDeferral() {
@@ -43,14 +43,16 @@ bool ConversationKvDeferral::reserve(std::string& error) {
 }
 
 void ConversationKvDeferral::start(std::vector<ConversationKvPiece> pieces, const SessionState& session,
-                                   const void* image) {
+                                   const void* image, int64_t first) {
     pieces_ = std::move(pieces);
-    std::stable_sort(pieces_.begin(), pieces_.end(),
-                     [](const ConversationKvPiece& a, const ConversationKvPiece& b) { return a.cell < b.cell; });
+    std::stable_sort(pieces_.begin(), pieces_.end(), [first](const ConversationKvPiece& a, const ConversationKvPiece& b) {
+        const bool a_later = a.cell + kBlockCells <= first, b_later = b.cell + kBlockCells <= first;
+        return a_later != b_later ? b_later : a.cell < b.cell;
+    });
     owner_ = session.qsa_states;
     image_ = image;
     status_ = cudaSuccess;
-    safe_.store(pieces_.empty() ? kAll : pieces_.front().cell);
+    left_.store(pieces_.empty() ? kAll : 0);
     int dev = 0;
     cudaGetDevice(&dev);
     worker_ = std::thread([this, dev] { copy(dev); });
@@ -81,23 +83,28 @@ void ConversationKvDeferral::copy(int dev) {
         if (st == cudaSuccess) st = cudaEventSynchronize(static_cast<cudaEvent_t>(events_[(size_t) h]));
         if (st != cudaSuccess) break;
         const Half& done = half[(size_t) h];
-        safe_.store(done.last < pieces_.size() ? pieces_[done.last].cell : kAll, std::memory_order_release);
-        safe_.notify_all();
+        left_.store(done.last < pieces_.size() ? done.last : kAll, std::memory_order_release);
+        left_.notify_all();
         const uint8_t* from = at(h);
         for (size_t i = done.first; i < done.last; from += pieces_[i].bytes, ++i)
             if (!pieces_[i].in_ram) std::memcpy(pieces_[i].dst, from, pieces_[i].bytes);
     }
     if (st != cudaSuccess) (void) cudaStreamSynchronize(stream);
     status_ = st;
-    safe_.store(kAll, std::memory_order_release);
-    safe_.notify_all();
+    left_.store(kAll, std::memory_order_release);
+    left_.notify_all();
 }
 
-void ConversationKvDeferral::wait(int64_t cells) {
-    for (int64_t v; (v = safe_.load(std::memory_order_acquire)) < cells;) safe_.wait(v, std::memory_order_acquire);
+void ConversationKvDeferral::wait(int64_t from, int64_t to, bool slots) {
+    size_t v = left_.load(std::memory_order_acquire), need = pieces_.size();
+    for (; need > v; --need) {   // up to the last piece that is asked for
+        const ConversationKvPiece& p = pieces_[need - 1];
+        if ((slots && p.in_slots) || (p.cell < to && p.cell + kBlockCells > from)) break;
+    }
+    for (; v < need; v = left_.load(std::memory_order_acquire)) left_.wait(v, std::memory_order_acquire);
 }
 
-bool ConversationKvDeferral::copied() const { return image_ == nullptr || safe_.load(std::memory_order_acquire) == kAll; }
+bool ConversationKvDeferral::copied() const { return image_ == nullptr || left_.load(std::memory_order_acquire) == kAll; }
 
 bool ConversationKvDeferral::finish(std::string& error) {
     if (worker_.joinable()) worker_.join();

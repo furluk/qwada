@@ -5,11 +5,20 @@
 
 namespace qwada::models::qwen4exp::serve {
 
-void QfnRuntime::stage_kv(int64_t to) {
+// Whether the read of [from, to) copies only the K/V blocks its tokens select from the host copy, not every layer's
+// whole K/V: each token selects a bounded number of cells, and most of them are its neighbours' too.
+bool QfnRuntime::kv_by_block(int64_t from, int64_t to) {
+    const qwada::core::SessionState& s = rsp != nullptr ? *rsp : ss;
+    constexpr int64_t kShared = 8;   // tokens a selected cell serves, at the least
+    return stage_by_read && stages.empty() && !qwada::core::session_kv_pool_covers(s, to) && qwada::core::session_kv_in_ram(s) &&
+           (to - from) * qwada::kernels::qsa_selection_width(to, qwada::kernels::qsa_real_shapes()) <= kShared * from;
+}
+
+void QfnRuntime::stage_kv(int64_t to, bool by_block) {
     if (!stage_by_read) return;
     const int64_t page = qwada::kernels::qsa_real_shapes().page_size;
     const qwada::core::SessionState& s = rsp != nullptr ? *rsp : ss;
-    stage_now = qwada::core::session_kv_pool_covers(s, to) ? 0 : (to + page - 1) / page;
+    stage_now = by_block || qwada::core::session_kv_pool_covers(s, to) ? 0 : (to + page - 1) / page;
     qwada::core::session_kv_stage(ss, stage_now);
     qwada::core::session_kv_stage(s, stage_now);
 }

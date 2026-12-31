@@ -88,6 +88,9 @@ public:
     void set_session(core::SessionState& ss);
     /// Whether the laid-out staging pool holds the K/V pages the session's next read stages (KvHome::staged).
     bool stage_holds() const;
+    /// The next runs of a conversation past its VRAM pool copy only the K/V blocks their tokens select, into the pool,
+    /// instead of staging every layer's whole K/V.
+    void set_kv_by_block(bool on);
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.

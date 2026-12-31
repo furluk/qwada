@@ -59,6 +59,7 @@ void Prefill::release() {
 }
 
 void Prefill::set_session(core::SessionState& ss) { impl_->ss = &ss; }
+void Prefill::set_kv_by_block(bool on) { impl_->kv_by_block = on; }
 bool Prefill::stage_holds() const { return impl_->stage_pages >= stage_pages(*impl_->ss); }
 
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,

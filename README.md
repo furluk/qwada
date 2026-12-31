@@ -13,10 +13,11 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 | Model file | 32 GiB | 91 GiB | 55 GiB |
 | Quantization | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
 | KV cache | int8 | int8 | int8 |
-| Reads a prompt | **16,434 tok/s** | **8,050 tok/s** | **8,435 tok/s** |
-| Writes one reply | 392 tok/s | 151 tok/s | 184 tok/s |
-| Writes four replies at once, together | **732 tok/s** | **162 tok/s** | **307 tok/s** |
-| First token of the next message in a chat | 0.06 s | 0.36 s | 0.44 s |
+| Reads a prompt | **16,519 tok/s** | **7,997 tok/s** | **8,451 tok/s** |
+| Writes one reply | 392 tok/s | 152 tok/s | 180 tok/s |
+| Writes four replies at once, together | **741 tok/s** | **159 tok/s** | **305 tok/s** |
+| Writes eight replies at once, together | 721 tok/s | 128 tok/s | 347 tok/s |
+| First token of the next message in a chat | 0.06 s | 0.33 s | 0.41 s |
 
 Flash-Next and Mistral compute part of their experts on the CPU, from system RAM. The CPU and the DDR4 RAM of this PC are old and slow for
 that, so a newer CPU with DDR5 should write replies faster on both ([the PC](#measured-on-an-rtx-4090)).
@@ -25,8 +26,9 @@ that, so a newer CPU with DDR5 should write replies faster on both ([the PC](#me
 
 - **Serves up to eight requests at once.** Each can use the full context if the RAM allows it: 256K tokens on Flash-Next, 1M on Qwen4 and
   Mistral. The replies share their passes through the model, and each one drafts ahead. [Concurrent requests](docs/running.md#concurrent-requests---parallel-n)
-  On Flash-Next, four chats write more text in total than eight. Eight fill every row of a pass, which leaves none for drafts, and
-  different texts need more experts from RAM at once. Use eight to keep more chats open.
+  On the Qwen models, four chats write about as much text in total as eight, or more, except on Qwen4 with short contexts. Eight leave little or
+  no room for drafts in a pass, and on Flash-Next they also need more experts from RAM at once. Use eight there to keep more chats open.
+  Mistral writes most with eight, up to 64K each.
 - **Keeps writing while it reads.** A long prompt does not stop the replies in progress, and a short message joins them almost
   unnoticed. Prompts that wait together are read together when experts have to come from RAM.
 - **Remembers conversations.** Only new tokens are read, also after thinking, after a change of slot and, with the disk cache, after a restart.
@@ -39,7 +41,7 @@ that, so a newer CPU with DDR5 should write replies faster on both ([the PC](#me
 
 ## Measured on an RTX 4090
 
-One request, and four at once with a full-length context each, through the API as a client sees it. The context is English Wikipedia text
+One, four and eight requests at once, each with a full-length context, through the API as a client sees it. The context is English Wikipedia text
 (WikiText-2), and the replies are essays about it. [Method, tables and data](docs/benchmarks/serving.md)
 
 | The PC | |
@@ -55,27 +57,27 @@ this is measured yet.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-q4-dark.svg">
-  <img src="assets/speed-q4-light.svg" alt="Qwen4-35B-A3B: prefill and decode speed and the times to the first and last token, from 1K to 1M tokens of context, for one and four requests">
+  <img src="assets/speed-q4-light.svg" alt="Qwen4-35B-A3B: prefill and decode speed and the times to the first and last token, from 1K to 1M tokens of context, for one, four and eight requests">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-fn-dark.svg">
-  <img src="assets/speed-fn-light.svg" alt="Qwen3.8-Flash-Next: prefill and decode speed and the times to the first and last token, from 1K to 256K tokens of context, for one and four requests">
+  <img src="assets/speed-fn-light.svg" alt="Qwen3.8-Flash-Next: prefill and decode speed and the times to the first and last token, from 1K to 256K tokens of context, for one, four and eight requests">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-mi-dark.svg">
-  <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano: prefill and decode speed and the times to the first and last token, from 1K to 1M tokens of context, for one and four requests">
+  <img src="assets/speed-mi-light.svg" alt="Mistral 5 Nano: prefill and decode speed and the times to the first and last token, from 1K to 1M tokens of context, for one, four and eight requests">
 </picture>
 
 ### Prose, code and JSON
 
 The more predictable a text is, the more drafts are right and the faster it is written. The essays of the charts above are the hard case, JSON with
-a fixed pattern is the easy one. On Flash-Next, code and ordinary JSON gain little or nothing.
+a fixed pattern is the easy one. Eight requests on Qwen4 gain nothing from it, and on Flash-Next only a single request gains much.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/kinds-dark.svg">
-  <img src="assets/kinds-light.svg" alt="Tokens per second for an essay, a Python module, invented JSON records and JSON with a fixed pattern, on all three models, for one and four requests">
+  <img src="assets/kinds-light.svg" alt="Tokens per second for an essay, a Python module, invented JSON records and JSON with a fixed pattern, on all three models, for one, four and eight requests">
 </picture>
 
 ### Reading and writing at the same time
@@ -99,7 +101,7 @@ Generated pictures of random shapes, and generated one-minute videos.
 ### The n-gram table: SSD or RAM
 
 Flash-Next can leave its 27 GiB n-gram table on the SSD, and the charts above were measured this way. Over PCIe 3.0, prompts are read
-up to 13 % slower than with the table in RAM. Replies are written equally fast, within the variation between runs.
+up to 16 % slower than with the table in RAM. Replies are written equally fast, within the variation between runs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">

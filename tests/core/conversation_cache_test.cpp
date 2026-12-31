@@ -285,6 +285,32 @@ int main() {
               "ungated, the slot's chain supersedes the richer copy");
     }
     {
+        // another version of a parked conversation needs no copy of its own while the parked one brings it back
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        auto make = [&](std::vector<int32_t> ids) {
+            SavedConversation s = image({});
+            s.live.ids = std::move(ids);
+            s.checkpoints = {cp({1, 2}), cp({1, 2, 3, 4})};
+            return s;
+        };
+        ConversationCache cache(1 << 20, 2);
+        cache.put(make({1, 2, 3, 4, 10, 11}));
+        cache.put(image({7, 8, 9}));
+        const std::vector<int32_t> edited{1, 2, 3, 4, 20, 21, 22};
+        const std::vector<ConversationCheckpoint> chain{cp({1, 2}), cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 20})};
+        check(!cache.covers(edited, {}, chain, true, 2), "a longer tail than allowed gets its own copy");
+        check(!cache.covers(edited, {}, chain, false, 3), "the other steering mode covers nothing");
+        check(!cache.covers(edited, {{2, 9}}, chain, true, 3), "a picture before the shared point covers nothing");
+        check(!cache.covers(edited, {}, {cp({1}), cp({1, 2, 3, 4})}, true, 3),
+              "a checkpoint the parked copy lacks would be lost");
+        check(!cache.covers({5, 6}, {}, {}, true, 3), "a short conversation of its own is not covered");
+        check(cache.covers(edited, {}, chain, true, 3), "the parked copy brings the edited version back");
+        check(cache.size() == 2 && cache.evictions() == 0, "nothing was stored or dropped");
+        cache.put(image({40, 41, 42}));
+        check(cache.best(edited, {}, true).tokens == 4 && cache.best(std::vector<int32_t>{7, 8, 9, 1}, {}, true).tokens == 0,
+              "the copy that covers it counts as just used, so the other one leaves first");
+    }
+    {
         // what is NOT superseded: another conversation sharing only the root, an entry without checkpoints, the
         // other steering mode, a branch whose deepest checkpoint the new chain does not hold
         auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };

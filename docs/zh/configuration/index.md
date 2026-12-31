@@ -176,7 +176,7 @@ bin/qwada serve MODEL.basalt [--python PY] [options]
 | `prompt-cache-root` | engine | token | 2048（`0` 表示从不） | 系统提示词达到这个长度时在它末尾做 checkpoint。 |
 | `turn-token` | engine | token id | 248045 | 开启一轮对话的 token；checkpoint 落在最后一个它的位置。 |
 | `tail-role-token` | engine | token id | -1（关闭） | 以此 token 开头的尾随短轮会把 checkpoint 留在它之前。 |
-| `conversation-cache-mib` | engine | MiB | 0（关闭） | 停放会话的 RAM 预算。 |
+| `conversation-cache-mib` | engine | MiB | 0（关闭） | 停放会话的 RAM 预算。已停放会话的另一个版本（最后一条消息被编辑或取消）若只有很短的结尾不同，则不再重复存储。 |
 | `conversation-cache-dynamic` | engine | 布尔值 | 关闭 | 将 RAM 预算用作上限。根据可用内存调整会话缓存，并允许大快照分块读写磁盘。 |
 | `conversation-cache-slots` | engine | 整数 | 4 | 最多停放的会话数。 |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | 停放时保留的物理 RAM。 |

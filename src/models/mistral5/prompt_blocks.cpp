@@ -22,9 +22,9 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
     lay(w, a, R_);
     const GdpShape& s = g_.gdp;
     const int64_t cc = s.conv_cols(), P = b.gdp.in.rows, lab = gdp_prompt_ab_cols(s);
-    split(xa_, (int64_t) c.rows * g_.n_embd, w.hi, w.lo);
-    product(b.gdp.in, w.hi, c.rows, w.proj);
-    product(b.gdp.ab, w.hi, w.lo, c.rows, w.ab, lab);
+    const Halves x = halves(xa_);
+    product(b.gdp.in, x.hi, c.rows, w.proj);
+    product(b.gdp.ab, x, c.rows, w.ab, lab);
     for (const Run& r : c.runs) {
         float* gs = r.st->gs + (size_t) b.state * s.heads * kGdpV * kGdpK;
         float* hist = r.st->gconv + (size_t) b.state * (s.conv - 1) * cc;
@@ -34,16 +34,15 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
         gdp_conv_commit(proj, P, 0, hist, 1, r.rows, s, st_);
         gdp_scan_prompt(conv, ab, lab, gs, gs, r.rows, s, w.go + (size_t) r.at * s.out_cols(), st_);
     }
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, c.rows, s, w.gn, nullptr, st_);
-    bk::f32_to_bf16_bulk(w.gn, w.hi, (int64_t) c.rows * s.out_cols(), st_);
-    product(b.gdp.out, w.hi, c.rows, upd_);
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, c.rows, s, nullptr, nullptr, st_, w.gn);
+    product(b.gdp.out, w.gn, c.rows, upd_);
 }
 
 void PromptPath::sdsa_products(const SdsaWeights& s, const SdsaBuf& w, const float* x, int rows, bool keys_only) {
     const int64_t n = (int64_t) rows * g_.n_embd;
-    split(x, n, w.hi, w.lo);
+    to_halves(x, {w.hi, w.lo}, n, st_);
     product(s.qkv, w.hi, rows, w.proj);
-    product(s.idx_kw, w.hi, w.lo, rows, w.kw, s.idx_kw.rows);
+    product(s.idx_kw, {w.hi, w.lo}, rows, w.kw, s.idx_kw.rows);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, g_.n_embd, g_.idx_eps, w.xln, st_);
         bk::f32_to_bf16_bulk(w.xln, w.hi, n, st_);
@@ -100,12 +99,12 @@ PromptPath::MoeBuf PromptPath::moe_buf() const {
 
 // The router's choices for the inputs xr_ and the experts' inputs, the pairs listed by expert.
 void PromptPath::moe_route(const MoeWeights& mw, const MoeBuf& w, int rows) {
-    split(xr_, (int64_t) rows * g_.n_embd, w.hi, w.lo);
+    const Halves x = halves(xr_);
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = g_.n_embd, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale;
-    product(mw.router, w.hi, w.lo, rows, w.rlog, g_.n_expert);
+    product(mw.router, x, rows, w.rlog, g_.n_expert);
     bk::router_select(w.rlog, mw.bias, rows, ra, w.ids, w.rw, st_);
-    product(mw.lat_down, w.hi, w.lo, rows, w.lat, g_.n_latent);
+    product(mw.lat_down, x, rows, w.lat, g_.n_latent);
     mx::quantize_act(w.lat, rows, g_.n_latent, w.act, st_);
     mx::group(w.ids, (int64_t) rows * g_.n_used, g_.n_used, g_.n_expert, w.group, w.pair, w.tok, st_);
 }
@@ -116,9 +115,8 @@ void PromptPath::moe_experts(const MoeBuf& w, const unsigned long long* blobs, i
 
 // The pairs' rows summed, normed and projected back into routed_.
 void PromptPath::moe_sum(const MoeWeights& mw, const MoeBuf& w, int rows) {
-    latent_combine(w.rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, w.latn, st_);
-    split(w.latn, (int64_t) rows * g_.n_latent, w.hi, w.lo);
-    product(mw.lat_up, w.hi, w.lo, rows, routed_, g_.n_embd);
+    latent_combine(w.rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, nullptr, {w.hi, w.lo}, st_);
+    product(mw.lat_up, {w.hi, w.lo}, rows, routed_, g_.n_embd);
 }
 
 // The routed experts of the inputs xr_ into routed_, every one on the card. The pass's last chunk frees the layer's staging for
@@ -355,8 +353,7 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows) {
     MlpBuf w;
     Bump a{scratch_, 0};
     lay(w, a, R_);
-    bk::f32_to_bf16_bulk(xr_, w.x, (int64_t) rows * g_.n_embd, st_);
-    product(up, w.x, rows, w.v);
+    product(up, halves(xr_).hi, rows, w.v);
     relu2_bf16(w.v, w.h, (int64_t) rows * up.rows, g_.clamp, st_);
     product(down, w.h, rows, upd_);
 }
@@ -366,16 +363,18 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, bool last, bool follows)
         stream_step(c.streams, to ? upd_ : nullptr, u2, to ? to->write : nullptr, to ? to->retain : nullptr, g_.max_forget, reads.begin(),
                     (int) reads.size(), g_.rms_eps, c.rows, g_.n_embd, st_);
     };
+    const StreamRead ffn{b.ffn.read, b.ffn_norm, nullptr, nullptr, {halves(xr_).hi, nullptr}};
     if (b.b.kind == Kind::Mlp) {
-        step(nullptr, nullptr, {{b.ffn.read, b.ffn_norm, xr_, nullptr}});
+        step(nullptr, nullptr, {ffn});
         mlp(b.up, b.down, c.rows);
         step(&b.ffn, nullptr, {});
         return;
     }
-    const StreamRead mix{b.attn.read, b.attn_norm, xa_, nullptr};
+    const bool sdsa_next = b.b.kind != Kind::Gdp;   // it reads the floats
+    const StreamRead mix{b.attn.read, b.attn_norm, sdsa_next ? xa_ : nullptr, nullptr, sdsa_next ? Halves{} : halves(xa_)};
     const bool experts = b.moe.layer >= 0;
     if (experts) {
-        step(nullptr, nullptr, {{b.moe.read, b.moe.norm, xr_, nullptr}, mix});
+        step(nullptr, nullptr, {{b.moe.read, b.moe.norm, nullptr, nullptr, halves(xr_)}, mix});
         if (chosen_) {
             const MoeBuf w = moe_buf();
             moe_route(b.moe, w, c.rows);
@@ -391,7 +390,7 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, bool last, bool follows)
     if (b.b.kind == Kind::Gdp) gdp(b, c);
     else sdsa(b, c);
     if (!experts) return step(&b.attn, nullptr, {});
-    step(&b.attn, nullptr, {{b.ffn.read, b.ffn_norm, xr_, nullptr}});
+    step(&b.attn, nullptr, {ffn});
     mlp(b.moe.sh_up, b.moe.sh_down, c.rows);
     if (chosen_) moe_chosen(b.moe, c.rows);
     step(&b.ffn, routed_, {});

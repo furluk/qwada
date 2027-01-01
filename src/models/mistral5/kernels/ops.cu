@@ -92,13 +92,14 @@ __global__ void copy_rows_kernel(const float* __restrict__ src, const int32_t* _
     for (int j = threadIdx.x; j < width / 4; j += blockDim.x) b[j] = a[j];
 }
 
+constexpr int kMaxLatent = 1024;
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
-                                                                   float eps, float* __restrict__ out) {
+                                                                   float eps, float* __restrict__ out, Halves halves) {
     const int r = blockIdx.x;
-    float* o = out + (size_t) r * width;
+    float o[kMaxLatent / kThreads];
     // the slots' loads unrolled (k <= kMaxSlots), so they are in flight together; the sum keeps its slot order
     float wj[kMaxSlots];
 #pragma unroll
@@ -112,11 +113,15 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
 #pragma unroll
         for (int j = 0; j < kMaxSlots; ++j)
             if (j < k) v += wj[j] * ev[j];
-        o[i] = v;
+        o[i / kThreads] = v;
         ss += v * v;
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = o[i / kThreads] * inv * norm[i];
+        if (out) out[(size_t) r * width + i] = v;
+        if (halves.hi) put_halves(v, halves, (size_t) r * width + i);
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -343,7 +348,7 @@ __global__ void gdp_settle_conv_kernel(GdpKept k, const RowRun* __restrict__ run
 // A warp per (row, head): kGdpV values, 2 a lane.
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
-                                     Q81* __restrict__ yq) {
+                                     Q81* __restrict__ yq, uint16_t* __restrict__ yb) {
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     float wn[2] = {0.f, 0.f};   // the norm's weights, read before the wait
@@ -361,12 +366,13 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         ss += t[i] * t[i];
     }
     const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
-    float* yr = y + ((size_t) r * heads + h) * kGdpV;
+    const size_t at = ((size_t) r * heads + h) * kGdpV + lane;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const float v = t[i] * inv * wn[i];
-        yr[lane + 32 * i] = v;
-        if (yq) q8_1_put(v, yq, ((int64_t) r * heads + h) * kGdpV + lane + 32 * i);
+        if (y) y[at + 32 * i] = v;
+        if (yq) q8_1_put(v, yq, (int64_t) at + 32 * i);
+        if (yb) put_halves(v, {yb, nullptr}, at + 32 * i);
     }
 }
 
@@ -387,11 +393,12 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
 }
 
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
-                    void* stream) {
+                    Halves halves, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine: more than 16 slots a row");
+    if (width > kMaxLatent) throw std::runtime_error("mistral5 latent_combine: more than 1,024 values a row");
     launch(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
-        eps, out);
+        eps, out, halves);
     check("latent_combine");
 }
 
@@ -480,10 +487,10 @@ void gdp_settle(const GdpKept& k, const RowRun* runs, int n_runs, const GdpShape
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream) {
+                   float* y, void* yq, void* stream, uint16_t* yb) {
     if (rows <= 0) return;
     launch(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
-        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
+        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq), yb);
     check("gdp_gate_norm");
 }
 

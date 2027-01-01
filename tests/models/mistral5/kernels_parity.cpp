@@ -198,6 +198,18 @@ void residual() {
         stream_step(ds.p + (size_t) r * kStreams * W, du.p + (size_t) r * W, du2.p + (size_t) r * W, dg.p, dg.p + 3, 0.1f, rd.data(), 2, 1e-5f, 1, W, stream);
     }
     check(same(ds.host(), s1) && same(o0.host(), a0) && same(o1.host(), a1) && same(q1.host(), qa), "stream_step: rows alone, the window's bits");
+    {   // the reads in BF16, with and without what the rounding left, against the floats rounded
+        Dev<uint16_t> h0((size_t) R * W), h1((size_t) R * W), l1((size_t) R * W), want((size_t) R * W), rest((size_t) R * W);
+        ds.set(s0);
+        auto rd = reads(0);
+        rd[0].out = nullptr, rd[0].halves = {h0.p, nullptr};
+        rd[1].out = nullptr, rd[1].out_q = nullptr, rd[1].halves = {h1.p, l1.p};
+        stream_step(ds.p, du.p, du2.p, dg.p, dg.p + 3, 0.1f, rd.data(), 2, 1e-5f, R, W, stream);
+        qwada::kernels::f32_to_bf16_bulk(o0.p, want.p, (int64_t) R * W, stream);
+        bool ok = same(ds.host(), s1) && h0.host() == want.host();
+        to_halves(o1.p, {want.p, rest.p}, (int64_t) R * W, stream);
+        check(ok && h1.host() == want.host() && l1.host() == rest.host(), "stream_step: the reads in BF16");
+    }
     bench("stream_step", [&](int n) { stream_step(ds.p, du.p, du2.p, dg.p, dg.p + 3, 0.1f, reads(0).data(), 2, 1e-5f, n, W, stream); });
 
     Dev<float> y((size_t) R * W);
@@ -212,9 +224,9 @@ void residual() {
     check(er.rel() < 1e-6 && same_codes(yq.host(), q8_1(y, W, R)), "relu2_q8_1: " + sci(er.rel()) + " and its codes");
     Dev<uint16_t> yb((size_t) R * W), xh((size_t) R * W), xl((size_t) R * W);
     relu2_bf16(ds.p, yb.p, (int64_t) R * W, 16.f, stream);
-    qwada::kernels::f32_to_bf16_bulk(ds.p, xh.p, (int64_t) R * W, stream);
-    ck(cudaMemcpyAsync(xl.p, xh.p, (size_t) R * W * 2, cudaMemcpyDeviceToDevice, stream), "copy");
-    bf16_rest(ds.p, xl.p, (int64_t) R * W, stream);
+    to_halves(ds.p, {xh.p, xl.p}, (int64_t) R * W, stream);
+    Dev<uint16_t> alone((size_t) R * W);
+    qwada::kernels::f32_to_bf16_bulk(ds.p, alone.p, (int64_t) R * W, stream);
     const auto bh = yb.host(), hh = xh.host(), xlh = xl.host();
     double wb = 0, ws = 0;
     for (size_t i = 0; i < bh.size(); ++i) {
@@ -222,19 +234,19 @@ void residual() {
         else wb = std::max(wb, (double) std::fabs(bf16(bh[i])));
         if (x[i] != 0) ws = std::max(ws, std::fabs((double) bf16(hh[i]) + bf16(xlh[i]) - x[i]) / std::fabs(x[i]));
     }
-    check(wb <= 1.0 / 256 && ws <= 1.0 / 65536, "relu2_bf16 " + sci(wb) + ", two BF16 halves " + sci(ws));
+    check(wb <= 1.0 / 256 && ws <= 1.0 / 65536 && hh == alone.host(), "relu2_bf16 " + sci(wb) + ", two BF16 halves " + sci(ws));
     if (timed) {
         constexpr int64_t N = (int64_t) 4096 * W;
         Dev<float> big((size_t) N);
-        Dev<uint16_t> o((size_t) N);
+        Dev<uint16_t> o((size_t) N), rest((size_t) N);
         std::printf("    %lld values: relu2_bf16 %.1f us", (long long) N, median_us([&] { relu2_bf16(big.p, o.p, N, 16.f, stream); }));
-        std::printf(", bf16_rest %.1f us\n", median_us([&] { bf16_rest(big.p, o.p, N, stream); }));
+        std::printf(", to_halves %.1f us\n", median_us([&] { to_halves(big.p, {o.p, rest.p}, N, stream); }));
     }
 
     const int K = 10, L = 768;
     const auto e = normals((size_t) R * K * L, 1.f, 7), w = normals((size_t) R * K, 1.f, 8), nl = normals(L, 1.f, 9);
     Dev<float> de(e), dw(w), dnl(nl), lo((size_t) R * L), cat((size_t) R * 2 * W);
-    latent_combine(de.p, dw.p, R, K, L, dnl.p, 1e-5f, lo.p, stream);
+    latent_combine(de.p, dw.p, R, K, L, dnl.p, 1e-5f, lo.p, {}, stream);
     mtp_concat(du.p, du2.p, dn0.p, dn1.p, 1e-5f, R, W, cat.p, stream);
     const auto lh = lo.host(), ch = cat.host();
     Err el, ec;
@@ -253,6 +265,12 @@ void residual() {
             ec.add(ch[((size_t) r * 2 + 1) * W + i], b[i] / std::sqrt(sv / W + 1e-5) * n1[i]);
         }
     }
+    {
+        Dev<uint16_t> h((size_t) R * L), l((size_t) R * L), wh((size_t) R * L), wl((size_t) R * L);
+        latent_combine(de.p, dw.p, R, K, L, dnl.p, 1e-5f, nullptr, {h.p, l.p}, stream);
+        to_halves(lo.p, {wh.p, wl.p}, (int64_t) R * L, stream);
+        check(h.host() == wh.host() && l.host() == wl.host(), "latent_combine: in BF16");
+    }
     check(el.rel() < 1e-6 && ec.rel() < 1e-6, "latent_combine " + sci(el.rel()) + ", mtp_concat " + sci(ec.rel()));
     {   // the same states picked by a list
         std::vector<int32_t> back((size_t) R);
@@ -267,7 +285,7 @@ void residual() {
         mtp_concat(du.p, dh.p, dn0.p, dn1.p, 1e-5f, R, W, cat.p, stream, db.p);
         check(same(ch, cat.host()), "mtp_concat: listed states, the same bits");
     }
-    bench("latent_combine", [&](int n) { latent_combine(de.p, dw.p, n, K, L, dnl.p, 1e-5f, lo.p, stream); });
+    bench("latent_combine", [&](int n) { latent_combine(de.p, dw.p, n, K, L, dnl.p, 1e-5f, lo.p, {}, stream); });
 
     const int kPairs = 4096, kAll = 3 * kPairs;
     float* hr = nullptr;
@@ -372,6 +390,12 @@ void gdp() {
     gdp_conv_prep(dp.p, ld, dw.p, dcs.p, R, s, conv.p, in.p, dab.p, abn, dal.p, ddt.p, stream);
     gdp_scan(conv.p, dab.p, abn, dst.p, so.p, 0, all.p, 1, s, out.p, stream);
     gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, R, s, y.p, yq.p, stream);
+    {
+        Dev<uint16_t> yb((size_t) R * G), want((size_t) R * G);
+        gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, R, s, nullptr, nullptr, stream, yb.p);
+        qwada::kernels::f32_to_bf16_bulk(y.p, want.p, (int64_t) R * G, stream);
+        check(yb.host() == want.host(), "gdp_gate_norm: in BF16");
+    }
     const auto ch = conv.host(), ah = dab.host(), oh = out.host(), sh = so.host(), yh = y.host(), ih = in.host();
     const auto qh = yq.host();
     Err ec, ea, eo, es, ey;

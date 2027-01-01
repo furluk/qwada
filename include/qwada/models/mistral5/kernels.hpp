@@ -44,13 +44,19 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
 /// out[r] = bf16 table[tokens[r]] widened.
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
+/// Where values go in BF16: hi = bf16(x), and lo = bf16(x - hi) unless it is null.
+struct Halves {
+    uint16_t *hi = nullptr, *lo = nullptr;
+};
+
 /// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
-/// its q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of out).
+/// its q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of out); `out` may be null when `halves` takes it.
 struct StreamRead {
     const float* logit = nullptr;
     const float* norm = nullptr;
     float* out = nullptr;
     void* out_q = nullptr;
+    Halves halves = {};
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -62,13 +68,14 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 
 /// y = relu(cap tanh(x / cap))^2 over n values (a multiple of 32) and y's q8_1 codes in `yq`.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
-/// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
+/// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm, as floats
+/// or in BF16 (either may be null). Up to 1,024 values wide.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
-                    void* stream);
+                    Halves halves, void* stream);
 /// y = bf16(relu(cap tanh(x / cap))^2) over n values.
 void relu2_bf16(const float* x, uint16_t* y, int64_t n, float cap, void* stream);
-/// Over hi = bf16(x): hi = bf16(x - hi), what the first rounding left.
-void bf16_rest(const float* x, uint16_t* hi, int64_t n, void* stream);
+/// n values in BF16.
+void to_halves(const float* x, Halves y, int64_t n, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[from[r]]) * wh]: the MTP block's input before its projection (e, h of `width` values;
@@ -182,9 +189,10 @@ constexpr int64_t gdp_prompt_ab_cols(const GdpShape& s) { return (int64_t) s.hea
 void gdp_scan_prompt(const float* conv, float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
-/// apart. With `yq`, also y's q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of y).
+/// apart. With `yq`, also y's q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of y), with `yb` y in BF16; `y` may
+/// be null.
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream);
+                   float* y, void* yq, void* stream, uint16_t* yb = nullptr);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 

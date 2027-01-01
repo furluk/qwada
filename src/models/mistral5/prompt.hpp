@@ -114,8 +114,8 @@ private:
     };
     // the sublayers' scratch, one range: a sublayer's own layout at a time
     struct GdpBuf {
-        uint16_t *hi = nullptr, *lo = nullptr;
-        float *proj = nullptr, *ab = nullptr, *conv = nullptr, *go = nullptr, *gn = nullptr;
+        float *proj = nullptr, *ab = nullptr, *conv = nullptr, *go = nullptr;
+        uint16_t* gn = nullptr;
     };
     struct SdsaBuf {
         uint16_t *hi = nullptr, *lo = nullptr;
@@ -126,13 +126,13 @@ private:
     };
     struct MoeBuf {
         uint16_t *hi = nullptr, *lo = nullptr;
-        float *rlog = nullptr, *lat = nullptr, *rw = nullptr, *rows = nullptr, *latn = nullptr;
+        float *rlog = nullptr, *lat = nullptr, *rw = nullptr, *rows = nullptr;
         int32_t *ids = nullptr, *pair = nullptr, *tok = nullptr;
         void *act = nullptr, *group = nullptr, *hidden = nullptr;
     };
     struct MlpBuf {
-        uint16_t *x = nullptr, *h = nullptr;
         float* v = nullptr;
+        uint16_t* h = nullptr;
     };
     /// The first shape begin() tries: chunks a pass and rows a chunk.
     static void longest(int64_t rows, int& R, int& S);
@@ -143,11 +143,12 @@ private:
     void lay_all(Bump& a, int R, int S, int off);
     int64_t bytes(int R, int S, int off);
 
+    Halves halves(float* x) const { return {reinterpret_cast<uint16_t*>(x), reinterpret_cast<uint16_t*>(x) + (int64_t) R_ * g_.n_embd}; }
+
     // prompt.cpp: the products and the staging
     const uint16_t* widened(const Mx8& m);
     void gemm(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y, bool add);
-    void split(const float* x, int64_t n, uint16_t* hi, uint16_t* lo);
-    void product(const Bf16& m, const uint16_t* hi, const uint16_t* lo, int rows, float* y, int64_t ld_y);
+    void product(const Bf16& m, const Halves& x, int rows, float* y, int64_t ld_y);
     void product(const Mx8& m, const uint16_t* x, int rows, float* y);
     void issue(int layer);
     void start();
@@ -183,6 +184,7 @@ private:
     int R_ = 0, S_ = 0;
     int64_t last_ = 0, least_ = 0;           // the positions the scores have room for
     Chunk chunks_[kMaxPass];
+    // the mixer's and the experts' inputs; where only products take them, as the halves of their rows, one after the other
     float *xa_ = nullptr, *xr_ = nullptr, *routed_ = nullptr, *upd_ = nullptr;   // [R][E], upd_ with a row before it
     uint16_t* wide_ = nullptr;               // a block's MXFP8 matrices widened
     uint64_t wide_values_ = 0, wide_used_ = 0;

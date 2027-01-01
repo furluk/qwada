@@ -83,8 +83,6 @@ bool PromptPath::init(cudaStream_t windows, std::string& err) {
 
 void PromptPath::lay(GdpBuf& b, Bump& a, int64_t R) const {
     const GdpShape& s = g_.gdp;
-    a.take(b.hi, (uint64_t) R * g_.n_embd);
-    a.take(b.lo, (uint64_t) R * g_.n_embd);
     a.take(b.proj, (uint64_t) R * (s.conv_cols() + s.out_cols()));
     a.take(b.ab, (uint64_t) R * gdp_prompt_ab_cols(s));
     a.take(b.conv, (uint64_t) R * s.conv_cols());
@@ -112,8 +110,8 @@ void PromptPath::lay(SdsaBuf& b, Bump& a, int64_t R) const {
 
 void PromptPath::lay(MoeBuf& b, Bump& a, int64_t R) const {
     const uint64_t P = (uint64_t) R * g_.n_used, L = (uint64_t) g_.n_latent;
-    a.take(b.hi, (uint64_t) R * g_.n_embd);
-    a.take(b.lo, (uint64_t) R * g_.n_embd);
+    a.take(b.hi, R * L);
+    a.take(b.lo, R * L);
     a.take(b.rlog, (uint64_t) R * g_.n_expert);
     a.take(b.lat, R * L);
     a.take(b.rw, P);
@@ -124,13 +122,11 @@ void PromptPath::lay(MoeBuf& b, Bump& a, int64_t R) const {
     a.bytes(b.group, mx::group_bytes((int64_t) P, g_.n_expert));
     a.bytes(b.hidden, mx::act_bytes((int64_t) P, g_.n_ff_exp));
     a.take(b.rows, P * L);
-    a.take(b.latn, R * L);
 }
 
 void PromptPath::lay(MlpBuf& b, Bump& a, int64_t R) const {
     int64_t wide = g_.n_ff;
     for (const BlockWeights& w : m_.blocks()) wide = std::max(wide, w.moe.sh_up.rows);
-    a.take(b.x, (uint64_t) R * g_.n_embd);
     a.take(b.v, (uint64_t) (R * wide));
     a.take(b.h, (uint64_t) (R * wide));
 }
@@ -320,16 +316,9 @@ void PromptPath::gemm(const uint16_t* w, int64_t n_out, int64_t K, const uint16_
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("the prompt path's product: cuBLAS status " + std::to_string((int) e));
 }
 
-// x = hi + lo in BF16 halves.
-void PromptPath::split(const float* x, int64_t n, uint16_t* hi, uint16_t* lo) {
-    bk::f32_to_bf16_bulk(x, hi, n, st_);
-    cudaMemcpyAsync(lo, hi, (size_t) n * 2, cudaMemcpyDeviceToDevice, st_);
-    bf16_rest(x, lo, n, st_);
-}
-
-void PromptPath::product(const Bf16& m, const uint16_t* hi, const uint16_t* lo, int rows, float* y, int64_t ld_y) {
-    gemm(m.w, m.rows, m.K, hi, rows, y, ld_y, false);
-    gemm(m.w, m.rows, m.K, lo, rows, y, ld_y, true);
+void PromptPath::product(const Bf16& m, const Halves& x, int rows, float* y, int64_t ld_y) {
+    gemm(m.w, m.rows, m.K, x.hi, rows, y, ld_y, false);
+    gemm(m.w, m.rows, m.K, x.lo, rows, y, ld_y, true);
 }
 
 void PromptPath::product(const Mx8& m, const uint16_t* x, int rows, float* y) {

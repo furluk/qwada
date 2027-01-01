@@ -656,6 +656,24 @@ bool QfnRuntime::kv_fit(qwada::core::SessionState& s, int64_t cells, std::string
     return true;
 }
 
+// Before `unread` prompt tokens are read beside decoding slots: each slot backs the cells its reply can reach meanwhile.
+// During the read only free VRAM is left to it, and without that it would wait for the read to end.
+bool QfnRuntime::cells_beside_read(int64_t unread, std::string& e) {
+    if (kv_floor <= 0) return true;
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        const BSlot& sl = bs[(size_t) b];
+        if (!sl.active) continue;
+        qwada::core::SessionState& u = *bslot_ss[0][(size_t) b];
+        const int64_t next = sl.p + kKvWindowCells;
+        const int64_t reach = next + std::min(unread / kReadPerReplyToken, std::max<int64_t>(0, sl.max_new - sl.produced));
+        if (std::min(reach, u.max_cells) <= qwada::core::session_kv_cells(u)) continue;
+        if (!kv_fit(u, std::max(reach, sl.p + kKvGrowCells), e, true, next, b) && !kv_short) return false;
+        e.clear();
+        kv_short = false;
+    }
+    return true;
+}
+
 // Before `unread` prompt tokens are read into `s`: a cache too small to lend the slots for large chunks gets the VRAM
 // of idle conversations back, even of those neither tier can hold: reading one again is faster than such a read.
 bool QfnRuntime::room_to_read(const qwada::core::SessionState& s, int64_t unread, std::string& e) {

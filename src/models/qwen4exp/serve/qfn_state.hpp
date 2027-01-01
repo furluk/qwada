@@ -340,6 +340,7 @@ private:
     static constexpr int64_t kKvWindowCells = 2* qwada::kernels::kVerifyMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kShortRead = 4096;      // tokens a prompt reads as fast with fewer experts to lend
     static constexpr int64_t kFastReadChunk = 8192;   // a long prompt read in smaller chunks takes far longer
+    static constexpr int64_t kReadPerReplyToken = 64;   // a reply beside a prompt read writes at most one token for so many read
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     ElasticBudget kv_budget;
     int64_t draft_budget{};   // includes the prefix's approved but not yet mapped pages
@@ -486,6 +487,7 @@ private:
     bool kv_ram_settle(qwada::core::SessionState& s, int64_t cells, std::string& e);
     bool kv_ram_drop(qwada::core::SessionState& s, std::string& e);
     int64_t kv_base(const qwada::core::SessionState& s) const { return s.lazy() ? 0 : kv_floor; }   ///< the cells an empty session backs
+    bool cells_beside_read(int64_t unread, std::string& e);
     bool room_to_read(const qwada::core::SessionState& s, int64_t unread, std::string& e);
     bool kv_release(qwada::core::SessionState& s, int64_t cells, std::string& e, int store = -1);
     /// Whether `s` may go on backing more than `cells`: nothing in VRAM waits for them.

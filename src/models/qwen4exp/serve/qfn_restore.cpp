@@ -221,7 +221,8 @@ Flow QfnRequest::make_room() {
     }
     const int64_t held = std::max({resume, slot_source >= 0 ? slot_tokens : (int64_t) 0,
                                    incoming ? (int64_t) incoming->live.ids.size() : (int64_t) 0});
-    if (kv_ok && !stream_disk) kv_ok = runtime_.room_to_read(*runtime_.rsp, n - held, runtime_.err);
+    if (kv_ok && !stream_disk) kv_ok = runtime_.cells_beside_read(n - held, runtime_.err) &&
+                                       runtime_.room_to_read(*runtime_.rsp, n - held, runtime_.err);
     if (!kv_ok) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;

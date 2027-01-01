@@ -211,6 +211,7 @@ ConversationCheckpointDeferral::~ConversationCheckpointDeferral() {
     if (worker_.joinable()) worker_.join();
     if (stream_) cudaStreamDestroy(static_cast<cudaStream_t>(stream_));
     if (spare_) cudaFree(spare_);
+    if (beside_) cudaFree(beside_);
     if (pinned_) cudaFreeHost(pinned_);
 }
 
@@ -240,6 +241,31 @@ bool ConversationCheckpointDeferral::reserve(size_t bytes, std::string& error) {
     return true;
 }
 
+const SessionState* ConversationCheckpointDeferral::apart(const SessionState& ss, const ModelGeometry& g, std::string& error) {
+    ConversationStateSizes z;
+    if (!conversation_session_sizes(g, ss, z, error) || !spare_ || z.gdn > cap_ || !z.gdn) return nullptr;
+    const size_t layers = owned_qsa(ss), row = (z.tail + z.dead + z.block_pos + 255) / 256 * 256;
+    if (!beside_ && cudaMalloc(&beside_, layers * row + z.ple) != cudaSuccess) {
+        cudaGetLastError();
+        beside_ = nullptr;
+        fail(error, "cannot allocate the buffer beside the deferred checkpoint's");
+        return nullptr;
+    }
+    auto* at = static_cast<uint8_t*>(beside_);
+    apart_ = ss;
+    apart_.gdn_state = static_cast<float*>(spare_);
+    apart_qsa_.assign(ss.qsa_states, ss.qsa_states + ss.qsa_ord0 + (int64_t) layers);
+    for (size_t j = 0; j < layers; ++j, at += row) {
+        QsaState& st = apart_qsa_[(size_t) ss.qsa_ord0 + j];
+        st.idx_tail = reinterpret_cast<float*>(at);
+        st.idx_dead = reinterpret_cast<float*>(at + z.tail);
+        st.idx_block_pos = reinterpret_cast<int32_t*>(at + z.tail + z.dead);
+    }
+    apart_.qsa_states = apart_qsa_.data();
+    if (ss.ple_hist) apart_.ple_hist = reinterpret_cast<float*>(at);
+    return &apart_;
+}
+
 bool ConversationCheckpointDeferral::save(ConversationCheckpoint& c, const SessionState& ss,
                                           const ModelGeometry& g, std::string& error) {
     if (dst_ && !finish(error)) return false;
@@ -249,7 +275,7 @@ bool ConversationCheckpointDeferral::save(ConversationCheckpoint& c, const Sessi
     const size_t layers = owned_qsa(ss);
     c.state_a.resize(z.gdn); c.state_b.resize(ss.ple_hist ? z.ple : 0);
     c.state_c.resize(layers * z.tail); c.state_d.resize(layers * z.dead); c.state_e.resize(layers * z.block_pos);
-    if (!copy(spare_, ss.gdn_state, z.gdn, error) ||
+    if ((ss.gdn_state != spare_ && !copy(spare_, ss.gdn_state, z.gdn, error)) ||
         !copy(c.state_b.edit(), ss.ple_hist, c.state_b.size(), error)) return false;
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);

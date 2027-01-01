@@ -163,13 +163,24 @@ bool Prefill::Run::Chunk::layers() {
     return true;
 }
 
+int64_t Prefill::Run::Chunk::mark_row() const {
+    const Mark& k = owner.mark_;
+    if (k.to == nullptr || T < 4 * kMarkRows || k.want <= p0 || k.want > p0 + T || run.joint || LB != 0 || LE != g.n_layers || owner.next_ != nullptr ||
+        remote_device >= 0 || m.pp || (ple_on && !ple_batch))
+        return 0;
+    return std::max<int64_t>(0, std::min(k.want - p0, T - kMarkRows) / kMarkRows * kMarkRows);
+}
+
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer = m.guess_layer = -1;
+    mark = mark_row();
+    owner.marked_ = -1;
     if (!layers()) return false;
+    if (mark > 0) owner.marked_ = p0 + mark;
     if (run.draft && run.draft->uses_mtp()) {
         const auto* wn = m.wt->find("output_hc_norm.weight");
         const auto* wd = m.wt->find("output_hc_down.weight");

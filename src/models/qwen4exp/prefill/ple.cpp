@@ -135,6 +135,7 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
         const qwada::kernels::PleWeights& pw = ss.ple.w;
         const auto& table = *ss.ple.table;
         const int64_t HD = qwada::kernels::ple_hc_dim();
+        const auto ple_hist_bytes = [&] { return (size_t) qwada::kernels::NG_HIST * (size_t) HD * sizeof(float); };
         const uint64_t per_token = ple_row_bytes();
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.batch_bytes / per_token));
         for (const Segment& r : segments) for (int64_t s0 = r.at; s0 < r.at + r.n; s0 += SB) {
@@ -164,8 +165,17 @@ bool Prefill::Run::Chunk::ple_read(int64_t l) {
                 m.gemm.native(m.mixed_h, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
             m.gemm.bf16(bf16, pw.value_bf16, val, nb, N, N);
             try {
-                qwada::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, r.ss->ple.hist, pw, qn, gated,
-                                                          gate, (int) nb, m.cs);
+                const int64_t cut = mark > s0 && mark < s0 + nb ? mark - s0 : 0;
+                const auto postops = [&](int64_t at, int64_t rows) {
+                    qwada::kernels::native_ple_postops_batch(key + at * HD, m.R + (s0 + at) * D, val + at * N, r.ss->ple.hist, pw, qn,
+                                                              gated, gate, (int) rows, m.cs);
+                };
+                if (mark > 0 && mark == s0) keep(owner.mark_.to->ple_hist, r.ss->ple.hist, ple_hist_bytes());
+                if (cut > 0) {
+                    postops(0, cut);
+                    keep(owner.mark_.to->ple_hist, r.ss->ple.hist, ple_hist_bytes());
+                }
+                postops(cut, nb - cut);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);

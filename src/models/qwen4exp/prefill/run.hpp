@@ -108,6 +108,9 @@ struct Prefill::Run::Chunk {
     bool can_graph_layers();
     bool layers();
     bool layer(int64_t l);
+    /// Where this chunk keeps its running state (Prefill::set_mark), in its rows; 0: nowhere.
+    int64_t mark_row() const;
+    void keep(void* to, const void* from, size_t bytes) { cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, cs); }
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool qsa_select(const Segment& r);
@@ -158,6 +161,7 @@ struct Prefill::Run::Chunk {
     bool ple_pending = ple_on;
     int ple_up = -1;   // the host buffer whose upload holds this chunk's rows
     int64_t qsa_index = 0, gdn_index = 0;
+    int64_t mark = 0;   // mark_row(), or -1: a layer had no such row
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet

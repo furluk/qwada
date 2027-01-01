@@ -687,6 +687,62 @@ int check_scan(int64_t T, bool timing, bool project = false, bool fused = false)
     return !ok;
 }
 
+#ifdef QWADA_GDN_CUTLASS
+// At a mark the scan's state and history are those of its rows before it alone, and the mark changes nothing after it.
+int check_mark(int64_t T, int64_t row) {
+    namespace P = qwada::prefill;
+    constexpr int N = projection_width;
+    P::Gemm gm;
+    std::string err;
+    if (!gm.init(nullptr, C * N, err)) return 1;
+    std::mt19937 rng(977);
+    auto fill = [&](uint16_t* dst, size_t count) {
+        std::vector<uint16_t> data(count);
+        for (auto& v : data) v = (uint16_t) ((rng() & 0x83ff) | ((7 + rng() % 6) << 10));
+        ck(cudaMemcpy(dst, data.data(), count * sizeof(uint16_t), cudaMemcpyHostToDevice), "mark input");
+    };
+    uint16_t* input = dalloc<uint16_t>(T * N);
+    fill(input, T * N);
+    fill(gm.scratch(), C * N);
+    Inputs in(T, 111, 1);
+    Bufs b(T);
+    const size_t ns = S * HV * S, nh = 3 * C;
+    float *w = dalloc<float>(4 * C), *history = dalloc<float>(nh), *at_state = dalloc<float>(ns), *at_history = dalloc<float>(nh);
+    float* qkv = dalloc<float>(std::max<size_t>(T * C, P::gdn_work_bytes(T) / sizeof(float)));
+    fill_gauss<<<256, 128>>>(w, 4 * C, 0.25f, 33);
+    const bool gate = P::detail::gdn_gate_rows(T);
+    const auto reset = [&] {
+        ck(cudaMemcpy(b.state, in.state0, ns * sizeof(float), cudaMemcpyDeviceToDevice), "state");
+        fill_gauss<<<256, 128>>>(history, nh, 0.5f, 22);
+    };
+    bool ok = true, reached = false;
+    std::vector<float> state[2], hist[2];
+    std::vector<uint16_t> y[2];
+    for (int marked = 0; marked < 2; ++marked) {
+        reset();
+        P::detail::GdnMark mark;
+        if (marked) mark = {row, [&] {
+            reached = true;
+            ck(cudaMemcpyAsync(at_state, b.state, ns * sizeof(float), cudaMemcpyDeviceToDevice, nullptr), "mark state");
+            ck(cudaMemcpyAsync(at_history, history, nh * sizeof(float), cudaMemcpyDeviceToDevice, nullptr), "mark history");
+        }};
+        ok &= P::detail::gdn_cutlass_scan(input, gm.scratch(), b.state, history, qkv, w, in.gate, in.beta, gate ? nullptr : in.z,
+                                          gate ? gm.scratch() : nullptr, in.gamma, EPS, in.hn, b.y, T, nullptr, mark);
+        y[marked] = down(reinterpret_cast<uint16_t*>(in.hn), T * HV * S);
+        state[marked] = down(b.state, ns);
+        hist[marked] = down(history, nh);
+    }
+    ok &= reached && y[0] == y[1] && state[0] == state[1] && hist[0] == hist[1];
+    reset();   // the whole read's projection, the recurrence over the rows before the mark alone
+    gm.f16(input, gm.scratch(), qkv, T, C, N);
+    P::gdn_scan(b.state, history, qkv, w, in.gate, in.beta, in.z, in.gamma, EPS, in.hn, b.y, row, nullptr);
+    ok &= down(b.state, ns) == down(at_state, ns) && down(history, nh) == down(at_history, nh);
+    std::printf("GDN CUTLASS scan T=%lld, mark at %lld: %s\n", (long long) T, (long long) row, ok ? "match" : "FAIL");
+    for (void* p : {(void*) input, (void*) w, (void*) history, (void*) at_state, (void*) at_history, (void*) qkv}) cudaFree(p);
+    return !ok;
+}
+#endif
+
 void bench(int64_t T) {
     Inputs in(T, 0xB3);
     Bufs b(T);
@@ -790,6 +846,8 @@ int main(int argc, char** argv) {
         ++fails;
     }
     for (int T : {4094, 32769}) fails += qwada::prefill::detail::gdn_cutlass_rows(T);
+    for (const auto& [T, row] : {std::pair{4097, 1024}, {4097, 3072}, {9000, 7168}, {16384, 15360}, {27648, 26624}, {32768, 30720}})
+        fails += check_mark(T, row);
     for (int T : {8363, 16385, 16949, 32766})
         fails += check_scan(T, do_bench, true, true);
     for (int T : {16639, 16640, 24575, 24576, 29696, 31744, 32000, 32767, 32768})

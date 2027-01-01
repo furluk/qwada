@@ -1,5 +1,5 @@
 #include "../exclusive_cuda.hpp"
-#include "../kernels/mxfp4_by_columns.hpp"
+#include "../kernels/mxfp4_layouts.hpp"
 
 // The prompt path's MXFP4 experts (GPU, synthetic, no model):
 //
@@ -84,7 +84,7 @@ double weight(const uint8_t* row, int i) {
     const int j = i % 32;
     return e2m1(j < 16 ? b[1 + j] & 15 : b[1 + j - 16] >> 4) * std::ldexp(1.0, b[0] - 127);
 }
-std::vector<uint8_t> make_blobs(int count) {   // the down rows by rows
+std::vector<uint8_t> make_blobs(int count) {   // both halves by rows
     std::mt19937 rng(9);
     std::vector<uint8_t> b(L.bytes * count);
     for (size_t i = 0; i < b.size(); ++i) {
@@ -93,9 +93,12 @@ std::vector<uint8_t> make_blobs(int count) {   // the down rows by rows
     }
     return b;
 }
-std::vector<uint8_t> by_columns(std::vector<uint8_t> b) {
+std::vector<uint8_t> arranged(std::vector<uint8_t> b) {
     const std::vector<uint8_t> rows = b;
-    for (size_t at = L.down_off; at < b.size(); at += L.bytes) qwada::test::mxfp4_by_columns(rows.data() + at, kFF, kEmbd, b.data() + at);
+    for (size_t at = 0; at < b.size(); at += L.bytes) {
+        qwada::test::mxfp4_in_units(rows.data() + at, kEmbd, kFF, b.data() + at);
+        qwada::test::mxfp4_by_columns(rows.data() + at + L.down_off, kFF, kEmbd, b.data() + at + L.down_off);
+    }
     return b;
 }
 // The int8 rounding of a block of 32 values, in place.
@@ -145,7 +148,7 @@ struct Run {
 void parity(int rows, int E, int blobs) {
     const std::string s = std::to_string(rows) + " rows over " + std::to_string(E) + " experts: ";
     const auto h = make_blobs(blobs);
-    const Dev<uint8_t> d(by_columns(h));
+    const Dev<uint8_t> d(arranged(h));
     auto tab = halves(E, [&](int e) { return d.p + (size_t) (e * 7 % blobs) * L.bytes; });
     const auto ids = choices(rows, E, 3);
     const auto x = normals((size_t) rows * kEmbd, 4);
@@ -240,7 +243,7 @@ void parity(int rows, int E, int blobs) {
 // The longest chunk's rows have the bits of its quarters read alone.
 void longest() {
     constexpr int kRows = 16384, kPart = kRows / 4, E = 512;
-    const Dev<uint8_t> d(by_columns(make_blobs(8)));
+    const Dev<uint8_t> d(arranged(make_blobs(8)));
     const Dev<unsigned long long> dt(halves(E, [&](int e) { return d.p + (size_t) (e % 8) * L.bytes; }));
     const Dev<int32_t> di(choices(kRows, E, 15));
     const Dev<float> dx(normals((size_t) kRows * kEmbd, 16)), whole((size_t) kRows * kK * kEmbd), part((size_t) kPart * kK * kEmbd);
@@ -309,7 +312,7 @@ void bench() {
     constexpr int E = 512;
     std::printf("bench (GPU time a call, warm; 512 experts of %zu bytes)\n", L.bytes);
     const Dev<uint8_t> d(L.bytes * E);
-    const auto h = by_columns(make_blobs(8));
+    const auto h = arranged(make_blobs(8));
     for (int e = 0; e < E; ++e) ck(cudaMemcpy(d.p + (size_t) e * L.bytes, h.data() + (size_t) (e % 8) * L.bytes, L.bytes, cudaMemcpyHostToDevice), "blob");
     const auto tab = halves(E, [&](int e) { return d.p + (size_t) e * L.bytes; });
     const Dev<unsigned long long> dt(tab);

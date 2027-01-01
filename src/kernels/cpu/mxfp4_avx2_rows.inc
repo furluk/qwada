@@ -1,12 +1,11 @@
 // src/kernels/cpu/mxfp4_avx2_rows.inc - MXFP4 expert rows against Q8_0 activations, several tokens at once, in 256-bit
 // lanes. Included by mxfp4_avx2.cpp (QWADA_MXFP4_VNNI 0) and mxfp4_avx2_vnni.cpp (QWADA_MXFP4_VNNI 1: vpdpbusd).
 //
-// Each pair of block_mxfp4 (64 values = 2 Q8_0 blocks) is decoded once for all NT tokens using unsigned weights
-// shifted by +12 (kvalues_mxfp4 + 12 in [0..24]) paired with a precomputed -12 * sum(y) four-wise seed per token block,
-// avoiding per-element sign flips. For multi-token calls (NT >= 2), even and odd blocks accumulate in separate passes
-// so only half as many accumulators are live at once while preserving the exact two-accumulator FMA order of
-// ggml_vec_dot_mxfp4_q8_0: same int32 sums per block, same d_y * e8m0_half scale, same (accum1, accum2) chains, and
-// same final hsum8(accum1 + accum2).
+// A unit is read in the order of its bytes: a step of 4 blocks of every row, then the next step, the rows' sums kept between.
+// Each block is decoded once for all NT tokens using unsigned weights shifted by +12 (kvalues_mxfp4 + 12 in [0..24]) paired
+// with a precomputed -12 * sum(y) four-wise seed per token block, avoiding per-element sign flips. The sums are those of
+// ggml_vec_dot_mxfp4_q8_0 bit for bit: same int32 sums per block, same d_y * e8m0_half scale, same chains over the even and
+// the odd blocks, and same final hsum8(accum1 + accum2).
 
 namespace qwada::kernels::cpu {
 namespace {
@@ -32,12 +31,9 @@ alignas(32) constexpr uint8_t kValuesU8[32] = {
 // Low 128-bit lane extracts low nibbles (shift 0), high 128-bit lane extracts high nibbles (shift 4).
 alignas(32) constexpr int32_t kNibbleShift[8] = {0, 0, 0, 0, 4, 4, 4, 4};
 
-// The rows are streamed from DRAM: ask for the bytes this far ahead of the reads.
-constexpr size_t kPrefetchAhead = 2048;
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
 constexpr int kMaxHalfBlks = kMaxT * kMaxN / (2 * QK_MXFP4);
-constexpr int kMaxFused2RowT = QWADA_MXFP4_VNNI ? 3 : 2;
 
 // Pre-unpacked Q8_0 block (32 values) per token: quantized bytes and -12 * four-wise byte sums.
 struct alignas(32) TokBlk {
@@ -68,8 +64,12 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
-inline __m256i decode_blk(const block_mxfp4* x, const __m256i values, const __m256i m4b, const __m256i nibble) {
-    const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) x->qs));
+constexpr int kUnitRows = 32, kStepBlks = 4;
+constexpr size_t kPrefetchAhead = 2048;   // bytes ahead of the reads
+constexpr int kMostStepT = 3;             // tokens whose sums two registers each hold
+
+inline __m256i decode_blk(const uint8_t* q, const __m256i values, const __m256i m4b, const __m256i nibble) {
+    const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) q));
     return _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
 }
 
@@ -104,200 +104,104 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokBuf* tb) {
     }
 }
 
-// Single-token (NT == 1): single sequential sweep over both blocks per pair, keeping all 2*R accumulators live.
-template <int R>
-inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
-    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if !QWADA_MXFP4_VNNI
-    const __m256i ones = _mm256_set1_epi16(1);
-#endif
-    const block_mxfp4* wp[R];
-    __m256 acc1[R], acc2[R];
-    for (int k = 0; k < R; ++k) {
-        wp[k] = w[k];
-        acc1[k] = acc2[k] = _mm256_setzero_ps();
-    }
-    const TokBlk* tke = tb->even;
-    const TokBlk* tko = tb->odd;
-    const float* tde = tb->d_even;
-    const float* tdo = tb->d_odd;
-
-    for (int ip = 0; ip < npairs; ++ip) {
-        const __m256i y0 = tke[ip].y;
-        const __m256i seed0 = tke[ip].seed;
-        const __m256 dv0 = _mm256_broadcast_ss(tde + ip);
-        for (int k = 0; k < R; ++k) {
-            const __m256i wu = decode_blk(wp[k], values, m4b, nibble);
-            const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k]->e]);
-#if QWADA_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(seed0, wu, y0);
-#else
-            const __m256i p = _mm256_add_epi32(seed0, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y0), ones));
-#endif
-            acc1[k] = _mm256_fmadd_ps(_mm256_mul_ps(dv0, sv), _mm256_cvtepi32_ps(p), acc1[k]);
-        }
-        const __m256i y1 = tko[ip].y;
-        const __m256i seed1 = tko[ip].seed;
-        const __m256 dv1 = _mm256_broadcast_ss(tdo + ip);
-        for (int k = 0; k < R; ++k) {
-            const __m256i wu = decode_blk(wp[k] + 1, values, m4b, nibble);
-            const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k][1].e]);
-#if QWADA_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(seed1, wu, y1);
-#else
-            const __m256i p = _mm256_add_epi32(seed1, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y1), ones));
-#endif
-            acc2[k] = _mm256_fmadd_ps(_mm256_mul_ps(dv1, sv), _mm256_cvtepi32_ps(p), acc2[k]);
-            wp[k] += 2;
-        }
-    }
-    for (int k = 0; k < R; ++k) res[k][0] = hsum8(_mm256_add_ps(acc1[k], acc2[k]));
-}
-
+// sum[t] += the block's product with token t's.
 template <int NT>
-inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, const float* td, __m256* acc_out) {
+inline void add_block(const uint8_t* q, uint8_t e, const TokBlk* tk, const float* td, __m256* sum) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
 #if !QWADA_MXFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
-    __m256 a0[NT];
-    for (int t = 0; t < NT; ++t) a0[t] = _mm256_setzero_ps();
-
-    for (int ip = 0; ip < npairs; ++ip) {
-        const __m256i wu = decode_blk(p0, values, m4b, nibble);
-        const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
-        for (int t = 0; t < NT; ++t) {
-            const __m256 dv = _mm256_broadcast_ss(td + t);
-#if QWADA_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(tk[t].seed, wu, tk[t].y);
-#else
-            const __m256i p =
-                _mm256_add_epi32(tk[t].seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, tk[t].y), ones));
-#endif
-            a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv), _mm256_cvtepi32_ps(p), a0[t]);
-        }
-        p0 += 2;
-        tk += NT;
-        td += NT;
-    }
-    for (int t = 0; t < NT; ++t) acc_out[t] = a0[t];
-}
-
-template <int NT>
-inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npairs, const TokBlk* tk, const float* td,
-                          __m256 (*acc_out)[NT]) {
-    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if !QWADA_MXFP4_VNNI
-    const __m256i ones = _mm256_set1_epi16(1);
-#endif
-    __m256 a0[NT], a1[NT];
-    for (int t = 0; t < NT; ++t) a0[t] = a1[t] = _mm256_setzero_ps();
-
-    for (int ip = 0; ip < npairs; ++ip) {
-        const __m256i wu0 = decode_blk(p0, values, m4b, nibble);
-        const __m256i wu1 = decode_blk(p1, values, m4b, nibble);
-        const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
-        const __m256 sv1 = _mm256_broadcast_ss(&kE8m0Lut.v[p1->e]);
-        for (int t = 0; t < NT; ++t) {
-            const __m256i y = tk[t].y;
-            const __m256i seed = tk[t].seed;
-            const __m256 dv = _mm256_broadcast_ss(td + t);
-#if QWADA_MXFP4_VNNI
-            const __m256i q0 = _mm256_dpbusd_avx_epi32(seed, wu0, y);
-            const __m256i q1 = _mm256_dpbusd_avx_epi32(seed, wu1, y);
-#else
-            const __m256i q0 = _mm256_add_epi32(seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu0, y), ones));
-            const __m256i q1 = _mm256_add_epi32(seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu1, y), ones));
-#endif
-            a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv0), _mm256_cvtepi32_ps(q0), a0[t]);
-            a1[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv1), _mm256_cvtepi32_ps(q1), a1[t]);
-        }
-        p0 += 2;
-        p1 += 2;
-        tk += NT;
-        td += NT;
-    }
+    const __m256i wu = decode_blk(q, values, m4b, nibble);
+    const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[e]);
     for (int t = 0; t < NT; ++t) {
-        acc_out[0][t] = a0[t];
-        acc_out[1][t] = a1[t];
+#if QWADA_MXFP4_VNNI
+        const __m256i p = _mm256_dpbusd_avx_epi32(tk[t].seed, wu, tk[t].y);
+#else
+        const __m256i p = _mm256_add_epi32(tk[t].seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, tk[t].y), ones));
+#endif
+        sum[t] = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_broadcast_ss(td + t), sv), _mm256_cvtepi32_ps(p), sum[t]);
+    }
+}
+
+// Rows [a, b) of a unit, `codes` and `scales` its two parts; what is read next ends at `end`. Few tokens: a step of every row
+// after the other, in the order of the bytes, the sums kept between.
+template <int NT>
+inline void unit_by_steps(const uint8_t* q, const uint8_t* e, const uint8_t* end, int steps, const TokBuf* tb, int a, int b,
+                          float (*res)[kMaxT]) {
+    __m256 acc[kUnitRows][2][NT];
+    for (int r = a; r < b; ++r)
+        for (int t = 0; t < NT; ++t) acc[r][0][t] = acc[r][1][t] = _mm256_setzero_ps();
+    for (int s = 0; s < steps; ++s, e += kUnitRows * kStepBlks, q += kUnitRows * kStepBlks * 16)
+        for (int r = a; r < b; ++r) {
+            const uint8_t *qr = q + (size_t) r * kStepBlks * 16, *er = e + (size_t) r * kStepBlks;
+            if (qr + kPrefetchAhead < end) _mm_prefetch((const char*) qr + kPrefetchAhead, _MM_HINT_T0);
+            for (int h = 0; h < 2; ++h) {   // the even blocks, the odd ones
+                const TokBlk* tk = (h ? tb->odd : tb->even) + (size_t) s * 2 * NT;
+                const float* td = (h ? tb->d_odd : tb->d_even) + (size_t) s * 2 * NT;
+                __m256 sum[NT];
+                for (int t = 0; t < NT; ++t) sum[t] = acc[r][h][t];
+                add_block<NT>(qr + 16 * h, er[h], tk, td, sum);
+                add_block<NT>(qr + 16 * h + 32, er[h + 2], tk + NT, td + NT, sum);
+                for (int t = 0; t < NT; ++t) acc[r][h][t] = sum[t];
+            }
+        }
+    for (int r = a; r < b; ++r)
+        for (int t = 0; t < NT; ++t) res[r][t] = hsum8(_mm256_add_ps(acc[r][0][t], acc[r][1][t]));
+}
+
+// More tokens: a row after the other, its even blocks, then its odd ones, the sums in registers. The next unit is fetched meanwhile.
+template <int NT>
+inline void unit_by_rows(const uint8_t* q, const uint8_t* e, const uint8_t* end, int steps, const TokBuf* tb, int a, int b,
+                         float (*res)[kMaxT]) {
+    const size_t unit = (size_t) kUnitRows * kStepBlks * 17 * steps, share = (unit / kUnitRows + 63) / 64 * 64;
+    for (int r = a; r < b; ++r) {
+        const uint8_t* next = e + unit + (size_t) r * share;
+        for (const uint8_t* stop = std::min(next + share, std::min(end, e + 2 * unit)); next < stop; next += 64)
+            _mm_prefetch((const char*) next, _MM_HINT_T0);
+        __m256 acc[2][NT];
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t *qr = q + (size_t) r * kStepBlks * 16 + 16 * h, *er = e + (size_t) r * kStepBlks + h;
+            const TokBlk* tk = h ? tb->odd : tb->even;
+            const float* td = h ? tb->d_odd : tb->d_even;
+            __m256 sum[NT];
+            for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_ps();
+            for (int s = 0; s < steps; ++s) {
+                add_block<NT>(qr, er[0], tk, td, sum);
+                add_block<NT>(qr + 32, er[2], tk + NT, td + NT, sum);
+                qr += kUnitRows * kStepBlks * 16, er += kUnitRows * kStepBlks, tk += 2 * NT, td += 2 * NT;
+            }
+            for (int t = 0; t < NT; ++t) acc[h][t] = sum[t];
+        }
+        for (int t = 0; t < NT; ++t) res[r][t] = hsum8(_mm256_add_ps(acc[0][t], acc[1][t]));
     }
 }
 
 template <int NT>
-inline void rows_dot_2(const block_mxfp4* w0, const block_mxfp4* w1, int npairs, const TokBuf* tb,
-                       float (*res)[kMaxT]) {
-    if constexpr (NT == 1) {
-        const block_mxfp4* w[2] = {w0, w1};
-        rows_dot_1tok<2>(w, npairs, tb, res);
-    } else if constexpr (NT <= kMaxFused2RowT) {
-        alignas(32) __m256 acc1[2][NT], acc2[2][NT];
-        dot_half_2row<NT>(w0, w1, npairs, tb->even, tb->d_even, acc1);
-        dot_half_2row<NT>(w0 + 1, w1 + 1, npairs, tb->odd, tb->d_odd, acc2);
-        for (int k = 0; k < 2; ++k)
-            for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
-    } else {
-        // Run both rows on the even half, then both on the odd half: zero accumulator spills in each 1-row pass
-        // while keeping the active token half hot in L1D across both rows.
-        alignas(32) __m256 acc1[2][NT], acc2[2][NT];
-        dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1[0]);
-        dot_half_1row<NT>(w1, npairs, tb->even, tb->d_even, acc1[1]);
-        dot_half_1row<NT>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2[0]);
-        dot_half_1row<NT>(w1 + 1, npairs, tb->odd, tb->d_odd, acc2[1]);
-        for (int k = 0; k < 2; ++k)
-            for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
-    }
-}
-
-template <int NT>
-inline void rows_dot_1(const block_mxfp4* w0, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
-    if constexpr (NT == 1) {
-        const block_mxfp4* w[1] = {w0};
-        rows_dot_1tok<1>(w, npairs, tb, res);
-    } else {
-        alignas(32) __m256 acc1[NT], acc2[NT];
-        dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1);
-        dot_half_1row<NT>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2);
-        for (int t = 0; t < NT; ++t) res[0][t] = hsum8(_mm256_add_ps(acc1[t], acc2[t]));
-    }
-}
-
-template <int NT>
-void rows_all(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+void rows_all(const uint8_t* units, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
-    const int npairs = n / (2 * QK_MXFP4);
     TokBuf* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
-    float res[2][kMaxT];
-    int r = r0;
-    const uint8_t *pf = w0 + (size_t) r0 * row_bytes, *end = w0 + (size_t) r1 * row_bytes;
-    for (; r + 2 <= r1; r += 2) {
-        const block_mxfp4* rA = (const block_mxfp4*) (w0 + (size_t) r * row_bytes);
-        const block_mxfp4* rB = (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes);
-        const size_t ahead = std::min((size_t) (end - (const uint8_t*) rA), 2 * row_bytes + kPrefetchAhead);
-        for (const uint8_t* lim = (const uint8_t*) rA + ahead; pf < lim; pf += 64) _mm_prefetch((const char*) pf, _MM_HINT_T0);
-        rows_dot_2<NT>(rA, rB, npairs, tb, res);
-        for (int t = 0; t < NT; ++t) {
-            out[t][r] = res[0][t];
-            out[t][r + 1] = res[1][t];
-        }
-    }
-    if (r < r1) {
-        const block_mxfp4* rA = (const block_mxfp4*) (w0 + (size_t) r * row_bytes);
-        rows_dot_1<NT>(rA, npairs, tb, res);
-        for (int t = 0; t < NT; ++t) out[t][r] = res[0][t];
+    prep_tokens<NT>(y, n / (2 * QK_MXFP4), tb);
+    const int steps = n / (kStepBlks * QK_MXFP4);
+    const size_t scales = (size_t) kUnitRows * kStepBlks * steps, unit = scales * 17;
+    const uint8_t* const end = units + (size_t) ((r1 - 1) / kUnitRows + 1) * unit;
+    float res[kUnitRows][kMaxT];
+    for (int r = r0; r < r1;) {
+        const int a = r % kUnitRows, b = std::min(kUnitRows, a + r1 - r);
+        const uint8_t* e = units + (size_t) (r / kUnitRows) * unit;
+        if constexpr (NT <= kMostStepT) unit_by_steps<NT>(e + scales, e, end, steps, tb, a, b, res);
+        else unit_by_rows<NT>(e + scales, e, end, steps, tb, a, b, res);
+        for (int t = 0; t < NT; ++t)
+            for (int i = a; i < b; ++i) out[t][r - a + i] = res[i][t];
+        r += b - a;
     }
 }
 
 }  // namespace
 
-void QWADA_MXFP4_EXPORT(mxfp4_256_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+void QWADA_MXFP4_EXPORT(mxfp4_units_rows)(const uint8_t* units, int n, const void* const* act, int nt,
                                               float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
@@ -305,14 +209,14 @@ void QWADA_MXFP4_EXPORT(mxfp4_256_rows)(const uint8_t* w, size_t row_bytes, int 
         const void* const* a = act + t0;
         float* const* o = out + t0;
         switch (k) {
-            case 1: rows_all<1>(w, row_bytes, n, a, o, r0, r1); break;
-            case 2: rows_all<2>(w, row_bytes, n, a, o, r0, r1); break;
-            case 3: rows_all<3>(w, row_bytes, n, a, o, r0, r1); break;
-            case 4: rows_all<4>(w, row_bytes, n, a, o, r0, r1); break;
-            case 5: rows_all<5>(w, row_bytes, n, a, o, r0, r1); break;
-            case 6: rows_all<6>(w, row_bytes, n, a, o, r0, r1); break;
-            case 7: rows_all<7>(w, row_bytes, n, a, o, r0, r1); break;
-            case 8: rows_all<8>(w, row_bytes, n, a, o, r0, r1); break;
+            case 1: rows_all<1>(units, n, a, o, r0, r1); break;
+            case 2: rows_all<2>(units, n, a, o, r0, r1); break;
+            case 3: rows_all<3>(units, n, a, o, r0, r1); break;
+            case 4: rows_all<4>(units, n, a, o, r0, r1); break;
+            case 5: rows_all<5>(units, n, a, o, r0, r1); break;
+            case 6: rows_all<6>(units, n, a, o, r0, r1); break;
+            case 7: rows_all<7>(units, n, a, o, r0, r1); break;
+            case 8: rows_all<8>(units, n, a, o, r0, r1); break;
         }
     }
 }

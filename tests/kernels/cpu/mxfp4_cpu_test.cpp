@@ -4,13 +4,13 @@
 //
 // 1. Every scale byte and every E2M1 code against the bit-field formulas in double precision.
 // 2. The multi-token row kernels against ggml's single-token dot, bit for bit, for 1..8 tokens at both row widths of
-//    the expert geometry, and that dot against the plain C reference.
+//    the expert geometry, from any row to any other, and that dot against the plain C reference.
 // 3. A product by columns against double precision, and in parts against whole, bit for bit.
 // 4. A gateless expert (up, squared ReLU, down) at the real geometry against a double-precision one.
 // 5. The expert pool with the down rows by columns and by rows against one thread, bit for bit, also with some experts' hidden
 //    values handed over while the batch runs.
-// 6. The time of 1 and 4 tokens through one expert on one thread.
-#include "../mxfp4_by_columns.hpp"
+// 6. The time of 1, 4 and 8 tokens through one expert on one thread.
+#include "../mxfp4_layouts.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/kernels/cpu/expert_layout.hpp"
 #include "qwada/kernels/cpu/mxfp4_avx2.hpp"
@@ -71,7 +71,7 @@ void decoder() {
 }
 
 void rows(int n, std::mt19937& rng) {
-    constexpr int R = 37;
+    constexpr int R = 96;
     const size_t rb = ggml_row_size(GGML_TYPE_MXFP4, n);
     const auto w = random_blocks((size_t) R * n, 118, rng);
     const auto* tr = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
@@ -94,22 +94,28 @@ void rows(int n, std::mt19937& rng) {
     }
     std::printf("width %d: ggml's AVX dot against plain C, largest relative difference %.1e\n", n, worst);
     check(worst < 1e-4, "ggml's dot");
-    using Rows = void (*)(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
+    std::vector<uint8_t> units(w.size()), plain(w.size());
+    cpu::mxfp4_units_pack(w.data(), n, R, units.data());
+    qwada::test::mxfp4_in_units(w.data(), n, R, plain.data());
+    check(units == plain, "in units, the layout value by value");
+    using Rows = void (*)(const uint8_t*, int, const void* const*, int, float* const*, int, int);
     const auto same = [&](Rows f, const char* name) {
         int differ = 0;
         for (int nt = 1; nt <= kTok; ++nt) {
             float* o[kTok];
             for (int t = 0; t < nt; ++t) o[t] = got.data() + (size_t) t * R;
             std::fill(got.begin(), got.end(), -1.f);
-            f(w.data(), rb, n, a, nt, o, 0, 20);   // two calls: an even and an odd row count
-            f(w.data(), rb, n, a, nt, o, 20, R);
+            f(units.data(), n, a, nt, o, 0, 20);   // within a unit, an odd count over the units' borders, a single row, the rest
+            f(units.data(), n, a, nt, o, 20, 71);
+            f(units.data(), n, a, nt, o, 71, 72);
+            f(units.data(), n, a, nt, o, 72, R);
             for (int t = 0; t < nt; ++t) differ += std::memcmp(o[t], ref.data() + (size_t) t * R, R * sizeof(float)) != 0;
         }
         std::printf("width %d, %s: %d of 36 token rows differ\n", n, name, differ);
         check(differ == 0, name);
     };
-    same(cpu::mxfp4_256_rows_base, "AVX2 rows");
-    if (cpu::cpu_avxvnni_ok()) same(cpu::mxfp4_256_rows_vnni, "AVX-VNNI rows");
+    same(cpu::mxfp4_units_rows_base, "AVX2 rows");
+    if (cpu::cpu_avxvnni_ok()) same(cpu::mxfp4_units_rows_vnni, "AVX-VNNI rows");
 }
 
 // The product by columns over inputs of any share of zeros and of the largest values.
@@ -119,6 +125,8 @@ void columns(int n_in, int n_out, std::mt19937& rng) {
     for (size_t i = 0; i < w.size(); i += 17 * 1013) w[i] = (uint8_t) (i % 3);   // the smallest scales
     for (size_t i = 0; i < 2 * rb; ++i)   // two rows of the largest codes
         if (i % 17) w[i] = i < rb ? 0x77 : 0xff;
+    std::vector<uint8_t> units(w.size());
+    cpu::mxfp4_units_pack(w.data(), n_in, n_out, units.data());
     const size_t bytes = cpu::mxfp4_cols_bytes(n_in, n_out);
     std::vector<uint8_t> mem(bytes + 64);
     uint8_t* cols = mem.data() + (64 - reinterpret_cast<uintptr_t>(mem.data()) % 64) % 64;
@@ -139,7 +147,7 @@ void columns(int n_in, int n_out, std::mt19937& rng) {
         a[t] = act[t].data();
         o[t] = ref.data() + (size_t) t * n_out, g[t] = got.data() + (size_t) t * n_out;
     }
-    cpu::mxfp4_256_rows(w.data(), rb, n_in, a, kTok, o, 0, n_out);
+    cpu::mxfp4_units_rows(units.data(), n_in, a, kTok, o, 0, n_out);
     cpu::mxfp4_cols_rows(cols, n_in, n_out, a, kTok, g);
     std::vector<float> W((size_t) n_out * n_in), A((size_t) n_in);
     ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(w.data(), W.data(), (int64_t) W.size());
@@ -173,9 +181,14 @@ void columns(int n_in, int n_out, std::mt19937& rng) {
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
     };
     std::printf("  one input, a seventh nonzero, one thread, warm: rows %.0f us, columns %.0f us; all nonzero: columns %.0f us\n",
-                time([&] { cpu::mxfp4_256_rows(w.data(), rb, n_in, a + 3, 1, o + 3, 0, n_out); }),
+                time([&] { cpu::mxfp4_units_rows(units.data(), n_in, a + 3, 1, o + 3, 0, n_out); }),
                 time([&] { cpu::mxfp4_cols_rows(cols, n_in, n_out, a + 3, 1, g + 3); }),
                 time([&] { cpu::mxfp4_cols_rows(cols, n_in, n_out, a, 1, g); }));
+}
+
+void up_in_units(std::vector<uint8_t>& blob) {
+    const std::vector<uint8_t> rows = blob;
+    cpu::mxfp4_units_pack(rows.data(), kEmbd, kFF, blob.data());
 }
 
 void expert(std::mt19937& rng) {
@@ -195,6 +208,7 @@ void expert(std::mt19937& rng) {
     ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(blob.data(), U.data(), (int64_t) U.size());
     ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(blob.data() + f.down_off, D.data(), (int64_t) D.size());
 
+    up_in_units(blob);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x((size_t) kTok * kEmbd), ff((size_t) kTok * kFF), out((size_t) kTok * kEmbd);
     for (float& v : x) v = nd(rng);
@@ -243,11 +257,18 @@ void expert(std::mt19937& rng) {
     }
     same = std::memcmp(many.data(), out.data(), many.size() * sizeof(float)) == 0;
     check(same, "a token's result does not depend on the tokens beside it");
-    for (const int nt : {1, 4}) {
-        run(nt);
+    std::vector<uint8_t> cols(cpu::mxfp4_cols_bytes(kFF, kEmbd));
+    cpu::mxfp4_cols_pack(blob.data() + f.down_off, f.d_row, kFF, kEmbd, cols.data());
+    const auto both = [&](int nt) {
+        cpu::native_gu_rows(f, blob.data(), a, nt, fp, 0, kFF);
+        for (int t = 0; t < nt; ++t) cpu::native_quant_h(f, fp[t], hq[t].data());
+        cpu::mxfp4_cols_rows(cols.data(), kFF, kEmbd, h, nt, op);
+    };
+    for (const int nt : {1, 4, 8}) {
+        both(nt);
         constexpr int it = 40;
         const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < it; ++i) run(nt);
+        for (int i = 0; i < it; ++i) both(nt);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / it;
         std::printf("bench: %d token(s), one thread, weights in cache: %.0f us an expert (%.1f GB/s of weights)\n", nt, us,
                     (double) f.bytes / us / 1e3);
@@ -266,6 +287,7 @@ void pooled(std::mt19937& rng) {
     const uint8_t* cols[kBlobs];
     for (int b = 0; b < kBlobs; ++b) {
         blob[b] = random_blocks((size_t) kFF * kEmbd, 121, rng);
+        up_in_units(blob[b]);
         const auto down = random_blocks((size_t) kFF * kEmbd, 118, rng);
         blob[b].insert(blob[b].end(), down.begin(), down.end());
         mem[b].resize(cb + 64);

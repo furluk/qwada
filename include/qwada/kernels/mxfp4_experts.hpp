@@ -1,8 +1,8 @@
 // include/qwada/kernels/mxfp4_experts.hpp - gateless MXFP4 experts on the card: up rows, the squared ReLU of a soft-capped
 // value, down rows.
 //
-// A blob is [up rows: n_ff rows of n_embd values | down rows: n_embd rows of n_ff values], an up row its 17-byte blocks
-// (E8M0 scale, then 32 E2M1 codes, low nibbles first), the down rows by columns (cpu/mxfp4_cols.hpp), as the CPU reads them.
+// A blob is [up rows: n_ff rows of n_embd values | down rows: n_embd rows of n_ff values], the up rows in units
+// (cpu/mxfp4_avx2.hpp), the down rows by columns (cpu/mxfp4_cols.hpp), as the CPU reads them.
 // Blobs are 16-byte aligned.
 #pragma once
 

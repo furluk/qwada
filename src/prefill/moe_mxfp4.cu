@@ -31,8 +31,11 @@ constexpr int kStages = 2;
 // The down rows by columns (qwada/kernels/cpu/mxfp4_cols.hpp): a lane group finds its warp's eight rows in a word a column.
 constexpr int kUnit = 128;
 constexpr size_t kUnitScales = (size_t) kFF / 32 * kUnit, kUnitBytes = kUnitScales + (size_t) kFF * (kUnit / 2);
+// The up rows in units of 32 (qwada/kernels/cpu/mxfp4_avx2.hpp).
+constexpr int kUpUnit = 32;
+constexpr size_t kUpUnitScales = (size_t) kEmbd / 32 * kUpUnit, kUpUnitBytes = 17 * kUpUnitScales;
 constexpr int kStage = kWRows * kWRow + kTile * kARow;
-constexpr int kSmem = kStages * kStage + kTile * 4;
+constexpr int kSmem = kStages * kStage + 2 * kTile * 4;
 constexpr uint32_t kMagic = 0x4B400000u;    // the bits of 1.5 2^23
 constexpr float kMagicF = 12582912.0f;
 
@@ -118,9 +121,6 @@ __global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src));
 }
-__device__ __forceinline__ void cp4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src));
-}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_wait() {
@@ -146,6 +146,12 @@ __device__ __forceinline__ void mma_s8(uint32_t (&d)[4], const uint32_t (&a)[4],
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kMagic));
 }
 
+// a / b rounded as the division, for `by` = 1 / b and quotients far from the limits of the format.
+__device__ __forceinline__ float quot(float a, float b, float by) {
+    const float q = a * by;
+    return fmaf(fmaf(-q, b, a), by, q);
+}
+
 struct Args {
     const unsigned long long* blobs;
     Tables tb;
@@ -162,55 +168,83 @@ struct Args {
 template <bool UP>
 __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
     constexpr int kSteps = (UP ? kEmbd : kFF) / kStep, kFBlocks = (UP ? kFF : kEmbd) / kWRows;
-    constexpr size_t kRowBytes = (size_t) kSteps * kWRow, kAct = (size_t) kSteps * kARow;
+    constexpr size_t kAct = (size_t) kSteps * kARow;
     extern __shared__ __align__(16) uint8_t smem[];
-    int32_t* srow = reinterpret_cast<int32_t*>(smem + kStages * kStage);
+    int32_t* const rows0 = reinterpret_cast<int32_t*>(smem + kStages * kStage);
+    int32_t* srow = rows0;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int wf = warp & 3, n0 = 32 * (warp >> 2), items = a.tb.ts[a.E] * kFBlocks;
-    for (int w = blockIdx.x; w < items; w += gridDim.x) {
-        const int2 tl = a.tb.tiles[w / kFBlocks];
-        if (!a.blobs[a.E + tl.x]) continue;
-        const int row0 = w % kFBlocks * kWRows, ent0 = tl.y, n = min(kTile, a.tb.off[tl.x + 1] - ent0);
-        const uint8_t* wsrc = reinterpret_cast<const uint8_t*>(a.blobs[(UP ? 0 : a.E) + tl.x]) +
-                              (UP ? (size_t) row0 * kRowBytes : (size_t) (row0 / kUnit) * kUnitBytes);
-        __syncthreads();
-        if (tid < kTile) {
-            const int e = ent0 + min(tid, n - 1);
-            srow[tid] = UP ? a.tok[e] : e;
+    struct Item {
+        const uint8_t* w = nullptr;   // its weight rows, null past the last item
+        int at, row0, ent0, n;
+    };
+    // The block's first item from `w` on whose expert has down rows here, its entries' activation rows in `rows`.
+    const auto find = [&](int w, int32_t* rows) {
+        Item it;
+        for (; w < items; w += gridDim.x) {
+            const int2 tl = a.tb.tiles[w / kFBlocks];
+            if (!a.blobs[a.E + tl.x]) continue;
+            it.at = w, it.row0 = w % kFBlocks * kWRows, it.ent0 = tl.y, it.n = min(kTile, a.tb.off[tl.x + 1] - tl.y);
+            it.w = reinterpret_cast<const uint8_t*>(a.blobs[(UP ? 0 : a.E) + tl.x]) +
+                   (UP ? (size_t) it.row0 * kSteps * kWRow : (size_t) (it.row0 / kUnit) * kUnitBytes);
+            if (tid < kTile) {
+                const int e = it.ent0 + min(tid, it.n - 1);
+                rows[tid] = UP ? a.tok[e] : e;
+            }
+            break;
         }
-        __syncthreads();
-        const auto load = [&](int k) {
-            uint8_t* st = smem + (k & (kStages - 1)) * kStage;
-            if constexpr (!UP) {
-                // to [warp's 64 rows][block][16 columns' half][column % 4][lane % 4][lane group] words, then [64 rows][block] scales
-                for (int i = tid; i < 2 * (kStep * 4 + 32); i += kThreads) {
-                    if (i < 2 * kStep * 4) {
-                        const int u = i / (kStep * 4), c = i % (kStep * 4) / 4, h = i % 4 / 2;
-                        const int to = ((((2 * u + h) * 4 + c / 32) * 2 + c % 32 / 16) * 4 + c % 4) * 4 + c % 16 / 4;
-                        cp16(st + 32 * to + 16 * (i & 1),
-                             wsrc + u * kUnitBytes + kUnitScales + (size_t) (k * kStep + c) * (kUnit / 2) + 16 * (i & 3));
-                    } else {
-                        const int s = i - 2 * kStep * 4, u = s / 32, b = s % 32 / 8, h = s % 8 / 4;
-                        cp16(st + kWRows * kStep / 2 + ((2 * u + h) * 4 + b) * 64 + 16 * (s & 3),
-                             wsrc + u * kUnitBytes + (size_t) (4 * k + b) * kUnit + 16 * (s & 7));
-                    }
-                }
-            } else {
-                for (int i = tid; i < kWRows * (kWRow / 4); i += kThreads) {
-                    const int r = i / (kWRow / 4), c = i % (kWRow / 4);
-                    cp4(st + r * kWRow + 4 * c, wsrc + (size_t) r * kRowBytes + (size_t) k * kWRow + 4 * c);
+        return it;
+    };
+    // stage k of an item's weight and activation rows
+    const auto load = [&](const uint8_t* wsrc, const int32_t* srow, int n, int k) {
+        uint8_t* st = smem + (k & (kStages - 1)) * kStage;
+        if constexpr (!UP) {
+            // to [warp's 64 rows][block][16 columns' half][column % 4][lane % 4][lane group] words, then [64 rows][block] scales
+            for (int i = tid; i < 2 * (kStep * 4 + 32); i += kThreads) {
+                if (i < 2 * kStep * 4) {
+                    const int u = i / (kStep * 4), c = i % (kStep * 4) / 4, h = i % 4 / 2;
+                    const int to = ((((2 * u + h) * 4 + c / 32) * 2 + c % 32 / 16) * 4 + c % 4) * 4 + c % 16 / 4;
+                    cp16(st + 32 * to + 16 * (i & 1),
+                         wsrc + u * kUnitBytes + kUnitScales + (size_t) (k * kStep + c) * (kUnit / 2) + 16 * (i & 3));
+                } else {
+                    const int s = i - 2 * kStep * 4, u = s / 32, b = s % 32 / 8, h = s % 8 / 4;
+                    cp16(st + kWRows * kStep / 2 + ((2 * u + h) * 4 + b) * 64 + 16 * (s & 3),
+                         wsrc + u * kUnitBytes + (size_t) (4 * k + b) * kUnit + 16 * (s & 7));
                 }
             }
-            for (int i = tid; i < n * (kARow / 16); i += kThreads) {
-                const int r = i / (kARow / 16), c = i % (kARow / 16);
-                cp16(st + kWRows * kWRow + r * kARow + 16 * c, a.act + (size_t) srow[r] * kAct + (size_t) k * kARow + 16 * c);
+        } else {
+            // to [8 rows][block][row % 8] pieces of 16 codes, then [row][block] scales
+            for (int i = tid; i < kWRows * 4 + kWRows / 4; i += kThreads) {
+                if (i < kWRows * 4) {
+                    const int r = i >> 2, b = i & 3;
+                    cp16(st + (((r >> 3) * 4 + b) * 8 + (r & 7)) * 16,
+                         wsrc + (r / kUpUnit) * kUpUnitBytes + kUpUnitScales + ((size_t) (k * kUpUnit + r % kUpUnit) * 4 + b) * 16);
+                } else {
+                    const int q = i - kWRows * 4, per = kUpUnit / 4;
+                    cp16(st + kWRows * kStep / 2 + 16 * q, wsrc + (q / per) * kUpUnitBytes + (size_t) k * kUpUnit * 4 + 16 * (q % per));
+                }
             }
-        };
-        load(0);
-        cp_commit();
+        }
+        for (int i = tid; i < n * (kARow / 16); i += kThreads) {
+            const int r = i / (kARow / 16), c = i % (kARow / 16);
+            cp16(st + kWRows * kWRow + r * kARow + 16 * c, a.act + (size_t) srow[r] * kAct + (size_t) k * kARow + 16 * c);
+        }
+    };
+    static_assert(kSteps % kStages == 0);
+    const float by_cap = 1.0f / a.cap;
+    Item it = find(blockIdx.x, srow);
+    __syncthreads();
+    if (it.w) load(it.w, srow, it.n, 0);
+    cp_commit();
+    while (it.w) {
+        // an item's last stage loads the next one's first
+        int32_t* const then = srow == rows0 ? rows0 + kTile : rows0;
+        const Item next = find(it.at + gridDim.x, then);
+        const int row0 = it.row0, ent0 = it.ent0, n = it.n;
         float acc[4][4][4] = {};
         for (int k = 0; k < kSteps; ++k) {
-            if (k + 1 < kSteps) load(k + 1);
+            if (k + 1 < kSteps) load(it.w, srow, n, k + 1);
+            else if (next.w) load(next.w, then, next.n, 0);
             cp_commit();
             cp_wait<1>();
             __syncthreads();
@@ -261,12 +295,9 @@ __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
                         } else {
 #pragma unroll
                             for (int half = 0; half < 2; ++half) {
-                                const uint8_t* p = st + (64 * wf + 16 * i + 8 * half + g) * kWRow + ks * kBlk;
-                                const int at = ks * kBlk + 1, sh = at & 3;   // the codes start `sh` bytes past a word
-                                const uint32_t* q = reinterpret_cast<const uint32_t*>(p + 1 - sh) + t;
-                                const uint32_t word = sh ? __funnelshift_r(q[0], q[1], 8 * sh) : q[0];
-                                codes8(word, ar[half], ar[2 + half]);
-                                dw[half] = half_scale(*p);
+                                const int r8 = 8 * wf + 2 * i + half;
+                                codes8(*reinterpret_cast<const uint32_t*>(st + ((r8 * 4 + ks) * 8 + g) * 16 + 4 * t), ar[half], ar[2 + half]);
+                                dw[half] = half_scale(st[kWRows * kStep / 2 + (r8 * 8 + g) * 4 + ks]);
                             }
                         }
 #pragma unroll
@@ -285,7 +316,7 @@ __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
             }
             __syncthreads();   // the stage is free for the load after the next
         }
-        cp_wait<0>();
+        it = next, srow = then;
         if (n0 >= n) continue;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -295,34 +326,41 @@ __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
                 const int r = n0 + 8 * j + 2 * t + c;
                 if constexpr (UP) {
                     // values 16 (i & 1) + 8 half + g of hidden block 2 wf + (i >> 1): eight lanes hold a block
+                    float h[2][4], am[2], d[2];
+                    uint32_t near = 0, far = 0, sum = 0;   // a half a block b: this lane's values g, g + 16; 8 + g, 24 + g; their sum
 #pragma unroll
                     for (int b = 0; b < 2; ++b) {
-                        float h[4], am = 0.0f;
+                        am[b] = 0.0f;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
-                            const float v = fmaxf(a.cap * tanhf(acc[2 * b + (i >> 1)][j][2 * (i & 1) + c] / a.cap), 0.0f);
-                            h[i] = v * v;
-                            am = fmaxf(am, h[i]);
+                            const float v = fmaxf(a.cap * tanhf(quot(acc[2 * b + (i >> 1)][j][2 * (i & 1) + c], a.cap, by_cap)), 0.0f);
+                            h[b][i] = v * v;
+                            am[b] = fmaxf(am[b], h[b][i]);
                         }
 #pragma unroll
-                        for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                        const float d = am / 127.0f;
-                        int q[4], s = 0;
+                        for (int o = 4; o < 32; o <<= 1) am[b] = fmaxf(am[b], __shfl_xor_sync(0xffffffffu, am[b], o));
+                        d[b] = quot(am[b], 127.0f, 1.0f / 127.0f);
+                        const float by = d[b] > 0.0f ? 1.0f / d[b] : 0.0f;
+                        uint32_t q[4];
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            q[i] = d > 0.0f ? min(127, __float2int_rn(h[i] / d)) : 0;
-                            s += q[i];
-                        }
-#pragma unroll
-                        for (int o = 4; o < 32; o <<= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-                        if (r >= n) continue;
-                        const int hb = row0 / 32 + 2 * wf + b;
-                        uint8_t* row = a.hidden + (size_t) (ent0 + r) * (kFF / kStep * kARow) + (size_t) (hb >> 2) * kARow;
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) row[32 * (hb & 3) + act_pos(8 * i + g)] = (uint8_t) q[i];
-                        if (g == 0)
-                            *reinterpret_cast<float2*>(row + kStep + 8 * (hb & 3)) = make_float2(d, -(kMagicF + 12.0f * (float) s));
+                        for (int i = 0; i < 4; ++i) q[i] = (uint32_t) min(127, __float2int_rn(quot(h[b][i], d[b], by)));
+                        near |= (q[0] | q[2] << 8) << (16 * b);
+                        far |= (q[1] | q[3] << 8) << (16 * b);
+                        sum += (q[0] + q[1] + q[2] + q[3]) << (16 * b);
                     }
+#pragma unroll
+                    for (int o = 4; o < 32; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    // two neighbours' values make a word of act_pos's order: the even one's of the near half, the odd one's of the far
+                    const uint32_t got = __shfl_xor_sync(0xffffffffu, g & 1 ? near : far, 4);
+                    if (r >= n) continue;
+                    const int hb = row0 / 32 + 2 * wf, at = g & 1 ? 14 + 2 * g : 2 * g;
+                    const uint32_t lo = g & 1 ? got : near, hi = g & 1 ? far : got;
+                    uint8_t* row = a.hidden + (size_t) (ent0 + r) * (kFF / kStep * kARow) + (size_t) (hb >> 2) * kARow;
+                    *reinterpret_cast<uint32_t*>(row + 32 * (hb & 3) + at) = prmt(lo, hi, 0x5410u);
+                    *reinterpret_cast<uint32_t*>(row + 32 * (hb & 3) + 32 + at) = prmt(lo, hi, 0x7632u);
+                    if (g == 0)
+                        *reinterpret_cast<float4*>(row + kStep + 8 * (hb & 3)) =
+                            make_float4(d[0], -(kMagicF + 12.0f * (float) (sum & 0xffffu)), d[1], -(kMagicF + 12.0f * (float) (sum >> 16)));
                 } else if (r < n) {
                     float* o = a.out + (size_t) a.pair[ent0 + r] * kEmbd + row0 + 64 * wf + g;
 #pragma unroll

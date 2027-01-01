@@ -1,5 +1,5 @@
 #include "../exclusive_cuda.hpp"
-#include "mxfp4_by_columns.hpp"
+#include "mxfp4_layouts.hpp"
 
 // The kernels of an MXFP4 / MXFP8 mixture-of-experts model against plain CPU references (GPU, synthetic, no model):
 //
@@ -259,7 +259,7 @@ struct Experts {
     int n;
     std::vector<uint8_t> h;   // the down rows by rows
     Dev<uint8_t> d;
-    explicit Experts(int count) : n(count), h(make(L, count)), d(by_columns(L, h)) {}
+    explicit Experts(int count) : n(count), h(make(L, count)), d(arranged(L, h)) {}
     static std::vector<uint8_t> make(const bk::Mxfp4ExpertLayout& L, int count) {
         std::mt19937 rng(9);
         std::vector<uint8_t> b(L.bytes * count);
@@ -269,9 +269,12 @@ struct Experts {
         }
         return b;
     }
-    static std::vector<uint8_t> by_columns(const bk::Mxfp4ExpertLayout& L, std::vector<uint8_t> b) {
+    static std::vector<uint8_t> arranged(const bk::Mxfp4ExpertLayout& L, std::vector<uint8_t> b) {
         const std::vector<uint8_t> rows = b;
-        for (size_t at = L.down_off; at < b.size(); at += L.bytes) qwada::test::mxfp4_by_columns(rows.data() + at, kFF, kEmbd, b.data() + at);
+        for (size_t at = 0; at < b.size(); at += L.bytes) {
+            qwada::test::mxfp4_in_units(rows.data() + at, kEmbd, kFF, b.data() + at);
+            qwada::test::mxfp4_by_columns(rows.data() + at + L.down_off, kFF, kEmbd, b.data() + at + L.down_off);
+        }
         return b;
     }
 };

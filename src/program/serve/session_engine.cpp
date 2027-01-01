@@ -357,8 +357,15 @@ public:
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 
-    /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
+    /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache. `save` copies it to the host.
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt) {
+        return checkpoint_at(to, source, prompt, [&](uint8_t* host) {
+            const qwada::model::Result r = session().save_running(host, to);
+            if (!r.ok()) err = r.message;
+            return r.ok();
+        });
+    }
+    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt, const std::function<bool(uint8_t*)>& save) {
         if (o.prompt_cache <= 0 || to < 1) return true;
         for (ConvCheckpoint& c : checks)
             if ((int64_t) c.ids.size() == to) {
@@ -371,10 +378,7 @@ public:
         c.ids.assign(prompt.begin(), prompt.begin() + to);
         c.imgs = imgs_below(req_imgs, to);
         c.state_a.resize(session().running_bytes());
-        if (const qwada::model::Result r = session().save_running(c.state_a.edit(), to); !r.ok()) {
-            err = r.message;
-            return false;
-        }
+        if (!save(c.state_a.edit())) return false;
         c.used = ++check_clock;
         checks.push_back(std::move(c));
         while ((int) checks.size() > o.prompt_cache) {
@@ -693,6 +697,7 @@ private:
     qwada::model::ModelSession::ExpertCounts counts0_;
     std::string error_;
     size_t next_block_ = 0;
+    std::vector<int64_t> marks_;   // where the read keeps the state on its way
     double live_ms_ = -1e9;
 };
 
@@ -939,6 +944,8 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from) {
         rt_.yield_to_ = -1;
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
+        marks_.clear();
+        if (runtime_.o.prompt_cache > 0) marks_ = qwada::program::conv_cache::read_marks(read_from, n - 1);
     }
     while (at < to) {
         const Block* image = next_block_ < blocks_.size() && blocks_[next_block_].at == at ? &blocks_[next_block_++] : nullptr;
@@ -964,6 +971,12 @@ Flow SessionRequest::read_to(int64_t to) {
         pr.between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable {
             rt_.take_read_commands();
             return rt_.windows_beside(done, waiting, from, last);
+        };
+        if (!image)
+            for (const int64_t m : marks_)
+                if (m > at && m < end) pr.marks.push_back((int) (m - at));
+        pr.mark = [this, base](int k, const std::function<bool(uint8_t*)>& save) {
+            return rt_.checkpoint_at(base + k, ConvCheckpoint::kPeriodic, ids, save);
         };
         int64_t paused = -1;
         pr.pause = [&](int k) {

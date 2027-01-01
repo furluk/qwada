@@ -22,6 +22,7 @@
 
 using qwada::program::conv_cache::eviction_victim;
 using qwada::program::conv_cache::CheckLength;
+using qwada::program::conv_cache::read_marks;
 using qwada::program::conv_cache::slot_checks;
 
 namespace {
@@ -75,11 +76,21 @@ int main() {
         const auto stride = slot_checks(c.data() + 4, 2, 1300);
         check(stride.root == 1 && stride.before < 0 && stride.last == 0, "two are the shortest and the longest");
         const std::vector<CheckLength> strides = {{100}, {300, true}, {600, true}, {900}};
-        check(slot_checks(strides.data(), strides.size(), 900).before == 2, "without a turn's end between them, the longest stride");
+        const auto read = slot_checks(strides.data(), strides.size(), 900);
+        check(read.before == 2 && read.stride == 1, "without a turn's end between them, the longest strides");
+        const std::vector<CheckLength> turns = {{100}, {300}, {600, true}, {700, true}, {900}};
+        const auto doc = slot_checks(turns.data(), turns.size(), 900);
+        check(doc.root == 0 && doc.before == 1 && doc.stride == 3 && doc.last == 4, "the stride inside the last turn beside the end of the one before");
         const auto one = slot_checks(c.data(), c.size(), 100);
         check(one.root == 1 && one.last == 1 && one.before < 0, "a single one is both");
         const auto none = slot_checks(c.data(), c.size(), 99);
         check(none.root < 0 && none.last < 0 && none.before < 0, "none within what it holds: none kept");
+    }
+    {
+        check(read_marks(0, 4095).empty() && read_marks(1000, 5000).empty(), "a short read keeps nothing on its way");
+        check(read_marks(0, 4096) == std::vector<int64_t>{3072}, "a longer one the state short of its end");
+        check(read_marks(20000, 97000) == std::vector<int64_t>{28392, 62184, 95976}, "a long one twice further back");
+        check(read_marks(0, 1000000) == std::vector<int64_t>{500000, 965184, 998976}, "the furthest no nearer than the middle");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

@@ -24,8 +24,10 @@
 // the oldest checkpoint leaves - the previous behaviour, one slot = the newest point only.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace qwada::program::conv_cache {
 
@@ -40,6 +42,20 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
+constexpr int64_t kReadTail = 1024;    ///< a question behind a long text is rarely longer
+constexpr int64_t kReadLeast = 3072;   ///< a checkpoint inside a read saves at least this many tokens
+
+/// Where a read of the tokens from..end keeps the state on its way, for a later prompt that differs inside them: short of the
+/// end, where a question behind a long text stands, and twice further back. None for a start too short to be worth one; they
+/// lie further apart than any model's step of a read.
+inline std::vector<int64_t> read_marks(int64_t from, int64_t end) {
+    constexpr int64_t kApart = 33 * 1024;
+    std::vector<int64_t> at;
+    for (const int64_t back : {std::max<int64_t>((end - from) / 2, 2 * kApart + kReadTail), kApart + kReadTail, kReadTail})
+        if (end - back - from >= kReadLeast) at.push_back(end - back);
+    return at;
+}
+
 /// A checkpoint as slot_checks sees it: its tokens (0: not one of this conversation), and whether it was taken at a stride
 /// inside a prompt instead of at a turn's end.
 struct CheckLength {
@@ -49,10 +65,11 @@ struct CheckLength {
 
 /// The checkpoints a batch slot keeps, as indices in `checks` (-1: none): the shortest, which other conversations may share,
 /// the longest, where its next turn goes on, and the one before that, where the last turn goes on when it is sent again
-/// changed. A turn's end is worth more there than a longer stride, which the changed turn would not reach. One at the slot's
-/// very end counts: a prompt read in its own slot ends at its turn's checkpoint.
+/// changed. A turn's end is worth more there than a longer stride, which the changed turn may not reach; the longest stride is
+/// kept beside it, for a turn that changes only behind it. One at the slot's very end counts: a prompt read in its own slot
+/// ends at its turn's checkpoint.
 struct SlotChecks {
-    int root = -1, before = -1, last = -1;
+    int root = -1, before = -1, stride = -1, last = -1;
 };
 inline SlotChecks slot_checks(const CheckLength* checks, size_t n, int64_t held) {
     SlotChecks e;
@@ -67,6 +84,10 @@ inline SlotChecks slot_checks(const CheckLength* checks, size_t n, int64_t held)
         const bool better = e.before < 0 || (checks[i].stride != checks[e.before].stride ? !checks[i].stride
                                                                                          : checks[i].tokens > checks[e.before].tokens);
         if (better) e.before = (int) i;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!ours(i) || !checks[i].stride || (int) i == e.root || (int) i == e.last || (int) i == e.before) continue;
+        if (e.stride < 0 || checks[i].tokens > checks[e.stride].tokens) e.stride = (int) i;
     }
     return e;
 }

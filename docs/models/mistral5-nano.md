@@ -94,7 +94,8 @@ idle first. If that is not enough, the request waits for another to end, or is r
 room ends with `length`.
 
 A request that repeats, continues or edits a conversation held by another slot copies the common part within VRAM and reads the rest.
-An edited one continues from the last checkpoint before the edit (`--prompt-cache`).
+An edited one continues from the last checkpoint before the edit (`--prompt-cache`). A read of more than 4,096 tokens leaves
+checkpoints on its way: about 1,000 tokens before its end, and in longer texts about 34,000 before it and near the middle.
 
 ## Images
 

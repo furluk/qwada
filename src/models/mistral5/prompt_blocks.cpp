@@ -17,6 +17,18 @@ namespace qwada::models::mistral5 {
 namespace bk = qwada::kernels;
 namespace mx = qwada::prefill::mxfp4;
 
+static_assert(PromptPath::kMarkRows == kGdpTailRows);
+
+// The scan of the chunk's rows, in two parts where the state between them is kept.
+void PromptPath::gdp_scan_marked(const Chunk& c, int layer, const float* conv, float* ab, int64_t ld_ab, float* state, float* out) {
+    const GdpShape& s = g_.gdp;
+    const size_t m = (size_t) c.mark;
+    gdp_scan_prompt(conv, ab, ld_ab, state, state, m ? c.mark : c.rows, s, out, st_);
+    if (!m) return;
+    keep(mark_ + (size_t) layer * state_floats(), state, state_floats());
+    gdp_scan_prompt(conv + m * s.conv_cols(), ab + m * ld_ab, ld_ab, state, state, c.rows - c.mark, s, out + m * s.out_cols(), st_);
+}
+
 void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
     GdpBuf w;
     Bump a{scratch_, 0};
@@ -25,6 +37,7 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
     const int64_t cc = s.conv_cols(), P = b.gdp.in.rows, lab = gdp_prompt_ab_cols(s);
     const Halves x = halves(xa_);
     product(b.gdp.ab, x, c.rows, w.ab, lab);
+    float* kept_history = c.mark ? mark_ + (size_t) g_.gdp_layers() * state_floats() + (size_t) b.state * history_floats() : nullptr;
     const auto state = [&](const Run& r) { return r.st->gs + (size_t) b.state * s.heads * kGdpV * kGdpK; };
     if (c.runs.size() == 1) {
         const Run& r = c.runs[0];
@@ -32,7 +45,8 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
         float *gate = w.proj, *tails = w.proj + (size_t) c.rows * s.out_cols();   // in the room of the raw product
         if (gdp_in_product(widened(b.gdp.in), b.gdp.in.K, x.hi, c.rows, s, b.gdp.conv, hist, tails, w.conv, gate, st_)) {
             gdp_rates(w.ab, lab, b.gdp.a_log, b.gdp.dt_bias, c.rows, s, st_);
-            gdp_scan_prompt(w.conv, w.ab, lab, state(r), state(r), c.rows, s, w.go, st_);
+            if (c.mark) keep(kept_history, tails + (size_t) (c.mark / kGdpTailRows - 1) * history_floats(), history_floats());
+            gdp_scan_marked(c, b.state, w.conv, w.ab, lab, state(r), w.go);
             gdp_gate_norm(w.go, gate, s.out_cols(), b.gdp.norm, g_.rms_eps, c.rows, s, nullptr, nullptr, st_, w.gn);
             product(b.gdp.out, w.gn, c.rows, upd_);
             return;
@@ -45,8 +59,11 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
         const float* proj = w.proj + (size_t) r.at * P;
         float *conv = w.conv + (size_t) r.at * cc, *ab = w.ab + (size_t) r.at * lab;
         gdp_conv_prep(proj, P, b.gdp.conv, hist, r.rows, s, conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, st_);
+        if (c.mark) gdp_conv_commit(proj, P, 0, kept_history, 1, c.mark, s, st_);
         gdp_conv_commit(proj, P, 0, hist, 1, r.rows, s, st_);
-        gdp_scan_prompt(conv, ab, lab, gs, gs, r.rows, s, w.go + (size_t) r.at * s.out_cols(), st_);
+        float* out = w.go + (size_t) r.at * s.out_cols();
+        if (c.mark) gdp_scan_marked(c, b.state, conv, ab, lab, gs, out);
+        else gdp_scan_prompt(conv, ab, lab, gs, gs, r.rows, s, out, st_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, c.rows, s, nullptr, nullptr, st_, w.gn);
     product(b.gdp.out, w.gn, c.rows, upd_);
@@ -441,19 +458,35 @@ void PromptPath::finish(Chunk& c) {
             sdsa_products(mt.sdsa, w, xa_, n, true);
             sdsa_keys(mt.sdsa, *r.st->mtp, w, 0, n, r.pos + from, true);
         }
+        if (c.mark) keep(mark_ + mark_floats() - E, states + (int64_t) (c.mark - 1) * E, (size_t) E);
         cudaMemcpyAsync(r.st->h_last, states + (r.rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st_);
     }
+}
+
+int PromptPath::mark_at(int rows, int chunks, int row) const {
+    if (!mark_) return 0;
+    for (int s = chunks; s-- > 0;) {
+        const int at = (int) ((int64_t) rows * s / chunks), last = std::min(row, (int) ((int64_t) rows * (s + 1) / chunks) - 1);
+        if (last >= at + kMarkRows) return at + (last - at) / kMarkRows * kMarkRows;
+    }
+    return 0;
+}
+
+bool PromptPath::read_mark(uint8_t* host) {
+    return cudaEventSynchronize(marked_) == cudaSuccess && cudaMemcpy(host, mark_, mark_floats() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 bool PromptPath::pass(const PromptPass& p, bool& stopped, std::string& err) {
     stopped = false;
     cudaEventSynchronize(staged_);
+    if (p.mark && (!mark_ || p.n_parts > 1 || mark_at(p.rows, p.chunks, p.mark) != p.mark)) return err = "a prompt pass with a mark it cannot keep", false;
     if (p.chunks > S_ || p.n_parts < 1 || p.n_parts > kMaxParts || (p.n_parts > 1 && p.chunks > 1)) return err = "a prompt pass past its buffers", false;
     int32_t* h = io_h_;
     for (int s = 0, at = 0; s < p.chunks; ++s) {
         Chunk& c = chunks_[s];
         c.rows = (int) ((int64_t) p.rows * (s + 1) / p.chunks) - at;
         c.at = at;
+        c.mark = p.mark > at && p.mark < at + c.rows ? p.mark - at : 0;
         if (c.rows < 1 || c.rows > R_) return err = "a prompt pass past its buffers", false;
         c.runs.clear();
         int32_t *tok = h, *pos = h + c.rows;
@@ -519,6 +552,7 @@ bool PromptPath::pass(const PromptPass& p, bool& stopped, std::string& err) {
         }
         fresh();
         for (int s = 0; s < p.chunks; ++s) finish(chunks_[s]);
+        if (p.mark) cudaEventRecord(marked_, st_);
         if (st_ != windows_ && !p.follows) {
             cudaEventRecord(ran_[0], st_);
             if (!wait(ran_[0], blocks.size())) return stopped = true;

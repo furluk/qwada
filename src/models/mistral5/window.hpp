@@ -124,7 +124,7 @@ public:
     /// The sparse attention layers' caches of a slot, and the MTP block's last.
     std::vector<SdsaCache> caches(int slot) const;
 
-    // window_cells.cpp: the VRAM behind the slots' cells, taken from the experts' copies as conversations grow, and the rows
+    // window_cells.cpp: the VRAM behind the slots' cells, taken from the experts' copies as conversations grow, and the cells
     // that wait in pinned RAM instead (--kv-resident, --kv-ram-mib)
     /// Whether the slot's conversation can hold `positions` (`ok`), which are backed then. What the slots hold past their
     /// conversations goes first, then rows go to RAM, then the slot's new rows lie there from the start.
@@ -134,14 +134,14 @@ public:
     /// Before a read of `rows` rows in passes, of `all` the prompts still have, that ends at position `last`: the other slots'
     /// rows go to RAM until the readers' own fit in VRAM and the copies can lend what the longest passes take. First what
     /// any slot holds past its conversation goes back, then go the rows whose place is there, then any of a slot that does not
-    /// decode (`alone`: none does).
-    bool make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, bool alone, std::string& err);
+    /// decode (`busy`: those that do), and before a read of several passes its keys.
+    bool make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, const std::vector<int>& busy, std::string& err);
     /// Then, for a slot that reads `rows` rows from position `pos` on: its rows the read uses most come back to VRAM.
     bool bring(int slot, int64_t pos, int64_t rows, std::string& err);
     /// Copies to or from cells, on `stream` or at once without one.
     bool copy_cells(void* to, const void* from, size_t n, cudaStream_t stream = nullptr) const { return cells_.copy(to, from, n, stream); }
     /// The slot's conversation will hold `positions`: they are backed from now on, and what it holds past them goes back
-    /// beside the next windows.
+    /// beside the next windows. Its keys come back from RAM.
     bool hold(int slot, int64_t positions, std::string& err);
     /// The slots that decode lately, but `reader`, can go on for `rows` positions beside a read, when nothing may move, unless
     /// there is no room for them.
@@ -193,8 +193,12 @@ private:
     bool reach(int slot, int64_t positions, std::string& err);
     bool move_cells(int slot, int64_t positions, std::string& err, size_t ram = 0);
     bool change(uint64_t takes, uint64_t gives, const std::function<bool(core::vmm::Transfer&)>& f, std::string& err);
-    bool rows_out(int slot, const std::vector<size_t>& which, std::string& err);
-    bool rows_in(int slot, const std::vector<size_t>& which, size_t kept, std::string& err);
+    bool cells_out(int slot, Cells::Kind k, const std::vector<size_t>& which, std::string& err);
+    bool cells_in(int slot, Cells::Kind k, const std::vector<size_t>& which, size_t kept, std::string& err);
+    bool keys_in(int slot, std::string& err);
+    size_t ram_free() const;
+    size_t owed() const;
+    std::vector<size_t> on_card(int slot, Cells::Kind k, size_t end, size_t most) const;
     size_t to_ram_before(int slot) const;
     size_t rows_within(int slot) const;
     size_t ram_within(int slot) const;
@@ -245,6 +249,8 @@ private:
     DraftTable *dt_ = nullptr, *dt_h_ = nullptr;
     Cells cells_;
     bool still_ = false;
+    static constexpr size_t kSwap = 64;          // granules of pinned RAM that only keys and rows changing places use
+    size_t swap_ = kSwap;
     std::vector<int64_t> want_, end_;            // [slot] the positions its conversation holds or will, and those of its last window
     std::vector<uint64_t> seen_, used_;          // [slot] that window's number, and the last one's when the slot was in use
     int64_t resident_ = 0;                       // the newest positions of a conversation in use that stay in VRAM (0: all)

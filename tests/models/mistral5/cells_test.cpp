@@ -44,8 +44,8 @@ int main() {
     const auto pages = [&] { return Transfer(c.granule(), kRam); };
     const auto row = [&](int slot) { return c.values() + slot * c.stride() * kValue; };
     const auto size = [&](int slot, int64_t n) { Transfer t = pages(); return c.resize(slot, n, t, err); };
-    const auto out = [&](int slot, const std::vector<size_t>& w) { Transfer t = pages(); return c.to_ram(slot, w, t, s, err); };
-    const auto in = [&](int slot, const std::vector<size_t>& w, size_t kept) { Transfer t = pages(); return c.to_card(slot, w, kept, t, s, err); };
+    const auto out = [&](int slot, const std::vector<size_t>& w) { Transfer t = pages(); return c.to_ram(slot, Cells::kRows, w, t, s, err); };
+    const auto in = [&](int slot, const std::vector<size_t>& w, size_t kept) { Transfer t = pages(); return c.to_card(slot, Cells::kRows, w, kept, t, s, err); };
     const std::vector<uint8_t> a = noise(kRows * kValue, 1), b = noise(kRows * kValue, 2);
     const auto holds = [&](int slot, const std::vector<uint8_t>& v, size_t n) {
         std::vector<uint8_t> x(n);
@@ -69,14 +69,37 @@ int main() {
     check(size(1, kRows) && c.copy(row(1), b.data(), all, nullptr) && holds(1, b, all), "and grows again");
     const size_t left = c.ram_free();
     const auto born = [&](int slot, int64_t n, size_t ram) { Transfer t = pages(); return c.resize(slot, n, t, err, ram); };
-    check(size(0, 1500) && c.ram_of(0) == 0 && born(0, kRows, 7) && c.ram_of(0) == 7 && c.in_ram(0, c.rows(1500)) && c.ram_free() == left - 7,
+    check(size(0, 1500) && c.ram_of(0) == 0 && born(0, kRows, 7) && c.ram_of(0) == 7 && c.in_ram(0, Cells::kRows, c.rows(1500)) && c.ram_free() == left - 7,
           "growth with its first new rows in RAM");
     check(holds(0, a, 0) && c.copy(row(0), a.data(), all, nullptr) && holds(0, a, all) && holds(1, b, all), "rows written across both");
     std::vector<size_t> ram;
     for (size_t i = 0; i < c.rows_of(0); ++i)
-        if (c.in_ram(0, i)) ram.push_back(i);
+        if (c.in_ram(0, Cells::kRows, i)) ram.push_back(i);
     check(in(0, ram, c.rows_of(0)) && c.ram_of(0) == 0 && holds(0, a, all) && c.ram_free() == left, "back to VRAM");
     check(size(0, 1500) && born(0, kRows, 7) && size(0, 0) && c.ram_free() == left, "given back from RAM");
+    // the keys of both slots, across the kinds' border in one pool
+    const std::vector<uint8_t> ka = noise(kRows * kKey, 3), kb = noise(kRows * kKey, 4);
+    const auto key = [&](int slot) { return c.keys() + slot * c.stride() * kKey; };
+    const auto keeps = [&](int slot, const std::vector<uint8_t>& v) {
+        std::vector<uint8_t> x(v.size());
+        return c.copy(x.data(), key(slot), x.size(), nullptr) && x == v;
+    };
+    const auto move = [&](int slot, Cells::Kind k, const std::vector<size_t>& w, bool ram) {
+        Transfer t = pages();
+        return ram ? c.to_ram(slot, k, w, t, s, err) : c.to_card(slot, k, w, SIZE_MAX, t, s, err);
+    };
+    check(size(0, kRows) && size(1, kRows) && c.copy(row(0), a.data(), all, nullptr) && c.copy(key(0), ka.data(), ka.size(), nullptr) &&
+              c.copy(key(1), kb.data(), kb.size(), nullptr) && keeps(0, ka) && keeps(1, kb), "keys written and read back in VRAM");
+    std::vector<size_t> every;
+    for (size_t i = 0; i < c.keys_of(0); ++i) every.push_back(i);
+    check(move(0, Cells::kKeys, every, true) && out(0, {0, 2}) && c.ram_of(0, Cells::kKeys) == every.size() && c.ram_of(0) == every.size() + 2 &&
+              c.ram_free() == left - every.size() - 2 && keeps(0, ka) && keeps(1, kb) && holds(0, a, all) && holds(1, b, all), "a slot's keys in RAM");
+    check(c.copy(key(1), key(0), ka.size(), s) && cudaStreamSynchronize(s) == cudaSuccess && keeps(1, ka), "keys copied to the other slot from RAM");
+    check(size(0, kRows + 6000) && keeps(0, ka) && holds(0, a, all) && c.ram_of(0, Cells::kKeys) == every.size(), "growth beside keys in RAM");
+    check(move(0, Cells::kKeys, {every.back()}, false) && keeps(0, ka), "one granule of keys back in VRAM");
+    every.pop_back();
+    check(move(0, Cells::kKeys, every, false) && c.ram_of(0, Cells::kKeys) == 0 && keeps(0, ka) && holds(0, a, all), "all of them back in VRAM");
+    check(size(0, kRows) && move(0, Cells::kKeys, {0, 1}, true) && size(0, 0) && c.ram_free() == left, "keys given back from RAM");
     cudaStreamDestroy(s);
     std::printf("mistral5_cells_test: %d failures\n", failures);
     return failures ? 1 : 0;

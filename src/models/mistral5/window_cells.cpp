@@ -1,6 +1,7 @@
 // src/models/mistral5/window_cells.cpp - the memory behind the slots' cells. Their VRAM comes from the experts' copies as the
 // conversations grow, and goes back to them beside the windows once another conversation has the slot. With pinned RAM for them,
-// the rows a window seldom picks lie there: those far behind a conversation's end, and all of an idle one's.
+// the rows a window seldom picks lie there: those far behind a conversation's end, and all of an idle one's. An idle one's keys
+// follow them when a long read needs the VRAM, and come back with its next tokens.
 #include "models/mistral5/window.hpp"
 
 #include "qwada/log.hpp"
@@ -27,7 +28,7 @@ int64_t stepped(int64_t positions) { return (std::max<int64_t>(positions, 1) + k
 bool Windows::hold(int slot, int64_t positions, std::string& err) {
     want_[(size_t) slot] = positions;
     const int64_t had = cells_.backed(slot), copies = m_.experts().slots() / Experts::kParts;
-    if (!reach(slot, positions, err)) return false;
+    if (!reach(slot, positions, err) || !keys_in(slot, err)) return false;
     used_[(size_t) slot] = serial_;
     if (cells_.backed(slot) > had && copies > 0)
         log::info(kArea, "slot %d: VRAM for %lld positions, %lld -> %lld experts' copies", slot, (long long) cells_.backed(slot),
@@ -44,7 +45,8 @@ bool Windows::room(int slot, int64_t positions, bool& ok, std::string& err) {
     const auto lacks = [&] { return cells_.granules(to) - cells_.granules_of(slot); };
     if (lacks() > spare() && !make_room(lacks(), err)) return false;
     const size_t need = lacks(), have = spare(), ram = need > have ? need - have : 0;
-    ok = ram <= std::min(cells_.ram_free(), cells_.rows(to) - std::min(cells_.rows(to), cells_.rows_of(slot)));
+    // new keys start in VRAM, and there is always room there for every slot's
+    ok = ram <= ram_free() && need + owed() <= have + cells_.rows(to) - std::min(cells_.rows(to), cells_.rows_of(slot));
     if (!ok) return true;
     want_[(size_t) slot] = std::max(want_[(size_t) slot], positions);
     return move_cells(slot, to, err, ram);
@@ -122,16 +124,54 @@ bool Windows::move_cells(int slot, int64_t positions, std::string& err, size_t r
                   [&](core::vmm::Transfer& pages) { return cells_.resize(slot, positions, pages, err, ram); }, err);
 }
 
-bool Windows::rows_out(int slot, const std::vector<size_t>& which, std::string& err) {
+bool Windows::cells_out(int slot, Cells::Kind k, const std::vector<size_t>& which, std::string& err) {
     return which.empty() || change(0, which.size() * cells_.granule(), [&](core::vmm::Transfer& pages) {
-        return cells_.to_ram(slot, which, pages, stream_, err);
+        return cells_.to_ram(slot, k, which, pages, stream_, err);
     }, err);
 }
 
-bool Windows::rows_in(int slot, const std::vector<size_t>& which, size_t kept, std::string& err) {
+bool Windows::cells_in(int slot, Cells::Kind k, const std::vector<size_t>& which, size_t kept, std::string& err) {
     return which.empty() || change(which.size() * cells_.granule(), 0, [&](core::vmm::Transfer& pages) {
-        return cells_.to_card(slot, which, kept, pages, stream_, err);
+        return cells_.to_card(slot, k, which, kept, pages, stream_, err);
     }, err);
+}
+
+// The slot's first granules of a kind, before number `end`, that can go to RAM: at most `most`.
+std::vector<size_t> Windows::on_card(int slot, Cells::Kind k, size_t end, size_t most) const {
+    std::vector<size_t> out;
+    most = std::min(most, ram_free());
+    for (size_t i = 0; i < end && out.size() < most; ++i)
+        if (!cells_.in_ram(slot, k, i)) out.push_back(i);
+    return out;
+}
+
+// The pinned RAM the slots' cells may take; the rest is for keys and rows that change places.
+size_t Windows::ram_free() const { return cells_.ram_free() - std::min(cells_.ram_free(), swap_); }
+
+// The granules of keys in RAM that rows of any slot cannot make room for in VRAM.
+size_t Windows::owed() const {
+    size_t keys = 0, rows = 0;
+    for (int s = 0; s < slots_; ++s) keys += cells_.ram_of(s, Cells::kKeys), rows += cells_.rows_of(s) - cells_.ram_of(s, Cells::kRows);
+    return keys - std::min(keys, rows);
+}
+
+// The slot's keys come back to VRAM, rows of any slot making room for them.
+bool Windows::keys_in(int slot, std::string& err) {
+    while (cells_.ram_of(slot, Cells::kKeys) > 0) {
+        if (prompt_ && !prompt_->end(err)) return false;
+        if (still()) return true;
+        swap_ = 0;
+        const size_t n = cells_.ram_of(slot, Cells::kKeys);
+        const bool made = n <= spare() || make_room(n, err);
+        swap_ = kSwap;
+        if (!made) return false;
+        std::vector<size_t> in;
+        for (size_t i = 0, most = spare(); i < cells_.keys_of(slot) && in.size() < most; ++i)   // making room may have trimmed them
+            if (cells_.in_ram(slot, Cells::kKeys, i)) in.push_back(i);
+        if (in.empty()) return true;
+        if (!cells_in(slot, Cells::kKeys, in, cells_.keys_of(slot), err)) return false;
+    }
+    return true;
 }
 
 // The slot's granules of rows whose place is in RAM: its first ones, this many.
@@ -149,7 +189,7 @@ size_t Windows::rows_within(int slot) const {
 
 size_t Windows::ram_within(int slot) const {
     size_t n = 0;
-    for (size_t i = rows_within(slot); i-- > 0;) n += cells_.in_ram(slot, i);
+    for (size_t i = rows_within(slot); i-- > 0;) n += cells_.in_ram(slot, Cells::kRows, i);
     return n;
 }
 
@@ -167,20 +207,17 @@ bool Windows::make_room(size_t need, std::string& err) {
     for (const bool any : {false, true})
         for (int s = 0; s < slots_; ++s) {
             const size_t end = any ? cells_.rows_of(s) : to_ram_before(s), have = spare();
-            if (have >= need || cells_.ram_free() == 0) return true;
-            std::vector<size_t> out;
-            for (size_t i = 0; i < end && out.size() < std::min(need - have + 1, cells_.ram_free()); ++i)
-                if (!cells_.in_ram(s, i)) out.push_back(i);
-            if (!rows_out(s, out, err)) return false;
+            if (have >= need || ram_free() == 0) return true;
+            if (!cells_out(s, Cells::kRows, on_card(s, Cells::kRows, end, need - have + 1), err)) return false;
         }
     return true;
 }
 
-bool Windows::make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, bool alone, std::string& err) {
+bool Windows::make_way(const std::vector<int>& readers, int64_t rows, int64_t all, int64_t last, const std::vector<int>& busy, std::string& err) {
     if (!cells_.elastic() || prompt_->serves(rows, last)) return true;
     if (!prompt_->end(err)) return false;
     Experts& ex = m_.experts();
-    const auto reads = [&](int s) { return std::find(readers.begin(), readers.end(), s) != readers.end(); };
+    const auto among = [](const std::vector<int>& v, int s) { return std::find(v.begin(), v.end(), s) != v.end(); };
     const uint64_t granule = cells_.granule(), slot = (uint64_t) ex.slot_bytes();
     uint64_t own = 0;
     for (const int s : readers) own += ram_within(s) * granule;
@@ -194,18 +231,20 @@ bool Windows::make_way(const std::vector<int>& readers, int64_t rows, int64_t al
         log::info(kArea, "K/V: unused cells back before a read, %lld -> %lld experts' copies, %.0f ms", (long long) before / Experts::kParts,
                   (long long) had / Experts::kParts, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (!cells_.has_ram()) return true;
-    for (const bool any : {false, true})
+    enum Step { placed, any, keys };
+    for (const Step step : {placed, any, keys}) {
+        if (step == keys && all <= PromptPath::kPassRows) break;
         for (int s = 0; s < slots_ && ex.slots() < want; ++s) {
-            if (reads(s) || (any && !alone && lately(s))) continue;
+            if (among(readers, s) || (step != placed && among(busy, s)) || (step == keys && want_[(size_t) s] < kIdleLeast)) continue;
             const size_t need = (size_t) (((uint64_t) (want - ex.slots()) * slot + granule - 1) / granule);
             if (all < kReadBack * (int64_t) need) return true;
-            std::vector<size_t> out;
-            for (size_t i = 0, end = any ? cells_.rows_of(s) : to_ram_before(s), n = std::min(need, cells_.ram_free()); i < end && out.size() < n; ++i)
-                if (!cells_.in_ram(s, i)) out.push_back(i);
-            if (!rows_out(s, out, err)) return false;
+            const Cells::Kind k = step == keys ? Cells::kKeys : Cells::kRows;
+            const size_t end = step == placed ? to_ram_before(s) : step == any ? cells_.rows_of(s) : cells_.keys_of(s);
+            if (!cells_out(s, k, on_card(s, k, end, need), err)) return false;
         }
+    }
     if (ex.slots() > had)
-        log::info(kArea, "K/V: rows to RAM before a read, %lld -> %lld experts' copies", (long long) had / Experts::kParts,
+        log::info(kArea, "K/V: cells to RAM before a read, %lld -> %lld experts' copies", (long long) had / Experts::kParts,
                   (long long) ex.slots() / Experts::kParts);
     return true;
 }
@@ -215,8 +254,8 @@ bool Windows::bring(int slot, int64_t pos, int64_t rows, std::string& err) {
     const size_t ram = ram_within(slot), first = rows >= kReadBack * (int64_t) ram ? 0 : to_ram_before(slot), most = std::min(spare(), ram);
     std::vector<size_t> in;
     for (size_t i = rows_within(slot); i-- > first && in.size() < most;)
-        if (cells_.in_ram(slot, i)) in.push_back(i);
-    return rows_in(slot, in, cells_.any_before(pos), err);
+        if (cells_.in_ram(slot, Cells::kRows, i)) in.push_back(i);
+    return cells_in(slot, Cells::kRows, in, cells_.any_before(pos), err);
 }
 
 // Beside a window: some of what the slots hold past their conversations goes back, or some rows go where their place is.
@@ -228,16 +267,15 @@ bool Windows::tidy(std::string& err) {
     }
     if (!cells_.has_ram()) return true;
     for (int s = 0; s < slots_; ++s) {
-        const size_t ram = to_ram_before(s), all = cells_.rows_of(s), free = std::min(kMove, cells_.ram_free());
-        std::vector<size_t> out, in;
-        for (size_t i = 0; i < ram && out.size() < free; ++i)
-            if (!cells_.in_ram(s, i)) out.push_back(i);
+        const size_t ram = to_ram_before(s), all = cells_.rows_of(s);
+        const std::vector<size_t> out = on_card(s, Cells::kRows, ram, kMove);
+        std::vector<size_t> in;
         // one in use moves on by a granule every few windows: they go together
-        if (!out.empty() && (out.size() == kMove || ram == all)) return rows_out(s, out, err);
-        if (cells_.ram_of(s) == 0) continue;
+        if (!out.empty() && (out.size() == kMove || ram == all)) return cells_out(s, Cells::kRows, out, err);
+        if (cells_.ram_of(s, Cells::kRows) == 0) continue;
         for (size_t i = all; i-- > ram && in.size() < kMove;)
-            if (cells_.in_ram(s, i)) in.push_back(i);
-        if (!in.empty() && spare() >= in.size()) return rows_in(s, in, all, err);
+            if (cells_.in_ram(s, Cells::kRows, i)) in.push_back(i);
+        if (!in.empty() && spare() >= in.size()) return cells_in(s, Cells::kRows, in, all, err);
     }
     return true;
 }

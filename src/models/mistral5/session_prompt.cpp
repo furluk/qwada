@@ -16,6 +16,13 @@ constexpr int kNoReader = -1;      // the slot of a picture being encoded
 constexpr int kBeside = 1024, kBesideShare = 64;   // positions another slot may take beside a read: these, and one a so many rows
 }  // namespace
 
+std::vector<int> Session::busy(const model::PrefillRequest& r) {
+    std::vector<int> ids;
+    if (r.decoding)
+        for (const model::ModelSession* s : r.decoding()) ids.push_back(static_cast<const Session*>(s)->st_.id);
+    return ids;
+}
+
 model::Beside Session::between(const std::function<model::Beside(double, bool)>& windows, int reader, double share, bool waiting,
                                std::string& err) const {
     if (!windows || !m_.experts().has_cpu() || !win_.beside(reader)) return model::Beside::none;
@@ -38,9 +45,22 @@ void Session::read_up_to(int64_t pos) {
 }
 
 // The rows in passes, spread evenly. A mark's state comes to the host while a later pass runs, or after the last one.
-bool Session::read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err) {
+bool Session::read_passes(const model::PrefillRequest& r, const float* embeddings, const std::function<bool(int)>& plan, bool& stopped, std::string& err) {
     PromptPath& path = win_.prompt();
-    const int R = path.chunk_rows(), chunks = (r.n_tokens + R - 1) / R, passes = (chunks + path.pass_chunks() - 1) / path.pass_chunks();
+    int R = 0, passes = 0, from = 0;   // passes of chunks of at most R rows, from row `from` on
+    const auto spread = [&](int at) {
+        R = path.chunk_rows(), from = at;
+        const int chunks = (r.n_tokens - at + R - 1) / R;
+        passes = (chunks + path.pass_chunks() - 1) / path.pass_chunks();
+    };
+    spread(0);
+    std::vector<int> beside = busy(r);
+    const auto over = [&] {   // whether a reply beside the read has ended since it was planned
+        const std::vector<int> now = busy(r);
+        const bool any = std::any_of(beside.begin(), beside.end(), [&](int s) { return std::find(now.begin(), now.end(), s) == now.end(); });
+        beside = now;
+        return any;
+    };
     const Reading to_slot = reading();
     int kept = 0;   // the rows before the mark that is still on the card
     const auto hand_over = [&] {
@@ -49,7 +69,7 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
     };
     size_t next = 0;
     for (int i = 0, at = 0; i < passes; ++i) {
-        const int to = (int) ((int64_t) r.n_tokens * (i + 1) / passes);
+        const int to = from + (int) ((int64_t) (r.n_tokens - from) * (i + 1) / passes);
         const PromptPart part{&to_slot.st, r.tokens + at, to - at, r.pos + at, r.pos + at > 0 && st_.mtp_next == r.pos + at - 1};
         PromptPass p;
         p.parts = &part;
@@ -73,6 +93,11 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
         read_up_to(r.pos + at);
         if (r.progress && p.follows) r.progress(at);
         if (p.follows && r.pause && r.pause(at)) break;
+        if (p.follows && over() && path.short_of(r.n_tokens - at)) {   // what the reply held makes longer passes
+            if (!hand_over() || !plan(at)) return false;
+            spread(at);
+            i = -1;
+        }
     }
     return hand_over();
 }
@@ -114,11 +139,17 @@ model::Result Session::read(const model::PrefillRequest& r, const float* embeddi
     const int rows = std::max(r.n_tokens, r.total_tokens);
     const int64_t end = std::min(r.pos + rows, m_.context());
     if (!win_.hold(st_.id, end, err)) return fail(err);
-    if (room && (!settle(r.pos, err) || !win_.make_way({st_.id}, r.n_tokens, rows, end, r.alone, err) || !win_.bring(st_.id, r.pos, rows, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
-                 !win_.prompt().begin(r.n_tokens, end, room, err)))
-        return fail(err);
-    if (!win_.prompt().follow()) return fail("the prompt's stream failed");
-    if (!(room ? read_passes(r, embeddings, stopped, err) : read_windows(r, embeddings, stopped, err))) return fail(err);
+    const auto plan = [&](int at) {   // from the request's row `at` on
+        const int left = r.n_tokens - at, all = rows - at;
+        if (at > 0 && !win_.prompt().end(err)) return false;
+        if (!win_.make_way({st_.id}, left, all, end, busy(r), err) || !win_.bring(st_.id, r.pos + at, all, err) ||
+            (r.between && !win_.ahead(st_.id, kBeside + all / kBesideShare, err)) || !win_.prompt().begin(left, end, room, err)) return false;
+        if (!win_.prompt().follow()) err = "the prompt's stream failed";
+        else if (!room && at > 0) err = "no room to go on with a read";
+        return err.empty();
+    };
+    if (room && (!settle(r.pos, err) || !plan(0))) return fail(err);
+    if (!(room ? read_passes(r, embeddings, plan, stopped, err) : read_windows(r, embeddings, stopped, err))) return fail(err);
     if (cudaStreamSynchronize(win_.stream()) != cudaSuccess || !win_.prompt().wait()) return fail("the prompt failed");
     if (m_.experts().failed(err)) return fail(err);
     if (!r.more && !win_.prompt().end(err)) return fail(err);
@@ -147,7 +178,7 @@ model::Result Session::read_joint(Session* const* s, const model::PrefillRequest
         if (!win.hold(s[i]->st_.id, r[i].pos + r[i].n_tokens, err)) return fail(err);
     std::vector<int> readers;
     for (int i = 0; i < n; ++i) readers.push_back(s[i]->st_.id);
-    if (!win.make_way(readers, rows, rows, last, r[0].alone, err)) return fail(err);
+    if (!win.make_way(readers, rows, rows, last, busy(r[0]), err)) return fail(err);
     for (int i = 0; i < n; ++i)
         if (!s[i]->settle(r[i].pos, err) || !win.bring(s[i]->st_.id, r[i].pos, r[i].n_tokens, err)) return fail(err);
     bool room = false;

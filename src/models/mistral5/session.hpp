@@ -90,7 +90,10 @@ private:
     model::Result read(const model::PrefillRequest& r, const float* embeddings);
     /// The request's rows, `share` of them done: other sessions' windows may run now.
     model::Beside between(const std::function<model::Beside(double, bool)>& windows, int reader, double share, bool waiting, std::string& err) const;
-    bool read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
+    /// `plan` makes room and opens the prompt path's buffers for the rows from one of the request's on.
+    bool read_passes(const model::PrefillRequest& r, const float* embeddings, const std::function<bool(int)>& plan, bool& stopped, std::string& err);
+    /// The slots that write a reply now.
+    static std::vector<int> busy(const model::PrefillRequest& r);
     bool read_windows(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err);
 
     const Mistral5Model& m_;

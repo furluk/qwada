@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace qwada::models::mistral5 {
 namespace vmm = core::vmm;
@@ -13,7 +14,8 @@ constexpr int64_t kCellAlign = 16;   // a cell's bytes are a multiple of it
 }
 
 Cells::~Cells() {
-    for (Part& p : part_) {
+    for (const Kind k : {kRows, kKeys}) {
+        Part& p = part_[k];
         if (!p.base) continue;
         if (!granule_) {
             cudaFree(p.base);
@@ -22,7 +24,7 @@ Cells::~Cells() {
         const uint64_t slot = (uint64_t) (stride_ * p.cell);
         for (size_t s = 0; s < p.pages.size(); ++s)
             for (size_t i = 0; i < p.pages[s].size(); ++i) {
-                if (&p == part_ && in_ram((int) s, i)) vmm::unmap_at(p.base + s * slot + i * granule_, granule_);
+                if (in_ram((int) s, k, i)) vmm::unmap_at(p.base + s * slot + i * granule_, granule_);
                 else vmm::unmap(p.base + s * slot + i * granule_, granule_, p.pages[s][i]);
             }
         vmm::release_range(p.base, slot * (uint64_t) slots_);
@@ -40,10 +42,9 @@ bool Cells::open(int slots, int64_t context, int64_t value_bytes, int64_t key_by
         const int64_t step = (int64_t) granule_ / kCellAlign;
         stride_ = (context + step - 1) / step * step;
     }
-    ram_.resize((size_t) slots);
     for (Part& p : part_) {
         const uint64_t all = (uint64_t) stride_ * (uint64_t) p.cell * (uint64_t) slots;
-        p.pages.resize((size_t) slots);
+        p.pages.resize((size_t) slots), p.ram.resize((size_t) slots);
         if (granule_) p.base = vmm::reserve(all);
         else if (cudaMalloc((void**) &p.base, all) != cudaSuccess) cudaGetLastError(), p.base = nullptr;
         if (p.base) continue;
@@ -71,29 +72,29 @@ bool Cells::open_ram(uint64_t bytes, std::string& err) {
     return true;
 }
 
-size_t Cells::ram_of(int slot) const {
-    const std::vector<int>& r = ram_[(size_t) slot];
+size_t Cells::ram_of(int slot, Kind k) const {
+    const std::vector<int>& r = part_[k].ram[(size_t) slot];
     return (size_t) std::count_if(r.begin(), r.end(), [](int i) { return i >= 0; });
 }
 
-void Cells::drop_ram(int slot, size_t i) {
-    ram_unused_.push_back(ram_[(size_t) slot][i]);
-    ram_[(size_t) slot][i] = -1;
+void Cells::drop_ram(int slot, Kind k, size_t i) {
+    int& r = part_[k].ram[(size_t) slot][i];
+    ram_unused_.push_back(std::exchange(r, -1));
 }
 
 // The copies go through the RAM's own range, so a granule is whole on one side before it changes places.
-bool Cells::to_ram(int slot, const std::vector<size_t>& which, vmm::Transfer& pages, void* stream, std::string& err) {
-    std::vector<int>& ram = ram_[(size_t) slot];
-    std::vector<unsigned long long>& have = part_[0].pages[(size_t) slot];
+bool Cells::to_ram(int slot, Kind kind, const std::vector<size_t>& which, vmm::Transfer& pages, void* stream, std::string& err) {
+    std::vector<int>& ram = part_[kind].ram[(size_t) slot];
+    std::vector<unsigned long long>& have = part_[kind].pages[(size_t) slot];
     ram.resize(std::max(ram.size(), have.size()), -1);
     const size_t n = which.size();
     const std::vector<int> to(ram_unused_.end() - (std::ptrdiff_t) n, ram_unused_.end());
     for (size_t k = 0; k < n; ++k)
-        cudaMemcpyAsync(ram_base_ + (size_t) to[k] * granule_, at(slot, which[k]), granule_, cudaMemcpyDefault, (cudaStream_t) stream);
+        cudaMemcpyAsync(ram_base_ + (size_t) to[k] * granule_, at(slot, kind, which[k]), granule_, cudaMemcpyDefault, (cudaStream_t) stream);
     bool ok = cudaStreamSynchronize((cudaStream_t) stream) == cudaSuccess;
     ram_unused_.resize(ram_unused_.size() - n);
     for (size_t k = 0; ok && k < n; ++k) {
-        uint8_t* const p = at(slot, which[k]);
+        uint8_t* const p = at(slot, kind, which[k]);
         ok = vmm::unmap(p, granule_, have[which[k]], &pages) && vmm::map_at(p, granule_, ram_pages_[(size_t) to[k]]) &&
              vmm::allow(p, granule_, vmm::Place::host);
         have[which[k]] = 0;
@@ -103,32 +104,36 @@ bool Cells::to_ram(int slot, const std::vector<size_t>& which, vmm::Transfer& pa
     return ok;
 }
 
-bool Cells::to_card(int slot, const std::vector<size_t>& which, size_t kept, vmm::Transfer& pages, void* stream, std::string& err) {
-    std::vector<int>& ram = ram_[(size_t) slot];
+bool Cells::to_card(int slot, Kind kind, const std::vector<size_t>& which, size_t kept, vmm::Transfer& pages, void* stream, std::string& err) {
+    Part& part = part_[kind];
+    const std::vector<int>& ram = part.ram[(size_t) slot];
     bool ok = true;
     std::vector<size_t> moved;
     for (const size_t i : which) {
-        uint8_t* const p = at(slot, i);
-        ok = vmm::unmap_at(p, granule_) && (part_[0].pages[(size_t) slot][i] = vmm::map(p, granule_, nullptr, &pages));
+        uint8_t* const p = at(slot, kind, i);
+        ok = vmm::unmap_at(p, granule_) && (part.pages[(size_t) slot][i] = vmm::map(p, granule_, nullptr, &pages));
         if (!ok) break;
         if (i < kept) cudaMemcpyAsync(p, ram_base_ + (size_t) ram[i] * granule_, granule_, cudaMemcpyDefault, (cudaStream_t) stream);
         moved.push_back(i);
     }
     ok = cudaStreamSynchronize((cudaStream_t) stream) == cudaSuccess && ok;
-    for (const size_t i : moved) drop_ram(slot, i);
+    for (const size_t i : moved) drop_ram(slot, kind, i);
     if (!ok) cudaGetLastError(), err = "moving a slot's cells to VRAM failed";
     return ok;
 }
 
 // The bytes from p on that lie on one side, VRAM or RAM.
 size_t Cells::even(const void* p) const {
-    const uint64_t slot = (uint64_t) (stride_ * part_[0].cell), at = (uint64_t) ((const uint8_t*) p - values());
-    if (!ram_base_ || p < values() || at >= slot * (uint64_t) slots_) return SIZE_MAX;
-    const int s = (int) (at / slot);
-    const size_t first = (size_t) (at % slot / granule_), n = rows_of(s);
-    size_t end = first + 1;
-    while (end < n && in_ram(s, end) == in_ram(s, first)) ++end;
-    return (size_t) (end * granule_ - at % slot);
+    for (const Kind k : {kRows, kKeys}) {
+        const uint64_t slot = (uint64_t) (stride_ * part_[k].cell), at = (uint64_t) ((const uint8_t*) p - part_[k].base);
+        if (!ram_base_ || p < part_[k].base || at >= slot * (uint64_t) slots_) continue;
+        const int s = (int) (at / slot);
+        const size_t first = (size_t) (at % slot / granule_), n = part_[k].pages[(size_t) s].size();
+        size_t end = first + 1;
+        while (end < n && in_ram(s, k, end) == in_ram(s, k, first)) ++end;
+        return (size_t) (end * granule_ - at % slot);
+    }
+    return SIZE_MAX;
 }
 
 bool Cells::copy(void* to, const void* from, size_t n, void* stream) const {
@@ -160,27 +165,28 @@ size_t Cells::granules(int64_t positions) const {
 
 bool Cells::resize(int slot, int64_t positions, vmm::Transfer& pages, std::string& err, size_t ram) {
     if (!granule_) return true;
-    for (Part& p : part_) {
+    for (const Kind k : {kRows, kKeys}) {
+        Part& p = part_[k];
         std::vector<unsigned long long>& have = p.pages[(size_t) slot];
         uint8_t* const at = p.base + (size_t) slot * (size_t) (stride_ * p.cell);
         const size_t want = count(p, positions);
         while (have.size() > want) {
-            if (&p == part_ && in_ram(slot, have.size() - 1)) {
+            if (in_ram(slot, k, have.size() - 1)) {
                 vmm::unmap_at(at + (have.size() - 1) * granule_, granule_);
-                drop_ram(slot, have.size() - 1);
+                drop_ram(slot, k, have.size() - 1);
             } else if (!vmm::unmap(at + (have.size() - 1) * granule_, granule_, have.back(), &pages)) {
                 err = "the driver kept a slot's cells";
                 return false;
             }
             have.pop_back();
         }
-        for (; &p == part_ && have.size() < want && ram > 0; --ram) {
+        for (; k == kRows && have.size() < want && ram > 0; --ram) {
             uint8_t* const to = at + have.size() * granule_;
             if (!vmm::map_at(to, granule_, ram_pages_[(size_t) ram_unused_.back()])) {
                 err = "backing a slot's cells with RAM failed";
                 return false;
             }
-            std::vector<int>& in = ram_[(size_t) slot];
+            std::vector<int>& in = p.ram[(size_t) slot];
             in.resize(std::max(in.size(), have.size() + 1), -1);
             in[have.size()] = ram_unused_.back();
             ram_unused_.pop_back();

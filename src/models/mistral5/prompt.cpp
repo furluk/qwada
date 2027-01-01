@@ -141,9 +141,9 @@ void PromptPath::lay_all(Bump& a, int R, int S, int off) {
         a.take(chunks_[s].streams, (uint64_t) R * kStreams * E);
         a.take(chunks_[s].tokens, (uint64_t) R);
         a.take(chunks_[s].pos, (uint64_t) R + kMaxParts);
+        a.take(chunks_[s].xa, R * E);
+        a.take(chunks_[s].xr, R * E);
     }
-    a.take(xa_, R * E);
-    a.take(xr_, R * E);
     a.take(routed_, R * E);
     a.take(upd_, (R + 1) * E);
     if (upd_) upd_ += E;

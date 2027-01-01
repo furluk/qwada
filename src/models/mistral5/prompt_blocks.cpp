@@ -358,23 +358,33 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows) {
     product(down, w.h, rows, upd_);
 }
 
-void PromptPath::block(const BlockWeights& b, Chunk& c, bool last, bool follows) {
-    const auto step = [&](const Ports* to, const float* u2, std::initializer_list<StreamRead> reads) {
-        stream_step(c.streams, to ? upd_ : nullptr, u2, to ? to->write : nullptr, to ? to->retain : nullptr, g_.max_forget, reads.begin(),
-                    (int) reads.size(), g_.rms_eps, c.rows, g_.n_embd, st_);
-    };
-    const StreamRead ffn{b.ffn.read, b.ffn_norm, nullptr, nullptr, {halves(xr_).hi, nullptr}};
+void PromptPath::step(const Chunk& c, const Ports* to, const float* update2, std::span<const StreamRead> reads) {
+    if (!to && reads.empty()) return;
+    stream_step(c.streams, to ? upd_ : nullptr, update2, to ? to->write : nullptr, to ? to->retain : nullptr, g_.max_forget, reads.data(),
+                (int) reads.size(), g_.rms_eps, c.rows, g_.n_embd, st_);
+}
+
+StreamRead PromptPath::ffn_read(const BlockWeights& b, const Chunk& c) const { return {b.ffn.read, b.ffn_norm, nullptr, nullptr, {halves(c.xr).hi, nullptr}}; }
+
+// What a block reads first, into the chunk's xr and xa.
+std::vector<StreamRead> PromptPath::first_reads(const BlockWeights& b, const Chunk& c) const {
+    if (b.b.kind == Kind::Mlp) return {ffn_read(b, c)};
+    const bool floats = b.b.kind != Kind::Gdp;
+    const StreamRead mix{b.attn.read, b.attn_norm, floats ? c.xa : nullptr, nullptr, floats ? Halves{} : halves(c.xa)};
+    if (b.moe.layer < 0) return {mix};
+    return {{b.moe.read, b.moe.norm, nullptr, nullptr, halves(c.xr)}, mix};
+}
+
+// Its first reads are there; its last write takes the next block's along (`next`, null at the last).
+void PromptPath::block(const BlockWeights& b, const BlockWeights* next, Chunk& c, bool last, bool follows) {
+    xa_ = c.xa, xr_ = c.xr;
+    const std::vector<StreamRead> then = next ? first_reads(*next, c) : std::vector<StreamRead>{};
     if (b.b.kind == Kind::Mlp) {
-        step(nullptr, nullptr, {ffn});
         mlp(b.up, b.down, c.rows);
-        step(&b.ffn, nullptr, {});
-        return;
+        return step(c, &b.ffn, nullptr, then);
     }
-    const bool sdsa_next = b.b.kind != Kind::Gdp;   // it reads the floats
-    const StreamRead mix{b.attn.read, b.attn_norm, sdsa_next ? xa_ : nullptr, nullptr, sdsa_next ? Halves{} : halves(xa_)};
     const bool experts = b.moe.layer >= 0;
     if (experts) {
-        step(nullptr, nullptr, {{b.moe.read, b.moe.norm, nullptr, nullptr, halves(xr_)}, mix});
         if (chosen_) {
             const MoeBuf w = moe_buf();
             moe_route(b.moe, w, c.rows);
@@ -384,16 +394,15 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, bool last, bool follows)
         } else {
             moe_ahead(b.moe, c.rows, last, follows);
         }
-    } else {
-        step(nullptr, nullptr, {mix});
     }
     if (b.b.kind == Kind::Gdp) gdp(b, c);
     else sdsa(b, c);
-    if (!experts) return step(&b.attn, nullptr, {});
-    step(&b.attn, nullptr, {ffn});
+    if (!experts) return step(c, &b.attn, nullptr, then);
+    const StreamRead ffn = ffn_read(b, c);
+    step(c, &b.attn, nullptr, {&ffn, 1});
     mlp(b.moe.sh_up, b.moe.sh_down, c.rows);
     if (chosen_) moe_chosen(b.moe, c.rows);
-    step(&b.ffn, routed_, {});
+    step(c, &b.ffn, routed_, then);
 }
 
 // The chunk's final states, and the MTP block's caches of its rows whose next token is known: each run's but the last, and the
@@ -477,11 +486,12 @@ bool PromptPath::pass(const PromptPass& p, bool& stopped, std::string& err) {
             Chunk& c = chunks_[s];
             if (!p.embeddings) {
                 embed_streams(m_.embedding(), c.tokens, c.rows, g_.n_embd, c.streams, st_);
-                continue;
+            } else {
+                cudaMemcpyAsync(c.xr, p.embeddings + (size_t) c.at * g_.n_embd, (size_t) c.rows * g_.n_embd * 4,
+                                cudaMemcpyHostToDevice, st_);
+                replicate_streams(c.xr, c.rows, g_.n_embd, c.streams, st_);
             }
-            cudaMemcpyAsync(xr_, p.embeddings + (size_t) c.at * g_.n_embd, (size_t) c.rows * g_.n_embd * 4,
-                            cudaMemcpyHostToDevice, st_);
-            replicate_streams(xr_, c.rows, g_.n_embd, c.streams, st_);
+            step(c, nullptr, nullptr, first_reads(blocks.front(), c));
         }
         start();
         for (size_t b = 0; b < blocks.size(); ++b) {
@@ -491,7 +501,8 @@ bool PromptPath::pass(const PromptPass& p, bool& stopped, std::string& err) {
                 return true;
             }
             fresh();
-            for (int s = 0; s < p.chunks; ++s) block(blocks[b], chunks_[s], s + 1 == p.chunks, p.follows);
+            const BlockWeights* next = b + 1 < blocks.size() ? &blocks[b + 1] : nullptr;
+            for (int s = 0; s < p.chunks; ++s) block(blocks[b], next, chunks_[s], s + 1 == p.chunks, p.follows);
             cudaEventRecord(ran_[b % ahead], st_);
         }
         fresh();

@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -108,6 +109,7 @@ private:
     /// A chunk's own buffers; everything else is shared by the chunks of a pass.
     struct Chunk {
         float* streams = nullptr;            // [R][kStreams][E]
+        float *xa = nullptr, *xr = nullptr;  // [R][E]: the block's inputs of the mixer and of the experts or the MLP
         int32_t *tokens = nullptr, *pos = nullptr;   // [R], [R + kMaxParts]
         int rows = 0, at = 0;                // at: its first row in the pass
         std::vector<Run> runs;
@@ -154,7 +156,10 @@ private:
     void start();
 
     // prompt_blocks.cpp
-    void block(const BlockWeights& b, Chunk& c, bool last, bool follows);
+    void step(const Chunk& c, const Ports* to, const float* update2, std::span<const StreamRead> reads);
+    StreamRead ffn_read(const BlockWeights& b, const Chunk& c) const;
+    std::vector<StreamRead> first_reads(const BlockWeights& b, const Chunk& c) const;
+    void block(const BlockWeights& b, const BlockWeights* next, Chunk& c, bool last, bool follows);
     void gdp(const BlockWeights& b, const Chunk& c);
     void sdsa_products(const SdsaWeights& s, const SdsaBuf& b, const float* x, int rows, bool keys_only);
     void sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& b, int at, int rows, const int32_t* pos, bool keys_only);
@@ -185,7 +190,8 @@ private:
     int64_t last_ = 0, least_ = 0;           // the positions the scores have room for
     Chunk chunks_[kMaxPass];
     // the mixer's and the experts' inputs; where only products take them, as the halves of their rows, one after the other
-    float *xa_ = nullptr, *xr_ = nullptr, *routed_ = nullptr, *upd_ = nullptr;   // [R][E], upd_ with a row before it
+    float *xa_ = nullptr, *xr_ = nullptr;    // the running chunk's
+    float *routed_ = nullptr, *upd_ = nullptr;   // [R][E], upd_ with a row before it
     uint16_t* wide_ = nullptr;               // a block's MXFP8 matrices widened
     uint64_t wide_values_ = 0, wide_used_ = 0;
     std::vector<std::pair<const uint8_t*, const uint16_t*>> wide_at_;

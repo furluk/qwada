@@ -3,7 +3,7 @@
 #include "qwada/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
-#include "cutlass_project.cuh"
+#include "kernels/cuda/cutlass_project.cuh"
 
 namespace qwada::prefill::detail {
 namespace {

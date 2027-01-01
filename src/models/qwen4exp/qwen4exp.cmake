@@ -155,7 +155,7 @@ if(QWADA_CUTLASS AND _cutlass_include)
     src/models/qwen4exp/prefill/hc_cutlass.cu src/models/qwen4exp/prefill/qsa_cutlass.cu)
   target_sources(model_qwen4exp_prefill PRIVATE ${_prefill_cutlass})
   set_source_files_properties(${_prefill_cutlass} PROPERTIES
-    INCLUDE_DIRECTORIES "${_cutlass_include}" COMPILE_OPTIONS "--expt-relaxed-constexpr")
+    INCLUDE_DIRECTORIES "${_cutlass_include};${CMAKE_CURRENT_SOURCE_DIR}/src" COMPILE_OPTIONS "--expt-relaxed-constexpr")
   set_property(SOURCE src/models/qwen4exp/prefill/shared_expert.cpp src/models/qwen4exp/prefill/routing.cpp APPEND PROPERTY
     COMPILE_DEFINITIONS QWADA_SHARED_CUTLASS=1)
   add_executable(shared_cutlass_parity tests/models/qwen4exp/prefill/shared_cutlass_parity.cpp)

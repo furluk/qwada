@@ -16,7 +16,7 @@ The release has no BF16 copy of its routed experts: they were trained and publis
 | Residual streams, norms, convolutions, DeltaProduct state | FP32 | FP32 |
 | Attention cache | FP8 (E4M3, a power-of-two scale per 128 values); `--kv int8`: int8 with an absmax/127 scale | FP32 softmax |
 | Indexer scores | FP8 keys and queries | FP16 tensor-core products, which hold every E4M3 value exactly |
-| Image encoder | BF16 | BF16 activations, FP32 sums and residual |
+| Image encoder | BF16 | BF16 activations, FP32 sums and residual; FP16 queries, keys, values and attention weights |
 
 q8_1 activations are int8 codes with one scale per 32 values, made once per product from FP32 rows.
 

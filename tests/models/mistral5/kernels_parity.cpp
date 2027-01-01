@@ -98,6 +98,11 @@ float bf16(uint16_t v) {
     std::memcpy(&f, &u, 4);
     return f;
 }
+float fp16(uint16_t v) {
+    const int e = v >> 10 & 31, m = v & 1023;
+    const float f = e ? std::ldexp((float) (1024 + m), e - 25) : std::ldexp((float) m, -24);
+    return v >> 15 ? -f : f;
+}
 double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 struct Err {
     double num = 0, den = 0;
@@ -758,6 +763,44 @@ void selected_keys() {
     compare(4096, 50000, "one step");
 }
 
+// The encoder's attention of sharp and flat rows against one in double.
+void vision_attention() {
+    constexpr int H = 4, D = kVisionHead, W = H * D;
+    for (const int n : {64, 333, 1200}) {
+        const int R = n * W;
+        Dev<uint16_t> q((size_t) R), k((size_t) R), v((size_t) R), out((size_t) R);
+        for (const auto& [to, sd, seed] : {std::tuple{&q, 2.f, 911u}, {&k, 2.f, 912u}, {&v, 1.f, 913u}}) {
+            const std::vector<float> x = normals((size_t) R, sd, seed);
+            std::vector<uint16_t> h((size_t) R);
+            for (size_t i = 0; i < h.size(); ++i) {
+                const float a = std::fabs(x[i]);
+                int e = 0;
+                const float m = std::frexp(a, &e);
+                h[i] = (uint16_t) ((x[i] < 0 ? 0x8000 : 0) | (e < -12 ? 0 : (e + 14) << 10 | std::min(1023, (int) (m * 2048.f) - 1024)));
+            }
+            to->set(h);
+        }
+        v_attention(q.p, k.p, v.p, n, H, out.p, stream);
+        ck(cudaStreamSynchronize(stream), "v_attention");
+        const auto hq = q.host(), hk = k.host(), hv = v.host(), ho = out.host();
+        Err e;
+        for (const int r : {0, 1, n / 2, n - 9, n - 1})
+            for (int h = 0; h < H; ++h) {
+                const auto at = [&](const std::vector<uint16_t>& x, int row, int d) { return (double) fp16(x[((size_t) row * H + h) * D + d]); };
+                std::vector<double> p((size_t) n), y(D, 0.0);
+                for (int j = 0; j < n; ++j)
+                    for (int d = 0; d < D; ++d) p[(size_t) j] += at(hq, r, d) * at(hk, j, d) / std::sqrt((double) D);
+                const double top = *std::max_element(p.begin(), p.end());
+                double sum = 0;
+                for (double& x : p) sum += x = std::exp(x - top);
+                for (int j = 0; j < n; ++j)
+                    for (int d = 0; d < D; ++d) y[(size_t) d] += p[(size_t) j] / sum * at(hv, j, d);
+                for (int d = 0; d < D; ++d) e.add(bf16(ho[((size_t) r * H + h) * D + d]), y[(size_t) d]);
+            }
+        check(e.rel() < 3e-3, "v_attention, " + std::to_string(n) + " rows: " + sci(e.rel()));
+    }
+}
+
 // The products with the step behind them against the library's product and the step's own kernels: the same bits.
 void prompt_products() {
     constexpr int K = 3072, kMost = 13443;
@@ -1082,34 +1125,20 @@ void vision() {
                 const double v0 = qkv[((size_t) r * 3 + p) * V + j], v1 = qkv[((size_t) r * 3 + p) * V + j + 1];
                 const double want[2] = {v0 * std::cos(a) - v1 * std::sin(a), v0 * std::sin(a) + v1 * std::cos(a)};
                 for (int t = 0; t < 2; ++t) {
-                    const double got = bf16(part[p][(size_t) r * V + j + t]);
+                    const double got = fp16(part[p][(size_t) r * V + j + t]);
                     rope.add(got, want[t]);
                     worst = std::max(worst, rel(got, want[t], 1e-2));
                 }
             }
-    check(worst <= 1.0 / 200, "v_qkv_rope " + sci(worst) + ", overall " + sci(rope.rel()));
+    check(worst <= 1.0 / 1000, "v_qkv_rope " + sci(worst) + ", overall " + sci(rope.rel()));
 
-    constexpr int S = 37, N = 4 * 23 * 7;
-    const auto s = normals((size_t) S * N, 4.f, 904);
-    Dev<float> d_s(s);
-    Dev<uint16_t> d_p((size_t) S * N);
-    v_softmax_bf16(d_s.p, S, N, d_p.p, stream);
     const auto gu = normals((size_t) n * 2 * F, 2.f, 905);
     Dev<float> d_gu(gu);
     Dev<uint16_t> d_act((size_t) n * F), d_g((size_t) n * V);
     v_swiglu(d_gu.p, n, F, d_act.p, stream);
     v_gelu_bf16(d_x.p, (int64_t) n * V, d_g.p, stream);
-    ck(cudaStreamSynchronize(stream), "v_softmax_bf16");
-    const auto prob = d_p.host(), act = d_act.host(), ge = d_g.host();
-    worst = 0;
-    for (int r = 0; r < S; ++r) {
-        const float* row = s.data() + (size_t) r * N;
-        const double top = *std::max_element(row, row + N);
-        double sum = 0;
-        for (int i = 0; i < N; ++i) sum += std::exp(row[i] - top);
-        for (int i = 0; i < N; ++i) worst = std::max(worst, rel(bf16(prob[(size_t) r * N + i]), std::exp(row[i] - top) / sum, 1e-30));
-    }
-    check(worst <= 1.0 / 250, "v_softmax_bf16 " + sci(worst));
+    ck(cudaStreamSynchronize(stream), "v_swiglu");
+    const auto act = d_act.host(), ge = d_g.host();
     worst = 0;
     for (int r = 0; r < n; ++r)
         for (int i = 0; i < F; ++i) {
@@ -1136,14 +1165,14 @@ void vision() {
 
     if (!timed) return;
     // a picture of 32 x 32 cells
-    constexpr int G = 64, P = G * G, Q = H * 256;
-    Dev<float> big(std::max<size_t>((size_t) P * 3 * V, (size_t) Q * P)), pic((size_t) P * pp);
-    Dev<uint16_t> a((size_t) P * V), b((size_t) P * V), c((size_t) P * V), pr((size_t) Q * P);
+    constexpr int G = 64, P = G * G;
+    Dev<float> big((size_t) P * 3 * V), pic((size_t) P * pp);
+    Dev<uint16_t> a((size_t) P * V), b((size_t) P * V), c((size_t) P * V), pr((size_t) P * V);
     const auto line = [](const char* what, const std::function<void()>& call) { std::printf("    %-24s  %d patches %8.1f us\n", what, P, median_us(call)); };
     line("v_patches", [&] { v_patches(pic.p, G, G, patch, big.p, stream); });
     line("v_rms_bf16", [&] { v_rms_bf16(big.p, d_w.p, P, V, 1e-5f, a.p, stream); });
     line("v_qkv_rope", [&] { v_qkv_rope(big.p, P, G, H, hd, 1e4f, a.p, b.p, c.p, stream); });
-    line("v_softmax_bf16, 256 rows", [&] { v_softmax_bf16(big.p, Q, P, pr.p, stream); });
+    line("v_attention", [&] { v_attention(a.p, b.p, c.p, P, H, pr.p, stream); });
     line("v_swiglu, a quarter", [&] { v_swiglu(big.p, P / 4, F, a.p, stream); });
     line("v_unfold2", [&] { v_unfold2(a.p, G, G, V, b.p, stream); });
     line("v_gelu_bf16", [&] { v_gelu_bf16(big.p, (int64_t) P / 4 * W, b.p, stream); });
@@ -1170,6 +1199,7 @@ int main(int argc, char** argv) {
         prompt_products();
         draft_picks();
         vision();
+        vision_attention();
         doorbell();
         hidden_rows();
     } catch (const std::exception& e) {

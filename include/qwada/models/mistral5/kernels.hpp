@@ -276,13 +276,15 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream);
 /// rms(x[r]) * w (eps) rounded to BF16: x [rows][n] fp32, out [rows][n] BF16 (as uint16_t).
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream);
-/// The fused q|k|v product [rows][3 * heads * hd] to BF16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary
+constexpr int kVisionHead = 128;   ///< values of an encoder head
+/// The fused q|k|v product [rows][3 * heads * hd] to FP16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary
 /// table: a row at grid (y, x) of a grid `gx` wide turns pair i (values 2i, 2i + 1) of a head by y * f(2i) when
 /// i < hd / 4, else by x * f(2(i - hd / 4) + 1), f(m) = theta^(-2m / hd).
 void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
                 void* stream);
-/// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities.
-void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
+/// Every row's attention over all n rows, `heads` heads of kVisionHead values: FP16 q, k, v [n][heads * kVisionHead], FP32 scores
+/// and sums, FP16 weights relative to the largest so far, BF16 out [n][heads * kVisionHead].
+void v_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, int n, int heads, uint16_t* out, void* stream);
 /// silu(gu[r][0..f)) * gu[r][f..2f) to BF16 [rows][f].
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (BF16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's

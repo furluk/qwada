@@ -7,7 +7,8 @@ add_library(model_mistral5_kernels STATIC
   src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/sdsa_select.cu
   src/models/mistral5/kernels/streams.cu
-  src/models/mistral5/kernels/vision.cu)
+  src/models/mistral5/kernels/vision.cu
+  src/models/mistral5/kernels/vision_attention.cu)
 target_include_directories(model_mistral5_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_mistral5_kernels PUBLIC kernels)
 include(${CMAKE_CURRENT_LIST_DIR}/../../../cmake/cutlass.cmake)

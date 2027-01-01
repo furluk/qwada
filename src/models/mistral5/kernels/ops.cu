@@ -177,6 +177,19 @@ __device__ __forceinline__ void conv_taps(const float* __restrict__ w, int cols,
     for (int j = 0; j < kMaxTaps; ++j) wt[j] = j < taps && c < cols ? w[(size_t) c * taps + j] : 0.f;
 }
 
+// The 128 threads' decays and betas of a row: abo from abr, which may be the same.
+__device__ __forceinline__ void gdp_rates_row(const float* abr, float* abo, const float* __restrict__ a_log,
+                                              const float* __restrict__ dt_bias, int heads, int n) {
+    for (int i = threadIdx.x; i < heads * (1 + n); i += kGdpK) {
+        const float x = abr[i];
+        abo[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+    }
+}
+__global__ void gdp_rates_kernel(float* ab, int64_t ld, const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads, int n) {
+    float* const row = ab + (size_t) blockIdx.x * ld;
+    gdp_rates_row(row, row, a_log, dt_bias, heads, n);
+}
+
 __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, int64_t ld, const float (&wt)[kMaxTaps],
                                               const float* __restrict__ state, int cols, int taps, float* __restrict__ out,
                                               float* __restrict__ in_copy, const float* ab, float* ab_out, int64_t ld_ab,
@@ -185,12 +198,7 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
     const int t = threadIdx.x;
     const int nvec = cols / kGdpK;
     if (vec == nvec) {   // the decay and the betas
-        const float* abr = ab + (size_t) r * ld_ab;
-        float* abo = ab_out + (size_t) rec * ld_ab;
-        for (int i = t; i < heads * (1 + n); i += kGdpK) {
-            const float x = abr[i];
-            abo[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
-        }
+        gdp_rates_row(ab + (size_t) r * ld_ab, ab_out + (size_t) rec * ld_ab, a_log, dt_bias, heads, n);
         return;
     }
     const int c = vec * kGdpK + t;
@@ -447,6 +455,12 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
                    (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, (const float*) ab, rec ? rec->ab : ab,
                    ld_ab, a_log, dt_bias, s.heads, s.n, rec ? rec->at : nullptr, rec ? rec->state : (int64_t) 0);
     check("gdp_conv_prep");
+}
+
+void gdp_rates(float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s, void* stream) {
+    if (rows <= 0) return;
+    launch(gdp_rates_kernel, dim3((unsigned) rows), dim3(kGdpK), 0, (cudaStream_t) stream, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
+    check("gdp_rates");
 }
 
 namespace {

@@ -10,8 +10,10 @@
 
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
+#include "models/mistral5/kernels/prompt_products.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -756,6 +758,73 @@ void selected_keys() {
     compare(4096, 50000, "one step");
 }
 
+// The products with the step behind them against the library's product and the step's own kernels: the same bits.
+void prompt_products() {
+    constexpr int K = 3072, kMost = 13443;
+    const GdpShape s;
+    const int cc = s.conv_cols(), P = cc + s.out_cols(), lab = s.heads * (1 + s.n), last = (s.conv - 1) * cc;
+    std::mt19937 rng(53);
+    std::normal_distribution<float> nd;
+    const auto normal = [&](size_t n, float scale) {
+        std::vector<float> v(n);
+        for (float& x : v) x = scale * nd(rng);
+        return v;
+    };
+    Dev<uint16_t> x((size_t) kMost * K), w((size_t) P * K);
+    for (const auto& [to, scale] : {std::pair{&x, 1.f}, {&w, 0.02f}}) {
+        const Dev<float> from(normal(to->n, scale));
+        qwada::kernels::f32_to_bf16_bulk(from.p, to->p, (int64_t) to->n, stream);
+        ck(cudaStreamSynchronize(stream), "sync");
+    }
+    const Dev<float> taps(normal((size_t) cc * s.conv, 0.5f)), zero(std::vector<float>((size_t) lab, 0.f));
+    const std::vector<float> before = normal((size_t) last, 1.f);
+    Dev<float> raw((size_t) kMost * P), ab((size_t) kMost * lab);
+    cublasHandle_t blas = nullptr;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS");
+    const auto product = [&](int cols, int rows) {
+        const float one = 1.f, none = 0.f;
+        if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, K, &one, w.p, CUDA_R_16BF, K, x.p, CUDA_R_16BF, K, &none, raw.p, CUDA_R_32F,
+                         cols, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasGemmEx");
+    };
+    for (const auto& [cols, rows] : {std::pair{4096, 3000}, {4096, kMost}, {12288, 1500}, {12288, kMost}}) {
+        Dev<uint16_t> a((size_t) rows * cols), b((size_t) rows * cols);
+        const auto apart = [&] { product(cols, rows), relu2_bf16(raw.p, a.p, (int64_t) rows * cols, 10.f, stream); };
+        const auto fused = [&] { return relu2_product(w.p, cols, K, x.p, rows, 10.f, b.p, stream); };
+        if (!fused()) {
+            std::printf("  relu2_product: not in this build\n");
+            break;
+        }
+        apart();
+        ck(cudaStreamSynchronize(stream), "sync");
+        check(same(a.host(), b.host()), "relu2_product: the library's product and relu2_bf16, " + std::to_string(rows) + " rows");
+        if (timed) std::printf("    %d rows of %d: apart %.0f us, relu2_product %.0f us\n", rows, cols, median_us(apart), median_us([&] { fused(); }));
+    }
+    for (const int rows : {6913, 7040, 9002, kMost}) {
+        const size_t n = (size_t) rows * cc;
+        Dev<float> ca(n), cb(n), sa(before), sb(before), ga((size_t) rows * s.out_cols()), tails(gdp_tail_floats(rows, s));
+        const auto apart = [&] {
+            product(P, rows);
+            gdp_conv_prep(raw.p, P, taps.p, sa.p, rows, s, ca.p, nullptr, ab.p, lab, zero.p, zero.p, stream);
+            gdp_conv_commit(raw.p, P, 0, sa.p, 1, rows, s, stream);
+        };
+        const auto fused = [&] { return gdp_in_product(w.p, K, x.p, rows, s, taps.p, sb.p, tails.p, cb.p, ga.p, stream); };
+        if (!fused()) {
+            std::printf("  gdp_in_product: not in this build\n");
+            break;
+        }
+        apart();
+        std::vector<float> gate((size_t) rows * s.out_cols());
+        const size_t line = (size_t) s.out_cols() * 4;
+        ck(cudaStreamSynchronize(stream), "sync");
+        ck(cudaMemcpy2D(gate.data(), line, raw.p + cc, (size_t) P * 4, line, (size_t) rows, cudaMemcpyDeviceToHost), "gate");
+        check(same(ca.host(), cb.host()) && same(sa.host(), sb.host()) && same(gate, ga.host()),
+              "gdp_in_product: the library's product, gdp_conv_prep and _commit, " + std::to_string(rows) + " rows");
+        if (timed) std::printf("    %d rows: apart %.0f us, gdp_in_product %.0f us\n", rows, median_us(apart), median_us([&] { fused(); }));
+    }
+    cublasDestroy(blas);
+}
+
 // The drafter's pick against the row's argmax and softmax in double.
 void draft_picks() {
     std::mt19937 rng(11);
@@ -1098,6 +1167,7 @@ int main(int argc, char** argv) {
         sdsa(KvFmt::Int8, 3000, "int8");
         sdsa(KvFmt::Bf16, 3000, "bf16");
         selected_keys();
+        prompt_products();
         draft_picks();
         vision();
         doorbell();

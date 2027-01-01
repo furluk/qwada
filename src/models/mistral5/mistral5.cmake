@@ -10,6 +10,14 @@ add_library(model_mistral5_kernels STATIC
   src/models/mistral5/kernels/vision.cu)
 target_include_directories(model_mistral5_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_mistral5_kernels PUBLIC kernels)
+include(${CMAKE_CURRENT_LIST_DIR}/../../../cmake/cutlass.cmake)
+if(QWADA_CUTLASS AND _cutlass_include)
+  target_sources(model_mistral5_kernels PRIVATE src/models/mistral5/kernels/prompt_products_cutlass.cu)
+  set_source_files_properties(src/models/mistral5/kernels/prompt_products_cutlass.cu PROPERTIES
+    INCLUDE_DIRECTORIES "${_cutlass_include}" COMPILE_OPTIONS "--expt-relaxed-constexpr")
+else()
+  target_sources(model_mistral5_kernels PRIVATE src/models/mistral5/kernels/prompt_products_none.cpp)
+endif()
 
 add_library(model_mistral5 STATIC
   src/models/mistral5/adapter.cpp
@@ -49,8 +57,8 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
   qwada_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
   add_executable(mistral5_kernels_parity tests/models/mistral5/kernels_parity.cpp)
-  target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(mistral5_kernels_parity PRIVATE model_mistral5_kernels ${_gpu_runtime_target})
+  target_include_directories(mistral5_kernels_parity PRIVATE src ${_gpu_include_directories})
+  target_link_libraries(mistral5_kernels_parity PRIVATE model_mistral5_kernels ${_gpu_blas_target} ${_gpu_runtime_target})
   qwada_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
   set_tests_properties(mistral5_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(mistral5_cells_test tests/models/mistral5/cells_test.cpp)

@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt_blocks.cpp - see prompt.hpp: a pass and its blocks.
 #include "models/mistral5/bump.hpp"
+#include "models/mistral5/kernels/prompt_products.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/router.hpp"
@@ -23,10 +24,23 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
     const GdpShape& s = g_.gdp;
     const int64_t cc = s.conv_cols(), P = b.gdp.in.rows, lab = gdp_prompt_ab_cols(s);
     const Halves x = halves(xa_);
-    product(b.gdp.in, x.hi, c.rows, w.proj);
     product(b.gdp.ab, x, c.rows, w.ab, lab);
+    const auto state = [&](const Run& r) { return r.st->gs + (size_t) b.state * s.heads * kGdpV * kGdpK; };
+    if (c.runs.size() == 1) {
+        const Run& r = c.runs[0];
+        float* hist = r.st->gconv + (size_t) b.state * (s.conv - 1) * cc;
+        float *gate = w.proj, *tails = w.proj + (size_t) c.rows * s.out_cols();   // in the room of the raw product
+        if (gdp_in_product(widened(b.gdp.in), b.gdp.in.K, x.hi, c.rows, s, b.gdp.conv, hist, tails, w.conv, gate, st_)) {
+            gdp_rates(w.ab, lab, b.gdp.a_log, b.gdp.dt_bias, c.rows, s, st_);
+            gdp_scan_prompt(w.conv, w.ab, lab, state(r), state(r), c.rows, s, w.go, st_);
+            gdp_gate_norm(w.go, gate, s.out_cols(), b.gdp.norm, g_.rms_eps, c.rows, s, nullptr, nullptr, st_, w.gn);
+            product(b.gdp.out, w.gn, c.rows, upd_);
+            return;
+        }
+    }
+    product(b.gdp.in, x.hi, c.rows, w.proj);
     for (const Run& r : c.runs) {
-        float* gs = r.st->gs + (size_t) b.state * s.heads * kGdpV * kGdpK;
+        float* gs = state(r);
         float* hist = r.st->gconv + (size_t) b.state * (s.conv - 1) * cc;
         const float* proj = w.proj + (size_t) r.at * P;
         float *conv = w.conv + (size_t) r.at * cc, *ab = w.ab + (size_t) r.at * lab;
@@ -348,8 +362,11 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows) {
     MlpBuf w;
     Bump a{scratch_, 0};
     lay(w, a, R_);
-    product(up, halves(xr_).hi, rows, w.v);
-    relu2_bf16(w.v, w.h, (int64_t) rows * up.rows, g_.clamp, st_);
+    const uint16_t* x = halves(xr_).hi;
+    if (!relu2_product(widened(up), (int) up.rows, (int) up.K, x, rows, g_.clamp, w.h, st_)) {
+        product(up, x, rows, w.v);
+        relu2_bf16(w.v, w.h, (int64_t) rows * up.rows, g_.clamp, st_);
+    }
     product(down, w.h, rows, upd_);
 }
 

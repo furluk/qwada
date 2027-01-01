@@ -34,6 +34,8 @@ QwAda 基准测试使用 `Qwen3.8-FN-UD-IQ4_XS.basalt`。[上游模型包仓库]
   `elastic KV: ...` 给出具体数字。使用 `--kv-resident N` 时，会话的 K/V 占用到 N 个 cell 后不再增加 VRAM，其余从 RAM
   读取；索引键仍随会话增长。`--kv-resident auto` 让 N 随负载变化：每个工作中的会话 20,480 个 cell，专家留有空闲 VRAM
   时更多。VRAM 不足时最大的 K/V 先缩小，无需复制。全部 K/V 同时保存在 pinned RAM 中。
+  因此空闲会话只需复制索引键即可让出 VRAM：在 Qwen4 上，1M token 需要 1.6 GiB RAM。会话保留自己的槽位；如果
+  `--conversation-cache-min-free-mib` 之上没有这么多 RAM，它就留在 VRAM 中。
   使用 `--kv-ram-mib N` 时，这部分 RAM 由所有槽位共用，共 N MiB：会话只在 K/V 放不进 VRAM 时才占用（以链路速度复制一次），
   空闲会话先让出，放不下的会话整个留在 VRAM 中。
 

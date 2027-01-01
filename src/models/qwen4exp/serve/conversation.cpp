@@ -413,6 +413,7 @@ void QfnRuntime::capture_idle() {
         return;
     }
     if ((int64_t) live.size() < o.conversation_cache_min_tokens || capture_interrupted()) return;
+    if (keys_in_ram.contains(ss.qsa_states)) return;
     ckd_state_finish();   // a parked conversation's cells go on: nothing here touches the conversations in the cache
     std::string why;
     if (mtp_on && !mtp.use_main(why)) return;
@@ -518,7 +519,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (mtp_on && !mtp.use_main(se)) se.clear();
     const bool slot0_cached = slot0_is_solo && !bs.empty() && bs[0].cached;
     const bool solo_holds = live_ok && !live.empty() && !slot0_cached;
-    if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached, disk_prefix, solo_draft_in0 ? 0 : -1);
+    if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached) && keys_back(ss, se)) spill(ss, live, live_imgs, checks, cvec_cached, disk_prefix, solo_draft_in0 ? 0 : -1);
     if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
@@ -527,6 +528,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
             se.clear();
             continue;
         }
+        if (!keys_back(*bslot_ss[0][(size_t) b], se)) { se.clear(); continue; }
         make_view(rviews[(size_t) b], b);
         spill(rviews[(size_t) b], sl.ids, sl.imgs, sl.checks, sl.cvec, sl.disk_prefix, b);
     }
@@ -544,7 +546,7 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const qwada::core::Ses
     const double now = busy_now();
     auto holds = [&](const qwada::core::SessionState& u, double since) {
         return (s == nullptr || u.qsa_states != s->qsa_states) && (any || now - since >= kParkAfterBusy) &&
-               qwada::core::session_kv_cells(u) > kv_base(u);
+               qwada::core::session_kv_cells(u) > kv_base(u) && !keys_in_ram.contains(u.qsa_states);
     };
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
@@ -560,8 +562,8 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const qwada::core::Ses
 }
 
 // The VRAM session `s` is `need` bytes short of comes first from the KV idle conversations hold (idle_list), each
-// moved out whole by park_one.  Returns the bytes given back, -1 when cells could not be given back.  The device is
-// idle.  `in_shared_ram`: only those that hold some of it.  `drop`: see park_one.
+// kept in its slot by keys_to_ram, else moved out whole by park_one.  Returns the bytes given back, -1 when cells could
+// not be given back.  The device is idle.  `in_shared_ram`: only those that hold some of it.  `drop`: see park_one.
 int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e,
                               bool in_shared_ram, bool drop) {
     int64_t given = 0;
@@ -572,7 +574,7 @@ int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, 
         if (in_shared_ram && qwada::core::session_kv_ram_cells(u) == 0) continue;
         const uint64_t had = qwada::core::session_kv_mapped_bytes(u);
         const int64_t granted = draft_budget;
-        if (!park_one(b, e, drop)) {
+        if (!keys_to_ram(b, e) && (!e.empty() || !park_one(b, e, drop))) {
             if (!e.empty()) return -1;
             continue;
         }
@@ -582,16 +584,20 @@ int64_t QfnRuntime::park_idle(const qwada::core::SessionState* s, int64_t need, 
 }
 
 // An idle engine (no request, no slot decoding): one idle conversation whose time is up leaves VRAM and the expert
-// cache maps what it held, while the cache is below its full size.  Its cells are copied beside what comes next and go
-// back after that (kv_late).  False when none went (`e` set on a failure).
+// cache maps what it held, while the cache is below its full size.  One that keys_to_ram does not take is copied beside
+// what comes next, and its cells go back after that (kv_late).  False when none went (`e` set on a failure).
 bool QfnRuntime::park_idle_engine(std::string& e) {
     if (kv_late && !kvd.copied()) return true;
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes() || idle_list(nullptr, false).empty())
         return false;
     if (!kv_drain(e)) return false;
     if (kvd.ready() && stages.empty() && !(dflash2 && dflash2->uses_mtp())) {
-        for (const auto& idle : idle_list(nullptr, false))
-            if (park_one(idle.second, e, false, true) || !e.empty()) return e.empty();
+        for (const auto& [since, b] : idle_list(nullptr, false)) {
+            const qwada::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
+            const uint64_t had = qwada::core::session_kv_mapped_bytes(u);
+            if (keys_to_ram(b, e)) return cache_regrow((int64_t) (had - qwada::core::session_kv_mapped_bytes(u)), e);
+            if (!e.empty() || park_one(b, e, false, true) || !e.empty()) return e.empty();
+        }
         return false;
     }
     const int64_t before = xcache.slots();

@@ -498,6 +498,15 @@ private:
     std::vector<std::pair<double, int>> idle_list(const qwada::core::SessionState* s, bool any);
     int64_t park_idle(const qwada::core::SessionState* s, int64_t need, bool any, std::string& e, bool in_shared_ram = false, bool drop = false);
     bool park_one(int b, std::string& e, bool drop = false, bool beside = false);
+    /// Idle conversations that keep their slot while others use their VRAM: their keys, by session (qsa_states).
+    struct KeysInRam {
+        struct Free { void operator()(uint8_t* p) const { cudaFreeHost(p); } };
+        int64_t cells = 0;
+        std::unique_ptr<uint8_t, Free> ram;
+    };
+    std::map<const qwada::core::QsaState*, KeysInRam> keys_in_ram{};
+    bool keys_to_ram(int b, std::string& e);
+    bool keys_back(qwada::core::SessionState& s, std::string& e);
     bool park_idle_engine(std::string& e) override;
     Flow enc_command(const std::string& cmd) override;
     bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) override;

@@ -91,7 +91,7 @@ Flow QfnRuntime::read_joint(std::vector<qwada::program::serve::JointRead>& reads
         const qwada::core::SessionState& s = parts[i].slot > 0 ? *bslot_ss[0][(size_t) parts[i].slot] : ss;
         const int64_t cells = qwada::core::session_kv_cells(s), upto = (int64_t) parts[i].ids.size();
         // (a streamed conversation longer than its pool is read alone, from the host copy)
-        if ((cells >= 0 && cells < upto) || !qwada::core::session_kv_bring_home(s, g, upto)) {
+        if ((cells >= 0 && cells < upto) || keys_in_ram.contains(s.qsa_states) || !qwada::core::session_kv_bring_home(s, g, upto)) {
             total -= parts[i].to - parts[i].from;
             parts.erase(parts.begin() + (std::ptrdiff_t) i);
             from.erase(from.begin() + (std::ptrdiff_t) i);

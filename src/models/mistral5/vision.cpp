@@ -3,6 +3,7 @@
 #include "models/mistral5/vision.hpp"
 
 #include "qwada/kernels/row_norm.hpp"
+#include "models/mistral5/kernels/fused_products.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 #include "qwada/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
@@ -124,6 +125,13 @@ void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>
 }
 
 // ---- the encoder
+
+// The gate|up matrix, 2 * f rows of `line` bytes with the gates first, in v_swiglu's order: eight of them, then their values.
+void interleave_gates(const uint8_t* from, uint8_t* to, int f, size_t line) {
+    const size_t run = 8 * line, half = (size_t) f * line;
+    for (size_t at = 0; at < half; at += run)
+        for (int part = 0; part < 2; ++part) std::memcpy(to + 2 * at + part * run, from + part * half + at, run);
+}
 
 struct LayerSlices {
     uint64_t qkv = 0, out = 0, gate_up = 0, down = 0, attn_norm = 0, ffn_norm = 0, bytes = 0;
@@ -270,16 +278,18 @@ bool ImageEncoder::load(const Pack& pack, int fd, int max_rows, core::LoadProgre
             }
         }
     }
+    std::vector<uint8_t> gates((size_t) 2 * F * W * 2);
     for (int l = 0; l < m->layers; ++l) {
         uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
         const std::string b = "v.blk." + std::to_string(l) + ".";
         if (!read(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv) ||
             !read(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out) ||
-            !read(b + "ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, base + ls.gate_up) ||
+            !read(b + "ffn_gate_up", kTypeBF16, gates.size(), gates.data()) ||
             !read(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down) ||
             !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
             !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
             return false;
+        interleave_gates(gates.data(), base + ls.gate_up, F, (size_t) W * 2);
     }
     impl_ = std::move(m);
     return true;
@@ -368,18 +378,23 @@ bool ImageEncoder::run(const Picture& pic, uint8_t* region, const std::function<
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             float* qkv = (float*) r.big;
             v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
-            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_32F, false)) break;
-            v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
+            if (!v_qkv_product(qkv_w, r.h, n, gx, H, m.theta, r.q, r.k, r.v, s)) {
+                if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_32F, false)) break;
+                v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
+            }
             v_attention(r.q, r.k, r.v, n, H, r.h, s);
             if (!linear(r.h, L + m.ls.out, r.x, n, W, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             v_rms_bf16(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, r.h, s);
-            // the MLP a chunk of rows at a time: gate|up fp32, then the gated product BF16 after it
+            const uint16_t* gate_up = (const uint16_t*) (L + m.ls.gate_up);
+            const bool fused = v_swiglu_product(gate_up, F, W, r.h, n, (uint16_t*) r.big, s);
+            if (fused && !linear(r.big, L + m.ls.down, r.x, n, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
+            // else a chunk of rows at a time: gate|up fp32, then the gated product BF16 after it
             const int chunk = (int) std::max<uint64_t>(1, std::min<uint64_t>(n, r.big_bytes / ((uint64_t) F * 10)));
-            for (int r0 = 0; ok && r0 < n; r0 += chunk) {
+            for (int r0 = fused ? n : 0; ok && r0 < n; r0 += chunk) {
                 const int rc = std::min(chunk, n - r0);
                 float* gu = (float*) r.big;
                 uint16_t* act = (uint16_t*) (r.big + (uint64_t) rc * 2 * F * 4);
-                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_32F, false)) break;
+                if (!linear(r.h + (size_t) r0 * W, gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_32F, false)) break;
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }

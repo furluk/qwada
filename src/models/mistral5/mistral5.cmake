@@ -13,11 +13,12 @@ target_include_directories(model_mistral5_kernels PRIVATE ${CMAKE_CURRENT_SOURCE
 target_link_libraries(model_mistral5_kernels PUBLIC kernels)
 include(${CMAKE_CURRENT_LIST_DIR}/../../../cmake/cutlass.cmake)
 if(QWADA_CUTLASS AND _cutlass_include)
-  target_sources(model_mistral5_kernels PRIVATE src/models/mistral5/kernels/prompt_products_cutlass.cu)
-  set_source_files_properties(src/models/mistral5/kernels/prompt_products_cutlass.cu PROPERTIES
+  set(_mistral5_fused src/models/mistral5/kernels/prompt_products_cutlass.cu src/models/mistral5/kernels/vision_products_cutlass.cu)
+  target_sources(model_mistral5_kernels PRIVATE ${_mistral5_fused})
+  set_source_files_properties(${_mistral5_fused} PROPERTIES
     INCLUDE_DIRECTORIES "${_cutlass_include}" COMPILE_OPTIONS "--expt-relaxed-constexpr")
 else()
-  target_sources(model_mistral5_kernels PRIVATE src/models/mistral5/kernels/prompt_products_none.cpp)
+  target_sources(model_mistral5_kernels PRIVATE src/models/mistral5/kernels/fused_products_none.cpp)
 endif()
 
 add_library(model_mistral5 STATIC

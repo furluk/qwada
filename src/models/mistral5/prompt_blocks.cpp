@@ -1,6 +1,6 @@
 // src/models/mistral5/prompt_blocks.cpp - see prompt.hpp: a pass and its blocks.
 #include "models/mistral5/bump.hpp"
-#include "models/mistral5/kernels/prompt_products.hpp"
+#include "models/mistral5/kernels/fused_products.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/router.hpp"

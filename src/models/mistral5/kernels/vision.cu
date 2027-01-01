@@ -1,6 +1,7 @@
 // src/models/mistral5/kernels/vision.cu - the image encoder's steps between its cuBLAS products
 // (qwada/models/mistral5/kernels.hpp, adapted from Basalt). A block per row where a row reduces, its sums in a fixed order.
 #include "qwada/models/mistral5/kernels.hpp"
+#include "vision_steps.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -72,27 +73,19 @@ __global__ void qkv_rope_kernel(const float* qkv, int gx, int heads, int hd, flo
         for (int i = threadIdx.x; i < W; i += blockDim.x) dst[i] = to_fp16(src[i]);
         return;
     }
-    const float y = (float) (r / gx), x = (float) (r % gx);
-    const int half = hd / 2;
     for (int j = threadIdx.x; j < W / 2; j += blockDim.x) {
-        const int i = j % half;   // the pair within its head
-        // f[i]: freqs[::2] for the rows' half, freqs[1::2] for the columns'; freqs[m] = theta^(-2m / hd)
-        const int m = i < half / 2 ? 2 * i : 2 * (i - half / 2) + 1;
-        const float f = exp2f(-2.f * (float) m / (float) hd * log2_theta);
-        const float ang = (i < half / 2 ? y : x) * f;
-        float sn, cs;
-        sincosf(ang, &sn, &cs);
-        const float a = src[2 * j], b = src[2 * j + 1];
-        dst[2 * j] = to_fp16(a * cs - b * sn);
-        dst[2 * j + 1] = to_fp16(a * sn + b * cs);
+        float a = src[2 * j], b = src[2 * j + 1];
+        v_turn(r, gx, j % (hd / 2), hd, log2_theta, a, b);
+        dst[2 * j] = to_fp16(a);
+        dst[2 * j + 1] = to_fp16(b);
     }
 }
 
 __global__ void swiglu_kernel(const float* gu, int f, uint16_t* out) {
     const float* row = gu + (size_t) blockIdx.x * 2 * f;
     for (int i = threadIdx.x; i < f; i += blockDim.x) {
-        const float g = row[i];
-        out[(size_t) blockIdx.x * f + i] = to_bf16(g / (1.f + __expf(-g)) * row[f + i]);
+        const int gate = i / kGateRun * 2 * kGateRun + i % kGateRun;
+        out[(size_t) blockIdx.x * f + i] = to_bf16(v_gated(row[gate], row[gate + kGateRun]));
     }
 }
 

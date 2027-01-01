@@ -10,7 +10,7 @@
 
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
-#include "models/mistral5/kernels/prompt_products.hpp"
+#include "models/mistral5/kernels/fused_products.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 
 #include <cublas_v2.h>
@@ -802,7 +802,7 @@ void vision_attention() {
 }
 
 // The products with the step behind them against the library's product and the step's own kernels: the same bits.
-void prompt_products() {
+void fused_products() {
     constexpr int K = 3072, kMost = 13443;
     const GdpShape s;
     const int cc = s.conv_cols(), P = cc + s.out_cols(), lab = s.heads * (1 + s.n), last = (s.conv - 1) * cc;
@@ -864,6 +864,53 @@ void prompt_products() {
         check(same(ca.host(), cb.host()) && same(sa.host(), sb.host()) && same(gate, ga.host()),
               "gdp_in_product: the library's product, gdp_conv_prep and _commit, " + std::to_string(rows) + " rows");
         if (timed) std::printf("    %d rows: apart %.0f us, gdp_in_product %.0f us\n", rows, median_us(apart), median_us([&] { fused(); }));
+    }
+    cublasDestroy(blas);
+}
+
+// The encoder's products with the step behind them against the library's product and the step.
+void vision_products() {
+    constexpr int H = 16, W = H * kVisionHead, F = 6144, kMost = 12100;
+    Dev<uint16_t> x((size_t) kMost * W), w((size_t) 2 * F * W);
+    for (const auto& [to, scale, seed] : {std::tuple{&x, 1.f, 921u}, {&w, 0.03f, 922u}}) {
+        const Dev<float> from(normals(to->n, scale, seed));
+        qwada::kernels::f32_to_bf16_bulk(from.p, to->p, (int64_t) to->n, stream);
+        ck(cudaStreamSynchronize(stream), "sync");
+    }
+    Dev<float> raw((size_t) kMost * 2 * F);
+    cublasHandle_t blas = nullptr;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS");
+    const auto product = [&](int cols, int rows) {
+        const float one = 1.f, none = 0.f;
+        if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, W, &one, w.p, CUDA_R_16BF, W, x.p, CUDA_R_16BF, W, &none, raw.p, CUDA_R_32F,
+                         cols, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasGemmEx");
+    };
+    for (const auto& [rows, gx] : {std::pair{1024, 32}, {4144, 74}, {6820, 110}, {kMost, 110}}) {
+        const size_t n = (size_t) rows * W;
+        Dev<uint16_t> q(n), k(n), v(n), q2(n), k2(n), v2(n), g((size_t) rows * F), g2((size_t) rows * F);
+        const auto qkv = [&, rows = rows, gx = gx] { product(3 * W, rows), v_qkv_rope(raw.p, rows, gx, H, kVisionHead, 1e4f, q.p, k.p, v.p, stream); };
+        const auto qkv_fused = [&, rows = rows, gx = gx] { return v_qkv_product(w.p, x.p, rows, gx, H, 1e4f, q2.p, k2.p, v2.p, stream); };
+        const auto gated = [&, rows = rows] { product(2 * F, rows), v_swiglu(raw.p, rows, F, g.p, stream); };
+        const auto gated_fused = [&, rows = rows] { return v_swiglu_product(w.p, F, W, x.p, rows, g2.p, stream); };
+        if (!qkv_fused() || !gated_fused()) {
+            std::printf("  v_qkv_product: not in this build\n");
+            break;
+        }
+        qkv(), gated();
+        ck(cudaStreamSynchronize(stream), "sync");
+        // the library may add up in another order: then the values differ in their last bits
+        const auto near = [&](const Dev<uint16_t>& a, const Dev<uint16_t>& b, float (*value)(uint16_t), double most, const std::string& what) {
+            const auto ha = a.host(), hb = b.host();
+            Err e;
+            for (size_t i = 0; i < ha.size(); ++i) e.add(value(hb[i]), value(ha[i]));
+            check(e.rel() <= most, what + ", " + std::to_string(rows) + " rows: " + (same(ha, hb) ? "the library's bits" : sci(e.rel())));
+        };
+        near(q, q2, fp16, 1e-4, "v_qkv_product q"), near(k, k2, fp16, 1e-4, "v_qkv_product k"), near(v, v2, fp16, 1e-4, "v_qkv_product v");
+        near(g, g2, bf16, 1e-3, "v_swiglu_product");
+        if (timed)
+            std::printf("    %d rows: apart %.0f and %.0f us, v_qkv_product %.0f us, v_swiglu_product %.0f us\n", rows, median_us(qkv), median_us(gated),
+                        median_us([&] { qkv_fused(); }), median_us([&] { gated_fused(); }));
     }
     cublasDestroy(blas);
 }
@@ -1142,8 +1189,8 @@ void vision() {
     worst = 0;
     for (int r = 0; r < n; ++r)
         for (int i = 0; i < F; ++i) {
-            const double g = gu[(size_t) r * 2 * F + i];
-            worst = std::max(worst, rel(bf16(act[(size_t) r * F + i]), g * sigmoid(g) * gu[(size_t) r * 2 * F + F + i], 1e-30));
+            const float* gate = &gu[(size_t) r * 2 * F + i / 8 * 16 + i % 8];   // its value eight on
+            worst = std::max(worst, rel(bf16(act[(size_t) r * F + i]), gate[0] * sigmoid(gate[0]) * gate[8], 1e-30));
         }
     check(worst <= 1.0 / 250, "v_swiglu " + sci(worst));
     worst = 0;
@@ -1196,10 +1243,11 @@ int main(int argc, char** argv) {
         sdsa(KvFmt::Int8, 3000, "int8");
         sdsa(KvFmt::Bf16, 3000, "bf16");
         selected_keys();
-        prompt_products();
+        fused_products();
         draft_picks();
         vision();
         vision_attention();
+        vision_products();
         doorbell();
         hidden_rows();
     } catch (const std::exception& e) {

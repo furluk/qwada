@@ -1,4 +1,5 @@
-// src/models/mistral5/kernels/prompt_products.hpp - the prompt path's products that run together with the step behind them.
+// src/models/mistral5/kernels/fused_products.hpp - the products that run together with the step behind them: the prompt path's and
+// the image encoder's.
 //
 // Each returns false where the build (one without CUTLASS), the shape or the row count has no such kernel; the caller then takes
 // the library's product and the step's own launch.
@@ -19,5 +20,11 @@ bool relu2_product(const uint16_t* w, int cols, int k, const uint16_t* x, int ro
 bool gdp_in_product(const uint16_t* w, int k, const uint16_t* x, int rows, const GdpShape& s, const float* conv_w, float* state,
                     float* tails, float* out, float* gate, void* stream);
 size_t gdp_tail_floats(int rows, const GdpShape& s);
+
+/// The encoder's q|k|v product and v_qkv_rope: w [3 * heads * kVisionHead][heads * kVisionHead], x [rows][heads * kVisionHead].
+bool v_qkv_product(const uint16_t* w, const uint16_t* x, int rows, int gx, int heads, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
+                   void* stream);
+/// The encoder's gate|up product and v_swiglu: w [2 * f][n] in v_swiglu's order of columns, x [rows][n], out [rows][f].
+bool v_swiglu_product(const uint16_t* w, int f, int n, const uint16_t* x, int rows, uint16_t* out, void* stream);
 
 }  // namespace qwada::models::mistral5

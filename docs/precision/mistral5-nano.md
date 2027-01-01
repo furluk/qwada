@@ -38,10 +38,10 @@ q8_1 activations are int8 codes with one scale per 32 values, made once per prod
   - The DeltaProduct sums a row's products with the state together before its steps. The state stays FP32.
   - A row can differ in its last bits with the prompt's split into chunks, and between builds with and without CUTLASS: both decide
     in which order the sums are added up.
-- **Images:** the encoder's rows were compared with a float32 computation of the same tower on the CPU, for four generated pictures of
-  48 to 726 rows. The cosine averages 0.984 to 0.999 over a picture, and the relative error is 0.03 to 0.20. Some rows of blank areas are
-  unstable: they change with the last bits of the input, in the float32 tower with rounded activations as well. Such a row accounts for
-  the largest error; without the flip that picture's error is 0.03.
+- **Images:** the encoder's rows were compared with a float32 computation of the same tower on the CPU, for three generated pictures of
+  256 to 1,705 cells. The cosine averages 0.990 to 0.996 over a picture. The relative error is 0.07 to 0.11, and that of the median row
+  0.007 to 0.014. Some rows of blank areas are unstable: they change with the last bits of the input, and make up most of the error. The
+  float32 tower with its activations rounded to BF16 is as far away: 0.07 to 0.13, and 0.007 to 0.013.
 
 ## Quality against the reference
 

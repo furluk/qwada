@@ -212,6 +212,12 @@ bool PromptPath::serves(int64_t rows, int64_t last) const {
     return open_ && last <= last_ && chosen == chosen_ && (chosen ? rows <= R_ : std::min<int64_t>(rows, kPassRows) <= (int64_t) R_ * S_);
 }
 
+bool PromptPath::short_of(int64_t rows) const {
+    int R = 0, S = 0;
+    longest(rows, R, S);
+    return R_ < R || R_ * S_ < R * S;
+}
+
 bool PromptPath::begin(int64_t rows, int64_t last, bool& room, std::string& err) {
     room = true;
     if (serves(rows, last)) return true;

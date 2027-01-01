@@ -59,7 +59,7 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
 - **Long reads:** a read of at least one token for every 50 whose rows wait in RAM first brings those rows back to VRAM, as
   far as there is room. The rows of conversations that are not replying move to RAM first when the read would otherwise have to run
   in shorter passes, and for a read of more than one pass their indexer keys too. The keys come back with the conversation's next
-  message.
+  message. When a reply beside a long read ends, the read takes the VRAM it held and goes on in longer passes.
 
 ## Prompts
 

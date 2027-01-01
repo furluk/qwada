@@ -86,6 +86,8 @@ public:
     int64_t most_slots(int64_t rows, int64_t last);
     /// Whether the open buffers serve such a read.
     bool serves(int64_t rows, int64_t last) const;
+    /// Whether more room gave a read of `rows` rows longer passes or chunks than these buffers do.
+    bool short_of(int64_t rows) const;
     /// Gives the slots back: before anything decodes. Inside a pass (a window of another conversation in step()) they stay lent.
     bool end(std::string& err);
     bool open() const { return open_; }

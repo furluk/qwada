@@ -10,6 +10,7 @@
 // 5. The expert pool with the down rows by columns and by rows against one thread, bit for bit, also with some experts' hidden
 //    values handed over while the batch runs.
 // 6. The time of 1 and 4 tokens through one expert on one thread.
+#include "../mxfp4_by_columns.hpp"
 #include "qwada/ggml/ggml.h"
 #include "qwada/kernels/cpu/expert_layout.hpp"
 #include "qwada/kernels/cpu/mxfp4_avx2.hpp"
@@ -122,6 +123,9 @@ void columns(int n_in, int n_out, std::mt19937& rng) {
     std::vector<uint8_t> mem(bytes + 64);
     uint8_t* cols = mem.data() + (64 - reinterpret_cast<uintptr_t>(mem.data()) % 64) % 64;
     cpu::mxfp4_cols_pack(w.data(), rb, n_in, n_out, cols);
+    std::vector<uint8_t> plain(bytes);
+    qwada::test::mxfp4_by_columns(w.data(), n_in, n_out, plain.data());
+    check(std::memcmp(cols, plain.data(), bytes) == 0, "by columns, the layout value by value");
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_real_distribution<float> u(0.f, 1.f);
     std::vector<std::vector<uint8_t>> act(kTok, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, n_in)));

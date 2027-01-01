@@ -95,28 +95,44 @@ size_t mxfp4_cols_bytes(int n_in, int n_out) noexcept { return (size_t) n_in / 3
 void mxfp4_cols_pack(const uint8_t* rows, size_t row_bytes, int n_in, int n_out, uint8_t* cols) {
     const __m128i low = _mm_set1_epi8(0x0f);
     constexpr size_t col = kUnit / 2;
-    for (int r = 0; r < n_out; r += 32) {
+    // A run's 32 bytes [m][g] of a nibble, a = the first 32 rows' (m = 0, 1), as [g][m].
+    const auto by_group = [](__m128i a, __m128i b, uint8_t* first, uint8_t* second) {
+        const __m128i p = _mm_unpacklo_epi8(a, _mm_srli_si128(a, 8)), q = _mm_unpacklo_epi8(b, _mm_srli_si128(b, 8));
+        _mm_storeu_si128((__m128i*) first, _mm_unpacklo_epi16(p, q));
+        _mm_storeu_si128((__m128i*) second, _mm_unpackhi_epi16(p, q));
+    };
+    for (int r = 0; r < n_out; r += 64) {
         uint8_t* scale = cols + (size_t) (r / kUnit) * unit_bytes(n_in) + r % kUnit;
         uint8_t* code = scale - r % kUnit + (size_t) n_in / 32 * kUnit + r % kUnit / 2;
         for (int g = 0; g < n_in / 32; ++g) {
-            const uint8_t* from = rows + (size_t) r * row_bytes + (size_t) g * 17;
-            for (int i = 0; i < 32; ++i) scale[(size_t) g * kUnit + i] = from[(size_t) i * row_bytes];
-            __m128i t[2][16];   // [rows 0..15, 16..31][column]: a byte a row, columns c (low) and c + 16 (high)
-            for (int h = 0; h < 2; ++h) {
+            __m128i t[4][16], e[4];   // [16 rows][column]: a byte a row, columns c (low) and c + 16 (high)
+            for (int h = 0; h < 4; ++h) {
+                const uint8_t* from = rows + (size_t) (r + 16 * h) * row_bytes + (size_t) g * 17;
+                alignas(16) uint8_t s[16];
                 __m128i a[16], b[16];
-                for (int i = 0; i < 16; ++i) a[i] = _mm_loadu_si128((const __m128i*) (from + (size_t) (16 * h + i) * row_bytes + 1));
+                for (int i = 0; i < 16; ++i) {
+                    s[i] = from[(size_t) i * row_bytes];
+                    a[i] = _mm_loadu_si128((const __m128i*) (from + (size_t) i * row_bytes + 1));
+                }
                 for (int pass = 0; pass < 4; ++pass) {
                     for (int i = 0; i < 8; ++i) b[2 * i] = _mm_unpacklo_epi8(a[i], a[i + 8]), b[2 * i + 1] = _mm_unpackhi_epi8(a[i], a[i + 8]);
                     std::memcpy(a, b, sizeof a);
                 }
                 std::memcpy(t[h], a, sizeof a);
+                e[h] = _mm_load_si128((const __m128i*) s);
             }
+            uint8_t* to = scale + (size_t) g * kUnit;
+            for (int n = 0; n < 2; ++n) by_group(e[n], e[2 + n], to + 16 * n, to + 32 + 16 * n);
             for (int c = 0; c < 16; ++c) {
-                const __m128i a = t[0][c], b = t[1][c];
-                const __m128i first = _mm_or_si128(_mm_and_si128(a, low), _mm_slli_epi16(_mm_and_si128(b, low), 4));
-                const __m128i second = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a, 4), low), _mm_andnot_si128(low, b));
-                _mm_storeu_si128((__m128i*) (code + (size_t) (32 * g + c) * col), first);
-                _mm_storeu_si128((__m128i*) (code + (size_t) (32 * g + c + 16) * col), second);
+                __m128i first[2], second[2];
+                for (int m = 0; m < 2; ++m) {
+                    const __m128i a = t[2 * m][c], b = t[2 * m + 1][c];
+                    first[m] = _mm_or_si128(_mm_and_si128(a, low), _mm_slli_epi16(_mm_and_si128(b, low), 4));
+                    second[m] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a, 4), low), _mm_andnot_si128(low, b));
+                }
+                uint8_t* at = code + (size_t) (32 * g + c) * col;
+                by_group(first[0], first[1], at, at + 16);
+                by_group(second[0], second[1], at + 16 * col, at + 16 * col + 16);
             }
         }
     }
@@ -171,11 +187,25 @@ void mxfp4_cols_part(const uint8_t* cols, int n_in, int n_out, const void* act, 
 }
 
 void mxfp4_cols_sum(const float* acc, int n_out, float* out) {
-    for (int r = 0; r < n_out; r += 8) {
-        __m256 v = _mm256_load_ps(acc + r);
-        for (int p = 1; p < kMxfp4ColsParts; ++p) v = _mm256_add_ps(v, _mm256_load_ps(acc + (size_t) p * n_out + r));
-        _mm256_storeu_ps(out + r, v);
-    }
+    for (int r = 0; r < n_out; r += 64)
+        for (int n = 0; n < 2; ++n) {   // the rows 16 n .. + 15 of each 32
+            __m256 v[4];                // [g % 4]: the four m of g < 4, then of g >= 4
+            for (int g = 0; g < 4; ++g) {
+                const float* at = acc + r + 16 * n + 4 * g;
+                const auto load = [](const float* p) {
+                    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(p)), _mm_load_ps(p + 32), 1);
+                };
+                v[g] = load(at);
+                for (int p = 1; p < kMxfp4ColsParts; ++p) v[g] = _mm256_add_ps(v[g], load(at + (size_t) p * n_out));
+            }
+            const __m256 a = _mm256_unpacklo_ps(v[0], v[1]), b = _mm256_unpackhi_ps(v[0], v[1]);
+            const __m256 c = _mm256_unpacklo_ps(v[2], v[3]), d = _mm256_unpackhi_ps(v[2], v[3]);
+            float* to = out + r + 16 * n;
+            _mm256_storeu_ps(to, _mm256_shuffle_ps(a, c, 0x44));
+            _mm256_storeu_ps(to + 8, _mm256_shuffle_ps(a, c, 0xee));
+            _mm256_storeu_ps(to + 32, _mm256_shuffle_ps(b, d, 0x44));
+            _mm256_storeu_ps(to + 40, _mm256_shuffle_ps(b, d, 0xee));
+        }
 }
 
 void mxfp4_cols_rows(const uint8_t* cols, int n_in, int n_out, const void* const* act, int nt, float* const* out) {

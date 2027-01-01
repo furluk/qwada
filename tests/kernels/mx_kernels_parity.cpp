@@ -1,4 +1,5 @@
 #include "../exclusive_cuda.hpp"
+#include "mxfp4_by_columns.hpp"
 
 // The kernels of an MXFP4 / MXFP8 mixture-of-experts model against plain CPU references (GPU, synthetic, no model):
 //
@@ -10,7 +11,7 @@
 // 3. rms_norm_rows and layernorm_rows against double precision.
 // 4. moe_plan against a CPU grouping, then mxfp4_expert_up and mxfp4_expert_down over it against a double-precision expert, also
 //    with some experts' down rows missing; an entry's bits
-//    alone and in a group.
+//    alone and in a group; the down rows on mostly zero hidden values against the exact sum.
 // --bench: the time of each at the model's shapes.
 #include "qwada/kernels/expert_plan.hpp"
 #include "qwada/kernels/mxfp4_experts.hpp"
@@ -240,6 +241,7 @@ void norms(int n) {
 
 // ---- experts
 constexpr int kEmbd = 768, kFF = 4096, kK = 10, kE = 512;
+constexpr size_t kDownRow = (size_t) kFF / 32 * 17;
 constexpr float kCap = 30.f;
 double e2m1(int c) {
     const int e = (c >> 1) & 3, m = c & 1;
@@ -255,9 +257,9 @@ double weight(const uint8_t* row, int i) {
 struct Experts {
     bk::Mxfp4ExpertLayout L = bk::mxfp4_expert_layout(kEmbd, kFF, kCap);
     int n;
-    std::vector<uint8_t> h;
+    std::vector<uint8_t> h;   // the down rows by rows
     Dev<uint8_t> d;
-    explicit Experts(int count) : n(count), h(make(L, count)), d(h) {}
+    explicit Experts(int count) : n(count), h(make(L, count)), d(by_columns(L, h)) {}
     static std::vector<uint8_t> make(const bk::Mxfp4ExpertLayout& L, int count) {
         std::mt19937 rng(9);
         std::vector<uint8_t> b(L.bytes * count);
@@ -265,6 +267,11 @@ struct Experts {
             const size_t in = i % L.bytes;
             b[i] = in % 17 == 0 ? (uint8_t) ((in < L.down_off ? 121 : 114) + rng() % 5) : (uint8_t) rng();
         }
+        return b;
+    }
+    static std::vector<uint8_t> by_columns(const bk::Mxfp4ExpertLayout& L, std::vector<uint8_t> b) {
+        const std::vector<uint8_t> rows = b;
+        for (size_t at = L.down_off; at < b.size(); at += L.bytes) qwada::test::mxfp4_by_columns(rows.data() + at, kFF, kEmbd, b.data() + at);
         return b;
     }
 };
@@ -371,13 +378,62 @@ void experts(const Experts& x) {
         }
         for (int r = 0; r < kEmbd; ++r) {
             double s = 0;
-            for (int c = 0; c < kFF; ++c) s += weight(blob + x.L.down_off + (size_t) r * x.L.down_row, c) * h[(size_t) c];
+            for (int c = 0; c < kFF; ++c) s += weight(blob + x.L.down_off + (size_t) r * kDownRow, c) * h[(size_t) c];
             const double d = s - y[(size_t) i * kEmbd + r];
             num += d * d, den += s * s;
         }
     }
     const double rel = std::sqrt(num / den);
     check(den > 0 && rel < 0.02, "experts against double precision (int8 activations between), relative " + std::to_string(rel));
+}
+
+// The down rows on hidden values of which most are zero, as the model's are, against the exact sum.
+void down_rows(const Experts& x, bool timed) {
+    std::mt19937 rng(31);
+    for (int t : {1, 2, 4, 7, 8, 11}) {
+        const int n = t * kK;
+        std::vector<int32_t> ids((size_t) n);
+        for (int r = 0; r < t; ++r)
+            for (int j = 0; j < kK; ++j) ids[(size_t) r * kK + j] = (int) (rng() % (x.n / kK)) * kK + j;
+        std::vector<unsigned long long> tab(2 * kE);
+        for (int e = 0; e < kE; ++e)
+            tab[(size_t) e] = (unsigned long long) (x.d.p + (size_t) (e % x.n) * x.L.bytes), tab[(size_t) kE + e] = tab[(size_t) e] + x.L.down_off;
+        const Dev<int32_t> di(ids);
+        const Dev<unsigned long long> db(tab);
+        const Dev<float> f(normals((size_t) t * kEmbd, 1.f, 32)), out((size_t) n * kEmbd);
+        const Dev<uint8_t> q((size_t) t * kEmbd / 32 * 36), scratch(bk::mxfp4_expert_scratch_bytes(x.L, n));
+        quantize(f.p, q.p, kEmbd, t);
+        Plan p(n);
+        bk::moe_plan(di.p, t, kK, kE, db.p, p.ptr.p, p.start.p, p.ng.p, p.dst.p, p.tok.p, stream, 2);
+        bk::mxfp4_expert_up(x.L, p.ptr.p, p.start.p, p.ng.p, p.tok.p, n, n, t, q.p, scratch.p, stream);
+        const size_t hb = (size_t) n * kFF / 32 * 36;
+        auto* hq = static_cast<uint8_t*>(const_cast<void*>(bk::mxfp4_expert_hidden(x.L, n, scratch.p)));
+        std::vector<uint8_t> hid(hb);
+        ck(cudaStreamSynchronize(stream), "sync");
+        ck(cudaMemcpy(hid.data(), hq, hb, cudaMemcpyDeviceToHost), "hidden");
+        for (size_t i = 0; i < hb; ++i)
+            if (i % 36 >= 4 && rng() % 6) hid[i] = 0;
+        ck(cudaMemcpy(hq, hid.data(), hb, cudaMemcpyHostToDevice), "hidden");
+        const auto down = [&] { bk::mxfp4_expert_down(x.L, p.ptr.p + n, p.start.p, p.ng.p, p.dst.p, n, n, t, scratch.p, out.p, stream); };
+        down();
+        const auto y = out.host((size_t) n * kEmbd);
+        const auto dst = p.dst.host(n);
+        const auto h = q8_1_values(hid, (size_t) n * kFF);
+        double worst = 0;
+        for (int i : {0, n / 2, n - 1}) {
+            const uint8_t* rows = x.h.data() + (size_t) (ids[(size_t) dst[(size_t) i]] % x.n) * x.L.bytes + x.L.down_off;
+            for (int r = 0; r < kEmbd; ++r) {
+                double s = 0, size = 0;
+                for (int c = 0; c < kFF; ++c) {
+                    const double v = weight(rows + (size_t) r * kDownRow, c) * h[(size_t) i * kFF + c];
+                    s += v, size += std::fabs(v);
+                }
+                worst = std::max(worst, std::fabs(s - y[(size_t) dst[(size_t) i] * kEmbd + r]) / (size + 1e-30));
+            }
+        }
+        check(worst < 1e-6, "experts, " + std::to_string(t) + " rows: the down rows on mostly zero hidden values, worst " + std::to_string(worst * 1e6) + "e-6");
+        if (timed) std::printf("    down %.1f us\n", median_us(down));
+    }
 }
 
 // ---- the model's shapes
@@ -440,6 +496,7 @@ int main(int argc, char** argv) {
         norms(3072), norms(128), norms(8192);
         const Experts x(400);
         experts(x);
+        down_rows(x, timed);
         if (timed) bench(x);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "mx_kernels_parity: %s\n", e.what());

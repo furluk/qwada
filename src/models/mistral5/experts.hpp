@@ -1,9 +1,9 @@
 // src/models/mistral5/experts.hpp - the routed experts: every one in page-locked RAM, copies of what the recent rows used most in
 // VRAM, and the thread that computes the rest on the CPU when a decode window rings for it.
 //
-// A blob's halves, its up rows and its down rows, have VRAM copies of their own, a slot each. Most hidden values are zero, so
-// the CPU reads few of an expert's down rows and VRAM serves better holding the up rows of more experts: without its down half
-// there, the card hands an expert's hidden values to the CPU.
+// A blob's halves, its up rows and its down rows, have VRAM copies of their own, a slot each. The load puts the down rows by
+// columns. Most hidden values are zero, so the CPU reads few of the columns and VRAM serves better holding the up rows of more
+// experts: without its down half there, the card hands an expert's hidden values to the CPU.
 #pragma once
 
 #include "models/mistral5/pack.hpp"
@@ -94,7 +94,7 @@ public:
     /// Expert e's VRAM copy of a half (null without one or while it is lent), and its blob in RAM.
     const uint8_t* copy(int layer, int e, int part) const;
     const uint8_t* host(int layer, int e) const;
-    /// Its down rows by columns for the CPU, null without that copy.
+    /// Its down rows, by columns (kernels/cpu/mxfp4_cols.hpp).
     const uint8_t* columns(int layer, int e) const;
     /// Pairs [first, first + n) of a list belong to expert e.
     struct Share {

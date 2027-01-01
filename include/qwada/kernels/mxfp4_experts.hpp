@@ -1,8 +1,9 @@
 // include/qwada/kernels/mxfp4_experts.hpp - gateless MXFP4 experts on the card: up rows, the squared ReLU of a soft-capped
 // value, down rows.
 //
-// A blob is [up rows: n_ff rows of n_embd values | down rows: n_embd rows of n_ff values], a row its 17-byte blocks
-// (E8M0 scale, then 32 E2M1 codes, low nibbles first). Blobs are 16-byte aligned.
+// A blob is [up rows: n_ff rows of n_embd values | down rows: n_embd rows of n_ff values], an up row its 17-byte blocks
+// (E8M0 scale, then 32 E2M1 codes, low nibbles first), the down rows by columns (cpu/mxfp4_cols.hpp), as the CPU reads them.
+// Blobs are 16-byte aligned.
 #pragma once
 
 #include <cstddef>
@@ -13,7 +14,7 @@ namespace qwada::kernels {
 struct Mxfp4ExpertLayout {
     int n_embd = 0, n_ff = 0;
     float cap = 0.0f;          // the activation is max(cap tanh(v / cap), 0)^2
-    size_t up_row = 0, down_row = 0, down_off = 0, bytes = 0;
+    size_t up_row = 0, down_off = 0, bytes = 0;
 };
 
 /// Throws std::invalid_argument on a shape without a kernel (n_embd 768, n_ff a multiple of 512 up to 4096).

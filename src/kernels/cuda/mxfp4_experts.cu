@@ -1,8 +1,8 @@
 // src/kernels/cuda/mxfp4_experts.cu - see include/qwada/kernels/mxfp4_experts.hpp.
 //
 // The doubled E2M1 values are integers up to 12, so a block's product with a q8_1 block is an exact int8 dot product
-// times the two scales. A block of threads copies its weight rows and its entries' activations to shared memory first:
-// the 17-byte blocks are then read unaligned from there, and a group's activations once a block instead of once a row.
+// times the two scales. A block of threads copies its weight rows and its entries' activations to shared memory first: a
+// group's activations are read once a block instead of once a row.
 #include "qwada/kernels/mxfp4_experts.hpp"
 
 #include "qwada/kernels/q8_1_finite.hpp"
@@ -70,18 +70,15 @@ __device__ __forceinline__ int codes4(uint32_t n) {
     return (int) ((v & ~mask) | (minus & mask));
 }
 
-__device__ __forceinline__ Half load_half(const uint8_t* row, int blk, int half) {
-    const int at = blk * kBlk, p = at + 1 + 8 * half;
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(row + (p & ~3));
-    const uint32_t sh = (uint32_t) (p & 3) * 8u;
-    const uint32_t w0 = w[0], w1 = w[1], w2 = sh ? w[2] : 0u;
-    const uint32_t q0 = __funnelshift_r(w0, w1, sh), q1 = __funnelshift_r(w1, w2, sh);
+__device__ __forceinline__ Half load_half(const uint8_t* codes, uint32_t e, int half) {
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(codes) + 2 * half;
+    const uint32_t q0 = q[0], q1 = q[1];
     Half r;
     r.lo0 = codes4(q0);
     r.lo1 = codes4(q1);
     r.hi0 = codes4(q0 >> 4);
     r.hi1 = codes4(q1 >> 4);
-    r.d = half_scale(row[at]);
+    r.d = half_scale(e);
     return r;
 }
 
@@ -94,13 +91,14 @@ __device__ __forceinline__ float dot_half(const Half& w, const Q81* x, int half)
     return (w.d * __low2float(x->ds)) * (float) s;
 }
 
-// A row of `blocks` blocks against n of the NC staged activations: lane l takes half l & 1 of blocks l / 2 + 16 i.
+// A row of `blocks` blocks against n of the NC staged activations: lane l takes half l & 1 of blocks l / 2 + 16 i. The scales of
+// its blocks b .. b + 3 lie at scales + 4 b.
 template <int NC>
-__device__ __forceinline__ void row_dot(const uint8_t* row, const Q81* xs, int blocks, int n, int lane, float (&s)[NC]) {
+__device__ __forceinline__ void row_dot(const uint8_t* codes, const uint8_t* scales, const Q81* xs, int blocks, int n, int lane, float (&s)[NC]) {
 #pragma unroll
     for (int c = 0; c < NC; ++c) s[c] = 0.f;
     for (int b = lane >> 1; b < blocks; b += 16) {
-        const Half w = load_half(row, b, lane & 1);
+        const Half w = load_half(codes + 16 * b, scales[(b >> 2) * 16 + (b & 3)], lane & 1);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < n) s[c] += dot_half(w, xs + c * blocks + b, lane & 1);
@@ -110,23 +108,32 @@ __device__ __forceinline__ void row_dot(const uint8_t* row, const Q81* xs, int b
         if (c < n) s[c] = warp_sum(s[c]);
 }
 
-// kWarps kUpRows up rows of one group's blob: a warp's four rows are a whole number of 16-byte copies.
+// A unit of 32 up rows of one group's blob (qwada/kernels/cpu/mxfp4_avx2.hpp), four rows a warp.
 template <int NC>
 __global__ void __launch_bounds__(kWarps * 32) up_kernel(const unsigned long long* __restrict__ grp_up,
                                                          const int32_t* __restrict__ grp_start,
                                                          const int32_t* __restrict__ n_groups,
                                                          const int32_t* __restrict__ ent_tok, const Q81* __restrict__ xq,
                                                          int n_ff, float* __restrict__ up) {
-    constexpr int kBlocks = 24, kRow = kBlocks * kBlk, kWarpBytes = kUpRows * kRow, kEnt = kBlocks * 36;
-    __shared__ __align__(16) uint8_t sw[kWarps * kWarpBytes];
+    constexpr int kBlocks = 24, kSteps = kBlocks / 4, kRow = kBlocks * 16, kWarpCodes = kUpRows * kRow / 16, kEnt = kBlocks * 36;
+    constexpr int kScales = kWarps * kUpRows * kBlocks, kUnit = 17 * kScales;
+    __shared__ __align__(16) uint8_t sw[kUnit];
     __shared__ __align__(16) uint8_t sx[NC * kEnt];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, ng = *n_groups;
-    const int r0 = ((int) blockIdx.x * kWarps + warp) * kUpRows;
-    uint8_t* mine = sw + warp * kWarpBytes;
+    const int r0 = warp * kUpRows;   // in the unit
+    uint8_t *codes = sw + r0 * kRow, *scales = sw + 16 * kScales + warp * kSteps * 16;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         __syncthreads();
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_up[g]) + (size_t) r0 * kRow;
-        for (int u = lane; u < kWarpBytes / 16; u += 32) copy16(mine + 16 * u, src + 16 * u);
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_up[g]) + (size_t) blockIdx.x * kUnit;
+        for (int u = lane; u < kWarpCodes + kSteps; u += 32) {
+            if (u < kWarpCodes) {   // to [row][block]
+                const int step = u / (kUpRows * 4), row = u / 4 % kUpRows, b = u % 4;
+                copy16(codes + row * kRow + (step * 4 + b) * 16, src + kScales + ((step * kWarps * kUpRows + r0 + row) * 4 + b) * 16);
+            } else {                // to [step][row][block]
+                const int step = u - kWarpCodes;
+                copy16(scales + step * 16, src + (step * kWarps * kUpRows + r0) * 4);
+            }
+        }
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += NC) {
             const int n = min(NC, e1 - e);
@@ -140,11 +147,11 @@ __global__ void __launch_bounds__(kWarps * 32) up_kernel(const unsigned long lon
 #pragma unroll
             for (int i = 0; i < kUpRows; ++i) {
                 float s[NC];
-                row_dot<NC>(mine + i * kRow, reinterpret_cast<const Q81*>(sx), kBlocks, n, lane, s);
+                row_dot<NC>(codes + i * kRow, scales + 4 * i, reinterpret_cast<const Q81*>(sx), kBlocks, n, lane, s);
                 if (lane < n) {
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
-                        if (c == lane) up[(size_t) (e + c) * n_ff + r0 + i] = s[c];
+                        if (c == lane) up[(size_t) (e + c) * n_ff + blockIdx.x * (kWarps * kUpRows) + r0 + i] = s[c];
                 }
             }
         }

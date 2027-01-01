@@ -1,9 +1,11 @@
-// src/models/mistral5/kernels/launch.cuh - a kernel launch with its error reported as an exception, and the q8_1 codes a glue
-// kernel leaves beside its output (adapted from Basalt).
+// src/models/mistral5/kernels/launch.cuh - a kernel launch with its error reported as an exception, and the q8_1 codes and BF16
+// halves a glue kernel leaves (adapted from Basalt).
 #pragma once
 
 #include "qwada/kernels/q8_1_finite.hpp"
+#include "qwada/models/mistral5/kernels.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -40,6 +42,12 @@ __device__ __forceinline__ void q8_1_put(float xi, Q81* y, int64_t i) {
     const float d = qwada::kernels::q8_1_finite(amax / 127.0f);
     y[i / 32].qs[i % 32] = qwada::kernels::q8_1_quant(xi, d, amax);
     if (i % 32 == 0) y[i / 32].ds = qwada::kernels::q8_1_ds(d, sum);
+}
+
+__device__ __forceinline__ void put_halves(float v, const Halves& to, size_t i) {
+    const __nv_bfloat16 hi = __float2bfloat16_rn(v);
+    to.hi[i] = __bfloat16_as_ushort(hi);
+    if (to.lo) to.lo[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v - __bfloat162float(hi)));
 }
 
 }  // namespace qwada::models::mistral5

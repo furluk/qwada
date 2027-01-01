@@ -3,6 +3,7 @@
 #include "models/mistral5/vision.hpp"
 
 #include "qwada/kernels/row_norm.hpp"
+#include "models/mistral5/kernels/fused_products.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 #include "qwada/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
@@ -13,6 +14,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <thread>
 
 namespace qwada::models::mistral5 {
 
@@ -20,7 +23,6 @@ namespace {
 
 constexpr int kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kCell = ImagePlan::kCell;
-constexpr int kQueryBlock = 256;          // the attention's query rows a pass
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
 // the release's pixel statistics
 constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
@@ -63,6 +65,16 @@ bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+// fn(first, last) over [0, n) in a part a thread.
+void in_parts(int n, const std::function<void(int, int)>& fn) {
+    constexpr int kThreads = 8, kLeast = 64;
+    const int parts = std::clamp(n / kLeast, 1, std::min(kThreads, (int) std::max(1u, std::thread::hardware_concurrency())));
+    std::vector<std::thread> others;
+    for (int i = 1; i < parts; ++i) others.emplace_back(fn, (int) ((int64_t) n * i / parts), (int) ((int64_t) n * (i + 1) / parts));
+    fn(0, n / parts);
+    for (std::thread& t : others) t.join();
+}
+
 bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
     if (s == CUBLAS_STATUS_SUCCESS) return true;
     err = std::string(what) + ": cuBLAS status " + std::to_string((int) s);
@@ -91,40 +103,56 @@ ImagePlan plan_image(int w, int h, int image_size, int max_rows) {
 
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar) {
     const int W = p.w(), H = p.h(), sw = src.w, sh = src.h;
+    const bool as_is = W == sw && H == sh;   // cv2 copies a picture already at its size, else resizes both ways
+    const Taps tx = taps(sw, W), ty = taps(sh, H);
     planar.assign((size_t) 3 * W * H, 0.f);
     std::vector<float> rows((size_t) sh * W * 3);   // the picture resized across, every source row
-    if (W == sw && H == sh) {   // cv2 copies a picture already at its size
-        for (size_t i = 0; i < rows.size(); ++i) rows[i] = (float) src.rgb[i];
-    } else {
-        const Taps tx = taps(sw, W);
-        for (int y = 0; y < sh; ++y)
+    in_parts(sh, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* in = src.rgb.data() + (size_t) y * sw * 3;
+            float* out = rows.data() + (size_t) y * W * 3;
             for (int x = 0; x < W; ++x)
                 for (int c = 0; c < 3; ++c) {
-                    const size_t b = (size_t) x * 4;
+                    if (as_is) {
+                        out[x * 3 + c] = (float) in[x * 3 + c];
+                        continue;
+                    }
                     float v = 0.f;
-                    for (int k = 0; k < 4; ++k) v += (float) src.rgb[((size_t) y * sw + tx.at[b + k]) * 3 + c] * tx.w[b + k];
-                    rows[((size_t) y * W + x) * 3 + c] = v;
+                    for (int k = 0; k < 4; ++k) v += (float) in[tx.at[(size_t) x * 4 + k] * 3 + c] * tx.w[(size_t) x * 4 + k];
+                    out[x * 3 + c] = v;
                 }
-    }
-    const Taps ty = taps(sh, H);
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x)
+        }
+    });
+    in_parts(H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const float *in[4], *w = &ty.w[(size_t) y * 4];
+            for (int k = 0; k < 4; ++k) in[k] = rows.data() + (size_t) (as_is ? y : ty.at[(size_t) y * 4 + k]) * W * 3;
             for (int c = 0; c < 3; ++c) {
-                float v = 0.f;
-                if (H == sh && W == sw) {
-                    v = rows[((size_t) y * W + x) * 3 + c];
-                } else {   // cv2 resizes both ways once either side changes
-                    const size_t b = (size_t) y * 4;
-                    for (int k = 0; k < 4; ++k) v += rows[((size_t) ty.at[b + k] * W + x) * 3 + c] * ty.w[b + k];
+                float* out = planar.data() + ((size_t) c * H + y) * W;
+                for (int x = 0; x < W; ++x) {
+                    const int i = x * 3 + c;
+                    float v = 0.f;
+                    if (as_is) v = in[0][i];
+                    else
+                        for (int k = 0; k < 4; ++k) v += in[k][i] * w[k];
+                    float n = v / 255.f;
+                    n -= kMean[c];
+                    n /= kStd[c];
+                    out[x] = n;
                 }
-                float n = v / 255.f;
-                n -= kMean[c];
-                n /= kStd[c];
-                planar[((size_t) c * H + y) * W + x] = n;
             }
+        }
+    });
 }
 
 // ---- the encoder
+
+// The gate|up matrix, 2 * f rows of `line` bytes with the gates first, in v_swiglu's order: eight of them, then their values.
+void interleave_gates(const uint8_t* from, uint8_t* to, int f, size_t line) {
+    const size_t run = 8 * line, half = (size_t) f * line;
+    for (size_t at = 0; at < half; at += run)
+        for (int part = 0; part < 2; ++part) std::memcpy(to + 2 * at + part * run, from + part * half + at, run);
+}
 
 struct LayerSlices {
     uint64_t qkv = 0, out = 0, gate_up = 0, down = 0, attn_norm = 0, ffn_norm = 0, bytes = 0;
@@ -170,8 +198,7 @@ struct ImageEncoder::Impl {
         r.q = (uint16_t*) take((uint64_t) n * W * 2);
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
         r.v = (uint16_t*) take((uint64_t) n * W * 2);
-        r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
-        r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
+        r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
         r.big = take(r.big_bytes);
         r.globals = take(g_bytes);
@@ -203,7 +230,7 @@ bool ImageEncoder::load(const Pack& pack, int fd, int max_rows, core::LoadProgre
     m->max_rows = max_rows;
     m->theta = g.v_theta;
     m->text_eps = g.rms_eps;
-    if (m->patch * g.v_merge != kCell || m->hd % 4) {
+    if (m->patch * g.v_merge != kCell || m->hd != kVisionHead) {
         err = "an image encoder of another patch or head size";
         return false;
     }
@@ -272,16 +299,18 @@ bool ImageEncoder::load(const Pack& pack, int fd, int max_rows, core::LoadProgre
             }
         }
     }
+    std::vector<uint8_t> gates((size_t) 2 * F * W * 2);
     for (int l = 0; l < m->layers; ++l) {
         uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
         const std::string b = "v.blk." + std::to_string(l) + ".";
         if (!read(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv) ||
             !read(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out) ||
-            !read(b + "ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, base + ls.gate_up) ||
+            !read(b + "ffn_gate_up", kTypeBF16, gates.size(), gates.data()) ||
             !read(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down) ||
             !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
             !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
             return false;
+        interleave_gates(gates.data(), base + ls.gate_up, F, (size_t) W * 2);
     }
     impl_ = std::move(m);
     return true;
@@ -370,34 +399,23 @@ bool ImageEncoder::run(const Picture& pic, uint8_t* region, const std::function<
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             float* qkv = (float*) r.big;
             v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
-            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_32F, false)) break;
-            v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
-            // attention a block of queries at a time: scores [H][qb][n] fp32, then probabilities BF16 after them
-            for (int q0 = 0; ok && q0 < n; q0 += kQueryBlock) {
-                const int qb = std::min(kQueryBlock, n - q0);
-                float* sc = (float*) r.big;
-                uint16_t* pr = (uint16_t*) (r.big + (uint64_t) H * qb * n * 4);
-                const float scale = 1.f / std::sqrt((float) hd);
-                ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, qb, hd, &scale, r.k, CUDA_R_16BF, W,
-                                                        hd, r.q + (size_t) q0 * W, CUDA_R_16BF, W, hd, &zero, sc, CUDA_R_32F, n,
-                                                        (long long) qb * n, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "the encoder's scores", err);
-                if (!ok) break;
-                v_softmax_bf16(sc, (int64_t) H * qb, n, pr, s);
-                ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, qb, n, &one, r.v, CUDA_R_16BF, W, hd,
-                                                        pr, CUDA_R_16BF, n, (long long) qb * n, &zero, r.h + (size_t) q0 * W,
-                                                        CUDA_R_16BF, W, hd, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "the encoder's attention", err);
+            if (!v_qkv_product(qkv_w, r.h, n, gx, H, m.theta, r.q, r.k, r.v, s)) {
+                if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_32F, false)) break;
+                v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
             }
+            v_attention(r.q, r.k, r.v, n, H, r.h, s);
             if (!linear(r.h, L + m.ls.out, r.x, n, W, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             v_rms_bf16(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, r.h, s);
-            // the MLP a chunk of rows at a time: gate|up fp32, then the gated product BF16 after it
+            const uint16_t* gate_up = (const uint16_t*) (L + m.ls.gate_up);
+            const bool fused = v_swiglu_product(gate_up, F, W, r.h, n, (uint16_t*) r.big, s);
+            if (fused && !linear(r.big, L + m.ls.down, r.x, n, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
+            // else a chunk of rows at a time: gate|up fp32, then the gated product BF16 after it
             const int chunk = (int) std::max<uint64_t>(1, std::min<uint64_t>(n, r.big_bytes / ((uint64_t) F * 10)));
-            for (int r0 = 0; ok && r0 < n; r0 += chunk) {
+            for (int r0 = fused ? n : 0; ok && r0 < n; r0 += chunk) {
                 const int rc = std::min(chunk, n - r0);
                 float* gu = (float*) r.big;
                 uint16_t* act = (uint16_t*) (r.big + (uint64_t) rc * 2 * F * 4);
-                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_32F, false)) break;
+                if (!linear(r.h + (size_t) r0 * W, gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_32F, false)) break;
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }

@@ -30,7 +30,6 @@ int64_t key_bound(int64_t last, int64_t context) {
 }
 // the longest of all chunks cost more slots than one pass earns back
 int widest(int64_t rows) { return rows > PromptPath::kPassRows ? PromptPath::kMaxChunk : PromptPath::kMaxChosen; }
-constexpr int kScoreRows = 32;   // rows a pass of the indexer's scores takes at least
 constexpr const char* kArea = "qwada mistral5";
 }  // namespace
 
@@ -83,8 +82,6 @@ bool PromptPath::init(cudaStream_t windows, std::string& err) {
 
 void PromptPath::lay(GdpBuf& b, Bump& a, int64_t R) const {
     const GdpShape& s = g_.gdp;
-    a.take(b.hi, (uint64_t) R * g_.n_embd);
-    a.take(b.lo, (uint64_t) R * g_.n_embd);
     a.take(b.proj, (uint64_t) R * (s.conv_cols() + s.out_cols()));
     a.take(b.ab, (uint64_t) R * gdp_prompt_ab_cols(s));
     a.take(b.conv, (uint64_t) R * s.conv_cols());
@@ -92,7 +89,7 @@ void PromptPath::lay(GdpBuf& b, Bump& a, int64_t R) const {
     a.take(b.gn, (uint64_t) R * s.out_cols());
 }
 
-// The scores come last: they take what the range has left.
+// The choice of keys comes last: it takes what the range has left.
 void PromptPath::lay(SdsaBuf& b, Bump& a, int64_t R) const {
     const uint64_t E = (uint64_t) g_.n_embd, qd = (uint64_t) g_.n_head * g_.head_dim, iq = (uint64_t) g_.idx_heads * g_.idx_dim;
     a.take(b.hi, (uint64_t) R * std::max(2 * E, qd));
@@ -106,14 +103,13 @@ void PromptPath::lay(SdsaBuf& b, Bump& a, int64_t R) const {
     a.take(b.qw, (uint64_t) R * kIdxMaxHeads);
     a.take(b.att, (uint64_t) R * qd);
     a.take(b.sel, (uint64_t) R * g_.top_k);
-    a.bytes(b.top, idx_topk_scratch_bytes((int) R, g_.top_k, last_));
-    a.take(b.scores, (uint64_t) kScoreRows * last_);
+    a.bytes(b.select, idx_select_bytes((int) R, g_.top_k, last_));
 }
 
 void PromptPath::lay(MoeBuf& b, Bump& a, int64_t R) const {
     const uint64_t P = (uint64_t) R * g_.n_used, L = (uint64_t) g_.n_latent;
-    a.take(b.hi, (uint64_t) R * g_.n_embd);
-    a.take(b.lo, (uint64_t) R * g_.n_embd);
+    a.take(b.hi, R * L);
+    a.take(b.lo, R * L);
     a.take(b.rlog, (uint64_t) R * g_.n_expert);
     a.take(b.lat, R * L);
     a.take(b.rw, P);
@@ -124,13 +120,11 @@ void PromptPath::lay(MoeBuf& b, Bump& a, int64_t R) const {
     a.bytes(b.group, mx::group_bytes((int64_t) P, g_.n_expert));
     a.bytes(b.hidden, mx::act_bytes((int64_t) P, g_.n_ff_exp));
     a.take(b.rows, P * L);
-    a.take(b.latn, R * L);
 }
 
 void PromptPath::lay(MlpBuf& b, Bump& a, int64_t R) const {
     int64_t wide = g_.n_ff;
     for (const BlockWeights& w : m_.blocks()) wide = std::max(wide, w.moe.sh_up.rows);
-    a.take(b.x, (uint64_t) R * g_.n_embd);
     a.take(b.v, (uint64_t) (R * wide));
     a.take(b.h, (uint64_t) (R * wide));
 }
@@ -145,9 +139,9 @@ void PromptPath::lay_all(Bump& a, int R, int S, int off) {
         a.take(chunks_[s].streams, (uint64_t) R * kStreams * E);
         a.take(chunks_[s].tokens, (uint64_t) R);
         a.take(chunks_[s].pos, (uint64_t) R + kMaxParts);
+        a.take(chunks_[s].xa, R * E);
+        a.take(chunks_[s].xr, R * E);
     }
-    a.take(xa_, R * E);
-    a.take(xr_, R * E);
     a.take(routed_, R * E);
     a.take(upd_, (R + 1) * E);
     if (upd_) upd_ += E;
@@ -320,16 +314,9 @@ void PromptPath::gemm(const uint16_t* w, int64_t n_out, int64_t K, const uint16_
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("the prompt path's product: cuBLAS status " + std::to_string((int) e));
 }
 
-// x = hi + lo in BF16 halves.
-void PromptPath::split(const float* x, int64_t n, uint16_t* hi, uint16_t* lo) {
-    bk::f32_to_bf16_bulk(x, hi, n, st_);
-    cudaMemcpyAsync(lo, hi, (size_t) n * 2, cudaMemcpyDeviceToDevice, st_);
-    bf16_rest(x, lo, n, st_);
-}
-
-void PromptPath::product(const Bf16& m, const uint16_t* hi, const uint16_t* lo, int rows, float* y, int64_t ld_y) {
-    gemm(m.w, m.rows, m.K, hi, rows, y, ld_y, false);
-    gemm(m.w, m.rows, m.K, lo, rows, y, ld_y, true);
+void PromptPath::product(const Bf16& m, const Halves& x, int rows, float* y, int64_t ld_y) {
+    gemm(m.w, m.rows, m.K, x.hi, rows, y, ld_y, false);
+    gemm(m.w, m.rows, m.K, x.lo, rows, y, ld_y, true);
 }
 
 void PromptPath::product(const Mx8& m, const uint16_t* x, int rows, float* y) {

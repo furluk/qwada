@@ -5,6 +5,7 @@
 #include "qwada/core/expert_cache.hpp"
 #include "qwada/core/load_progress.hpp"
 #include "qwada/core/ram_load.hpp"
+#include "qwada/kernels/cpu/mxfp4_avx2.hpp"
 #include "qwada/kernels/cpu/mxfp4_cols.hpp"
 #include "qwada/log.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
@@ -119,8 +120,9 @@ struct Experts::Impl {
         j.down_cols = columns(layer, e);
         return j;
     }
-    // Every blob's down rows by columns, in their place: the hidden values are mostly zero, and what they multiply is not read.
-    void by_columns() {
+    // Every blob's up rows in units, its down rows by columns, in their place: the order both the CPU and the card read. The
+    // hidden values are mostly zero, and the columns they multiply are not read.
+    void arrange() {
         const int in = (int) fmt.n_ff, out = (int) fmt.n_embd;
         const size_t n = (size_t) n_layers * n_expert;
         std::atomic<size_t> next{0};
@@ -129,7 +131,9 @@ struct Experts::Impl {
             pack.emplace_back([&] {
                 std::vector<uint8_t> rows((size_t) half);
                 for (size_t i; (i = next.fetch_add(1)) < n;) {
-                    uint8_t* down = ram + i * blob_bytes + fmt.down_off;
+                    uint8_t *up = ram + i * blob_bytes, *down = up + fmt.down_off;
+                    std::memcpy(rows.data(), up, rows.size());
+                    cpu::mxfp4_units_pack(rows.data(), out, in, up);
                     std::memcpy(rows.data(), down, rows.size());
                     cpu::mxfp4_cols_pack(rows.data(), fmt.d_row, in, out, down);
                 }
@@ -323,7 +327,7 @@ bool Experts::load(const std::string& path, const Pack& pack, const ExpertOption
         err = "experts.layout: a blob's halves differ in size";
         return false;
     }
-    if (!cpu::mxfp4_cols_fits((int) p.fmt.n_ff, (int) p.fmt.n_embd)) {
+    if (!cpu::mxfp4_cols_fits((int) p.fmt.n_ff, (int) p.fmt.n_embd) || !cpu::mxfp4_units_fits((int) p.fmt.n_embd)) {
         err = "experts.layout: a shape without a kernel, or a CPU without AVX2";
         return false;
     }
@@ -365,7 +369,7 @@ bool Experts::load(const std::string& path, const Pack& pack, const ExpertOption
     const bool ok = core::read_ram_runs(load, st, err);
     platform::close_fd(load.fd);
     if (!ok) return false;
-    p.by_columns();
+    p.arrange();
     p.pin = core::pin_ram(p.ram, bytes, bytes, bounds, false);
     prog.finish();
     log::info(kArea, "experts: %.2f GiB in RAM (%.2f GiB pinned), read in %.1f s", (double) bytes / 1073741824.0,

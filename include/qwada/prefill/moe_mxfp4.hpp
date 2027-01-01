@@ -1,6 +1,6 @@
 // include/qwada/prefill/moe_mxfp4.hpp - gateless MXFP4 experts over a prompt chunk's rows, on int8 tensor cores.
 //
-// The weights are read in place from each expert's blob: up rows of 17-byte blocks (an E8M0 scale, 32 E2M1 codes), then the
+// The weights are read in place from each expert's blob: the up rows in units (qwada/kernels/cpu/mxfp4_avx2.hpp), then the
 // down rows by columns (qwada/kernels/cpu/mxfp4_cols.hpp). The doubled E2M1 values are integers up to 12, so a block's product
 // with 32 int8 activations is exact. The activations are rounded once a token (and the hidden rows once a pair) with a scale
 // per 32 values, as the decode path does.

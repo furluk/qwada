@@ -34,6 +34,8 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
   above `--ram-reserve-mib`.
 - **Output matrices by columns:** the load turns the experts' output matrices from rows into columns. Most hidden values are zero, so the
   CPU reads only the columns it needs. The GPU's kernels read the same bytes.
+- **Input matrices in units of 32 rows:** the load puts a unit's scales first, then its codes, so the GPU's kernels copy them in aligned
+  pieces. The CPU reads the same bytes.
 - **VRAM:** 4.3 GiB of dense weights and the conversation, then copies of the most-routed experts in what is left.
   `--expert-cache N` limits them to the size of N experts, and `--vram-reserve-mib` leaves more or less free. The CPU computes the experts
   without a copy.

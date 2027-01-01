@@ -216,17 +216,21 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (f.relu2_cap > 0.f) {   // the up rows as a down product over n_embd values, then the squared ReLU in place
-        NativeFmt u = f;
-        u.relu2_cap = 0.f;
-        u.d_type = f.up_type;
-        u.d_act = f.gu_act;
-        u.d_row = f.up_row;
-        u.down_off = f.up_off;
-        u.n_ff = f.n_embd;
-        u.n_embd = f.n_ff;
-        u.tail = 0;
-        native_down_rows(u, blob, act, nt, ff, r0, r1);
+    if (f.relu2_cap > 0.f) {   // the up rows as a down product over n_embd values (MXFP4: in units), then the squared ReLU in place
+        if (f.up_type == GGML_TYPE_MXFP4) {
+            mxfp4_units_rows(blob + f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        } else {
+            NativeFmt u = f;
+            u.relu2_cap = 0.f;
+            u.d_type = f.up_type;
+            u.d_act = f.gu_act;
+            u.d_row = f.up_row;
+            u.down_off = f.up_off;
+            u.n_ff = f.n_embd;
+            u.n_embd = f.n_ff;
+            u.tail = 0;
+            native_down_rows(u, blob, act, nt, ff, r0, r1);
+        }
         const float c = f.relu2_cap;
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
@@ -325,10 +329,6 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     const int n = (int) f.n_ff;
-    if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits(n)) {   // per token the ggml dot's bits
-        mxfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-        return;
-    }
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
     if (avx512 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {

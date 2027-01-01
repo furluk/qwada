@@ -20,14 +20,27 @@
 
 namespace qwada::kernels::cpu {
 
-bool mxfp4_256_fits(int n) noexcept { return n > 0 && n % (2 * QK_MXFP4) == 0 && n <= kMaxN; }
+bool mxfp4_units_fits(int n) noexcept { return n > 0 && n % (kStepBlks * QK_MXFP4) == 0 && n <= kMaxN; }
 
-void mxfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0,
-                    int r1) {
+void mxfp4_units_pack(const uint8_t* rows, int n, int n_out, uint8_t* units) {
+    const int steps = n / (kStepBlks * QK_MXFP4);
+    const size_t step = (size_t) kUnitRows * kStepBlks, scales = step * steps;
+    for (int r0 = 0; r0 < n_out; r0 += kUnitRows, units += scales * 17)
+        for (int r = 0; r < kUnitRows; ++r) {
+            uint8_t *e = units + (size_t) r * kStepBlks, *q = units + scales + (size_t) r * kStepBlks * 16;
+            for (int s = 0; s < steps; ++s, e += step, q += step * 16)
+                for (int b = 0; b < kStepBlks; ++b, rows += 17) {
+                    e[b] = rows[0];
+                    _mm_storeu_si128((__m128i*) (q + 16 * b), _mm_loadu_si128((const __m128i*) (rows + 1)));
+                }
+        }
+}
+
+void mxfp4_units_rows(const uint8_t* units, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     static const bool vnni = cpu_avxvnni_ok();
-    if (vnni) mxfp4_256_rows_vnni(w, row_bytes, n, act, nt, out, r0, r1);
-    else mxfp4_256_rows_base(w, row_bytes, n, act, nt, out, r0, r1);
+    if (vnni) mxfp4_units_rows_vnni(units, n, act, nt, out, r0, r1);
+    else mxfp4_units_rows_base(units, n, act, nt, out, r0, r1);
 }
 
 }  // namespace qwada::kernels::cpu

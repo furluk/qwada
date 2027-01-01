@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt_blocks.cpp - see prompt.hpp: a pass and its blocks.
 #include "models/mistral5/bump.hpp"
+#include "models/mistral5/kernels/fused_products.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/router.hpp"
@@ -22,11 +23,24 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
     lay(w, a, R_);
     const GdpShape& s = g_.gdp;
     const int64_t cc = s.conv_cols(), P = b.gdp.in.rows, lab = gdp_prompt_ab_cols(s);
-    split(xa_, (int64_t) c.rows * g_.n_embd, w.hi, w.lo);
-    product(b.gdp.in, w.hi, c.rows, w.proj);
-    product(b.gdp.ab, w.hi, w.lo, c.rows, w.ab, lab);
+    const Halves x = halves(xa_);
+    product(b.gdp.ab, x, c.rows, w.ab, lab);
+    const auto state = [&](const Run& r) { return r.st->gs + (size_t) b.state * s.heads * kGdpV * kGdpK; };
+    if (c.runs.size() == 1) {
+        const Run& r = c.runs[0];
+        float* hist = r.st->gconv + (size_t) b.state * (s.conv - 1) * cc;
+        float *gate = w.proj, *tails = w.proj + (size_t) c.rows * s.out_cols();   // in the room of the raw product
+        if (gdp_in_product(widened(b.gdp.in), b.gdp.in.K, x.hi, c.rows, s, b.gdp.conv, hist, tails, w.conv, gate, st_)) {
+            gdp_rates(w.ab, lab, b.gdp.a_log, b.gdp.dt_bias, c.rows, s, st_);
+            gdp_scan_prompt(w.conv, w.ab, lab, state(r), state(r), c.rows, s, w.go, st_);
+            gdp_gate_norm(w.go, gate, s.out_cols(), b.gdp.norm, g_.rms_eps, c.rows, s, nullptr, nullptr, st_, w.gn);
+            product(b.gdp.out, w.gn, c.rows, upd_);
+            return;
+        }
+    }
+    product(b.gdp.in, x.hi, c.rows, w.proj);
     for (const Run& r : c.runs) {
-        float* gs = r.st->gs + (size_t) b.state * s.heads * kGdpV * kGdpK;
+        float* gs = state(r);
         float* hist = r.st->gconv + (size_t) b.state * (s.conv - 1) * cc;
         const float* proj = w.proj + (size_t) r.at * P;
         float *conv = w.conv + (size_t) r.at * cc, *ab = w.ab + (size_t) r.at * lab;
@@ -34,16 +48,15 @@ void PromptPath::gdp(const BlockWeights& b, const Chunk& c) {
         gdp_conv_commit(proj, P, 0, hist, 1, r.rows, s, st_);
         gdp_scan_prompt(conv, ab, lab, gs, gs, r.rows, s, w.go + (size_t) r.at * s.out_cols(), st_);
     }
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, c.rows, s, w.gn, nullptr, st_);
-    bk::f32_to_bf16_bulk(w.gn, w.hi, (int64_t) c.rows * s.out_cols(), st_);
-    product(b.gdp.out, w.hi, c.rows, upd_);
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, c.rows, s, nullptr, nullptr, st_, w.gn);
+    product(b.gdp.out, w.gn, c.rows, upd_);
 }
 
 void PromptPath::sdsa_products(const SdsaWeights& s, const SdsaBuf& w, const float* x, int rows, bool keys_only) {
     const int64_t n = (int64_t) rows * g_.n_embd;
-    split(x, n, w.hi, w.lo);
+    to_halves(x, {w.hi, w.lo}, n, st_);
     product(s.qkv, w.hi, rows, w.proj);
-    product(s.idx_kw, w.hi, w.lo, rows, w.kw, s.idx_kw.rows);
+    product(s.idx_kw, {w.hi, w.lo}, rows, w.kw, s.idx_kw.rows);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, g_.n_embd, g_.idx_eps, w.xln, st_);
         bk::f32_to_bf16_bulk(w.xln, w.hi, n, st_);
@@ -68,24 +81,19 @@ void PromptPath::sdsa(const BlockWeights& b, const Chunk& c) {
     lay(w, a, R_);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    const int64_t floats = (int64_t) (scratch_ + scratch_bytes_ - reinterpret_cast<uint8_t*>(w.scores)) / 4;
+    const size_t room = (size_t) (scratch_ + scratch_bytes_ - static_cast<uint8_t*>(w.select));
     sdsa_products(s, w, xa_, c.rows, false);
     for (const Run& run : c.runs) {
         const SdsaCache& cache = run.st->caches[b.state];
         const int64_t last = run.pos0 + run.rows, keys = std::min<int64_t>((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
         sdsa_keys(s, cache, w, run.at, run.rows, run.pos + 1, false);
         const bool choose = keys > g_.top_k;
-        const int step = choose ? (int) std::min<int64_t>(run.rows, floats / keys) : run.rows;
-        for (int i = 0; i < run.rows; i += step) {
-            const int n = std::min(step, run.rows - i), r = run.at + i;
-            const int32_t* pos = run.pos + 1 + i;
-            if (choose) {
-                idx_scores(w.qf + (size_t) r * g_.idx_heads * g_.idx_dim, w.qw + (size_t) r * g_.idx_heads, pos, n, g_.idx_heads,
-                           g_.top_k, cache, keys, w.scores, keys, st_);
-                idx_topk(w.scores, keys, pos, n, g_.top_k, keys, w.sel, w.top, st_);
-            }
-            sdsa_attend_rows(w.proj + (size_t) r * ld, ld, pos, w.sel, n, g_.n_head, g_.top_k, scale, cache, w.att + (size_t) r * qd, st_);
-        }
+        const size_t r = (size_t) run.at;
+        const int32_t* pos = run.pos + 1;
+        if (choose)
+            idx_select(w.qf + r * g_.idx_heads * g_.idx_dim, w.qw + r * g_.idx_heads, pos, run.rows, g_.idx_heads, g_.top_k, cache, keys,
+                       w.sel, w.select, room, st_);
+        sdsa_attend_rows(w.proj + r * ld, ld, pos, w.sel, run.rows, g_.n_head, g_.top_k, scale, cache, w.att + r * qd, st_);
     }
     bk::f32_to_bf16_bulk(w.att, w.hi, (int64_t) c.rows * qd, st_);
     product(s.out, w.hi, c.rows, upd_);
@@ -100,12 +108,12 @@ PromptPath::MoeBuf PromptPath::moe_buf() const {
 
 // The router's choices for the inputs xr_ and the experts' inputs, the pairs listed by expert.
 void PromptPath::moe_route(const MoeWeights& mw, const MoeBuf& w, int rows) {
-    split(xr_, (int64_t) rows * g_.n_embd, w.hi, w.lo);
+    const Halves x = halves(xr_);
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = g_.n_embd, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale;
-    product(mw.router, w.hi, w.lo, rows, w.rlog, g_.n_expert);
+    product(mw.router, x, rows, w.rlog, g_.n_expert);
     bk::router_select(w.rlog, mw.bias, rows, ra, w.ids, w.rw, st_);
-    product(mw.lat_down, w.hi, w.lo, rows, w.lat, g_.n_latent);
+    product(mw.lat_down, x, rows, w.lat, g_.n_latent);
     mx::quantize_act(w.lat, rows, g_.n_latent, w.act, st_);
     mx::group(w.ids, (int64_t) rows * g_.n_used, g_.n_used, g_.n_expert, w.group, w.pair, w.tok, st_);
 }
@@ -116,9 +124,8 @@ void PromptPath::moe_experts(const MoeBuf& w, const unsigned long long* blobs, i
 
 // The pairs' rows summed, normed and projected back into routed_.
 void PromptPath::moe_sum(const MoeWeights& mw, const MoeBuf& w, int rows) {
-    latent_combine(w.rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, w.latn, st_);
-    split(w.latn, (int64_t) rows * g_.n_latent, w.hi, w.lo);
-    product(mw.lat_up, w.hi, w.lo, rows, routed_, g_.n_embd);
+    latent_combine(w.rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, nullptr, {w.hi, w.lo}, st_);
+    product(mw.lat_up, {w.hi, w.lo}, rows, routed_, g_.n_embd);
 }
 
 // The routed experts of the inputs xr_ into routed_, every one on the card. The pass's last chunk frees the layer's staging for
@@ -355,27 +362,41 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows) {
     MlpBuf w;
     Bump a{scratch_, 0};
     lay(w, a, R_);
-    bk::f32_to_bf16_bulk(xr_, w.x, (int64_t) rows * g_.n_embd, st_);
-    product(up, w.x, rows, w.v);
-    relu2_bf16(w.v, w.h, (int64_t) rows * up.rows, g_.clamp, st_);
+    const uint16_t* x = halves(xr_).hi;
+    if (!relu2_product(widened(up), (int) up.rows, (int) up.K, x, rows, g_.clamp, w.h, st_)) {
+        product(up, x, rows, w.v);
+        relu2_bf16(w.v, w.h, (int64_t) rows * up.rows, g_.clamp, st_);
+    }
     product(down, w.h, rows, upd_);
 }
 
-void PromptPath::block(const BlockWeights& b, Chunk& c, bool last, bool follows) {
-    const auto step = [&](const Ports* to, const float* u2, std::initializer_list<StreamRead> reads) {
-        stream_step(c.streams, to ? upd_ : nullptr, u2, to ? to->write : nullptr, to ? to->retain : nullptr, g_.max_forget, reads.begin(),
-                    (int) reads.size(), g_.rms_eps, c.rows, g_.n_embd, st_);
-    };
+void PromptPath::step(const Chunk& c, const Ports* to, const float* update2, std::span<const StreamRead> reads) {
+    if (!to && reads.empty()) return;
+    stream_step(c.streams, to ? upd_ : nullptr, update2, to ? to->write : nullptr, to ? to->retain : nullptr, g_.max_forget, reads.data(),
+                (int) reads.size(), g_.rms_eps, c.rows, g_.n_embd, st_);
+}
+
+StreamRead PromptPath::ffn_read(const BlockWeights& b, const Chunk& c) const { return {b.ffn.read, b.ffn_norm, nullptr, nullptr, {halves(c.xr).hi, nullptr}}; }
+
+// What a block reads first, into the chunk's xr and xa.
+std::vector<StreamRead> PromptPath::first_reads(const BlockWeights& b, const Chunk& c) const {
+    if (b.b.kind == Kind::Mlp) return {ffn_read(b, c)};
+    const bool floats = b.b.kind != Kind::Gdp;
+    const StreamRead mix{b.attn.read, b.attn_norm, floats ? c.xa : nullptr, nullptr, floats ? Halves{} : halves(c.xa)};
+    if (b.moe.layer < 0) return {mix};
+    return {{b.moe.read, b.moe.norm, nullptr, nullptr, halves(c.xr)}, mix};
+}
+
+// Its first reads are there; its last write takes the next block's along (`next`, null at the last).
+void PromptPath::block(const BlockWeights& b, const BlockWeights* next, Chunk& c, bool last, bool follows) {
+    xa_ = c.xa, xr_ = c.xr;
+    const std::vector<StreamRead> then = next ? first_reads(*next, c) : std::vector<StreamRead>{};
     if (b.b.kind == Kind::Mlp) {
-        step(nullptr, nullptr, {{b.ffn.read, b.ffn_norm, xr_, nullptr}});
         mlp(b.up, b.down, c.rows);
-        step(&b.ffn, nullptr, {});
-        return;
+        return step(c, &b.ffn, nullptr, then);
     }
-    const StreamRead mix{b.attn.read, b.attn_norm, xa_, nullptr};
     const bool experts = b.moe.layer >= 0;
     if (experts) {
-        step(nullptr, nullptr, {{b.moe.read, b.moe.norm, xr_, nullptr}, mix});
         if (chosen_) {
             const MoeBuf w = moe_buf();
             moe_route(b.moe, w, c.rows);
@@ -385,16 +406,15 @@ void PromptPath::block(const BlockWeights& b, Chunk& c, bool last, bool follows)
         } else {
             moe_ahead(b.moe, c.rows, last, follows);
         }
-    } else {
-        step(nullptr, nullptr, {mix});
     }
     if (b.b.kind == Kind::Gdp) gdp(b, c);
     else sdsa(b, c);
-    if (!experts) return step(&b.attn, nullptr, {});
-    step(&b.attn, nullptr, {{b.ffn.read, b.ffn_norm, xr_, nullptr}});
+    if (!experts) return step(c, &b.attn, nullptr, then);
+    const StreamRead ffn = ffn_read(b, c);
+    step(c, &b.attn, nullptr, {&ffn, 1});
     mlp(b.moe.sh_up, b.moe.sh_down, c.rows);
     if (chosen_) moe_chosen(b.moe, c.rows);
-    step(&b.ffn, routed_, {});
+    step(c, &b.ffn, routed_, then);
 }
 
 // The chunk's final states, and the MTP block's caches of its rows whose next token is known: each run's but the last, and the
@@ -478,11 +498,12 @@ bool PromptPath::pass(const PromptPass& p, bool& stopped, std::string& err) {
             Chunk& c = chunks_[s];
             if (!p.embeddings) {
                 embed_streams(m_.embedding(), c.tokens, c.rows, g_.n_embd, c.streams, st_);
-                continue;
+            } else {
+                cudaMemcpyAsync(c.xr, p.embeddings + (size_t) c.at * g_.n_embd, (size_t) c.rows * g_.n_embd * 4,
+                                cudaMemcpyHostToDevice, st_);
+                replicate_streams(c.xr, c.rows, g_.n_embd, c.streams, st_);
             }
-            cudaMemcpyAsync(xr_, p.embeddings + (size_t) c.at * g_.n_embd, (size_t) c.rows * g_.n_embd * 4,
-                            cudaMemcpyHostToDevice, st_);
-            replicate_streams(xr_, c.rows, g_.n_embd, c.streams, st_);
+            step(c, nullptr, nullptr, first_reads(blocks.front(), c));
         }
         start();
         for (size_t b = 0; b < blocks.size(); ++b) {
@@ -492,7 +513,8 @@ bool PromptPath::pass(const PromptPass& p, bool& stopped, std::string& err) {
                 return true;
             }
             fresh();
-            for (int s = 0; s < p.chunks; ++s) block(blocks[b], chunks_[s], s + 1 == p.chunks, p.follows);
+            const BlockWeights* next = b + 1 < blocks.size() ? &blocks[b + 1] : nullptr;
+            for (int s = 0; s < p.chunks; ++s) block(blocks[b], next, chunks_[s], s + 1 == p.chunks, p.follows);
             cudaEventRecord(ran_[b % ahead], st_);
         }
         fresh();

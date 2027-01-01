@@ -10,8 +10,10 @@
 
 #include "qwada/kernels/elementwise.hpp"
 #include "qwada/kernels/native_mmvq.hpp"
+#include "models/mistral5/kernels/fused_products.hpp"
 #include "qwada/models/mistral5/kernels.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -95,6 +97,11 @@ float bf16(uint16_t v) {
     float f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+float fp16(uint16_t v) {
+    const int e = v >> 10 & 31, m = v & 1023;
+    const float f = e ? std::ldexp((float) (1024 + m), e - 25) : std::ldexp((float) m, -24);
+    return v >> 15 ? -f : f;
 }
 double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 struct Err {
@@ -198,6 +205,18 @@ void residual() {
         stream_step(ds.p + (size_t) r * kStreams * W, du.p + (size_t) r * W, du2.p + (size_t) r * W, dg.p, dg.p + 3, 0.1f, rd.data(), 2, 1e-5f, 1, W, stream);
     }
     check(same(ds.host(), s1) && same(o0.host(), a0) && same(o1.host(), a1) && same(q1.host(), qa), "stream_step: rows alone, the window's bits");
+    {   // the reads in BF16, with and without what the rounding left, against the floats rounded
+        Dev<uint16_t> h0((size_t) R * W), h1((size_t) R * W), l1((size_t) R * W), want((size_t) R * W), rest((size_t) R * W);
+        ds.set(s0);
+        auto rd = reads(0);
+        rd[0].out = nullptr, rd[0].halves = {h0.p, nullptr};
+        rd[1].out = nullptr, rd[1].out_q = nullptr, rd[1].halves = {h1.p, l1.p};
+        stream_step(ds.p, du.p, du2.p, dg.p, dg.p + 3, 0.1f, rd.data(), 2, 1e-5f, R, W, stream);
+        qwada::kernels::f32_to_bf16_bulk(o0.p, want.p, (int64_t) R * W, stream);
+        bool ok = same(ds.host(), s1) && h0.host() == want.host();
+        to_halves(o1.p, {want.p, rest.p}, (int64_t) R * W, stream);
+        check(ok && h1.host() == want.host() && l1.host() == rest.host(), "stream_step: the reads in BF16");
+    }
     bench("stream_step", [&](int n) { stream_step(ds.p, du.p, du2.p, dg.p, dg.p + 3, 0.1f, reads(0).data(), 2, 1e-5f, n, W, stream); });
 
     Dev<float> y((size_t) R * W);
@@ -212,9 +231,9 @@ void residual() {
     check(er.rel() < 1e-6 && same_codes(yq.host(), q8_1(y, W, R)), "relu2_q8_1: " + sci(er.rel()) + " and its codes");
     Dev<uint16_t> yb((size_t) R * W), xh((size_t) R * W), xl((size_t) R * W);
     relu2_bf16(ds.p, yb.p, (int64_t) R * W, 16.f, stream);
-    qwada::kernels::f32_to_bf16_bulk(ds.p, xh.p, (int64_t) R * W, stream);
-    ck(cudaMemcpyAsync(xl.p, xh.p, (size_t) R * W * 2, cudaMemcpyDeviceToDevice, stream), "copy");
-    bf16_rest(ds.p, xl.p, (int64_t) R * W, stream);
+    to_halves(ds.p, {xh.p, xl.p}, (int64_t) R * W, stream);
+    Dev<uint16_t> alone((size_t) R * W);
+    qwada::kernels::f32_to_bf16_bulk(ds.p, alone.p, (int64_t) R * W, stream);
     const auto bh = yb.host(), hh = xh.host(), xlh = xl.host();
     double wb = 0, ws = 0;
     for (size_t i = 0; i < bh.size(); ++i) {
@@ -222,19 +241,19 @@ void residual() {
         else wb = std::max(wb, (double) std::fabs(bf16(bh[i])));
         if (x[i] != 0) ws = std::max(ws, std::fabs((double) bf16(hh[i]) + bf16(xlh[i]) - x[i]) / std::fabs(x[i]));
     }
-    check(wb <= 1.0 / 256 && ws <= 1.0 / 65536, "relu2_bf16 " + sci(wb) + ", two BF16 halves " + sci(ws));
+    check(wb <= 1.0 / 256 && ws <= 1.0 / 65536 && hh == alone.host(), "relu2_bf16 " + sci(wb) + ", two BF16 halves " + sci(ws));
     if (timed) {
         constexpr int64_t N = (int64_t) 4096 * W;
         Dev<float> big((size_t) N);
-        Dev<uint16_t> o((size_t) N);
+        Dev<uint16_t> o((size_t) N), rest((size_t) N);
         std::printf("    %lld values: relu2_bf16 %.1f us", (long long) N, median_us([&] { relu2_bf16(big.p, o.p, N, 16.f, stream); }));
-        std::printf(", bf16_rest %.1f us\n", median_us([&] { bf16_rest(big.p, o.p, N, stream); }));
+        std::printf(", to_halves %.1f us\n", median_us([&] { to_halves(big.p, {o.p, rest.p}, N, stream); }));
     }
 
     const int K = 10, L = 768;
     const auto e = normals((size_t) R * K * L, 1.f, 7), w = normals((size_t) R * K, 1.f, 8), nl = normals(L, 1.f, 9);
     Dev<float> de(e), dw(w), dnl(nl), lo((size_t) R * L), cat((size_t) R * 2 * W);
-    latent_combine(de.p, dw.p, R, K, L, dnl.p, 1e-5f, lo.p, stream);
+    latent_combine(de.p, dw.p, R, K, L, dnl.p, 1e-5f, lo.p, {}, stream);
     mtp_concat(du.p, du2.p, dn0.p, dn1.p, 1e-5f, R, W, cat.p, stream);
     const auto lh = lo.host(), ch = cat.host();
     Err el, ec;
@@ -253,6 +272,12 @@ void residual() {
             ec.add(ch[((size_t) r * 2 + 1) * W + i], b[i] / std::sqrt(sv / W + 1e-5) * n1[i]);
         }
     }
+    {
+        Dev<uint16_t> h((size_t) R * L), l((size_t) R * L), wh((size_t) R * L), wl((size_t) R * L);
+        latent_combine(de.p, dw.p, R, K, L, dnl.p, 1e-5f, nullptr, {h.p, l.p}, stream);
+        to_halves(lo.p, {wh.p, wl.p}, (int64_t) R * L, stream);
+        check(h.host() == wh.host() && l.host() == wl.host(), "latent_combine: in BF16");
+    }
     check(el.rel() < 1e-6 && ec.rel() < 1e-6, "latent_combine " + sci(el.rel()) + ", mtp_concat " + sci(ec.rel()));
     {   // the same states picked by a list
         std::vector<int32_t> back((size_t) R);
@@ -267,7 +292,7 @@ void residual() {
         mtp_concat(du.p, dh.p, dn0.p, dn1.p, 1e-5f, R, W, cat.p, stream, db.p);
         check(same(ch, cat.host()), "mtp_concat: listed states, the same bits");
     }
-    bench("latent_combine", [&](int n) { latent_combine(de.p, dw.p, n, K, L, dnl.p, 1e-5f, lo.p, stream); });
+    bench("latent_combine", [&](int n) { latent_combine(de.p, dw.p, n, K, L, dnl.p, 1e-5f, lo.p, {}, stream); });
 
     const int kPairs = 4096, kAll = 3 * kPairs;
     float* hr = nullptr;
@@ -372,6 +397,12 @@ void gdp() {
     gdp_conv_prep(dp.p, ld, dw.p, dcs.p, R, s, conv.p, in.p, dab.p, abn, dal.p, ddt.p, stream);
     gdp_scan(conv.p, dab.p, abn, dst.p, so.p, 0, all.p, 1, s, out.p, stream);
     gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, R, s, y.p, yq.p, stream);
+    {
+        Dev<uint16_t> yb((size_t) R * G), want((size_t) R * G);
+        gdp_gate_norm(out.p, dp.p + C, ld, dnw.p, 1e-5f, R, s, nullptr, nullptr, stream, yb.p);
+        qwada::kernels::f32_to_bf16_bulk(y.p, want.p, (int64_t) R * G, stream);
+        check(yb.host() == want.host(), "gdp_gate_norm: in BF16");
+    }
     const auto ch = conv.host(), ah = dab.host(), oh = out.host(), sh = so.host(), yh = y.host(), ih = in.host();
     const auto qh = yq.host();
     Err ec, ea, eo, es, ey;
@@ -676,6 +707,214 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     });
 }
 
+// idx_select's keys against those of idx_scores and idx_topk: rows of few and of many keys, keys that repeat (ties), rows whose
+// scores are all equal, negative head weights, and rows few enough to have their keys split.
+void selected_keys() {
+    constexpr int IH = 4, K = 2048, kRare = 8;   // the keys' first dimensions are positive ever more rarely
+    constexpr int64_t keys = 150000, cs = 3 * 144;   // the keys of three layers side by side
+    std::mt19937 rng(31);
+    std::vector<uint8_t> cells((size_t) (keys * cs));
+    for (int64_t p = 0; p < keys; ++p) {
+        uint8_t* row = cells.data() + p * cs;
+        if (p >= 9000 && p % 3 == 0) {
+            std::memcpy(row, row - 9000 * cs, kIdxRowBytes);
+            continue;
+        }
+        for (int i = 0; i < kIdxDim; ++i) row[i] = (uint8_t) ((rng() & 0x80) | (0x30 + rng() % 0x30));
+        for (int i = 0, rare = 2; i < kRare; ++i, rare *= 3) row[i] = (uint8_t) ((row[i] & 0x7f) | (rng() % (unsigned) rare ? 0x80 : 0));
+        const float s = std::ldexp(1.f, -(int) (rng() % 2) - 4);
+        std::memcpy(row + kIdxDim, &s, 4);
+    }
+    const Dev<uint8_t> dc(cells);
+    SdsaCache c;
+    c.idx = dc.p, c.idx_cs = cs;
+    const auto compare = [&](int rows, int64_t last, const char* what) {
+        std::vector<float> qf((size_t) rows * IH * kIdxDim), qw((size_t) rows * IH);
+        for (float& v : qf) v = (float) e4m3((uint8_t) ((rng() & 0x80) | (0x30 + rng() % 0x30)));
+        for (float& v : qw) v = (float) ((int) (rng() % 1000) - 200) * 1e-3f;
+        std::vector<int32_t> pos((size_t) rows);
+        for (int r = 0; r < rows; ++r) pos[(size_t) r] = (int32_t) (last - 1 - (rows - 1 - r) % last);
+        for (int r = 5; r < rows; r += 37) std::fill_n(qf.begin() + (ptrdiff_t) r * IH * kIdxDim, IH * kIdxDim, 0.f);
+        for (int r = 6; r < rows; r += 7) {   // most scores are zero
+            std::fill_n(qf.begin() + (ptrdiff_t) r * IH * kIdxDim, IH * kIdxDim, 0.f);
+            for (int h = 0; h < IH; ++h) qf[((size_t) r * IH + h) * kIdxDim + (size_t) (r / 7 % kRare)] = 1.f;
+        }
+        const Dev<float> dq(qf), dw(qw);
+        const Dev<int32_t> dp(pos);
+        Dev<float> scores((size_t) rows * last);
+        Dev<int32_t> a((size_t) rows * K), b((size_t) rows * K);
+        Dev<uint8_t> top(idx_topk_scratch_bytes(rows, K, last)), scr(idx_select_bytes(rows, K, last));
+        ck(cudaMemset(a.p, 0, (size_t) rows * K * 4), "set"), ck(cudaMemset(b.p, 0, (size_t) rows * K * 4), "set");
+        idx_scores(dq.p, dw.p, dp.p, rows, IH, K, c, last, scores.p, last, stream);
+        idx_topk(scores.p, last, dp.p, rows, K, last, a.p, top.p, stream);
+        idx_select(dq.p, dw.p, dp.p, rows, IH, K, c, last, b.p, scr.p, scr.n, stream);
+        ck(cudaStreamSynchronize(stream), "sync");
+        check(same(a.host(), b.host()), std::string("idx_select: ") + what + ", the keys of idx_scores and idx_topk");
+        if (timed)
+            std::printf("    %d rows of %lld keys: idx_scores and idx_topk %.0f us, idx_select %.0f us\n", rows, (long long) last, median_us([&] {
+                            idx_scores(dq.p, dw.p, dp.p, rows, IH, K, c, last, scores.p, last, stream);
+                            idx_topk(scores.p, last, dp.p, rows, K, last, a.p, top.p, stream);
+                        }), median_us([&] { idx_select(dq.p, dw.p, dp.p, rows, IH, K, c, last, b.p, scr.p, scr.n, stream); }));
+    };
+    compare(70, 2100, "few rows");
+    compare(100, keys, "few rows of many keys");
+    compare(4100, 2100, "rows on both sides of top_k keys");
+    compare(9000, 9001, "rows in two steps");
+    compare(4096, 50000, "one step");
+}
+
+// The encoder's attention of sharp and flat rows against one in double.
+void vision_attention() {
+    constexpr int H = 4, D = kVisionHead, W = H * D;
+    for (const int n : {64, 333, 1200}) {
+        const int R = n * W;
+        Dev<uint16_t> q((size_t) R), k((size_t) R), v((size_t) R), out((size_t) R);
+        for (const auto& [to, sd, seed] : {std::tuple{&q, 2.f, 911u}, {&k, 2.f, 912u}, {&v, 1.f, 913u}}) {
+            const std::vector<float> x = normals((size_t) R, sd, seed);
+            std::vector<uint16_t> h((size_t) R);
+            for (size_t i = 0; i < h.size(); ++i) {
+                const float a = std::fabs(x[i]);
+                int e = 0;
+                const float m = std::frexp(a, &e);
+                h[i] = (uint16_t) ((x[i] < 0 ? 0x8000 : 0) | (e < -12 ? 0 : (e + 14) << 10 | std::min(1023, (int) (m * 2048.f) - 1024)));
+            }
+            to->set(h);
+        }
+        v_attention(q.p, k.p, v.p, n, H, out.p, stream);
+        ck(cudaStreamSynchronize(stream), "v_attention");
+        const auto hq = q.host(), hk = k.host(), hv = v.host(), ho = out.host();
+        Err e;
+        for (const int r : {0, 1, n / 2, n - 9, n - 1})
+            for (int h = 0; h < H; ++h) {
+                const auto at = [&](const std::vector<uint16_t>& x, int row, int d) { return (double) fp16(x[((size_t) row * H + h) * D + d]); };
+                std::vector<double> p((size_t) n), y(D, 0.0);
+                for (int j = 0; j < n; ++j)
+                    for (int d = 0; d < D; ++d) p[(size_t) j] += at(hq, r, d) * at(hk, j, d) / std::sqrt((double) D);
+                const double top = *std::max_element(p.begin(), p.end());
+                double sum = 0;
+                for (double& x : p) sum += x = std::exp(x - top);
+                for (int j = 0; j < n; ++j)
+                    for (int d = 0; d < D; ++d) y[(size_t) d] += p[(size_t) j] / sum * at(hv, j, d);
+                for (int d = 0; d < D; ++d) e.add(bf16(ho[((size_t) r * H + h) * D + d]), y[(size_t) d]);
+            }
+        check(e.rel() < 3e-3, "v_attention, " + std::to_string(n) + " rows: " + sci(e.rel()));
+    }
+}
+
+// The products with the step behind them against the library's product and the step's own kernels: the same bits.
+void fused_products() {
+    constexpr int K = 3072, kMost = 13443;
+    const GdpShape s;
+    const int cc = s.conv_cols(), P = cc + s.out_cols(), lab = s.heads * (1 + s.n), last = (s.conv - 1) * cc;
+    std::mt19937 rng(53);
+    std::normal_distribution<float> nd;
+    const auto normal = [&](size_t n, float scale) {
+        std::vector<float> v(n);
+        for (float& x : v) x = scale * nd(rng);
+        return v;
+    };
+    Dev<uint16_t> x((size_t) kMost * K), w((size_t) P * K);
+    for (const auto& [to, scale] : {std::pair{&x, 1.f}, {&w, 0.02f}}) {
+        const Dev<float> from(normal(to->n, scale));
+        qwada::kernels::f32_to_bf16_bulk(from.p, to->p, (int64_t) to->n, stream);
+        ck(cudaStreamSynchronize(stream), "sync");
+    }
+    const Dev<float> taps(normal((size_t) cc * s.conv, 0.5f)), zero(std::vector<float>((size_t) lab, 0.f));
+    const std::vector<float> before = normal((size_t) last, 1.f);
+    Dev<float> raw((size_t) kMost * P), ab((size_t) kMost * lab);
+    cublasHandle_t blas = nullptr;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS");
+    const auto product = [&](int cols, int rows) {
+        const float one = 1.f, none = 0.f;
+        if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, K, &one, w.p, CUDA_R_16BF, K, x.p, CUDA_R_16BF, K, &none, raw.p, CUDA_R_32F,
+                         cols, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasGemmEx");
+    };
+    for (const auto& [cols, rows] : {std::pair{4096, 3000}, {4096, kMost}, {12288, 1500}, {12288, kMost}}) {
+        Dev<uint16_t> a((size_t) rows * cols), b((size_t) rows * cols);
+        const auto apart = [&] { product(cols, rows), relu2_bf16(raw.p, a.p, (int64_t) rows * cols, 10.f, stream); };
+        const auto fused = [&] { return relu2_product(w.p, cols, K, x.p, rows, 10.f, b.p, stream); };
+        if (!fused()) {
+            std::printf("  relu2_product: not in this build\n");
+            break;
+        }
+        apart();
+        ck(cudaStreamSynchronize(stream), "sync");
+        check(same(a.host(), b.host()), "relu2_product: the library's product and relu2_bf16, " + std::to_string(rows) + " rows");
+        if (timed) std::printf("    %d rows of %d: apart %.0f us, relu2_product %.0f us\n", rows, cols, median_us(apart), median_us([&] { fused(); }));
+    }
+    for (const int rows : {6913, 7040, 9002, kMost}) {
+        const size_t n = (size_t) rows * cc;
+        Dev<float> ca(n), cb(n), sa(before), sb(before), ga((size_t) rows * s.out_cols()), tails(gdp_tail_floats(rows, s));
+        const auto apart = [&] {
+            product(P, rows);
+            gdp_conv_prep(raw.p, P, taps.p, sa.p, rows, s, ca.p, nullptr, ab.p, lab, zero.p, zero.p, stream);
+            gdp_conv_commit(raw.p, P, 0, sa.p, 1, rows, s, stream);
+        };
+        const auto fused = [&] { return gdp_in_product(w.p, K, x.p, rows, s, taps.p, sb.p, tails.p, cb.p, ga.p, stream); };
+        if (!fused()) {
+            std::printf("  gdp_in_product: not in this build\n");
+            break;
+        }
+        apart();
+        std::vector<float> gate((size_t) rows * s.out_cols());
+        const size_t line = (size_t) s.out_cols() * 4;
+        ck(cudaStreamSynchronize(stream), "sync");
+        ck(cudaMemcpy2D(gate.data(), line, raw.p + cc, (size_t) P * 4, line, (size_t) rows, cudaMemcpyDeviceToHost), "gate");
+        check(same(ca.host(), cb.host()) && same(sa.host(), sb.host()) && same(gate, ga.host()),
+              "gdp_in_product: the library's product, gdp_conv_prep and _commit, " + std::to_string(rows) + " rows");
+        if (timed) std::printf("    %d rows: apart %.0f us, gdp_in_product %.0f us\n", rows, median_us(apart), median_us([&] { fused(); }));
+    }
+    cublasDestroy(blas);
+}
+
+// The encoder's products with the step behind them against the library's product and the step.
+void vision_products() {
+    constexpr int H = 16, W = H * kVisionHead, F = 6144, kMost = 12100;
+    Dev<uint16_t> x((size_t) kMost * W), w((size_t) 2 * F * W);
+    for (const auto& [to, scale, seed] : {std::tuple{&x, 1.f, 921u}, {&w, 0.03f, 922u}}) {
+        const Dev<float> from(normals(to->n, scale, seed));
+        qwada::kernels::f32_to_bf16_bulk(from.p, to->p, (int64_t) to->n, stream);
+        ck(cudaStreamSynchronize(stream), "sync");
+    }
+    Dev<float> raw((size_t) kMost * 2 * F);
+    cublasHandle_t blas = nullptr;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS");
+    const auto product = [&](int cols, int rows) {
+        const float one = 1.f, none = 0.f;
+        if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, W, &one, w.p, CUDA_R_16BF, W, x.p, CUDA_R_16BF, W, &none, raw.p, CUDA_R_32F,
+                         cols, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasGemmEx");
+    };
+    for (const auto& [rows, gx] : {std::pair{1024, 32}, {4144, 74}, {6820, 110}, {kMost, 110}}) {
+        const size_t n = (size_t) rows * W;
+        Dev<uint16_t> q(n), k(n), v(n), q2(n), k2(n), v2(n), g((size_t) rows * F), g2((size_t) rows * F);
+        const auto qkv = [&, rows = rows, gx = gx] { product(3 * W, rows), v_qkv_rope(raw.p, rows, gx, H, kVisionHead, 1e4f, q.p, k.p, v.p, stream); };
+        const auto qkv_fused = [&, rows = rows, gx = gx] { return v_qkv_product(w.p, x.p, rows, gx, H, 1e4f, q2.p, k2.p, v2.p, stream); };
+        const auto gated = [&, rows = rows] { product(2 * F, rows), v_swiglu(raw.p, rows, F, g.p, stream); };
+        const auto gated_fused = [&, rows = rows] { return v_swiglu_product(w.p, F, W, x.p, rows, g2.p, stream); };
+        if (!qkv_fused() || !gated_fused()) {
+            std::printf("  v_qkv_product: not in this build\n");
+            break;
+        }
+        qkv(), gated();
+        ck(cudaStreamSynchronize(stream), "sync");
+        // the library may add up in another order: then the values differ in their last bits
+        const auto near = [&](const Dev<uint16_t>& a, const Dev<uint16_t>& b, float (*value)(uint16_t), double most, const std::string& what) {
+            const auto ha = a.host(), hb = b.host();
+            Err e;
+            for (size_t i = 0; i < ha.size(); ++i) e.add(value(hb[i]), value(ha[i]));
+            check(e.rel() <= most, what + ", " + std::to_string(rows) + " rows: " + (same(ha, hb) ? "the library's bits" : sci(e.rel())));
+        };
+        near(q, q2, fp16, 1e-4, "v_qkv_product q"), near(k, k2, fp16, 1e-4, "v_qkv_product k"), near(v, v2, fp16, 1e-4, "v_qkv_product v");
+        near(g, g2, bf16, 1e-3, "v_swiglu_product");
+        if (timed)
+            std::printf("    %d rows: apart %.0f and %.0f us, v_qkv_product %.0f us, v_swiglu_product %.0f us\n", rows, median_us(qkv), median_us(gated),
+                        median_us([&] { qkv_fused(); }), median_us([&] { gated_fused(); }));
+    }
+    cublasDestroy(blas);
+}
+
 // The drafter's pick against the row's argmax and softmax in double.
 void draft_picks() {
     std::mt19937 rng(11);
@@ -933,39 +1172,25 @@ void vision() {
                 const double v0 = qkv[((size_t) r * 3 + p) * V + j], v1 = qkv[((size_t) r * 3 + p) * V + j + 1];
                 const double want[2] = {v0 * std::cos(a) - v1 * std::sin(a), v0 * std::sin(a) + v1 * std::cos(a)};
                 for (int t = 0; t < 2; ++t) {
-                    const double got = bf16(part[p][(size_t) r * V + j + t]);
+                    const double got = fp16(part[p][(size_t) r * V + j + t]);
                     rope.add(got, want[t]);
                     worst = std::max(worst, rel(got, want[t], 1e-2));
                 }
             }
-    check(worst <= 1.0 / 200, "v_qkv_rope " + sci(worst) + ", overall " + sci(rope.rel()));
+    check(worst <= 1.0 / 1000, "v_qkv_rope " + sci(worst) + ", overall " + sci(rope.rel()));
 
-    constexpr int S = 37, N = 4 * 23 * 7;
-    const auto s = normals((size_t) S * N, 4.f, 904);
-    Dev<float> d_s(s);
-    Dev<uint16_t> d_p((size_t) S * N);
-    v_softmax_bf16(d_s.p, S, N, d_p.p, stream);
     const auto gu = normals((size_t) n * 2 * F, 2.f, 905);
     Dev<float> d_gu(gu);
     Dev<uint16_t> d_act((size_t) n * F), d_g((size_t) n * V);
     v_swiglu(d_gu.p, n, F, d_act.p, stream);
     v_gelu_bf16(d_x.p, (int64_t) n * V, d_g.p, stream);
-    ck(cudaStreamSynchronize(stream), "v_softmax_bf16");
-    const auto prob = d_p.host(), act = d_act.host(), ge = d_g.host();
-    worst = 0;
-    for (int r = 0; r < S; ++r) {
-        const float* row = s.data() + (size_t) r * N;
-        const double top = *std::max_element(row, row + N);
-        double sum = 0;
-        for (int i = 0; i < N; ++i) sum += std::exp(row[i] - top);
-        for (int i = 0; i < N; ++i) worst = std::max(worst, rel(bf16(prob[(size_t) r * N + i]), std::exp(row[i] - top) / sum, 1e-30));
-    }
-    check(worst <= 1.0 / 250, "v_softmax_bf16 " + sci(worst));
+    ck(cudaStreamSynchronize(stream), "v_swiglu");
+    const auto act = d_act.host(), ge = d_g.host();
     worst = 0;
     for (int r = 0; r < n; ++r)
         for (int i = 0; i < F; ++i) {
-            const double g = gu[(size_t) r * 2 * F + i];
-            worst = std::max(worst, rel(bf16(act[(size_t) r * F + i]), g * sigmoid(g) * gu[(size_t) r * 2 * F + F + i], 1e-30));
+            const float* gate = &gu[(size_t) r * 2 * F + i / 8 * 16 + i % 8];   // its value eight on
+            worst = std::max(worst, rel(bf16(act[(size_t) r * F + i]), gate[0] * sigmoid(gate[0]) * gate[8], 1e-30));
         }
     check(worst <= 1.0 / 250, "v_swiglu " + sci(worst));
     worst = 0;
@@ -987,14 +1212,14 @@ void vision() {
 
     if (!timed) return;
     // a picture of 32 x 32 cells
-    constexpr int G = 64, P = G * G, Q = H * 256;
-    Dev<float> big(std::max<size_t>((size_t) P * 3 * V, (size_t) Q * P)), pic((size_t) P * pp);
-    Dev<uint16_t> a((size_t) P * V), b((size_t) P * V), c((size_t) P * V), pr((size_t) Q * P);
+    constexpr int G = 64, P = G * G;
+    Dev<float> big((size_t) P * 3 * V), pic((size_t) P * pp);
+    Dev<uint16_t> a((size_t) P * V), b((size_t) P * V), c((size_t) P * V), pr((size_t) P * V);
     const auto line = [](const char* what, const std::function<void()>& call) { std::printf("    %-24s  %d patches %8.1f us\n", what, P, median_us(call)); };
     line("v_patches", [&] { v_patches(pic.p, G, G, patch, big.p, stream); });
     line("v_rms_bf16", [&] { v_rms_bf16(big.p, d_w.p, P, V, 1e-5f, a.p, stream); });
     line("v_qkv_rope", [&] { v_qkv_rope(big.p, P, G, H, hd, 1e4f, a.p, b.p, c.p, stream); });
-    line("v_softmax_bf16, 256 rows", [&] { v_softmax_bf16(big.p, Q, P, pr.p, stream); });
+    line("v_attention", [&] { v_attention(a.p, b.p, c.p, P, H, pr.p, stream); });
     line("v_swiglu, a quarter", [&] { v_swiglu(big.p, P / 4, F, a.p, stream); });
     line("v_unfold2", [&] { v_unfold2(a.p, G, G, V, b.p, stream); });
     line("v_gelu_bf16", [&] { v_gelu_bf16(big.p, (int64_t) P / 4 * W, b.p, stream); });
@@ -1017,8 +1242,12 @@ int main(int argc, char** argv) {
         sdsa(KvFmt::Fp8, 40000, "fp8");
         sdsa(KvFmt::Int8, 3000, "int8");
         sdsa(KvFmt::Bf16, 3000, "bf16");
+        selected_keys();
+        fused_products();
         draft_picks();
         vision();
+        vision_attention();
+        vision_products();
         doorbell();
         hidden_rows();
     } catch (const std::exception& e) {

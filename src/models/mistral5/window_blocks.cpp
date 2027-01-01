@@ -112,7 +112,7 @@ void Windows::moe_own(Work& w, const MoeWeights& mw, int rows, bool ring) {
 // The CPU's rows beside the card's, their weighted sum's norm and the projection back.
 void Windows::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
     if (m_.experts().off_card(mw.layer)) m_.experts().merge(mw.layer, rows, w.ids, w.ex_rows, ring, cur_);
-    latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, w.latn, cur_);
+    latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm, g_.rms_eps, w.latn, {}, cur_);
     bf16(mw.lat_up, w.latn, rows, out, g_.n_embd);
 }
 

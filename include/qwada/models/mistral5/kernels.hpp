@@ -44,13 +44,19 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
 /// out[r] = bf16 table[tokens[r]] widened.
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
+/// Where values go in BF16: hi = bf16(x), and lo = bf16(x - hi) unless it is null.
+struct Halves {
+    uint16_t *hi = nullptr, *lo = nullptr;
+};
+
 /// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
-/// its q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of out).
+/// its q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of out); `out` may be null when `halves` takes it.
 struct StreamRead {
     const float* logit = nullptr;
     const float* norm = nullptr;
     float* out = nullptr;
     void* out_q = nullptr;
+    Halves halves = {};
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -62,13 +68,14 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 
 /// y = relu(cap tanh(x / cap))^2 over n values (a multiple of 32) and y's q8_1 codes in `yq`.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
-/// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
+/// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm, as floats
+/// or in BF16 (either may be null). Up to 1,024 values wide.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
-                    void* stream);
+                    Halves halves, void* stream);
 /// y = bf16(relu(cap tanh(x / cap))^2) over n values.
 void relu2_bf16(const float* x, uint16_t* y, int64_t n, float cap, void* stream);
-/// Over hi = bf16(x): hi = bf16(x - hi), what the first rounding left.
-void bf16_rest(const float* x, uint16_t* hi, int64_t n, void* stream);
+/// n values in BF16.
+void to_halves(const float* x, Halves y, int64_t n, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[from[r]]) * wh]: the MTP block's input before its projection (e, h of `width` values;
@@ -158,6 +165,8 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream, const GdpRecords* rec = nullptr);
+/// What gdp_conv_prep does in `ab`.
+void gdp_rates(float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s, void* stream);
 /// The recurrence over each run's rows in order from its slot's `state` (fp32 [heads][kGdpV][kGdpK], the slots `stride` floats
 /// apart), the state after the last row into `state_out` (it may be `state`): each row decays the state by its decay, then for
 /// each step j moves it toward v_j along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out
@@ -182,9 +191,10 @@ constexpr int64_t gdp_prompt_ab_cols(const GdpShape& s) { return (int64_t) s.hea
 void gdp_scan_prompt(const float* conv, float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
-/// apart. With `yq`, also y's q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of y).
+/// apart. With `yq`, also y's q8_1 codes (the bits of qwada::kernels::native_quantize_q8_1 of y), with `yb` y in BF16; `y` may
+/// be null.
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream);
+                   float* y, void* yq, void* stream, uint16_t* yb = nullptr);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
@@ -239,6 +249,12 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
               void* scratch, void* stream);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
+/// idx_scores and idx_topk in one for a prompt's rows, which share one cache: the same keys into sel, without the scores' matrix.
+/// `scratch` has `bytes` bytes, at least idx_select_bytes; more make fewer calls of many rows.
+void idx_select(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c, int64_t max_keys,
+                int32_t* sel, void* scratch, size_t bytes, void* stream);
+/// Bytes of scratch for idx_select with at most `rows` rows and `max_keys` keys.
+size_t idx_select_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
@@ -260,14 +276,16 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream);
 /// rms(x[r]) * w (eps) rounded to BF16: x [rows][n] fp32, out [rows][n] BF16 (as uint16_t).
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream);
-/// The fused q|k|v product [rows][3 * heads * hd] to BF16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary
+constexpr int kVisionHead = 128;   ///< values of an encoder head
+/// The fused q|k|v product [rows][3 * heads * hd] to FP16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary
 /// table: a row at grid (y, x) of a grid `gx` wide turns pair i (values 2i, 2i + 1) of a head by y * f(2i) when
 /// i < hd / 4, else by x * f(2(i - hd / 4) + 1), f(m) = theta^(-2m / hd).
 void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
                 void* stream);
-/// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities.
-void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
-/// silu(gu[r][0..f)) * gu[r][f..2f) to BF16 [rows][f].
+/// Every row's attention over all n rows, `heads` heads of kVisionHead values: FP16 q, k, v [n][heads * kVisionHead], FP32 scores
+/// and sums, FP16 weights relative to the largest so far, BF16 out [n][heads * kVisionHead].
+void v_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, int n, int heads, uint16_t* out, void* stream);
+/// silu(gate) * up to BF16 [rows][f]; gu [rows][2 * f] has eight gates, then their eight values, and so on.
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (BF16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's
 /// four patches (dy, dx) in order, as F.unfold lays them.

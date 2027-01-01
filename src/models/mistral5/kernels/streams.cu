@@ -112,7 +112,8 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_kernel(const StepArgs 
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
-            rd.out[(size_t) r * W + i] = y;
+            if (rd.out) rd.out[(size_t) r * W + i] = y;
+            if (rd.halves.hi) put_halves(y, rd.halves, (size_t) r * W + i);
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
         }
     }
@@ -135,10 +136,9 @@ __global__ void relu2_bf16_kernel(const float* __restrict__ x, uint16_t* __restr
     y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v * v));
 }
 
-__global__ void bf16_rest_kernel(const float* __restrict__ x, uint16_t* __restrict__ hi, int64_t n) {
+__global__ void halves_kernel(const float* __restrict__ x, Halves y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    hi[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - __bfloat162float(__ushort_as_bfloat16(hi[i]))));
+    if (i < n) put_halves(x[i], y, (size_t) i);
 }
 
 unsigned grid_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
@@ -151,10 +151,10 @@ void relu2_bf16(const float* x, uint16_t* y, int64_t n, float cap, void* stream)
     check("relu2_bf16");
 }
 
-void bf16_rest(const float* x, uint16_t* hi, int64_t n, void* stream) {
+void to_halves(const float* x, Halves y, int64_t n, void* stream) {
     if (n <= 0) return;
-    bf16_rest_kernel<<<grid_of(n), 256, 0, (cudaStream_t) stream>>>(x, hi, n);
-    check("bf16_rest");
+    halves_kernel<<<grid_of(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+    check("to_halves");
 }
 
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream) {

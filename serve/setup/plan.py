@@ -196,8 +196,6 @@ def memory(key: str, setup: Setup, machine: Machine) -> Memory:
         notes.append(f"This does not fit in the RAM: {beyond:.0f} GiB too much. " +
                      ("Experts that do not fit are read from the SSD, which is much slower." if m.mirror else
                       "The engine will not start."))
-    if m.cpu_copy and short + m.cpu_copy > 0:
-        notes.append(f"With {m.cpu_copy:.0f} GiB more free RAM the engine keeps a second copy of the experts and replies faster.")
     if m.table and not s.table_in_ram:
         notes.append(f"The n-gram table ({m.table:.0f} GiB) is read from the SSD. In RAM, long prompts start sooner.")
 

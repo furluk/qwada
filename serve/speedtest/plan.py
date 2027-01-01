@@ -181,9 +181,8 @@ def combo(raw: dict, alias: str, slots: int, ask: Ask, free: float) -> Combo:
         best = next((w for w in ways if w[2] is None or w[2] <= limit), None)
         if best is None:
             out.left_out.append({"n": n, "need": min(w[2] for w in ways)})
-        else:                                           # one start for all with the n-gram table and the experts in the same places
-            copied = bool(m and m.cpu_copy and limit - best[2] >= m.cpu_copy)
-            groups.setdefault((best[1].get("ple-io"), copied), []).append((n, best))
+        else:                                           # one start for all with the n-gram table in the same place
+            groups.setdefault(best[1].get("ple-io"), []).append((n, best))
     for found in groups.values():
         context, change, need = found[-1][1]            # the longest prompt's settings serve the others too
         notes = []
@@ -199,8 +198,6 @@ def combo(raw: dict, alias: str, slots: int, ask: Ask, free: float) -> Combo:
         reserve = v.get("ram-reserve-mib", setup_plan.RESERVE * 1024)
         if reserve > ask.keep_free_gib * 1024:
             change["ram-reserve-mib"] = int(ask.keep_free_gib * 1024)
-        if m is not None and m.cpu_copy and spare < m.cpu_copy:
-            notes.append(f"{m.cpu_copy - spare:.0f} GiB short of a second copy of the experts, with which replies are faster.")
         change = {k: x for k, x in change.items() if x != v.get(k)}
         out.loads.append(Load(alias, slots, [n for n, _ in found], context, change, need,
                               "unknown" if spare is None else "ok" if spare >= TIGHT else "tight", notes))

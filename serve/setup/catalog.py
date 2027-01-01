@@ -38,7 +38,6 @@ class Model:
     cell: dict[str, int]                    # bytes of K/V a token takes, for each `kv`
     download: Download
     table: float = 0                        # GiB: the n-gram table (`ple-io ram`)
-    cpu_copy: float = 0                     # GiB: a second copy for the CPU, made when it fits
     image_ram: float = 0                    # GiB: the image encoder's weights
     image_tokens: int = 16384               # the most one image can take
     video: bool = True
@@ -73,7 +72,7 @@ MODELS = {m.key: m for m in (
                                                          790_328_424, "qwen4-dflash2")),)),
     Model(
         key="mistral-5-nano", title="Mistral 5 Nano", file="Mistral-5-Nano-Preview-MXFP4.basalt", size=59_214_119_810,
-        max_context=1048576, experts=46.2, cpu_copy=22.3, image_ram=3.1, buffers=2.9, slot=0.5, vram=6.0,
+        max_context=1048576, experts=46.2, image_ram=3.1, buffers=2.9, slot=0.5, vram=6.0,
         cell={"fp8": 5248, "int8": 5248}, kv="fp8", image_tokens=3080, video=False, mirror=False,
         download=Download("jesdga/Mistral-5-Nano-Basalt", ("Mistral-5-Nano-Preview-MXFP4.basalt",), 59_214_119_810)),
 )}

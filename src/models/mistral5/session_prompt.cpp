@@ -64,6 +64,7 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
             const model::Beside b = between(r.between, st_.id, (at + share * p.rows) / r.n_tokens, waiting, err);
             return r.stop && r.stop() ? model::Beside::failed : b;
         };
+        if (p.mark && !hand_over()) return false;   // its state takes the place of the last mark's
         if (!path.pass(p, stopped, err) || !err.empty()) return false;
         if (!hand_over()) return false;
         if (stopped) return true;

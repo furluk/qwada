@@ -67,24 +67,19 @@ void PromptPath::sdsa(const BlockWeights& b, const Chunk& c) {
     lay(w, a, R_);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    const int64_t floats = (int64_t) (scratch_ + scratch_bytes_ - reinterpret_cast<uint8_t*>(w.scores)) / 4;
+    const size_t room = (size_t) (scratch_ + scratch_bytes_ - static_cast<uint8_t*>(w.select));
     sdsa_products(s, w, xa_, c.rows, false);
     for (const Run& run : c.runs) {
         const SdsaCache& cache = run.st->caches[b.state];
         const int64_t last = run.pos0 + run.rows, keys = std::min<int64_t>((last + kKeyStep - 1) / kKeyStep * kKeyStep, m_.context());
         sdsa_keys(s, cache, w, run.at, run.rows, run.pos + 1, false);
         const bool choose = keys > g_.top_k;
-        const int step = choose ? (int) std::min<int64_t>(run.rows, floats / keys) : run.rows;
-        for (int i = 0; i < run.rows; i += step) {
-            const int n = std::min(step, run.rows - i), r = run.at + i;
-            const int32_t* pos = run.pos + 1 + i;
-            if (choose) {
-                idx_scores(w.qf + (size_t) r * g_.idx_heads * g_.idx_dim, w.qw + (size_t) r * g_.idx_heads, pos, n, g_.idx_heads,
-                           g_.top_k, cache, keys, w.scores, keys, st_);
-                idx_topk(w.scores, keys, pos, n, g_.top_k, keys, w.sel, w.top, st_);
-            }
-            sdsa_attend_rows(w.proj + (size_t) r * ld, ld, pos, w.sel, n, g_.n_head, g_.top_k, scale, cache, w.att + (size_t) r * qd, st_);
-        }
+        const size_t r = (size_t) run.at;
+        const int32_t* pos = run.pos + 1;
+        if (choose)
+            idx_select(w.qf + r * g_.idx_heads * g_.idx_dim, w.qw + r * g_.idx_heads, pos, run.rows, g_.idx_heads, g_.top_k, cache, keys,
+                       w.sel, w.select, room, st_);
+        sdsa_attend_rows(w.proj + r * ld, ld, pos, w.sel, run.rows, g_.n_head, g_.top_k, scale, cache, w.att + r * qd, st_);
     }
     bk::f32_to_bf16_bulk(w.att, w.hi, (int64_t) c.rows * qd, st_);
     product(s.out, w.hi, c.rows, upd_);

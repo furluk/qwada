@@ -5,6 +5,7 @@ add_library(model_mistral5_kernels STATIC
   src/models/mistral5/kernels/moe_ring.cu
   src/models/mistral5/kernels/ops.cu
   src/models/mistral5/kernels/sdsa.cu
+  src/models/mistral5/kernels/sdsa_select.cu
   src/models/mistral5/kernels/streams.cu
   src/models/mistral5/kernels/vision.cu)
 target_include_directories(model_mistral5_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

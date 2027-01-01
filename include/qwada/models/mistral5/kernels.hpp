@@ -247,6 +247,12 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
               void* scratch, void* stream);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
+/// idx_scores and idx_topk in one for a prompt's rows, which share one cache: the same keys into sel, without the scores' matrix.
+/// `scratch` has `bytes` bytes, at least idx_select_bytes; more make fewer calls of many rows.
+void idx_select(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c, int64_t max_keys,
+                int32_t* sel, void* scratch, size_t bytes, void* stream);
+/// Bytes of scratch for idx_select with at most `rows` rows and `max_keys` keys.
+size_t idx_select_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at

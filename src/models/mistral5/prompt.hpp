@@ -123,8 +123,7 @@ private:
         uint16_t *hi = nullptr, *lo = nullptr;
         float *cat = nullptr, *proj = nullptr, *kw = nullptr, *xln = nullptr, *iq = nullptr, *qf = nullptr, *qw = nullptr, *att = nullptr;
         int32_t* sel = nullptr;
-        void* top = nullptr;
-        float* scores = nullptr;             // the rest of the range
+        void* select = nullptr;              // the rest of the range
     };
     struct MoeBuf {
         uint16_t *hi = nullptr, *lo = nullptr;
@@ -187,7 +186,7 @@ private:
     int32_t* io_h_ = nullptr;                // pinned: a pass's tokens and positions
     bool open_ = false, passing_ = false, ahead_ = false;      // ahead_: the next pass's first two layers are being copied in
     int R_ = 0, S_ = 0;
-    int64_t last_ = 0, least_ = 0;           // the positions the scores have room for
+    int64_t last_ = 0, least_ = 0;           // last_: the positions a read may reach
     Chunk chunks_[kMaxPass];
     // the mixer's and the experts' inputs; where only products take them, as the halves of their rows, one after the other
     float *xa_ = nullptr, *xr_ = nullptr;    // the running chunk's

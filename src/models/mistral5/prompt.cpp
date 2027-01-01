@@ -30,7 +30,6 @@ int64_t key_bound(int64_t last, int64_t context) {
 }
 // the longest of all chunks cost more slots than one pass earns back
 int widest(int64_t rows) { return rows > PromptPath::kPassRows ? PromptPath::kMaxChunk : PromptPath::kMaxChosen; }
-constexpr int kScoreRows = 32;   // rows a pass of the indexer's scores takes at least
 constexpr const char* kArea = "qwada mistral5";
 }  // namespace
 
@@ -90,7 +89,7 @@ void PromptPath::lay(GdpBuf& b, Bump& a, int64_t R) const {
     a.take(b.gn, (uint64_t) R * s.out_cols());
 }
 
-// The scores come last: they take what the range has left.
+// The choice of keys comes last: it takes what the range has left.
 void PromptPath::lay(SdsaBuf& b, Bump& a, int64_t R) const {
     const uint64_t E = (uint64_t) g_.n_embd, qd = (uint64_t) g_.n_head * g_.head_dim, iq = (uint64_t) g_.idx_heads * g_.idx_dim;
     a.take(b.hi, (uint64_t) R * std::max(2 * E, qd));
@@ -104,8 +103,7 @@ void PromptPath::lay(SdsaBuf& b, Bump& a, int64_t R) const {
     a.take(b.qw, (uint64_t) R * kIdxMaxHeads);
     a.take(b.att, (uint64_t) R * qd);
     a.take(b.sel, (uint64_t) R * g_.top_k);
-    a.bytes(b.top, idx_topk_scratch_bytes((int) R, g_.top_k, last_));
-    a.take(b.scores, (uint64_t) kScoreRows * last_);
+    a.bytes(b.select, idx_select_bytes((int) R, g_.top_k, last_));
 }
 
 void PromptPath::lay(MoeBuf& b, Bump& a, int64_t R) const {

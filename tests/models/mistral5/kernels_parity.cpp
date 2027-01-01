@@ -700,6 +700,62 @@ void sdsa(KvFmt fmt, int64_t keys, const char* name) {
     });
 }
 
+// idx_select's keys against those of idx_scores and idx_topk: rows of few and of many keys, keys that repeat (ties), rows whose
+// scores are all equal, negative head weights, and rows few enough to have their keys split.
+void selected_keys() {
+    constexpr int IH = 4, K = 2048, kRare = 8;   // the keys' first dimensions are positive ever more rarely
+    constexpr int64_t keys = 150000, cs = 3 * 144;   // the keys of three layers side by side
+    std::mt19937 rng(31);
+    std::vector<uint8_t> cells((size_t) (keys * cs));
+    for (int64_t p = 0; p < keys; ++p) {
+        uint8_t* row = cells.data() + p * cs;
+        if (p >= 9000 && p % 3 == 0) {
+            std::memcpy(row, row - 9000 * cs, kIdxRowBytes);
+            continue;
+        }
+        for (int i = 0; i < kIdxDim; ++i) row[i] = (uint8_t) ((rng() & 0x80) | (0x30 + rng() % 0x30));
+        for (int i = 0, rare = 2; i < kRare; ++i, rare *= 3) row[i] = (uint8_t) ((row[i] & 0x7f) | (rng() % (unsigned) rare ? 0x80 : 0));
+        const float s = std::ldexp(1.f, -(int) (rng() % 2) - 4);
+        std::memcpy(row + kIdxDim, &s, 4);
+    }
+    const Dev<uint8_t> dc(cells);
+    SdsaCache c;
+    c.idx = dc.p, c.idx_cs = cs;
+    const auto compare = [&](int rows, int64_t last, const char* what) {
+        std::vector<float> qf((size_t) rows * IH * kIdxDim), qw((size_t) rows * IH);
+        for (float& v : qf) v = (float) e4m3((uint8_t) ((rng() & 0x80) | (0x30 + rng() % 0x30)));
+        for (float& v : qw) v = (float) ((int) (rng() % 1000) - 200) * 1e-3f;
+        std::vector<int32_t> pos((size_t) rows);
+        for (int r = 0; r < rows; ++r) pos[(size_t) r] = (int32_t) (last - 1 - (rows - 1 - r) % last);
+        for (int r = 5; r < rows; r += 37) std::fill_n(qf.begin() + (ptrdiff_t) r * IH * kIdxDim, IH * kIdxDim, 0.f);
+        for (int r = 6; r < rows; r += 7) {   // most scores are zero
+            std::fill_n(qf.begin() + (ptrdiff_t) r * IH * kIdxDim, IH * kIdxDim, 0.f);
+            for (int h = 0; h < IH; ++h) qf[((size_t) r * IH + h) * kIdxDim + (size_t) (r / 7 % kRare)] = 1.f;
+        }
+        const Dev<float> dq(qf), dw(qw);
+        const Dev<int32_t> dp(pos);
+        Dev<float> scores((size_t) rows * last);
+        Dev<int32_t> a((size_t) rows * K), b((size_t) rows * K);
+        Dev<uint8_t> top(idx_topk_scratch_bytes(rows, K, last)), scr(idx_select_bytes(rows, K, last));
+        ck(cudaMemset(a.p, 0, (size_t) rows * K * 4), "set"), ck(cudaMemset(b.p, 0, (size_t) rows * K * 4), "set");
+        idx_scores(dq.p, dw.p, dp.p, rows, IH, K, c, last, scores.p, last, stream);
+        idx_topk(scores.p, last, dp.p, rows, K, last, a.p, top.p, stream);
+        idx_select(dq.p, dw.p, dp.p, rows, IH, K, c, last, b.p, scr.p, scr.n, stream);
+        ck(cudaStreamSynchronize(stream), "sync");
+        check(same(a.host(), b.host()), std::string("idx_select: ") + what + ", the keys of idx_scores and idx_topk");
+        if (timed)
+            std::printf("    %d rows of %lld keys: idx_scores and idx_topk %.0f us, idx_select %.0f us\n", rows, (long long) last, median_us([&] {
+                            idx_scores(dq.p, dw.p, dp.p, rows, IH, K, c, last, scores.p, last, stream);
+                            idx_topk(scores.p, last, dp.p, rows, K, last, a.p, top.p, stream);
+                        }), median_us([&] { idx_select(dq.p, dw.p, dp.p, rows, IH, K, c, last, b.p, scr.p, scr.n, stream); }));
+    };
+    compare(70, 2100, "few rows");
+    compare(100, keys, "few rows of many keys");
+    compare(4100, 2100, "rows on both sides of top_k keys");
+    compare(9000, 9001, "rows in two steps");
+    compare(4096, 50000, "one step");
+}
+
 // The drafter's pick against the row's argmax and softmax in double.
 void draft_picks() {
     std::mt19937 rng(11);
@@ -1041,6 +1097,7 @@ int main(int argc, char** argv) {
         sdsa(KvFmt::Fp8, 40000, "fp8");
         sdsa(KvFmt::Int8, 3000, "int8");
         sdsa(KvFmt::Bf16, 3000, "bf16");
+        selected_keys();
         draft_picks();
         vision();
         doorbell();

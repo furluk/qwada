@@ -134,7 +134,8 @@ Decode in tokens per second, with 16K tokens of context per request. Each run is
 
 - **Settings:** [the tuned configuration](../../example_tuned_qwada_config.json), run by `qwada speedtest`, which leaves out the disk cache and
   changes what a number of requests needs. Qwen4 with eight requests had a context of 256K, and for 1M its n-gram table on the SSD and
-  more than 116 GiB of free RAM. On Mistral, eight chats of 1M left no room for the [second copy of the experts](../models/mistral5-nano.md) in RAM.
+  more than 116 GiB of free RAM. Mistral ran on version 0.8.0, which kept a second copy of some experts in RAM where it
+  fit: not with eight chats of 1M.
 - **Prompts:** English Wikipedia text (WikiText-2), up to 4 % shorter than the context named, so that the reply fits. Each request starts at
   another place; the texts of the longest ones overlap. Temperature 0, the lowest reasoning effort.
 - **Prefill** is the number of prompt tokens divided by the time to the last request's first token. **Decode** is measured on the next message,

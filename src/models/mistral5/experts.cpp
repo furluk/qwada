@@ -32,7 +32,7 @@ namespace {
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 constexpr int kReadThreads = 8;
 constexpr int kFills = 128, kSwaps = 32;   // the copies started beside a window: into free slots, and in exchange
-constexpr float kDownWorth = 0.3f;   // what a down half's copy saves the CPU by columns, of what an up half's does
+constexpr float kDownWorth = 0.3f;   // what a down half's copy saves the CPU, of what an up half's does
 constexpr const char* kArea = "qwada mistral5";
 }  // namespace
 
@@ -42,8 +42,6 @@ struct Experts::Impl {
     uint64_t blob_bytes = 0, half = 0;
     uint8_t* ram = nullptr;
     core::RamPin pin;
-    uint8_t* cols = nullptr;       // [layer][n_expert] the down rows by columns for the CPU (null: no room), not the drafter's
-    size_t cols_bytes = 0;         // an expert's
     core::ExpertCache cache;
     bool placed = false;
     unsigned long long *d_tab = nullptr, *tab = nullptr;   // [layer][kParts][n_expert] VRAM addresses: the card's, and pinned
@@ -107,7 +105,6 @@ struct Experts::Impl {
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) hidden_m, (void*) out_m, (void*) tab})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
-        if (cols) platform::free_aligned(cols);
         if (ram) {
             core::unpin_ram(ram, pin);
             platform::free_aligned(ram);
@@ -115,36 +112,29 @@ struct Experts::Impl {
     }
 
     const uint8_t* blob(int layer, int e) const { return ram + ((size_t) layer * n_expert + e) * blob_bytes; }
-    const uint8_t* columns(int layer, int e) const { return cols ? cols + ((size_t) layer * n_expert + e) * cols_bytes : nullptr; }
+    const uint8_t* columns(int layer, int e) const { return blob(layer, e) + half; }
     cpu::ExpertJobMulti job(int layer, int e) const {
         cpu::ExpertJobMulti j;
         j.blob = blob(layer, e);
         j.down_cols = columns(layer, e);
         return j;
     }
-    // The hidden values are mostly zero: by columns the CPU reads the others' weights alone.
-    void by_columns(int layers, int threads) {
+    // Every blob's down rows by columns, in their place: the hidden values are mostly zero, and what they multiply is not read.
+    void by_columns() {
         const int in = (int) fmt.n_ff, out = (int) fmt.n_embd;
-        if (!cpu::mxfp4_cols_fits(in, out)) return;
-        cols_bytes = cpu::mxfp4_cols_bytes(in, out);
-        const size_t n = (size_t) layers * n_expert, bytes = n * cols_bytes;
-        bool known = false;
-        const uint64_t room = platform::ram_budget(&known);
-        if ((known && room < bytes) || !(cols = core::alloc_ram(bytes))) {
-            log::info(kArea, "experts: no RAM for the CPU's copy by columns (%.2f GiB)", (double) bytes / 1073741824.0);
-            return;
-        }
-        const auto t0 = std::chrono::steady_clock::now();
+        const size_t n = (size_t) n_layers * n_expert;
         std::atomic<size_t> next{0};
         std::vector<std::thread> pack;
-        for (int t = 0; t < threads; ++t)
+        for (size_t t = 0; t < std::max<size_t>(1, cpu::physical_cores(false).size()); ++t)
             pack.emplace_back([&] {
-                for (size_t i; (i = next.fetch_add(1)) < n;)
-                    cpu::mxfp4_cols_pack(ram + i * blob_bytes + fmt.down_off, fmt.d_row, in, out, cols + i * cols_bytes);
+                std::vector<uint8_t> rows((size_t) half);
+                for (size_t i; (i = next.fetch_add(1)) < n;) {
+                    uint8_t* down = ram + i * blob_bytes + fmt.down_off;
+                    std::memcpy(rows.data(), down, rows.size());
+                    cpu::mxfp4_cols_pack(rows.data(), fmt.d_row, in, out, down);
+                }
             });
         for (std::thread& t : pack) t.join();
-        log::info(kArea, "experts: the CPU's copy by columns, %.2f GiB in RAM, %.1f s", (double) bytes / 1073741824.0,
-                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
     const uint8_t* half_of(int layer, int item) const { return blob(layer, item / kParts) + (size_t) (item % kParts) * half; }
@@ -333,6 +323,10 @@ bool Experts::load(const std::string& path, const Pack& pack, const ExpertOption
         err = "experts.layout: a blob's halves differ in size";
         return false;
     }
+    if (!cpu::mxfp4_cols_fits((int) p.fmt.n_ff, (int) p.fmt.n_embd)) {
+        err = "experts.layout: a shape without a kernel, or a CPU without AVX2";
+        return false;
+    }
     const uint64_t layer_bytes = p.blob_bytes * p.n_expert, bytes = layer_bytes * p.n_layers;
     bool known = false;
     const uint64_t room = platform::ram_budget(&known);
@@ -371,6 +365,7 @@ bool Experts::load(const std::string& path, const Pack& pack, const ExpertOption
     const bool ok = core::read_ram_runs(load, st, err);
     platform::close_fd(load.fd);
     if (!ok) return false;
+    p.by_columns();
     p.pin = core::pin_ram(p.ram, bytes, bytes, bounds, false);
     prog.finish();
     log::info(kArea, "experts: %.2f GiB in RAM (%.2f GiB pinned), read in %.1f s", (double) bytes / 1073741824.0,
@@ -421,9 +416,8 @@ bool Experts::place(int draft_layer, std::string& err) {
         const int cores = (int) cpu::physical_cores(true, p.opt.pool_affinity).size();
         p.pool = std::make_unique<cpu::ExpertPool>(p.opt.pool_workers > 0 ? p.opt.pool_workers : std::max(1, cores - 1),
                                                    p.opt.pool_affinity);
-        p.by_columns(draft_layer >= 0 ? draft_layer : p.n_layers, p.pool->workers());
     }
-    p.where.init(p.n_layers, p.n_expert, order, slots, p.draft_slots, spare, kParts, p.cols ? kDownWorth : 1.0f);
+    p.where.init(p.n_layers, p.n_expert, order, slots, p.draft_slots, spare, kParts, kDownWorth);
     if (slots > 0) {
         p.cache.allow_past_free(-p.opt.reserve_bytes);
         if (p.opt.elastic) p.cache.set_elastic_tail((slots - p.draft_slots) * (int64_t) p.half);

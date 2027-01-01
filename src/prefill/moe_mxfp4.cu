@@ -28,6 +28,9 @@ constexpr int kARow = kStep + 4 * 8;        // bytes of an activation row's stag
 constexpr int kTile = 128, kWRows = 256;    // tokens and weight rows of a work item
 constexpr int kThreads = 512;               // 16 warps: 4 along the weight rows (64 each) x 4 along the tokens (32 each)
 constexpr int kStages = 2;
+// The down rows by columns (qwada/kernels/cpu/mxfp4_cols.hpp): a lane group finds its warp's eight rows in a word a column.
+constexpr int kUnit = 128;
+constexpr size_t kUnitScales = (size_t) kFF / 32 * kUnit, kUnitBytes = kUnitScales + (size_t) kFF * (kUnit / 2);
 constexpr int kStage = kWRows * kWRow + kTile * kARow;
 constexpr int kSmem = kStages * kStage + kTile * 4;
 constexpr uint32_t kMagic = 0x4B400000u;    // the bits of 1.5 2^23
@@ -168,7 +171,8 @@ __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
         const int2 tl = a.tb.tiles[w / kFBlocks];
         if (!a.blobs[a.E + tl.x]) continue;
         const int row0 = w % kFBlocks * kWRows, ent0 = tl.y, n = min(kTile, a.tb.off[tl.x + 1] - ent0);
-        const uint8_t* wsrc = reinterpret_cast<const uint8_t*>(a.blobs[(UP ? 0 : a.E) + tl.x]) + (size_t) row0 * kRowBytes;
+        const uint8_t* wsrc = reinterpret_cast<const uint8_t*>(a.blobs[(UP ? 0 : a.E) + tl.x]) +
+                              (UP ? (size_t) row0 * kRowBytes : (size_t) (row0 / kUnit) * kUnitBytes);
         __syncthreads();
         if (tid < kTile) {
             const int e = ent0 + min(tid, n - 1);
@@ -177,9 +181,25 @@ __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
         __syncthreads();
         const auto load = [&](int k) {
             uint8_t* st = smem + (k & (kStages - 1)) * kStage;
-            for (int i = tid; i < kWRows * (kWRow / 4); i += kThreads) {
-                const int r = i / (kWRow / 4), c = i % (kWRow / 4);
-                cp4(st + r * kWRow + 4 * c, wsrc + (size_t) r * kRowBytes + (size_t) k * kWRow + 4 * c);
+            if constexpr (!UP) {
+                // to [warp's 64 rows][block][16 columns' half][column % 4][lane % 4][lane group] words, then [64 rows][block] scales
+                for (int i = tid; i < 2 * (kStep * 4 + 32); i += kThreads) {
+                    if (i < 2 * kStep * 4) {
+                        const int u = i / (kStep * 4), c = i % (kStep * 4) / 4, h = i % 4 / 2;
+                        const int to = ((((2 * u + h) * 4 + c / 32) * 2 + c % 32 / 16) * 4 + c % 4) * 4 + c % 16 / 4;
+                        cp16(st + 32 * to + 16 * (i & 1),
+                             wsrc + u * kUnitBytes + kUnitScales + (size_t) (k * kStep + c) * (kUnit / 2) + 16 * (i & 3));
+                    } else {
+                        const int s = i - 2 * kStep * 4, u = s / 32, b = s % 32 / 8, h = s % 8 / 4;
+                        cp16(st + kWRows * kStep / 2 + ((2 * u + h) * 4 + b) * 64 + 16 * (s & 3),
+                             wsrc + u * kUnitBytes + (size_t) (4 * k + b) * kUnit + 16 * (s & 7));
+                    }
+                }
+            } else {
+                for (int i = tid; i < kWRows * (kWRow / 4); i += kThreads) {
+                    const int r = i / (kWRow / 4), c = i % (kWRow / 4);
+                    cp4(st + r * kWRow + 4 * c, wsrc + (size_t) r * kRowBytes + (size_t) k * kWRow + 4 * c);
+                }
             }
             for (int i = tid; i < n * (kARow / 16); i += kThreads) {
                 const int r = i / (kARow / 16), c = i % (kARow / 16);
@@ -208,19 +228,46 @@ __global__ void __launch_bounds__(kThreads, 1) expert_kernel(const Args a) {
                         sc[j][0] = *reinterpret_cast<const float2*>(sa + (8 * j + 2 * t) * kARow + kStep + 8 * ks);
                         sc[j][1] = *reinterpret_cast<const float2*>(sa + (8 * j + 2 * t + 1) * kARow + kStep + 8 * ks);
                     }
-                    constexpr int kB = kBlk;
+                    uint32_t two[2][4];   // down: the tiles i and i + 1
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         uint32_t ar[4];
                         float dw[2];
+                        if constexpr (!UP) {
+                            if ((i & 1) == 0) {
+                                const uint8_t* p = st + ((wf * 4 + ks) * 32 + t) * 32 + 4 * g;
 #pragma unroll
-                        for (int half = 0; half < 2; ++half) {
-                            const uint8_t* p = st + (64 * wf + 16 * i + 8 * half + g) * kWRow + ks * kB;
-                            const int at = ks * kB + 1, sh = at & 3;   // the codes start `sh` bytes past a word
-                            const uint32_t* q = reinterpret_cast<const uint32_t*>(p + 1 - sh) + t;
-                            const uint32_t word = sh ? __funnelshift_r(q[0], q[1], 8 * sh) : q[0];
-                            codes8(word, ar[half], ar[2 + half]);
-                            dw[half] = half_scale(*p);
+                                for (int r = 0; r < 2; ++r) {
+                                    const auto word = [&](int b, int c) {
+                                        return *reinterpret_cast<const uint32_t*>(p + ((b * 4 + c) * 4) * 32);
+                                    };
+                                    const uint32_t sel = i == 0 ? 0x5140u : 0x7362u;   // two rows' bytes of two columns
+                                    const uint32_t x = prmt(word(0, 2 * r), word(1, 2 * r), sel);
+                                    const uint32_t y = prmt(word(0, 2 * r + 1), word(1, 2 * r + 1), sel);
+#pragma unroll
+                                    for (int half = 0; half < 2; ++half) {
+                                        uint32_t lo, hi;
+                                        codes8(prmt(x, y, half == 0 ? 0x5410u : 0x7632u), lo, hi);
+                                        two[0][2 * r + half] = prmt(lo, hi, 0x6420u);
+                                        two[1][2 * r + half] = prmt(lo, hi, 0x7531u);
+                                    }
+                                }
+                            }
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) ar[q] = two[i & 1][q];
+                            const uint8_t* z = st + kWRows * kStep / 2 + (wf * 4 + ks) * 64 + 32 * (g >> 2) + 16 * (i & 1) +
+                                               4 * (g & 3) + (i & 2);
+                            dw[0] = half_scale(z[0]), dw[1] = half_scale(z[1]);
+                        } else {
+#pragma unroll
+                            for (int half = 0; half < 2; ++half) {
+                                const uint8_t* p = st + (64 * wf + 16 * i + 8 * half + g) * kWRow + ks * kBlk;
+                                const int at = ks * kBlk + 1, sh = at & 3;   // the codes start `sh` bytes past a word
+                                const uint32_t* q = reinterpret_cast<const uint32_t*>(p + 1 - sh) + t;
+                                const uint32_t word = sh ? __funnelshift_r(q[0], q[1], 8 * sh) : q[0];
+                                codes8(word, ar[half], ar[2 + half]);
+                                dw[half] = half_scale(*p);
+                            }
                         }
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {

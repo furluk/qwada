@@ -108,13 +108,12 @@ class Planning(Kept):
         self.assertNotIn("kv-ram-mib", c.loads[1].change)               # the engine's own: every slot's full K/V
         self.assertAlmostEqual(c.loads[1].need, 107.7, delta=1)
 
-    def test_only_the_longest_give_up_the_second_copy_of_the_experts(self):
+    def test_eight_chats_of_any_length_share_one_start(self):
         raw = config()
         raw["models"] = [{"model": f"models/{MODELS[MISTRAL].file}", "alias": MISTRAL, "max-context": 1048576, "parallel": 4,
                           "slot-full-context": True, "kv-ram-mib": 5376}]
         c = self.combo(MISTRAL, 8, 1 << 20, 108, raw)
-        self.assertEqual([x.lengths for x in c.loads], [[1024, 4096, 16384, 65536, 262144], [1 << 20]])
-        self.assertEqual([len(x.notes) for x in c.loads], [0, 1])
+        self.assertEqual([(x.lengths, x.notes) for x in c.loads], [([1024, 4096, 16384, 65536, 262144, 1 << 20], [])])
 
     def test_slots_that_share_a_context_get_their_own_for_long_prompts(self):
         short, long = self.combo(QWEN4, 4, 65536, 120).loads[0], self.combo(QWEN4, 4, 1 << 20, 120).loads[0]

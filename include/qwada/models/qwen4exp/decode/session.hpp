@@ -143,6 +143,10 @@ uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells);
 uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 /// ... with pools of at most `pool` cells (session_kv_set_pool).
 uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells, int64_t pool);
+/// The indexer's pooled keys of an elastic session's first `cells` cells, which no host copy holds: their bytes, and a
+/// copy of all of them to (`out`) or from `ram`; waits for it.
+uint64_t session_key_bytes(const SessionState& s, const ModelGeometry& g, int64_t cells);
+bool session_keys_copy(const SessionState& s, const ModelGeometry& g, int64_t cells, uint8_t* ram, bool out, std::string& err);
 /// The VRAM backing the session's elastic KV now (0 when it is not elastic).
 uint64_t session_kv_mapped_bytes(const SessionState& s);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err, bool* oom = nullptr, vmm::Transfer* pages = nullptr);

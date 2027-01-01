@@ -113,6 +113,25 @@ Flow QfnRequest::make_room() {
     // (a restore writes the snapshot's whole live K/V, which can be longer than this prompt)
     kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
     runtime_.park_keep = slot_source;   // the conversation this request continues stays where it is
+    if (runtime_.live.empty()) runtime_.keys_in_ram.erase(runtime_.rsp->qsa_states);
+    // what this request continues or parks is read from its cells; without room for them it is read again
+    if (!runtime_.keys_back(*runtime_.rsp, runtime_.err)) {
+        if (!runtime_.kv_short) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+        runtime_.keys_in_ram.erase(runtime_.rsp->qsa_states);
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.checks.clear();
+        runtime_.live_ok = from_live = false;
+        resume = 0;
+    }
+    if (slot_source >= 0 && !runtime_.keys_back(*runtime_.bslot_ss[0][(size_t) slot_source], runtime_.err)) {
+        if (!runtime_.kv_short) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+        slot_source = runtime_.park_keep = -1;
+        slot_tokens = 0;
+        slot_ck = nullptr;
+    }
+    runtime_.err.clear();
+    runtime_.kv_short = false;
     keep_routed.emplace(runtime_.kv_keep_routed);
     runtime_.kv_keep_routed = runtime_.batch_on();
     runtime_.peer_due.clear();
@@ -202,7 +221,8 @@ Flow QfnRequest::make_room() {
     }
     const int64_t held = std::max({resume, slot_source >= 0 ? slot_tokens : (int64_t) 0,
                                    incoming ? (int64_t) incoming->live.ids.size() : (int64_t) 0});
-    if (kv_ok && !stream_disk) kv_ok = runtime_.room_to_read(*runtime_.rsp, n - held, runtime_.err);
+    if (kv_ok && !stream_disk) kv_ok = runtime_.cells_beside_read(n - held, runtime_.err) &&
+                                       runtime_.room_to_read(*runtime_.rsp, n - held, runtime_.err);
     if (!kv_ok) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;

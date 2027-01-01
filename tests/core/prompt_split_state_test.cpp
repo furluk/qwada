@@ -306,6 +306,19 @@ void run_pool() {
     CHECK(session_kv_cells(a) < held && session_kv_map(a, held, err) && !session_kv_at_home(a, held) &&
           session_kv_pool_covers(a, held));
     CHECK(session_kv_bring_home(a, g, held) && session_kv_at_home(a, held) && same(a, a));
+    // its keys copied to RAM, all but the floor's cells given back, and everything as it was once they are back
+    {
+        const size_t key = (size_t) session_key_bytes(a, g, held) / (size_t) a.qsa_alloc;
+        for (int64_t j = 0; j < a.qsa_alloc; ++j) fill((uint8_t*) a.qsa_states[j].idx_pooled, key);
+        std::vector<std::vector<uint8_t>> keys;
+        for (int64_t j = 0; j < a.qsa_alloc; ++j) keys.push_back(get(a.qsa_states[j].idx_pooled, key));
+        std::vector<uint8_t> ram(key * (size_t) a.qsa_alloc);
+        CHECK(key >= (size_t) (held / s.idx_block) * (size_t) g.idx_key_dim * 4 && session_keys_copy(a, g, held, ram.data(), true, err));
+        CHECK(session_kv_unmap(a, floor, err) && session_kv_cells(a) < held);
+        CHECK(session_kv_map(a, held, err) && !session_kv_at_home(a, held) && session_keys_copy(a, g, held, ram.data(), false, err));
+        for (int64_t j = 0; j < a.qsa_alloc; ++j) CHECK(get(a.qsa_states[j].idx_pooled, key) == keys[(size_t) j]);
+        CHECK(session_kv_bring_home(a, g, held) && same(a, a));
+    }
     // into another session, from the slots and from the host copy
     CHECK(session_kv_map(b, held, err));
     for (const bool home : {true, false}) {

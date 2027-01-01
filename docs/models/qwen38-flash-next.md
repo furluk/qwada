@@ -37,6 +37,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   session's K/V stops taking VRAM at N cells and the rest is read from RAM; the index keys still grow with the conversation.
   `--kv-resident auto` moves N with the load: 20,480 cells for each working conversation, and more while the experts leave
   VRAM free. When VRAM gets short, the largest K/V shrinks first, without a copy. All of the K/V is also kept in pinned RAM.
+  An idle conversation then needs only a copy of its index keys to give back its VRAM: 1.6 GiB of RAM for 1M tokens on Qwen4.
+  It keeps its slot, and without that much RAM above `--conversation-cache-min-free-mib` it stays in VRAM.
   With `--kv-ram-mib N` that RAM is N MiB for all slots together: a conversation takes some only when its K/V no longer fits
   in VRAM (one copy at the link's speed), idle ones leave it first, and one it has no room for stays whole in VRAM.
 

@@ -767,7 +767,8 @@ class ParallelService(unittest.TestCase):
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]
         self.assertEqual(kinds[:2], ["GEN", "BGEN"], kinds)
         for u in got:
-            self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], 0, u)
+            # (the chat template's first tokens, which every prompt shares, may come from the other request's slot)
+            self.assertLess(u["prompt_tokens_details"]["cached_tokens"], 8, u)
             self.assertGreater(u["completion_tokens"], 1)
 
     def test_cached_tokens_never_pass_the_prompt_when_a_slot_extends_it(self):

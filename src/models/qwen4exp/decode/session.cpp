@@ -289,6 +289,30 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     return b;
 }
 
+uint64_t session_key_bytes(const SessionState& s, const ModelGeometry& g, int64_t cells) {
+    const int64_t block = qwada::kernels::qsa_real_shapes().idx_block;
+    uint64_t n = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        n += (uint64_t) std::min(cells / block + 2, s.qsa_states[s.qsa_ord0 + j].idx_pooled_rows) * g.idx_key_dim * 4;
+    return n;
+}
+
+bool session_keys_copy(const SessionState& s, const ModelGeometry& g, int64_t cells, uint8_t* ram, bool out, std::string& err) {
+    const int64_t block = qwada::kernels::qsa_real_shapes().idx_block;
+    cudaError_t status = cudaSuccess;
+    for (int64_t j = 0; status == cudaSuccess && s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        const size_t n = (size_t) std::min(cells / block + 2, st.idx_pooled_rows) * g.idx_key_dim * 4;
+        status = out ? cudaMemcpyAsync(ram, st.idx_pooled, n, cudaMemcpyDeviceToHost, nullptr)
+                     : cudaMemcpyAsync(st.idx_pooled, ram, n, cudaMemcpyHostToDevice, nullptr);
+        ram += n;
+    }
+    const cudaError_t done = cudaStreamSynchronize(nullptr);
+    if (status == cudaSuccess) status = done;
+    if (status != cudaSuccess) err = std::string("copying a conversation's keys failed: ") + cudaGetErrorString(status);
+    return status == cudaSuccess;
+}
+
 namespace {
 std::vector<KvArena*> session_arenas(SessionState& s) {
     std::vector<KvArena*> arenas;

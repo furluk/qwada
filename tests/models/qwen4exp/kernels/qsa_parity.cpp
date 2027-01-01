@@ -1451,6 +1451,47 @@ int main(int argc, char** argv) {
                 if (!moved) { std::printf("    *** the batched append ignored its scaling ***\n"); ++g_bad; }
             }
         }
+        // A batch in two calls, as a read that keeps its state at an inner row makes them, leaves what one call leaves, and after
+        // the first call the state is that of its rows alone.
+        {
+            constexpr int64_t T = 4099;
+            const size_t prows = (size_t) (T / R + 2) * IDXD, trows = (size_t) (R - 1) * IDXD;
+            std::vector<float> many((size_t) T * IDXD);
+            for (float& x : many) x = (float) gauss(rng);
+            Dev<float> raw;
+            raw.put(many);
+            struct State {
+                Dev<float> pooled, dead, tail;
+                Dev<int32_t> pos;
+                State(size_t p, size_t d, size_t t) : pooled(p), dead(d), tail(t), pos(1) {
+                    check(cudaMemset(pooled.p, 0, p * 4), "zero"); check(cudaMemset(dead.p, 0, d * 4), "zero");
+                    check(cudaMemset(tail.p, 0, t * 4), "zero"); check(cudaMemset(pos.p, 0, 4), "zero");
+                }
+            };
+            const auto append = [&](State& s, int64_t at, int64_t rows) {
+                qwada::kernels::native_qsa_indexer_append_batch(raw.p + at * IDXD, rows, at, 0, dw_kn.p, EPS,
+                    {s.tail.p, s.dead.p, s.pooled.p, s.pos.p}, S, T + R, qwada::kernels::RopeScaling{}, cs);
+                check(cudaStreamSynchronize(cs), "sync");
+            };
+            const auto differ = [&](State& a, State& b) {
+                return std::memcmp(a.pooled.get(prows).data(), b.pooled.get(prows).data(), prows * 4) != 0 ||
+                       std::memcmp(a.dead.get((size_t) IDXD).data(), b.dead.get((size_t) IDXD).data(), (size_t) IDXD * 4) != 0 ||
+                       std::memcmp(a.tail.get(trows).data(), b.tail.get(trows).data(), trows * 4) != 0 ||
+                       a.pos.get(1)[0] != b.pos.get(1)[0];
+            };
+            State whole(prows, (size_t) IDXD, trows);
+            append(whole, 0, T);
+            for (const int64_t at : {int64_t(1024), int64_t(3072)}) {
+                State parts(prows, (size_t) IDXD, trows), head(prows, (size_t) IDXD, trows);
+                append(parts, 0, at);
+                append(head, 0, at);
+                bool bad = differ(parts, head);
+                append(parts, at, T - at);
+                bad |= differ(parts, whole);
+                std::printf("  %-44s %s\n", ("one batch vs two, parted at " + std::to_string(at)).c_str(), bad ? "*** WRONG ***" : "bit-identical");
+                if (bad) ++g_bad;
+            }
+        }
         check(cudaStreamDestroy(cs), "csd");
     }
 

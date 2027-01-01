@@ -37,11 +37,17 @@ void Session::read_up_to(int64_t pos) {
     st_.win_rows = 0;
 }
 
-// The rows in passes, spread evenly.
+// The rows in passes, spread evenly. A mark's state comes to the host while a later pass runs, or after the last one.
 bool Session::read_passes(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err) {
     PromptPath& path = win_.prompt();
     const int R = path.chunk_rows(), chunks = (r.n_tokens + R - 1) / R, passes = (chunks + path.pass_chunks() - 1) / path.pass_chunks();
     const Reading to_slot = reading();
+    int kept = 0;   // the rows before the mark that is still on the card
+    const auto hand_over = [&] {
+        if (kept > 0 && !r.mark(std::exchange(kept, 0), [&](uint8_t* host) { return path.read_mark(host); })) err = "the state inside the read was not kept";
+        return err.empty();
+    };
+    size_t next = 0;
     for (int i = 0, at = 0; i < passes; ++i) {
         const int to = (int) ((int64_t) r.n_tokens * (i + 1) / passes);
         const PromptPart part{&to_slot.st, r.tokens + at, to - at, r.pos + at, r.pos + at > 0 && st_.mtp_next == r.pos + at - 1};
@@ -51,19 +57,24 @@ bool Session::read_passes(const model::PrefillRequest& r, const float* embedding
         p.rows = part.rows;
         p.chunks = (p.rows + R - 1) / R;
         p.follows = i + 1 < passes;
+        for (; next < r.marks.size() && r.marks[next] <= to; ++next)
+            if (r.marks[next] > at) p.mark = path.mark_at(p.rows, p.chunks, r.marks[next] - at);
         p.step = [&](double share, bool waiting) {
             if (r.live) r.live(at + (int) (share * p.rows));
             const model::Beside b = between(r.between, st_.id, (at + share * p.rows) / r.n_tokens, waiting, err);
             return r.stop && r.stop() ? model::Beside::failed : b;
         };
+        if (p.mark && !hand_over()) return false;   // its state takes the place of the last mark's
         if (!path.pass(p, stopped, err) || !err.empty()) return false;
+        if (!hand_over()) return false;
         if (stopped) return true;
+        if (p.mark) kept = at + p.mark;
         at = to;
         read_up_to(r.pos + at);
         if (r.progress && p.follows) r.progress(at);
-        if (p.follows && r.pause && r.pause(at)) return true;
+        if (p.follows && r.pause && r.pause(at)) break;
     }
-    return true;
+    return hand_over();
 }
 
 bool Session::read_windows(const model::PrefillRequest& r, const float* embeddings, bool& stopped, std::string& err) {

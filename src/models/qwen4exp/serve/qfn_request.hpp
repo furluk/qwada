@@ -217,6 +217,7 @@ private:
     Flow set_sampling() override;
     void limit_parts() override;
     Flow read_to(int64_t to) override;
+    void mark_read(int64_t to);
     Flow prompt_end() override;
     Flow decode() override;
     Flow complete_begin() override;

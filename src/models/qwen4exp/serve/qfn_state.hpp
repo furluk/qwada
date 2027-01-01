@@ -398,6 +398,7 @@ private:
     bool in_encode{};              ///< the window at hand runs between two stages of the image encoder
     std::function<bool ()> ov_post{};   // what the overlapped read's thread does right after its last chunk
     bool ov_post_done{};
+    const qwada::core::SessionState* pp_mark{};   // where the part being read keeps the state short of the prompt's end
     bool pp_defer{};   // the read's stride checkpoints finish their host copy on a helper thread (as its turn checkpoint)
     int n_pipe{};
     bool piped{};
@@ -442,7 +443,8 @@ private:
                         qwada::core::ConversationDiskPrefix& prefix, bool interruptible = false);
     bool gpu_sync_ok();
     bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
-                       ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic, int draft_store = -1);
+                       ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic, int draft_store = -1,
+                       const qwada::core::SessionState* from = nullptr);
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);

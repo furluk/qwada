@@ -28,6 +28,7 @@ __global__ void __launch_bounds__(kThreads, 2) relu2_product_kernel(const uint16
 
 // The convolution, SiLU and norm of a row's vector of kGdpK channels by a warp, 4 channels a lane (lane + 32 i).
 constexpr int M = OneSum::M, kTaps = 4, kKeep = kTaps - 1, kPer = kGdpK / 32;
+static_assert(M == kGdpTailRows);
 static_assert(N == kGdpK);
 
 struct GdpIn {

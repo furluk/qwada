@@ -49,14 +49,26 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
 #endif
     if (!gate_weights && !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+    if (mark > 0) {
+#ifdef QWADA_GDN_CUTLASS
+        static_assert(Prefill::kMarkRows == kGdnBatch);
+        if (!tile || !fused)
+#endif
+            mark = -1;
+    }
     if (tile) {
         // The entire QKV matrix stays in scratch across batches.
         qwada::kernels::dequant_f16(wqkv->native_type, wqkv->native_data, 0, C, N, m.gemm.scratch(), m.cs);
 #ifdef QWADA_GDN_CUTLASS
         if (fused) {
+            GdnMark kept;
+            if (mark > 0) {
+                if (gdn_index == 0 && owner.mark_.before) owner.mark_.before();
+                kept = {mark, [&] { keep(state_of(*owner.mark_.to), state, gdn_floats * sizeof(float)); }};
+            }
             if (!gdn_cutlass_scan(m.mixed_h, m.gemm.scratch(), state, conv, m.qkv, (const float*) wc->data,
                                   m.gate, m.beta, gate_weights ? nullptr : m.z, gate_weights, (const float*) wnm->data,
-                                  EPS, m.hbuf, m.y, T, m.cs)) {
+                                  EPS, m.hbuf, m.y, T, m.cs, kept)) {
                 err = "prefill: fused GDN projection failed";
                 return false;
             }

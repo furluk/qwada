@@ -148,6 +148,7 @@ Flow QfnRequest::read_to(int64_t to) {
     };
     runtime_.pp_part_ckpt = (to == turn_at || to == root_at) ? to : -1;
     runtime_.pp_defer = !in_slot && !runtime_.batch_on();
+    if (!win && !split_c) mark_read(to);
     runtime_.kv_hold(*runtime_.rsp, at, to);
     bool split_ran = true;
     runtime_.sp.set_kv_by_block(by_block);
@@ -162,6 +163,8 @@ Flow QfnRequest::read_to(int64_t to) {
     runtime_.sp.set_kv_by_block(false);
     runtime_.pp_part_ckpt = -1;
     runtime_.pp_defer = false;
+    runtime_.sp.set_mark({});
+    runtime_.pp_mark = nullptr;
     if (sp_ok && serial && !shared && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
         if (yielded_at < 0 && (batch_fatal || !(runtime_.stop_req.load() || runtime_.stdin_lost.load() || runtime_.ram_stop.load()))) {
@@ -187,6 +190,23 @@ Flow QfnRequest::read_to(int64_t to) {
         return Flow::error;
     }
     return Flow::proceed;
+}
+
+// A later prompt may hold the same text with another end: the state short of this one's end is kept on the way. A block drafter
+// needs its context's rows read again after it.
+void QfnRequest::mark_read(int64_t to) {
+    namespace cc = qwada::program::conv_cache;
+    const int64_t end = turn_at > 0 ? turn_at : n - 1;
+    const int64_t want = end - (runtime_.dflash2 ? (int64_t) qwada::core::DFlash2::window : cc::kReadTail);
+    if (runtime_.o.prompt_cache <= 0 || !runtime_.stages.empty() || want - read_from < cc::kReadLeast || want <= at || want > to) return;
+    std::string why;
+    runtime_.pp_mark = runtime_.ckd.apart(*runtime_.rsp, runtime_.g, why);
+    if (runtime_.pp_mark == nullptr) return;
+    qwada::prefill::Prefill::Mark mark{want, runtime_.pp_mark, {}};
+    // the buffers may still hold an earlier checkpoint; beside the slots another thread reads, so it goes out first
+    if (runtime_.batch_on()) runtime_.ckd_state_finish();
+    else mark.before = [this] { runtime_.ckd_state_finish(); };
+    runtime_.sp.set_mark(std::move(mark));
 }
 
 Flow QfnRequest::prompt_end() {

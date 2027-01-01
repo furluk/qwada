@@ -195,6 +195,19 @@ public:
     /// none.  Read at the start of each run: the CPU share counts them as in the cache.
     void set_lent(const std::vector<std::pair<int32_t, int32_t>>* lent) { lent_ = lent; }
 
+    /// Keeps the running state inside a chunk of the next runs as well, for a checkpoint: that before position `want`, or up
+    /// to 2 * kMarkRows rows earlier, goes into the running-state buffers of `to`, a view of the session. Only where the
+    /// chunk's recurrence stops between two rows anyway. `before` is called before those buffers are written.
+    struct Mark {
+        int64_t want = -1;
+        const core::SessionState* to = nullptr;
+        std::function<void()> before;
+    };
+    static constexpr int64_t kMarkRows = 1024;
+    void set_mark(Mark mark) { mark_ = std::move(mark); }
+    /// In on_chunk: the position whose state the chunk kept, -1 for none.
+    int64_t marked() const { return marked_; }
+
     /// Called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
@@ -266,6 +279,8 @@ private:
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    Mark mark_;
+    int64_t marked_ = -1;
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 

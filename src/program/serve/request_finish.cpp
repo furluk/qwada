@@ -184,6 +184,7 @@ Flow Request::complete() {
             const auto keep = qwada::program::conv_cache::slot_checks(held.data(), held.size(), (int64_t) runtime_.live.size());
             if (keep.root >= 0 && keep.root != keep.last) sl.checks.push_back(runtime_.checks[(size_t) keep.root]);
             if (keep.before >= 0) sl.checks.push_back(runtime_.checks[(size_t) keep.before]);
+            if (keep.stride >= 0) sl.checks.push_back(runtime_.checks[(size_t) keep.stride]);
             if (keep.last >= 0) sl.checks.push_back(runtime_.checks[(size_t) keep.last]);
             qwada::log::info("qwada batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());

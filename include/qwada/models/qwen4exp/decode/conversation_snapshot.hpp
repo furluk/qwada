@@ -88,6 +88,10 @@ public:
     bool reserve(size_t bytes, std::string& error);
     bool save(ConversationCheckpoint& checkpoint, const SessionState& session, const ModelGeometry& g,
               std::string& error);
+    /// A view of `session` whose running state is the spare buffer and a small one beside it, for what is taken while the
+    /// session moves on; save() from it copies no recurrence on the device. Null without the spare. The buffers are free once
+    /// finish() has returned, until the next save() or until something is written to the view.
+    const SessionState* apart(const SessionState& session, const ModelGeometry& g, std::string& error);
     /// The host bytes still being written (null: none in flight).
     const void* pending() const { return dst_; }
     /// Waits for the host copy; false if it failed (the checkpoint's gdn bytes are then unusable).
@@ -98,6 +102,9 @@ private:
     void* pinned_ = nullptr;
     void* stream_ = nullptr;
     size_t cap_ = 0;
+    void* beside_ = nullptr;         // the n-gram history and the indexer's tails of apart()
+    SessionState apart_;
+    std::vector<QsaState> apart_qsa_;
     std::thread worker_;
     const void* dst_ = nullptr;
     CheckpointBytes held_;

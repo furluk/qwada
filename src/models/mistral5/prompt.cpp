@@ -38,7 +38,7 @@ PromptPath::~PromptPath() {
         if (s) cudaStreamSynchronize(s);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, ran_[0], ran_[1], ran_[2], before_, chose_, copy_from_, copy_to_, guess_used_[0],
-                          guess_used_[1]})
+                          guess_used_[1], marked_})
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : guessed_)
         if (e) cudaEventDestroy(e);
@@ -50,7 +50,7 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(cudaStream_t windows, std::string& err) {
     st_ = windows_ = windows;
     bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) == cudaSuccess;
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1], &ran_[2], &before_, &chose_, &guess_used_[0], &guess_used_[1]})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &ran_[0], &ran_[1], &ran_[2], &before_, &chose_, &guess_used_[0], &guess_used_[1], &marked_})
         ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
     for (cudaEvent_t& e : guessed_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     for (cudaEvent_t* e : {&copy_from_, &copy_to_}) ok = ok && cudaEventCreate(e) == cudaSuccess;
@@ -156,6 +156,8 @@ void PromptPath::lay_all(Bump& a, int R, int S, int off) {
     if (const MtpWeights* mt = m_.mtp()) wide_values_ = std::max(wide_values_, values(mt->eh) + values(mt->sdsa.qkv));
     a.take(wide_, wide_values_);
     a.bytes(blas_ws_, kBlasWorkspace);
+    mark_ = nullptr;
+    if (R * S >= kMarkFrom) a.take(mark_, mark_floats());
     a.take(blobs_, (uint64_t) g_.n_moe * Experts::kParts * g_.n_expert);
     a.take(round_blobs_, (uint64_t) Experts::kParts * g_.n_expert);
     scratch_bytes_ = 0;

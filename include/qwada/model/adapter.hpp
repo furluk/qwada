@@ -130,6 +130,11 @@ struct PrefillRequest {
     /// optional: asked with the tokens of this request read so far wherever the read can go on from in a later one; true ends
     /// it there, with those tokens in.
     std::function<bool(int)> pause;
+    /// optional: counts of these tokens, ascending, near which a later prompt may go on. `mark` is called with the count the
+    /// model took the running state at, the one asked for or a little less, and what copies that state to the host
+    /// (running_bytes()); false ends the read. A model takes those that cost the read nothing and leaves the others out.
+    std::vector<int> marks;
+    std::function<bool(int, const std::function<bool(uint8_t*)>&)> mark;
     /// optional: called between two layers with the share of these tokens done, for windows of the model's other sessions.
     /// `waiting`: the card goes on with the read meanwhile, so a window hardly holds it up.
     std::function<Beside(double, bool waiting)> between;

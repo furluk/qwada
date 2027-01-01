@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include "qwada/models/qwen4exp/shape.hpp"
 
 namespace qwada::prefill::detail {
@@ -73,10 +74,19 @@ bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* his
 bool gdn_cutlass_gate(const uint16_t* input, const uint16_t* weights, const float* y, const float* gamma,
                       float eps, uint16_t* output, int rows, bool two_sums, void* stream);
 
+/// The scan goes by batches of this many rows, the last one of up to twice as many less one: between two of them the state and
+/// the history are those before the next row.
+constexpr int64_t kGdnBatch = 1024;
+/// Called with the launches up to row `row`, a multiple of kGdnBatch at least as many rows before the end, made (0: none).
+struct GdnMark {
+    int64_t row = 0;
+    std::function<void()> reached;
+};
+
 // Supply either precomputed z or the gate weights for a supported row count.
 bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* state, float* history, float* qkv,
                       const float* conv_w, const float* gate, const float* beta, const float* z,
                       const uint16_t* gate_weights, const float* gamma,
-                      float eps, float* h, float* y, int64_t rows, void* stream);
+                      float eps, float* h, float* y, int64_t rows, void* stream, const GdnMark& mark = {});
 
 }  // namespace qwada::prefill::detail

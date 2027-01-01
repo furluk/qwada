@@ -53,6 +53,7 @@ struct PromptPass {
     const float* embeddings = nullptr;       ///< [rows][n_embd] in place of the tokens' (null: theirs)
     int rows = 0, chunks = 1;                ///< of all parts; the chunks split the rows evenly
     bool follows = false;                    ///< another pass comes right after this one
+    int mark = 0;                            ///< one part: the state before this row is kept as well (0: none)
     /// Between blocks, with the share of the pass the card has finished; `failed` stops the pass (its rows are not in). Windows
     /// of other conversations may run there when the CPU has experts of its own; `waiting`: while the card goes on with the pass.
     std::function<model::Beside(double, bool waiting)> step;
@@ -66,6 +67,8 @@ public:
     static constexpr int kMaxPass = kPassRows / kLeastChunk;
     static constexpr int kMaxParts = 16;
     static constexpr int kAhead = 3;            ///< the blocks launched ahead of the card at most
+    static constexpr int kMarkRows = 128;       ///< a mark lies a multiple of these rows into its chunk
+    static constexpr int kMarkFrom = 4096;      ///< buffers for fewer rows keep no mark
     static constexpr int64_t kKeyStep = 1024;   ///< the keys' bound of a chunk is a multiple of it
 
     explicit PromptPath(const Mistral5Model& m) : m_(m), g_(m.geo()) {}
@@ -96,6 +99,10 @@ public:
 
     /// Reads a pass of at most pass_chunks() chunks of at most chunk_rows() rows. `stopped`: step() ended it.
     bool pass(const PromptPass& p, bool& stopped, std::string& err);
+    /// The mark a pass of `rows` rows in `chunks` chunks would take for `row`, at most that one (0: none).
+    int mark_at(int rows, int chunks, int row) const;
+    /// The last mark's state to the host, laid out as save_running() does. Before end().
+    bool read_mark(uint8_t* host);
 
 private:
     /// A conversation's rows of a chunk: from `at` on, at the positions from pos0 on.
@@ -112,6 +119,7 @@ private:
         float *xa = nullptr, *xr = nullptr;  // [R][E]: the block's inputs of the mixer and of the experts or the MLP
         int32_t *tokens = nullptr, *pos = nullptr;   // [R], [R + kMaxParts]
         int rows = 0, at = 0;                // at: its first row in the pass
+        int mark = 0;                        // the pass's, in this chunk's rows
         std::vector<Run> runs;
     };
     // the sublayers' scratch, one range: a sublayer's own layout at a time
@@ -159,6 +167,11 @@ private:
     StreamRead ffn_read(const BlockWeights& b, const Chunk& c) const;
     std::vector<StreamRead> first_reads(const BlockWeights& b, const Chunk& c) const;
     void block(const BlockWeights& b, const BlockWeights* next, Chunk& c, bool last, bool follows);
+    size_t state_floats() const { return (size_t) g_.gdp.heads * kGdpV * kGdpK; }
+    size_t history_floats() const { return (size_t) (g_.gdp.conv - 1) * g_.gdp.conv_cols(); }
+    size_t mark_floats() const { return (size_t) g_.gdp_layers() * (state_floats() + history_floats()) + (m_.mtp() ? (size_t) g_.n_embd : 0); }
+    void keep(float* to, const float* from, size_t floats) { cudaMemcpyAsync(to, from, floats * 4, cudaMemcpyDeviceToDevice, st_); }
+    void gdp_scan_marked(const Chunk& c, int layer, const float* conv, float* ab, int64_t ld_ab, float* state, float* out);
     void gdp(const BlockWeights& b, const Chunk& c);
     void sdsa_products(const SdsaWeights& s, const SdsaBuf& b, const float* x, int rows, bool keys_only);
     void sdsa_keys(const SdsaWeights& s, const SdsaCache& c, const SdsaBuf& b, int at, int rows, const int32_t* pos, bool keys_only);
@@ -211,6 +224,8 @@ private:
     int timed_copies_ = 0;                   // the copies between copy_from_ and copy_to_
     double copy_ms_ = 0.07, cpu_ms_ = 0.17;  // a half's copy, and the CPU's time for one of few rows, as last measured
     unsigned long long* blobs_ = nullptr;    // [n_moe][2][n_expert] VRAM addresses
+    float* mark_ = nullptr;                  // the state at the last mark: the recurrence's, the histories, the final state
+    cudaEvent_t marked_ = nullptr;
     uint8_t* scratch_ = nullptr;
     uint64_t scratch_bytes_ = 0;
     uint8_t* staging_ = nullptr;             // [2][stage_n_] halves

@@ -31,8 +31,9 @@ When a new prompt of up to 4,096 tokens takes over a long conversation's slot, i
 reply, when the long conversation has been copied to RAM. Shared RAM (`kv-ram-mib`) goes back when another conversation needs it.
 The start-up plan sets aside about 54 MiB per slot for window graphs, and 108 MiB for 16-row windows.
 
-Each slot keeps three checkpoints: the end of the system prompt, so requests that share a long one read it once, and the ends of the last two
-prompts, so a last message that is sent again changed is all that is read. A follow-up reads only its new message, whether the earlier prompts
+Each slot keeps up to four checkpoints: the end of the system prompt, so requests that share a long one read it once, the ends of the last two
+prompts, so a last message that is sent again changed is all that is read, and one short of the end of a long message, so the same text with
+another question at its end is read from there: about its last 1,000 to 2,000 tokens, 2,000 to 3,000 with DFlash2. A follow-up reads only its new message, whether the earlier prompts
 were read alone, beside replies or together with others. It goes back to the slot that holds its conversation when that slot is free, also when
 the client sends the last reply back without its thinking; otherwise the conversation is copied into another slot.
 

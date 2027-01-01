@@ -863,6 +863,15 @@ void fused_products() {
         ck(cudaMemcpy2D(gate.data(), line, raw.p + cc, (size_t) P * 4, line, (size_t) rows, cudaMemcpyDeviceToHost), "gate");
         check(same(ca.host(), cb.host()) && same(sa.host(), sb.host()) && same(gate, ga.host()),
               "gdp_in_product: the library's product, gdp_conv_prep and _commit, " + std::to_string(rows) + " rows");
+        const size_t keep = (size_t) (s.conv - 1) * cc;
+        const auto inner = tails.host();
+        bool whole = true;
+        for (const int tile : {1, 20, (rows - 1) / kGdpTailRows}) {
+            gdp_conv_commit(raw.p, P, 0, sa.p, 1, tile * kGdpTailRows, s, stream);
+            const auto want = sa.host();
+            whole = whole && std::equal(want.begin(), want.begin() + (std::ptrdiff_t) keep, inner.begin() + (std::ptrdiff_t) ((size_t) (tile - 1) * keep));
+        }
+        check(whole, "gdp_in_product: the histories inside the rows, gdp_conv_commit's");
         if (timed) std::printf("    %d rows: apart %.0f us, gdp_in_product %.0f us\n", rows, median_us(apart), median_us([&] { fused(); }));
     }
     cublasDestroy(blas);

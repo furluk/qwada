@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/kernels/ple_win_parity.cpp - native_ple_window against the verify window's per-row chain (native_gr_post,
 // ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows, and one row of both
-// against a plain CPU reference; then both forms captured as graphs and timed at T = 1..4.  Once per built shape.
+// against a plain CPU reference; the prompt path's batch whole and in two parts against the chain; then both forms captured as graphs and timed at T = 1..4.  Once per built shape.
 //   ple_win_parity [iters]
 #include "qwada/models/qwen4exp/kernels/native_gr_postops.hpp"
 #include "qwada/models/qwen4exp/kernels/native_ple_postops.hpp"
@@ -245,6 +245,35 @@ int run_shape(int iters) {
                 fail += d0 + d1 + d2 != 0;
             }
         }
+    }
+    // the prompt path's batch, whole and in two parts: rows, and the history at the cut and at the end
+    {
+        constexpr int T = 8;
+        float *qn = dalloc<float>((size_t) T * D), *gated = dalloc<float>((size_t) T * D), *gate = dalloc<float>((size_t) T * H);
+        reset();
+        for (int t = 0; t < T; ++t) k::native_gr_post(R + (size_t) t * D, bo + (size_t) t * N, inj + (size_t) t * H, R + (size_t) t * D, N, H, st);
+        ck(cudaStreamSynchronize(st), "sync");
+        const auto hidden = down(R, (size_t) T * D);
+        reset();
+        reference(T);
+        ck(cudaStreamSynchronize(st), "sync");
+        const auto want = down(R, (size_t) T * D), snaps = down(snap, (size_t) T * HS);
+        for (const int cut : {0, 1, 3, 7}) {
+            reset();
+            up(R, hidden);
+            size_t d0 = 0, d1 = 0;
+            for (int at = 0, rows = cut > 0 ? cut : T; at < T; at += rows, rows = T - at) {
+                k::native_ple_postops_batch(key + (size_t) at * D, R + (size_t) at * D, val + (size_t) at * N, hist, w, qn, gated, gate, rows, st);
+                ck(cudaStreamSynchronize(st), "sync");
+                const auto end = snaps.begin() + (long) ((size_t) (at + rows) * HS);
+                d1 += ndiff(std::vector<float>(end - (long) HS, end), down(hist, HS));
+            }
+            d0 = ndiff(want, down(R, (size_t) T * D));
+            up(key, h_key);   // normalized in place
+            std::printf("prompt batch of %d, parted at %d: result %zu  history %zu  differing values%s\n", T, cut, d0, d1, d0 + d1 ? "  DIFF" : "");
+            fail += d0 + d1 != 0;
+        }
+        for (float* p : {qn, gated, gate}) cudaFree(p);
     }
     // microbench: each form captured once per T, replayed
     for (int T = 1; T <= 4; ++T) {

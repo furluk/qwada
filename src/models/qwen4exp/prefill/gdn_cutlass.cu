@@ -234,14 +234,15 @@ bool gdn_cutlass_conv(const uint16_t* input, const uint16_t* weights, float* his
 bool gdn_cutlass_scan(const uint16_t* input, const uint16_t* weights, float* state, float* history, float* qkv,
                       const float* conv_w, const float* gate, const float* beta, const float* z,
                       const uint16_t* gate_weights, const float* gamma,
-                      float eps, float* h, float* y, int64_t rows, void* stream) {
-    constexpr int64_t batch = 1024;
+                      float eps, float* h, float* y, int64_t rows, void* stream, const GdnMark& mark) {
+    constexpr int64_t batch = kGdnBatch;
     const auto& shape = models::qwen4exp::active_shape();
     const bool two_sums = gdn_two_sums(rows);
     const bool gate_two_sums = gate_weights && gdn_gate_two_sums(rows);
     static_assert(batch % 16 == 0);
     for (int64_t t = 0; t < rows;) {
         const int n = int(rows - t < 2 * batch ? rows - t : batch);
+        if (t > 0 && t == mark.row) mark.reached();
         float* block = h + t * shape.value() / 2;
         if (!gdn_cutlass_conv(input + t * shape.embd, weights, history, conv_w, qkv, block, n, two_sums, stream)) return false;
         // The recurrence can overwrite the tails and pack its output over consumed convolution rows.

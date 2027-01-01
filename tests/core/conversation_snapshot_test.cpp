@@ -201,6 +201,26 @@ void full_session(int fmt, int mode, int experts) {
               std::equal(deferred.state_d.begin(),deferred.state_d.end(),checkpoint.state_d.begin()) &&
               std::equal(deferred.state_e.begin(),deferred.state_e.end(),checkpoint.state_e.begin()),
               "deferred checkpoint bytes match the plain save");
+        // a state kept beside the session, which then moves on, is saved as the session's own was
+        cuda_check(cudaMemset(ss.gdn_state,13,sizes.gdn));
+        const SessionState* apart=deferral.apart(ss,g,err);
+        check(apart!=nullptr && apart->gdn_state!=ss.gdn_state && apart->ple_hist!=ss.ple_hist &&
+              apart->qsa_states[0].idx_tail!=main.state.idx_tail,"a view of the session with a state of its own");
+        ConversationCheckpoint own;
+        own.ids=checkpoint.ids;
+        check(conversation_checkpoint_save(own,ss,g,err),"save the session's own state");
+        const std::vector<std::array<void*,2>> state={{ss.gdn_state,apart->gdn_state},{ss.ple_hist,apart->ple_hist},
+            {main.state.idx_tail,apart->qsa_states[0].idx_tail},{main.state.idx_dead,apart->qsa_states[0].idx_dead},
+            {main.state.idx_block_pos,apart->qsa_states[0].idx_block_pos}};
+        const size_t bytes[]={sizes.gdn,sizes.ple,sizes.tail,sizes.dead,sizes.block_pos};
+        for (size_t i=0;i<state.size();++i) cuda_check(cudaMemcpy(state[i][1],state[i][0],bytes[i],cudaMemcpyDeviceToDevice));
+        cuda_check(cudaMemset(ss.gdn_state,0x5a,sizes.gdn));
+        cuda_check(cudaDeviceSynchronize());
+        ConversationCheckpoint kept;
+        kept.ids=checkpoint.ids;
+        check(deferral.save(kept,*apart,g,err) && deferral.finish(err),"save the state kept beside the session");
+        check(kept.state_a==own.state_a && kept.state_b==own.state_b && kept.state_c==own.state_c && kept.state_d==own.state_d &&
+              kept.state_e==own.state_e,"it equals the session's state when it was kept");
         cuda_check(cudaMemset(ss.gdn_state,13,sizes.gdn));
         cuda_check(cudaDeviceSynchronize());
     }

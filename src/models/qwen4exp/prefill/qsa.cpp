@@ -252,9 +252,19 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         rope(m.q_idx + r.at * 512, r.n, 4, 128, 512, r.p0, qwada::kernels::rope_scaling(), m.cs);
         const qwada::kernels::QsaIndexerBuffers ib{to.idx_tail, to.idx_dead, to.idx_pooled, to.idx_block_pos};
         try {
-            qwada::kernels::native_qsa_indexer_append_batch(m.idx_raw + r.at * 128, r.n, r.p0, 0, (const float*) wikn->data,
-                                                             EPS, ib, s, to.max_cells,
-                                                             qwada::kernels::rope_scaling(), m.cs);
+            const auto append = [&](int64_t at, int64_t rows) {
+                qwada::kernels::native_qsa_indexer_append_batch(m.idx_raw + (r.at + at) * 128, rows, r.p0 + at, 0,
+                                                                 (const float*) wikn->data, EPS, ib, s, to.max_cells,
+                                                                 qwada::kernels::rope_scaling(), m.cs);
+            };
+            if (mark > 0) {
+                append(0, mark);
+                const core::QsaState& kept = owner.mark_.to->qsa_states[&to - ss.qsa_states];
+                keep(kept.idx_tail, to.idx_tail, (size_t) (s.idx_block - 1) * 128 * sizeof(float));
+                keep(kept.idx_dead, to.idx_dead, 128 * sizeof(float));
+                keep(kept.idx_block_pos, to.idx_block_pos, sizeof(int32_t));
+            }
+            append(std::max<int64_t>(mark, 0), r.n - std::max<int64_t>(mark, 0));
         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
     }
     for (const Segment& r : segments)

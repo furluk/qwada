@@ -351,7 +351,7 @@ bool QfnRuntime::gpu_sync_ok() {
 // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L).  `draft_store`: the
 // slot whose drafter context goes with it (-1: the main one)
 bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source,
-                               int draft_store) {
+                               int draft_store, const qwada::core::SessionState* from) {
     ckpt_why.clear();
     ckd_state_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
@@ -377,7 +377,7 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
         if (!gpu_sync_ok()) return false;
         std::string ce;
         if (defer && stages.empty()) {
-            if (!ckd.save(c, *rsp, g, ce)) { qwada::log::error("qwada serve", "checkpoint save: %s", ce.c_str()); return false; }
+            if (!ckd.save(c, from != nullptr ? *from : *rsp, g, ce)) { qwada::log::error("qwada serve", "checkpoint save: %s", ce.c_str()); return false; }
         } else if (!checkpoint_save(c, *rsp, g)) return false;
         for (auto& st : stages) {   // a layer split's later stages: their sessions' part
             const qwada::core::OnDevice on(st->dev);
@@ -798,6 +798,11 @@ int QfnRuntime::init_conversations() {
         qwada::core::progress_at("reading the prompt (batched), done up to token", done);
         qwada::core::progress_beat();
         std::fflush(stdout);
+        if (const int64_t m = sp.marked(); m > 0 && pp_mark != nullptr &&
+            !checkpoint_at(m, nullptr, true, ConvCheckpoint::kPeriodic, -1, pp_mark)) {
+            e = "saving a conversation checkpoint failed" + ckpt_why;
+            return false;
+        }
         if (o.prompt_cache_every > 0 && done >= pp_next_check) {
             if (done == pp_part_ckpt && !multi_gpu) {
                 pp_next_check = done + o.prompt_cache_every;

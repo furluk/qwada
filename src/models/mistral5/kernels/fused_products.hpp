@@ -20,6 +20,8 @@ bool relu2_product(const uint16_t* w, int cols, int k, const uint16_t* x, int ro
 bool gdp_in_product(const uint16_t* w, int k, const uint16_t* x, int rows, const GdpShape& s, const float* conv_w, float* state,
                     float* tails, float* out, float* gate, void* stream);
 size_t gdp_tail_floats(int rows, const GdpShape& s);
+/// `tails` holds the history at every multiple of these rows: that at row i * kGdpTailRows from float (i - 1) * (conv - 1) * conv_cols on.
+constexpr int kGdpTailRows = 128;
 
 /// The encoder's q|k|v product and v_qkv_rope: w [3 * heads * kVisionHead][heads * kVisionHead], x [rows][heads * kVisionHead].
 bool v_qkv_product(const uint16_t* w, const uint16_t* x, int rows, int gx, int heads, float theta, uint16_t* q, uint16_t* k, uint16_t* v,

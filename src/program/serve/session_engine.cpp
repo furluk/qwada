@@ -392,6 +392,12 @@ public:
 
     qwada::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     void set_active(int slot) { active_ = slot; }
+    std::vector<const qwada::model::ModelSession*> decoding() const {
+        std::vector<const qwada::model::ModelSession*> v;
+        for (size_t s = 0; s < bs.size(); ++s)
+            if (bs[s].active) v.push_back(sessions_[s].get());
+        return v;
+    }
     /// The commands that cannot wait for the end of a read: a BSTOP ends its slot at its next window, a BYIELD is this read's.
     void take_read_commands() {
         std::lock_guard<std::mutex> lk(in_mu);
@@ -967,7 +973,7 @@ Flow SessionRequest::read_to(int64_t to) {
             progress_line("PL", base + k);
         };
         pr.stop = [this] { return runtime_.halted(); };
-        pr.alone = !rt_.batch_on();
+        pr.decoding = [this] { return rt_.decoding(); };
         pr.between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable {
             rt_.take_read_commands();
             return rt_.windows_beside(done, waiting, from, last);
@@ -1056,7 +1062,7 @@ Flow SessionRuntime::read_joint(std::vector<JointRead>& reads) {
     }
     req[0].live = [](int) { qwada::core::progress_beat(); };
     req[0].stop = [this] { return halted(); };
-    req[0].alone = !batch_on();
+    req[0].decoding = [this] { return decoding(); };
     req[0].between = [this, from = Clock::now(), last = Clock::now()](double done, bool waiting) mutable {
         take_read_commands();
         return windows_beside(done, waiting, from, last);

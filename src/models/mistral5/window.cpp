@@ -308,7 +308,7 @@ bool Windows::forward(const Lane* lanes, int n, int head, std::string& err) {
     if (!prompt_->end(err)) return false;
     for (int i = 0; i < n; ++i) {
         const int id = lanes[i].s->id;
-        if (!reach(id, lanes[i].pos + lanes[i].rows, err)) return false;
+        if (!reach(id, lanes[i].pos + lanes[i].rows, err) || !keys_in(id, err)) return false;
         end_[(size_t) id] = lanes[i].pos + lanes[i].rows;
         seen_[(size_t) id] = used_[(size_t) id] = serial_ + 1;
     }

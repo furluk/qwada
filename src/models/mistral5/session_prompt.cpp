@@ -16,6 +16,13 @@ constexpr int kNoReader = -1;      // the slot of a picture being encoded
 constexpr int kBeside = 1024, kBesideShare = 64;   // positions another slot may take beside a read: these, and one a so many rows
 }  // namespace
 
+std::vector<int> Session::busy(const model::PrefillRequest& r) {
+    std::vector<int> ids;
+    if (r.decoding)
+        for (const model::ModelSession* s : r.decoding()) ids.push_back(static_cast<const Session*>(s)->st_.id);
+    return ids;
+}
+
 model::Beside Session::between(const std::function<model::Beside(double, bool)>& windows, int reader, double share, bool waiting,
                                std::string& err) const {
     if (!windows || !m_.experts().has_cpu() || !win_.beside(reader)) return model::Beside::none;
@@ -114,7 +121,7 @@ model::Result Session::read(const model::PrefillRequest& r, const float* embeddi
     const int rows = std::max(r.n_tokens, r.total_tokens);
     const int64_t end = std::min(r.pos + rows, m_.context());
     if (!win_.hold(st_.id, end, err)) return fail(err);
-    if (room && (!settle(r.pos, err) || !win_.make_way({st_.id}, r.n_tokens, rows, end, r.alone, err) || !win_.bring(st_.id, r.pos, rows, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
+    if (room && (!settle(r.pos, err) || !win_.make_way({st_.id}, r.n_tokens, rows, end, busy(r), err) || !win_.bring(st_.id, r.pos, rows, err) || (r.between && !win_.ahead(st_.id, kBeside + rows / kBesideShare, err)) ||
                  !win_.prompt().begin(r.n_tokens, end, room, err)))
         return fail(err);
     if (!win_.prompt().follow()) return fail("the prompt's stream failed");
@@ -147,7 +154,7 @@ model::Result Session::read_joint(Session* const* s, const model::PrefillRequest
         if (!win.hold(s[i]->st_.id, r[i].pos + r[i].n_tokens, err)) return fail(err);
     std::vector<int> readers;
     for (int i = 0; i < n; ++i) readers.push_back(s[i]->st_.id);
-    if (!win.make_way(readers, rows, rows, last, r[0].alone, err)) return fail(err);
+    if (!win.make_way(readers, rows, rows, last, busy(r[0]), err)) return fail(err);
     for (int i = 0; i < n; ++i)
         if (!s[i]->settle(r[i].pos, err) || !win.bring(s[i]->st_.id, r[i].pos, r[i].n_tokens, err)) return fail(err);
     bool room = false;

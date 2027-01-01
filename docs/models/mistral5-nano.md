@@ -51,14 +51,15 @@ The architecture id is `mistral5`; the code is in `src/models/mistral5`, adapted
   back beside the next windows once a shorter conversation has the slot, or before a read that needs it for longer passes.
 - **Rows in RAM:** with `--kv-resident auto`, a conversation in use keeps the attention rows of its newest 131,072 positions in VRAM.
   Older rows move to pinned RAM. So do all rows of a conversation of 16,384 positions or more once the others have run 1,024 windows
-  without it. The GPU reads the few rows it picks from there, and the result is the same. The indexer keys stay in VRAM.
+  without it. The GPU reads the few rows it picks from there, and the result is the same. The indexer keys of a conversation in use stay in VRAM.
 - **Many long conversations:** when VRAM runs short, a prompt's older rows go straight to the pinned RAM. A conversation then needs VRAM
   only for its keys, 1.3 GiB for 1,048,576 positions, and few experts keep a VRAM copy.
 - **How much of each:** `--kv-resident N` keeps N positions instead. `--kv-ram-mib` limits the pinned RAM. Without it, there is room for
   every slot's whole context, 5.1 GiB for 1,048,576 positions.
 - **Long reads:** a read of at least one token for every 50 whose rows wait in RAM first brings those rows back to VRAM, as
   far as there is room. The rows of conversations that are not replying move to RAM first when the read would otherwise have to run
-  in shorter passes.
+  in shorter passes, and for a read of more than one pass their indexer keys too. The keys come back with the conversation's next
+  message.
 
 ## Prompts
 

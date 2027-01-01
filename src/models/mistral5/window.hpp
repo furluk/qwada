@@ -196,6 +196,8 @@ private:
     bool cells_out(int slot, Cells::Kind k, const std::vector<size_t>& which, std::string& err);
     bool cells_in(int slot, Cells::Kind k, const std::vector<size_t>& which, size_t kept, std::string& err);
     bool keys_in(int slot, std::string& err);
+    size_t ram_free() const;
+    size_t owed() const;
     std::vector<size_t> on_card(int slot, Cells::Kind k, size_t end, size_t most) const;
     size_t to_ram_before(int slot) const;
     size_t rows_within(int slot) const;
@@ -247,6 +249,8 @@ private:
     DraftTable *dt_ = nullptr, *dt_h_ = nullptr;
     Cells cells_;
     bool still_ = false;
+    static constexpr size_t kSwap = 64;          // granules of pinned RAM that only keys and rows changing places use
+    size_t swap_ = kSwap;
     std::vector<int64_t> want_, end_;            // [slot] the positions its conversation holds or will, and those of its last window
     std::vector<uint64_t> seen_, used_;          // [slot] that window's number, and the last one's when the slot was in use
     int64_t resident_ = 0;                       // the newest positions of a conversation in use that stay in VRAM (0: all)

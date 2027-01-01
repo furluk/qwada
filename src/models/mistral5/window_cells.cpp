@@ -45,7 +45,8 @@ bool Windows::room(int slot, int64_t positions, bool& ok, std::string& err) {
     const auto lacks = [&] { return cells_.granules(to) - cells_.granules_of(slot); };
     if (lacks() > spare() && !make_room(lacks(), err)) return false;
     const size_t need = lacks(), have = spare(), ram = need > have ? need - have : 0;
-    ok = ram <= std::min(cells_.ram_free(), cells_.rows(to) - std::min(cells_.rows(to), cells_.rows_of(slot)));
+    // new keys start in VRAM, and there is always room there for every slot's
+    ok = ram <= ram_free() && need + owed() <= have + cells_.rows(to) - std::min(cells_.rows(to), cells_.rows_of(slot));
     if (!ok) return true;
     want_[(size_t) slot] = std::max(want_[(size_t) slot], positions);
     return move_cells(slot, to, err, ram);
@@ -138,20 +139,34 @@ bool Windows::cells_in(int slot, Cells::Kind k, const std::vector<size_t>& which
 // The slot's first granules of a kind, before number `end`, that can go to RAM: at most `most`.
 std::vector<size_t> Windows::on_card(int slot, Cells::Kind k, size_t end, size_t most) const {
     std::vector<size_t> out;
-    most = std::min(most, cells_.ram_free());
+    most = std::min(most, ram_free());
     for (size_t i = 0; i < end && out.size() < most; ++i)
         if (!cells_.in_ram(slot, k, i)) out.push_back(i);
     return out;
 }
 
-// The slot's keys come back to VRAM, as far as rows of any slot can make room for them; the others serve from RAM.
+// The pinned RAM the slots' cells may take; the rest is for keys and rows that change places.
+size_t Windows::ram_free() const { return cells_.ram_free() - std::min(cells_.ram_free(), swap_); }
+
+// The granules of keys in RAM that rows of any slot cannot make room for in VRAM.
+size_t Windows::owed() const {
+    size_t keys = 0, rows = 0;
+    for (int s = 0; s < slots_; ++s) keys += cells_.ram_of(s, Cells::kKeys), rows += cells_.rows_of(s) - cells_.ram_of(s, Cells::kRows);
+    return keys - std::min(keys, rows);
+}
+
+// The slot's keys come back to VRAM, rows of any slot making room for them.
 bool Windows::keys_in(int slot, std::string& err) {
-    while (const size_t n = cells_.ram_of(slot, Cells::kKeys)) {
+    while (cells_.ram_of(slot, Cells::kKeys) > 0) {
         if (prompt_ && !prompt_->end(err)) return false;
         if (still()) return true;
-        if (n > spare() && !make_room(n, err)) return false;
+        swap_ = 0;
+        const size_t n = cells_.ram_of(slot, Cells::kKeys);
+        const bool made = n <= spare() || make_room(n, err);
+        swap_ = kSwap;
+        if (!made) return false;
         std::vector<size_t> in;
-        for (size_t i = 0, most = std::min(n, spare()); in.size() < most; ++i)
+        for (size_t i = 0, most = spare(); i < cells_.keys_of(slot) && in.size() < most; ++i)   // making room may have trimmed them
             if (cells_.in_ram(slot, Cells::kKeys, i)) in.push_back(i);
         if (in.empty()) return true;
         if (!cells_in(slot, Cells::kKeys, in, cells_.keys_of(slot), err)) return false;
@@ -192,7 +207,7 @@ bool Windows::make_room(size_t need, std::string& err) {
     for (const bool any : {false, true})
         for (int s = 0; s < slots_; ++s) {
             const size_t end = any ? cells_.rows_of(s) : to_ram_before(s), have = spare();
-            if (have >= need || cells_.ram_free() == 0) return true;
+            if (have >= need || ram_free() == 0) return true;
             if (!cells_out(s, Cells::kRows, on_card(s, Cells::kRows, end, need - have + 1), err)) return false;
         }
     return true;

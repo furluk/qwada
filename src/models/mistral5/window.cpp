@@ -105,7 +105,7 @@ bool Windows::init(int slots, std::string& err) {
     want_.assign((size_t) slots_, 0), end_ = want_;
     seen_.assign((size_t) slots_, 0), used_ = seen_;
     if (const uint64_t ram = m_.kv_ram(cells_.stride() * cells_.value_bytes() * slots_); ram > 0 && cells_.elastic()) {
-        if (!cells_.open_ram(ram, err)) return false;
+        if (!cells_.open_ram(ram + kSwap * cells_.granule(), err)) return false;
         resident_ = m_.kv_resident();
         log::info("qwada mistral5", "K/V: the newest %lld positions in VRAM, older and idle ones in %llu MiB of pinned RAM",
                   (long long) resident_, (unsigned long long) (ram >> 20));

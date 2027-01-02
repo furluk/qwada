@@ -13,11 +13,11 @@ an OpenAI- and Anthropic-compatible API. QwAda builds on Adamant, Basalt and Str
 | Model file | 32 GiB | 91 GiB | 55 GiB |
 | Quantization | UD-IQ4_XS | UD-IQ4_XS | MXFP4 |
 | KV cache | int8 | int8 | int8 |
-| Reads a prompt | **16,519 tok/s** | **7,997 tok/s** | **8,451 tok/s** |
-| Writes one reply | 392 tok/s | 152 tok/s | 180 tok/s |
-| Writes four replies at once, together | **741 tok/s** | **159 tok/s** | **305 tok/s** |
-| Writes eight replies at once, together | 721 tok/s | 128 tok/s | 347 tok/s |
-| First token of the next message in a chat | 0.06 s | 0.33 s | 0.41 s |
+| Reads a prompt | **16,455 tok/s** | **8,050 tok/s** | **10,250 tok/s** |
+| Writes one reply | 402 tok/s | 150 tok/s | 188 tok/s |
+| Writes four replies at once, together | **720 tok/s** | **172 tok/s** | **317 tok/s** |
+| Writes eight replies at once, together | 724 tok/s | 132 tok/s | 354 tok/s |
+| First token of the next message in a chat | 0.05 s | 0.30 s | 0.42 s |
 
 Flash-Next and Mistral compute part of their experts on the CPU, from system RAM. The CPU and the DDR4 RAM of this PC are old and slow for
 that, so a newer CPU with DDR5 should write replies faster on both ([the PC](#measured-on-an-rtx-4090)).
@@ -101,7 +101,7 @@ Generated pictures of random shapes, and generated one-minute videos.
 ### The n-gram table: SSD or RAM
 
 Flash-Next can leave its 27 GiB n-gram table on the SSD, and the charts above were measured this way. Over PCIe 3.0, prompts are read
-up to 16 % slower than with the table in RAM. Replies are written equally fast, within the variation between runs.
+up to 17 % slower than with the table in RAM. Replies are written equally fast, within the variation between runs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ngram-dark.svg">
